@@ -207,7 +207,18 @@ function View({
     </AssistantProvider>
   );
 }
-beforeEach(() => setLocale("en"));
+function stubReducedMotion(enabled: boolean) {
+  vi.stubGlobal("matchMedia", (media: string) => ({
+    media,
+    matches: enabled && media === "(prefers-reduced-motion: reduce)",
+  }));
+}
+beforeEach(() => {
+  setLocale("en");
+  // Test transcript behavior independently of the display animation and
+  // jsdom's wall-clock frame scheduling. The pacing tests opt in below.
+  stubReducedMotion(true);
+});
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -3727,6 +3738,7 @@ it("renders a finished Markdown block before an ACP turn completes, in the same 
 it.each(["finish", "stop"] as const)(
   "smooths a long live reply without making %s wait for the pending display",
   async (ending) => {
+    stubReducedMotion(false);
     const { api, reply } = fixture();
     let rejectSend!: (reason: Error) => void;
     if (ending === "stop") {

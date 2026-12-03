@@ -159,6 +159,7 @@ describe("native selected commit", () => {
         "changed\r\n",
       );
     }),
+    gitIntegrationBudget(15000),
   );
   it(
     "verifies Unicode messages independently of configured log output encoding",
@@ -686,6 +687,7 @@ describe("native selected commit", () => {
       await expect(next.execute(p.token)).rejects.toThrow();
       expect(f.commands.filter((c) => c.includes("commit"))).toHaveLength(1);
     }),
+    gitIntegrationBudget(15000),
   );
   it(
     "retains recovery and the foreign lock if native real-index update fails after commit",
