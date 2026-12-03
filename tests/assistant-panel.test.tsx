@@ -208,10 +208,18 @@ function View({
   );
 }
 function stubReducedMotion(enabled: boolean) {
-  vi.stubGlobal("matchMedia", (media: string) => ({
-    media,
-    matches: enabled && media === "(prefers-reduced-motion: reduce)",
-  }));
+  vi.stubGlobal("matchMedia", (media: string) => {
+    const query = new window.EventTarget();
+    return Object.assign(query, {
+      media,
+      matches: enabled && media === "(prefers-reduced-motion: reduce)",
+      onchange: null,
+      addListener: (listener: EventListener) =>
+        query.addEventListener("change", listener),
+      removeListener: (listener: EventListener) =>
+        query.removeEventListener("change", listener),
+    });
+  });
 }
 beforeEach(() => {
   setLocale("en");

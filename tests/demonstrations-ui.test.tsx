@@ -1238,8 +1238,12 @@ describe("selection gestures and host clipboard", () => {
         onError={error}
       />,
     );
-    await waitFor(() => expect(draw).toHaveBeenCalledOnce());
     const canvas = screen.getByRole("img");
+    await waitFor(() => {
+      expect(draw).toHaveBeenCalledOnce();
+      // Input is enabled by the committed ready state, not by drawing alone.
+      expect(canvas.classList.contains("is-ready")).toBe(true);
+    });
     vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
       x: 0,
       y: 0,
