@@ -41,10 +41,13 @@ jobs:
             count: 8
           - domain: topics
             shard: 1
-            count: 2
+            count: 3
           - domain: topics
             shard: 2
-            count: 2
+            count: 3
+          - domain: topics
+            shard: 3
+            count: 3
     runs-on: macos-15
     timeout-minutes: 15
     env:

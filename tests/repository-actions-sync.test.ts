@@ -317,7 +317,8 @@ it(
       "keep the sibling draft\n",
     );
   }),
-  gitIntegrationBudget(20000),
+  // Includes conflict admission, Bash staging, native continuation and replay checks in one copy.
+  gitIntegrationBudget(30000),
 );
 
 it(

@@ -80,7 +80,8 @@ describe("native topic propagation", () => {
       expect(await f.git(["rev-parse", "alpha"])).toBe(merged);
       expect(f.calls.filter(isPropagationCommand)).toHaveLength(1);
     }),
-    gitIntegrationBudget(30000),
+    // Keep initial conflict, native continuation and explicit propagation retry in one fixture.
+    gitIntegrationBudget(45000),
   );
 
   it(
