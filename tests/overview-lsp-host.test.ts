@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { channel } from "node:diagnostics_channel";
+import { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -35,7 +36,7 @@ rpc.onRequest('initialize', p => {
   event('roots', {folders:p.workspaceFolders, encodings:p.capabilities.general.positionEncodings, dynamicRoots:p.capabilities.workspace?.workspaceFolders === true});
   return {capabilities:{definitionProvider:true, positionEncoding:process.env.ENCODING || 'utf-16', textDocumentSync:2}};
 });
-rpc.onNotification('textDocument/didOpen', ({textDocument:d}) => { docs.set(d.uri,d.text); event('open',{uri:d.uri,version:d.version}); if (process.env.PAUSE_AFTER_OPEN) {process.stdin.pause();setTimeout(()=>{event("watchdog");process.exit(3)},2200);} });
+rpc.onNotification('textDocument/didOpen', ({textDocument:d}) => { docs.set(d.uri,d.text); event('open',{uri:d.uri,version:d.version}); });
 rpc.onNotification('textDocument/didChange', ({textDocument:d,contentChanges:[change]}) => {
   if (!change.range) throw Error('expected an incremental replacement of the old document');
   event('change',{uri:d.uri,range:change.range,version:d.version});
@@ -45,6 +46,11 @@ rpc.onNotification('textDocument/didClose', ({textDocument:d}) => { docs.delete(
 rpc.onRequest('textDocument/definition', async (p, token) => {
   event('definition', {position:p.position});
   token.onCancellationRequested(() => event('cancel'));
+  if (process.env.PAUSE_ON_DEFINITION) {
+    process.stdin.pause();
+    setTimeout(() => { event("watchdog"); process.exit(3); }, 2200);
+    return null;
+  }
   if (process.env.NEVER_ANSWERS) return new Promise(()=>{});
   if (process.env.CRASH_ONCE && !fs.existsSync(process.env.CRASH_ONCE)) {
     fs.writeFileSync(process.env.CRASH_ONCE,''); process.exit(17);
@@ -281,15 +287,34 @@ describe("Overview language server ownership and protocol", () => {
     expect((await events()).at(-1)?.name).toBe("exit");
   });
   it("retires an unresponsive process even when a hidden draft fills its input pipe", async () => {
-    await controller.activate("A", config(root, { PAUSE_AFTER_OPEN: "1" }));
+    await controller.activate("A", config(root, { PAUSE_ON_DEFINITION: "1" }));
+    // Wait for a response that can only be sent after the fake server pauses.
+    // Merely observing its didOpen trace can race with a complete jumbo read.
+    expect(await lookup("A", [source])).toMatchObject({ kind: "missing" });
     const jumbo = { ...target, text: "x".repeat(1024 * 1024) };
-    const pending = lookup("A", [source, jumbo]);
-    await vi.waitFor(async () =>
-      expect((await events()).some((e) => e.name === "open")).toBe(true),
-    );
-    const release = controller.release("A");
-    expect(await pending).toMatchObject({ kind: "stale" });
-    await release;
+    const writes = vi.spyOn(Socket.prototype, "write");
+    try {
+      const pending = lookup("A", [source, jumbo]);
+      await vi.waitFor(() =>
+        expect(
+          writes.mock.calls.some(([chunk], index) => {
+            const pipe = writes.mock.contexts[index];
+            return (
+              Buffer.isBuffer(chunk) &&
+              chunk.length >= jumbo.text.length &&
+              writes.mock.results[index]?.value === false &&
+              pipe instanceof Socket &&
+              pipe.writableLength > 0
+            );
+          }),
+        ).toBe(true),
+      );
+      const release = controller.release("A");
+      expect(await pending).toMatchObject({ kind: "stale" });
+      await release;
+    } finally {
+      writes.mockRestore();
+    }
     expect((await events()).some((e) => e.name === "watchdog")).toBe(false);
     const pid = (await events()).find((e) => e.name === "start").pid;
     expect(() => process.kill(pid, 0)).toThrow();

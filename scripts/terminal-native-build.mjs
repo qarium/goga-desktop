@@ -8,6 +8,9 @@ import {
   unlink,
   lstat,
   readdir,
+  mkdtemp,
+  rename,
+  rm,
 } from "node:fs/promises";
 import { createHash } from "node:crypto";
 
@@ -99,6 +102,98 @@ const digest = async (file) =>
   createHash("sha256")
     .update(await readFile(file))
     .digest("hex");
+// From the matching official Electron headers SHASUMS256.txt. Refresh with the
+// Electron lockfile version; build runners must not choose headers dynamically.
+const electronHeaders = Object.freeze({
+  "44.9.1": {
+    bytes: 349913,
+    sha256: "761d2595a05d3d41b129d8fd9b7ad45a6175a0ccce311fe20341d21f8275007a",
+  },
+});
+
+/** Retry only the immutable download, never a checksum failure or compilation.
+ * node-gyp receives the verified local tarball and does not need a second
+ * network request for either the headers or their checksum file. */
+export async function stageElectronHeaders(
+  downloads,
+  version,
+  pin,
+  env,
+  execute = execFileSync,
+) {
+  if (
+    !/^\d+\.\d+\.\d+$/.test(version) ||
+    !pin ||
+    !Number.isSafeInteger(pin.bytes) ||
+    pin.bytes <= 0 ||
+    !/^[a-f0-9]{64}$/.test(pin.sha256)
+  )
+    throw Error("No locked headers for the installed Electron version.");
+  const file = `node-v${version}-headers.tar.gz`;
+  const archive = path.join(downloads, file);
+  const verify = async (candidate) => {
+    const stat = await lstat(candidate);
+    if (
+      !stat.isFile() ||
+      stat.isSymbolicLink() ||
+      stat.nlink !== 1 ||
+      stat.size !== pin.bytes ||
+      (await digest(candidate)) !== pin.sha256
+    )
+      throw Error("Electron headers archive integrity check failed.");
+  };
+  try {
+    await verify(archive);
+    return archive;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  const temp = await mkdtemp(path.join(downloads, ".headers-"));
+  try {
+    const fetched = path.join(temp, file);
+    await execute(
+      "/usr/bin/curl",
+      [
+        "--disable",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--retry",
+        "3",
+        "--retry-all-errors",
+        "--retry-delay",
+        "1",
+        "--retry-max-time",
+        "55",
+        "--connect-timeout",
+        "8",
+        "--max-time",
+        "18",
+        "--max-filesize",
+        String(pin.bytes),
+        "--output",
+        fetched,
+        `https://artifacts.electronjs.org/headers/dist/v${version}/${file}`,
+      ],
+      {
+        env,
+        stdio: "inherit",
+        timeout: 80000,
+        killSignal: "SIGTERM",
+      },
+    );
+    await verify(fetched);
+    await rename(fetched, archive);
+    return archive;
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
 export async function verifyNativeFiles(files, arch, execute = execFileSync) {
   for (const file of files) {
     const s = await lstat(file);
@@ -269,10 +364,17 @@ export async function buildTerminalNative(root = process.cwd()) {
     if (e.code !== "ENOENT") throw e;
   });
   await prepareElectronRuntime(root, process.arch, env);
+  const headers = await stageElectronHeaders(
+    env.electron_config_cache,
+    electronVersion,
+    electronHeaders[electronVersion],
+    env,
+  );
   for (const command of commands)
     execFileSync(command.file, command.args, {
       cwd: root,
-      env,
+      env:
+        command === commands[0] ? { ...env, npm_config_tarball: headers } : env,
       stdio: "inherit",
       timeout: 600000,
       killSignal: "SIGTERM",

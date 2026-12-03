@@ -36,6 +36,54 @@ test("native build targets only installed Electron/node-pty on the native archit
   assert(plan[1].args.includes(root + "/src/native/terminal-inspect.c"));
   assert(plan[1].args.includes("-Werror"));
 });
+test("stages only checksum-verified Electron headers and revalidates cached bytes", async () => {
+  const { stageElectronHeaders } = await import("../terminal-native-build.mjs");
+  const { mkdtemp, readdir, rm, writeFile } = await import("node:fs/promises");
+  const { createHash } = await import("node:crypto");
+  const path = await import("node:path");
+  const root = await mkdtemp("/private/tmp/goga-electron-headers-test-");
+  const bytes = Buffer.from("synthetic archive bytes");
+  const pin = {
+    bytes: bytes.length,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+  const env = { HOME: root, PATH: "/usr/bin:/bin" };
+  let downloads = 0;
+  const stage = (data) =>
+    stageElectronHeaders(
+      root,
+      "44.9.1",
+      pin,
+      env,
+      async (file, args, options) => {
+        downloads++;
+        assert.equal(file, "/usr/bin/curl");
+        assert.equal(args[0], "--disable");
+        assert.ok(args.includes("--retry"));
+        assert.ok(args.includes("--retry-all-errors"));
+        assert.ok(args.includes("=https"));
+        assert.equal(
+          args.at(-1),
+          "https://artifacts.electronjs.org/headers/dist/v44.9.1/node-v44.9.1-headers.tar.gz",
+        );
+        assert.equal(options.env, env);
+        await writeFile(args[args.indexOf("--output") + 1], data);
+      },
+    );
+  try {
+    await assert.rejects(() => stage(Buffer.alloc(bytes.length)), /integrity/i);
+    assert.deepEqual(await readdir(root), []);
+    const archived = await stage(bytes);
+    assert.equal(archived, path.join(root, "node-v44.9.1-headers.tar.gz"));
+    assert.equal(await stage(bytes), archived);
+    assert.equal(downloads, 2);
+    await writeFile(archived, Buffer.alloc(bytes.length));
+    await assert.rejects(() => stage(bytes), /integrity/i);
+    assert.equal(downloads, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 test("rejects unsupported, cross/translated build, version injection and relative root", () => {
   for (const override of [
     { platform: "linux" },
