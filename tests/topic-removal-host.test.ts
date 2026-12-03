@@ -1,4 +1,8 @@
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { access, mkdir, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { topicRemovalFixture } from "./helpers/topic-removal-fixture";
+import { gitIntegrationBudget } from "./helpers/git-integration";
 import { TopicRemovalDomain } from "../src/host/topic-removal";
 const ref = {
   full: "refs/heads/alpha",
@@ -242,3 +246,87 @@ it("a branch on a remote other than origin is not a selected deletion target", a
   expect(result.topics.status).toBe("success");
   expect(result.cleanup).toHaveLength(1);
 });
+
+const cleanups: Array<() => Promise<unknown>> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+it.each(["configured base", "only other local branch"])(
+  "confirms deletion of the current old taskless topic and switches to the %s",
+  async (base) => {
+    const f = await topicRemovalFixture(cleanups);
+    if (base === "only other local branch") {
+      await f.git(["branch", "-d", "alpha"]);
+      await writeFile(path.join(f.repo, ".goga/config.yml"), "topics: {}\n");
+      await f.git(["add", ".goga/config.yml"]);
+      await f.git(["commit", "-m", "no configured base"]);
+    }
+    const topic = "no-task";
+    const history = path.join(f.repo, ".goga/history/2026", topic);
+    await f.git(["switch", "-c", topic]);
+    await mkdir(history);
+    const request = {
+      projectId: f.project.id,
+      year: "2026",
+      action: "delete" as const,
+      topics: [topic],
+    };
+    f.mockNativeMutation(async (args) => {
+      expect(args).toEqual([
+        "topics",
+        "--year",
+        "2026",
+        "delete",
+        ":" + topic,
+        "--yes",
+      ]);
+      expect(await f.git(["branch", "--show-current"])).toBe("main");
+      await f.git(["branch", "-D", topic]);
+      await rm(history, { recursive: true });
+    });
+
+    const preview = await f.service.prepareTopicRemoval(request);
+    expect(preview.details.join(" ")).toContain("main");
+    expect(await f.git(["branch", "--show-current"])).toBe(topic);
+    expect(f.calls).toEqual([]);
+
+    const result = await f.service.executeTopicRemoval({
+      projectId: f.project.id,
+      token: preview.token,
+    });
+    expect(result.topics.status, result.topics.message).toBe("success");
+    expect(await f.git(["branch", "--show-current"])).toBe("main");
+    expect(await f.git(["for-each-ref", "refs/heads/" + topic])).toBe("");
+    await expect(access(history)).rejects.toMatchObject({ code: "ENOENT" });
+  },
+  gitIntegrationBudget(15000),
+);
+
+it(
+  "does not switch or delete when unsaved files appear after confirmation",
+  async () => {
+    const f = await topicRemovalFixture(cleanups);
+    const topic = "no-task";
+    await f.git(["switch", "-c", topic]);
+    await mkdir(path.join(f.repo, ".goga/history/2026", topic));
+    const preview = await f.service.prepareTopicRemoval({
+      projectId: f.project.id,
+      year: "2026",
+      action: "delete",
+      topics: [topic],
+    });
+    await writeFile(path.join(f.repo, "unsaved.txt"), "keep");
+    const result = await f.service.executeTopicRemoval({
+      projectId: f.project.id,
+      token: preview.token,
+    });
+    expect(result.topics.status).not.toBe("success");
+    expect(await f.git(["branch", "--show-current"])).toBe(topic);
+    await expect(
+      access(path.join(f.repo, "unsaved.txt")),
+    ).resolves.toBeUndefined();
+    expect(f.calls).toEqual([]);
+  },
+  gitIntegrationBudget(15000),
+);

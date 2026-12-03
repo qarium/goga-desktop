@@ -291,7 +291,6 @@ export function TopicsWorkspace({
             disabled={
               disabled ||
               matchingOwners.length > 1 ||
-              (!matchingOwners.length && current(r)) ||
               activity.activeCount > 0 ||
               ownerReadState !== "confirmed"
             }
@@ -1030,6 +1029,8 @@ function TopicCreate({
   );
   const [done, setDone] = useState(false);
   const operation = useTopicOperation(key, onChanged, onBusy);
+  const taskHintId = useId();
+  const taskMissing = !draft.task.trim();
   function edit(patch: Partial<TopicCreateDraft>) {
     const next = { ...draft, ...patch };
     setDraft(next);
@@ -1051,13 +1052,14 @@ function TopicCreate({
           <form
             onSubmit={(e) => {
               e.preventDefault();
+              if (taskMissing) return;
               void operation.prepare({
                 projectId: project.id,
                 year: board.year,
                 expectedRevision: board.revision,
                 action: "create",
                 ...draft,
-                commit: draft.publish ? draft.commit : undefined,
+                commit: draft.publish ? draft.commit || undefined : undefined,
               });
             }}
           >
@@ -1074,11 +1076,13 @@ function TopicCreate({
               <p className="hint">{tr("topics.theTopicNameWillBeDerivedFromThe")}</p>
               <label>{tr("topics.task")}<textarea
                   rows={5}
-                  required={draft.publish || !draft.switch}
+                  required
+                  aria-describedby={taskHintId}
                   value={draft.task}
                   onChange={(e) => edit({ task: e.target.value })}
                 />
               </label>
+              <p className="hint" id={taskHintId}>{tr("topics.taskRequiredForCreation")}</p>
               <label>{tr("topics.baseBranch")}<input
                   required
                   list="topic-create-bases"
@@ -1115,7 +1119,7 @@ function TopicCreate({
               </p>
               <div className="form-actions">
                 <button type="button" onClick={onClose}>{tr("launch.cancel")}</button>
-                <button type="submit" className="primary">
+                <button type="submit" className="primary" disabled={taskMissing}>
                   {operation.busy ? tr("topics.checking") : tr("topics.continue")}
                 </button>
               </div>

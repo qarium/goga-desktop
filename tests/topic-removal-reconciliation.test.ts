@@ -3,6 +3,7 @@ import { afterEach, expect, it } from "vitest";
 import { access, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { topicRemovalFixture } from "./helpers/topic-removal-fixture";
+import { assertTopicBranchesAvailable } from "../src/host/worktree-topic-guards";
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
   for (const f of cleanups.splice(0).reverse()) await f();
@@ -406,6 +407,271 @@ it(
     expect(result.cloneRemoved).toBe(true);
     expect(f.reads.some((c) => c.args.includes("ls-remote"))).toBe(false);
     expect(f.calls).toEqual([]);
+  },
+  gitIntegrationBudget(15000),
+);
+
+it(
+  "removes the exact primary branch of a selected taskless copy before offering cleanup",
+  async () => {
+    const f = await topicRemovalFixture(cleanups);
+    const branch = "feature/taskless";
+    const row = await f.manager.create(f.project, {
+      year: "2026",
+      branch,
+      baseRef: "main",
+    });
+    const ref = `refs/heads/${branch}`;
+    const history = path.join(".goga/history/2026", row.topic);
+    // Sync can export the branch, but Git cannot carry an empty directory.
+    await f.git(["branch", branch, "main"]);
+    await f.git(["branch", "feature/taskless-next", "main"]);
+    const oid = await f.git(["rev-parse", "--verify", ref]);
+    await expect(access(path.join(f.repo, history))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    await expect(
+      access(path.join(row.path, history, "todo.md")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    const plan = await f.service.prepareTopicRemoval({
+      action: "delete",
+      projectId: f.project.id,
+      year: "2026",
+      topics: [row.topic],
+    });
+    expect(plan.blocked).toBeUndefined();
+    expect(plan.details.join(" ")).toContain(branch);
+    expect(await f.git(["rev-parse", "--verify", ref])).toBe(oid);
+    expect(f.calls).toEqual([]);
+    expect(f.order).toEqual([]);
+    const result = await f.service.executeTopicRemoval({
+      projectId: f.project.id,
+      token: plan.token,
+    });
+    expect(result.topics.status).toBe("success");
+    expect(result.cleanup).toEqual([
+      expect.objectContaining({
+        owner: expect.objectContaining({ contextId: row.contextId }),
+      }),
+    ]);
+    expect(await f.git(["branch", "--list", branch])).toBe("");
+    expect(
+      await f.git([
+        "rev-parse",
+        "--verify",
+        "refs/heads/feature/taskless-next",
+      ]),
+    ).toBe(oid);
+    expect(await f.git(["branch", "--show-current"])).toBe("main");
+    await expect(
+      access(path.join(f.repo, ".goga/history/2026/alpha/todo.md")),
+    ).resolves.toBeUndefined();
+    await expect(access(row.path)).resolves.toBeUndefined();
+    expect(f.calls).toEqual([]);
+    expect(f.order).toEqual([]);
+    expect(
+      await f.service.deleteContext({
+        projectId: f.project.id,
+        token: result.cleanup[0]!.plan.token,
+      }),
+    ).toMatchObject({ cloneRemoved: true });
+    expect(f.order).toEqual(["trash"]);
+    await expect(
+      access(path.join(f.root, "trash", history)),
+    ).resolves.toBeUndefined();
+  },
+  gitIntegrationBudget(15000),
+);
+
+it(
+  "rejects taskless removal when the primary branch moved after confirmation",
+  async () => {
+    const f = await topicRemovalFixture(cleanups);
+    const row = await f.manager.create(f.project, {
+      year: "2026",
+      branch: "feature/taskless",
+      baseRef: "main",
+    });
+    const ref = `refs/heads/${row.branch}`;
+    await f.git(["branch", row.branch, "main"]);
+    const oid = await f.git(["rev-parse", "--verify", ref]);
+    const plan = await f.service.prepareTopicRemoval({
+      action: "delete",
+      projectId: f.project.id,
+      year: "2026",
+      topics: [row.topic],
+    });
+    const moved = await f.git([
+      "-c",
+      "commit.gpgSign=false",
+      "commit-tree",
+      "HEAD^{tree}",
+      "-p",
+      oid,
+      "-m",
+      "new work",
+    ]);
+    await f.git(["update-ref", ref, moved, oid]);
+    await expect(
+      f.service.executeTopicRemoval({
+        projectId: f.project.id,
+        token: plan.token,
+      }),
+    ).rejects.toThrow();
+    expect(await f.git(["rev-parse", "--verify", ref])).toBe(moved);
+    expect(f.calls).toEqual([]);
+    expect(f.order).toEqual([]);
+    await expect(access(row.path)).resolves.toBeUndefined();
+  },
+  gitIntegrationBudget(15000),
+);
+
+it.each([
+  "rebase before preview",
+  "rebase after preview",
+  "idle detached checkout",
+])(
+  "respects native worktree ownership when removing a taskless branch (%s)",
+  async (scenario) => {
+    const f = await topicRemovalFixture(cleanups);
+    const row = await f.manager.create(f.project, {
+      year: "2026",
+      branch: "feature/taskless",
+      baseRef: "main",
+    });
+    const branch = row.branch;
+    const ref = `refs/heads/${branch}`;
+    const linked = path.join(f.root, "linked");
+    const base = await f.git(["rev-parse", "HEAD"]);
+    await writeFile(path.join(f.repo, "conflict.txt"), "main side\n");
+    await f.git(["add", "conflict.txt"]);
+    await f.git(["-c", "commit.gpgSign=false", "commit", "-m", "main side"]);
+    await f.git(["branch", branch, base]);
+    await f.git(["worktree", "add", linked, branch]);
+    await writeFile(path.join(linked, "conflict.txt"), "topic side\n");
+    await f.git(["add", "conflict.txt"], linked);
+    await f.git(
+      ["-c", "commit.gpgSign=false", "commit", "-m", "topic side"],
+      linked,
+    );
+    const oid = await f.git(["rev-parse", "--verify", ref]);
+    await f.git(["switch", "--detach", "HEAD"], linked);
+    const request = {
+      action: "delete" as const,
+      projectId: f.project.id,
+      year: "2026",
+      topics: [row.topic],
+    };
+    const pause = async () => {
+      await f.git(["switch", branch], linked);
+      await expect(
+        f.git(["rebase", "--merge", "main"], linked),
+      ).rejects.toThrow();
+      expect(await f.git(["branch", "--show-current"], linked)).toBe("");
+      const marker = await f.git(
+        [
+          "rev-parse",
+          "--path-format=absolute",
+          "--git-path",
+          "rebase-merge/head-name",
+        ],
+        linked,
+      );
+      await expect(access(marker)).resolves.toBeUndefined();
+    };
+    if (scenario === "rebase before preview") {
+      await pause();
+      await expect(f.service.prepareTopicRemoval(request)).rejects.toThrow(
+        /рабочей копии/i,
+      );
+    } else {
+      const plan = await f.service.prepareTopicRemoval(request);
+      if (scenario === "rebase after preview") await pause();
+      const result = await f.service.executeTopicRemoval({
+        projectId: f.project.id,
+        token: plan.token,
+      });
+      if (scenario === "idle detached checkout") {
+        expect(result.topics.status).toBe("success");
+        expect(await f.git(["branch", "--list", branch])).toBe("");
+      } else {
+        expect(result.topics.status).not.toBe("success");
+        expect(result.cleanup).toEqual([]);
+      }
+    }
+    if (scenario !== "idle detached checkout")
+      expect(await f.git(["rev-parse", "--verify", ref])).toBe(oid);
+    expect(f.calls).toEqual([]);
+    expect(f.order).toEqual([]);
+    await expect(access(row.path)).resolves.toBeUndefined();
+  },
+  gitIntegrationBudget(15000),
+);
+
+it(
+  "keeps the exact taskless branch reserved by a paused bisect",
+  async () => {
+    const f = await topicRemovalFixture(cleanups);
+    const branch = "\uFEFFfeature/taskless";
+    const ref = `refs/heads/${branch}`;
+    const linked = path.join(f.root, "bisect");
+    const good = await f.git(["rev-parse", "HEAD"]);
+    await f.git(["branch", branch, good]);
+    await f.git(["worktree", "add", linked, branch]);
+    for (let i = 0; i < 3; i++)
+      await f.git(
+        [
+          "-c",
+          "commit.gpgSign=false",
+          "commit",
+          "--allow-empty",
+          "-m",
+          `step ${i}`,
+        ],
+        linked,
+      );
+    const tip = await f.git(["rev-parse", "--verify", ref]);
+    await f.git(["bisect", "start", tip, good], linked);
+    expect(await f.git(["branch", "--show-current"], linked)).toBe("");
+    // The fixture trims human-readable Git output; restore the final separator
+    // for path reads while leaving the NUL-framed inventory untouched.
+    const git = async (args: string[]) => {
+      const output = await f.git(args);
+      return args[0] === "worktree" ? output : output + "\n";
+    };
+    await expect(
+      assertTopicBranchesAvailable(git, f.repo, [branch], "delete", true),
+    ).rejects.toThrow(/рабочей копии/i);
+    expect(await f.git(["rev-parse", "--verify", ref])).toBe(tip);
+    expect(f.calls).toEqual([]);
+  },
+  gitIntegrationBudget(15000),
+);
+
+it(
+  "does not equate a selected taskless copy with a differently named primary branch",
+  async () => {
+    const f = await topicRemovalFixture(cleanups);
+    const row = await f.manager.create(f.project, {
+      year: "2026",
+      branch: "feature/taskless",
+      baseRef: "main",
+    });
+    const ref = `refs/heads/${row.topic}`;
+    await f.git(["branch", row.topic, "main"]);
+    const oid = await f.git(["rev-parse", "--verify", ref]);
+    await expect(
+      f.service.prepareTopicRemoval({
+        action: "delete",
+        projectId: f.project.id,
+        year: "2026",
+        topics: [row.topic],
+      }),
+    ).rejects.toThrow();
+    expect(await f.git(["rev-parse", "--verify", ref])).toBe(oid);
+    expect(f.calls).toEqual([]);
+    expect(f.order).toEqual([]);
+    await expect(access(row.path)).resolves.toBeUndefined();
   },
   gitIntegrationBudget(15000),
 );

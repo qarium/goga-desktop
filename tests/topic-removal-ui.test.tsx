@@ -376,7 +376,7 @@ it.each([
     render(<Handoff />);
     await screen.findByText("delete alpha");
     fireEvent.click(screen.getByRole("button", { name: "Удалить топики" }));
-    await screen.findByText("Выполняем команду Goga…");
+    await screen.findByText("Удаляем выбранные топики…");
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
     expect(screen.queryByText("delete alpha")).toBeNull();
     expect(screen.queryByText(/Выбрано топиков:/)).toBeNull();
@@ -417,7 +417,7 @@ it("spaces operation progress and anchored footer separately", async () => {
     render(<Fixture />);
     await screen.findByText("delete alpha");
     fireEvent.click(screen.getByRole("button", { name: "Удалить топики" }));
-    const progress = await screen.findByText("Выполняем команду Goga…");
+    const progress = await screen.findByText("Удаляем выбранные топики…");
     const body = progress.closest(".topic-removal-body");
     expect(body).not.toBeNull();
     const footer = screen.getByRole("button", {

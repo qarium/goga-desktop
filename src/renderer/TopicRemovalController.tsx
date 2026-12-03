@@ -14,7 +14,12 @@ import { worktreeContextRef } from "../shared/worktrees";
 export type TopicRemovalExecutor = (
   plan: TopicRemovalPreview,
   projectName: string,
+  topics?: readonly string[],
 ) => Promise<void>;
+type CaptureRemovedSelection = (
+  plan: TopicRemovalPreview,
+  topics: readonly string[],
+) => ((result: TopicRemovalResult) => void) | undefined;
 const Context = createContext<TopicRemovalExecutor | null>(null);
 export const TopicRemovalProvider = Context.Provider;
 export const useTopicRemovalExecutor = () => useContext(Context);
@@ -29,13 +34,14 @@ interface Operation {
 export function useTopicRemovalController(
   executor: ContextDeletionExecutor | null,
   changed: (projectId: string) => void,
+  captureRemovedSelection?: CaptureRemovedSelection,
 ) {
   const [operation, setOperation] = useState<Operation | null>(null),
     [busy, setBusy] = useState(false);
   const flight = useRef(false),
     current = useRef<Operation | null>(null),
-    latest = useRef({ executor, changed });
-  latest.current = { executor, changed };
+    latest = useRef({ executor, changed, captureRemovedSelection });
+  latest.current = { executor, changed, captureRemovedSelection };
   const publish = (value: Operation | null) => {
     current.current = value;
     setOperation(value);
@@ -101,13 +107,17 @@ export function useTopicRemovalController(
       }, issued ? source : undefined);
     }
   };
-  const execute: TopicRemovalExecutor = async (plan, projectName) => {
+  const execute: TopicRemovalExecutor = async (plan, projectName, topics) => {
     if (flight.current) throw Error(tr("topics.waitForRemovalToFinish"));
     flight.current = true;
     setBusy(true);
     const attemptId = crypto.randomUUID();
     publish({ attemptId, plan, projectName });
     try {
+      const leaveRemovedSelection =
+        plan.action === "delete" && topics
+          ? latest.current.captureRemovedSelection?.(plan, topics)
+          : undefined;
       const result = await window.goga.executeTopicRemoval({
         projectId: plan.projectId,
         token: plan.token,
@@ -115,7 +125,7 @@ export function useTopicRemovalController(
       if (result.projectId !== plan.projectId)
         throw Error(tr("topics.resultBelongsToAnotherProject"));
       publish({ attemptId, plan, projectName, result });
-      if (result.topics.status === "success")
+      if (result.topics.status === "success") {
         for (const item of result.cleanup) {
           if (
             item.owner.projectId !== plan.projectId ||
@@ -131,6 +141,8 @@ export function useTopicRemovalController(
             });
           else await clean(item, false);
         }
+        leaveRemovedSelection?.(result);
+      }
     } catch (e) {
       publish({ ...current.current!, error: topicError(e) });
     } finally {
@@ -247,7 +259,9 @@ export function TopicRemovalPopup({
             <span className="loading-spinner" aria-hidden="true" />
             {o.result
               ? tr("topics.checkingAndCleaningUpWorkingCopies")
-              : tr("topics.runningTheGogaCommand")}
+              : o.plan.action === "delete"
+                ? tr("topics.removingSelectedTopics")
+                : tr("topics.runningTheGogaCommand")}
           </p>
         )}
         {o.error && (

@@ -139,7 +139,11 @@ export function TopicsRemovalDialog({
     setExecuting(true);
     setSubmitted(true);
     try {
-      await (global ?? local.execute)(plan, project.name);
+      await (global ?? local.execute)(
+        plan,
+        project.name,
+        action === "delete" ? selected : undefined,
+      );
       onChanged();
       if (global) onClose();
     } catch (e) {

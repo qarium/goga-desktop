@@ -288,6 +288,7 @@ import {
 import { ContextSyncManager } from "./context-sync";
 import {
   deletionSwitchBranches,
+  executeDeletionSwitch,
   prepareDeletionSwitch,
   verifyDeletionSwitch,
   type DeletionSwitch,
@@ -4908,6 +4909,12 @@ export class HostService extends EventEmitter {
         // After an uncertain native result, a survivor-hosted directory is
         // deliberately retained by Goga; no own branch means nothing remains to delete.
         if (execute && !ownBranch && carried) return false;
+        this.allowPrimaryTopicDeletion(
+          d,
+          new Map([[plan.owner.topic, plan.owner.branch]]),
+          false,
+          beforeMutation,
+        );
         const board = await this.topicDomain.board(d, plan.owner.year);
         const ticket = await this.topicDomain.prepare(d, {
           ...request,
@@ -5903,6 +5910,17 @@ export class HostService extends EventEmitter {
       if (d.owner || d.root !== project.path)
         throw Error(tr("host.theWorkingCopyCannotBeSubstitutedForTheOriginalFolder"));
       d.removalFlow = true;
+      if (request.action === "delete") {
+        const managed = new Map<string, string>();
+        const ambiguous = new Set<string>();
+        for (const owner of before.owners) {
+          if (owner.projectPath !== project.path || owner.state !== "ready") continue;
+          if (managed.has(owner.topic)) ambiguous.add(owner.topic);
+          managed.set(owner.topic, owner.branch);
+        }
+        for (const topic of ambiguous) managed.delete(topic);
+        this.allowPrimaryTopicDeletion(d, managed, true, beforeCommand);
+      }
       d.assertPrimaryOwnerAvailable = async () => {
         const fresh = await owners();
         const key = (rows: WorktreeRecord[]) =>
@@ -6019,6 +6037,55 @@ export class HostService extends EventEmitter {
           wholeCopy,
         );
         return this.contextDeletionPreview(plan);
+      },
+    };
+  }
+  private allowPrimaryTopicDeletion(
+    d: TopicsContext,
+    managedBranches: ReadonlyMap<string, string>,
+    canSwitch: boolean,
+    beforeCommand?: () => void,
+  ) {
+    const { id, path: root } = d.project;
+    if (d.owner || d.root !== root)
+      throw Error(tr("host.theWorkingCopyCannotBeSubstitutedForTheOriginalFolder"));
+    const assertIdle = () => {
+      if (d.active()) throw Error(tr("host.theOriginalFolderIsBusy"));
+      beforeCommand?.();
+    };
+    d.primaryDeletion = {
+      canSwitch,
+      managedBranches,
+      checkLocal: (branches, allowPrimary) =>
+        assertTopicBranchesAvailable(d.git, root, branches, allowPrimary ? "update" : "delete", true),
+      switch: async (plan) => {
+        await this.assertSettings(id);
+        if (this.terminalDeletionBlocked(id))
+          throw Error(tr("host.theOriginalFolderIsBusy"));
+        const terminals = this.terminalDeletion?.prepareContextDeletion(id);
+        try {
+          await executeDeletionSwitch(d.git, root, plan, () => {
+            terminals?.validate();
+            assertIdle();
+          });
+        } finally {
+          terminals?.release();
+        }
+      },
+      deleteLocal: async (ref) => {
+        if (ref.remote || ref.full !== `refs/heads/${ref.name}` ||
+            ![...managedBranches.values()].includes(ref.name))
+          throw Error(tr("host.theConfirmedRemovalOwnerChangedConfirmAgain"));
+        await this.assertSettings(id);
+        await d.primaryDeletion!.checkLocal([ref.name], false);
+        assertIdle();
+        await d.git([
+          "-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "-d",
+          ref.full, ref.commit,
+        ]);
+        const remaining = await d.git(["for-each-ref", "--format=%(refname)", ref.full]);
+        if (remaining.split("\n").includes(ref.full))
+          throw Error(tr("host.removalWasNotConfirmedTheCopyWasKept"));
       },
     };
   }

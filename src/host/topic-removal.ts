@@ -97,7 +97,7 @@ export function ownTopicRefs(refs: TopicRef[], topic: string) {
       ) === topic,
   );
 }
-/** Only coordinates two existing CLI actions and subsequent owned-copy cleanup. */
+/** Coordinates primary removal and subsequent owned-copy cleanup. */
 export class TopicRemovalDomain {
   private tickets = new Map<string, Prepared>();
   private receipts = new Map<string, Prepared>();

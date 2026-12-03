@@ -23,6 +23,10 @@ import {
   topicTokenSchema,
 } from "../shared/topics-schema";
 import { assertReadActive } from "./read-scope";
+import {
+  prepareDeletionSwitch,
+  type DeletionSwitch,
+} from "./deletion-branch-switch";
 import { digest, atomicWrite, noSymlinks } from "./settings";
 import {
   guardedProject,
@@ -38,6 +42,14 @@ export interface TopicsContext {
     Promise<import("../shared/repository-actions").TopicRepositoryConflict | undefined>;
   /** Host-only read-only preview; never used by execute. */
   deletionSwitchFrom?: string;
+  primaryDeletion?: {
+    canSwitch: boolean;
+    /** Only exact branches of previously verified Desktop-owned topics. */
+    managedBranches: ReadonlyMap<string, string>;
+    checkLocal: (branches: string[], allowPrimary: boolean) => Promise<void>;
+    switch: (plan: DeletionSwitch) => Promise<void>;
+    deleteLocal: (ref: TopicRef) => Promise<void>;
+  };
   /** Host-only topic-first removal. Never accepted through IPC. */
   removalFlow?: true;
   project: Project;
@@ -66,6 +78,17 @@ export const normalizeTopicBranch = (name: string) =>
     .replace(/^-|-$/g, "");
 const normalize = normalizeTopicBranch;
 const short = (name: string) => name.slice(name.indexOf("/") + 1);
+function localDeletionBase(refs: TopicRef[], topics: string[], configured: string) {
+  const candidates = refs.filter(
+    (ref) => !ref.remote && !topics.includes(normalize(ref.name)),
+  );
+  if (!configured) return candidates.length === 1 ? candidates[0] : undefined;
+  const localName = configured.replace(/^(?:refs\/remotes\/)?origin\//, "");
+  return (
+    candidates.find((ref) => ref.name === configured || ref.full === configured) ??
+    candidates.find((ref) => localName !== configured && ref.name === localName)
+  );
+}
 export interface TopicRef {
   full: string;
   name: string;
@@ -74,6 +97,7 @@ export interface TopicRef {
 }
 export interface TopicMutationSnapshot {
   kind?: "selected-delete";
+  deletionIdentity?: string;
   refs: TopicRef[];
   current: string;
   dirty: boolean;
@@ -90,6 +114,9 @@ interface Prepared {
   plan: TopicOperationPlan;
   commands: Command[];
   save?: { relative: string; text: string };
+  primarySwitch?: DeletionSwitch;
+  deletionIdentity?: string;
+  localDeletes: TopicRef[];
 }
 const stale = () =>
   new Error(
@@ -366,25 +393,23 @@ export async function readSelectedTopicDeletionSnapshot(
       lstat(root),
       lstat(path.join(root, ".git")),
     ]);
+  const identity = [
+    d.project,
+    year,
+    directory.dev,
+    directory.ino,
+    git.dev,
+    git.ino,
+    inventory,
+    config,
+  ];
   return {
     kind: "selected-delete",
     refs: inventory,
     current: branch.trim(),
     dirty: false,
-    revision: digest(
-      JSON.stringify([
-        d.project,
-        year,
-        directory.dev,
-        directory.ino,
-        git.dev,
-        git.ino,
-        inventory,
-        branch,
-        config,
-        invocation,
-      ]),
-    ),
+    deletionIdentity: digest(JSON.stringify(identity)),
+    revision: digest(JSON.stringify([identity, branch, invocation])),
   };
 }
 export class TopicsDomain {
@@ -642,6 +667,9 @@ export class TopicsDomain {
       details: string[] = [],
       guards: string[] = [];
     let save: Prepared["save"];
+    let primarySwitch: Prepared["primarySwitch"];
+    let deletionIdentity: Prepared["deletionIdentity"];
+    const localDeletes: TopicRef[] = [];
     // Independent switch/current update require a clean worktree. Native create
     // protects checkout conflicts itself and can preserve unrelated dirty work.
     // Other-topic deletion and update are checkout-free; their own target/base
@@ -665,6 +693,8 @@ export class TopicsDomain {
     if (r.action === "create") {
       if (!board) throw stale();
       if (!r.branch) throw Error(tr("host.enterABranchName"));
+      // The picker creates a working copy through createTopicContext, not this form operation.
+      if (!r.task?.trim()) throw Error(tr("host.aTaskIsRequiredToCreateATopic"));
       await d.git(["check-ref-format", "--branch", r.branch]);
       await d.assertBranchesAvailable?.([r.branch], r.action);
       const slug = normalize(r.branch);
@@ -690,10 +720,6 @@ export class TopicsDomain {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
       const base = await ensureBase();
-      if ((r.publish || !r.switch) && !r.task)
-        throw Error(
-          tr("host.aTaskIsRequiredWhenPublishingOrCreatingWithoutSwitching"),
-        );
       if (r.commit && !r.publish)
         throw Error(tr("host.commitOnlyAppliesWhenPublishing"));
       const args = [
@@ -704,9 +730,9 @@ export class TopicsDomain {
         base,
         ...(r.publish ? ["--publish"] : r.switch ? ["--switch"] : []),
         ...(r.commit ? ["--commit", r.commit] : []),
-        ...(r.task ? ["--todo"] : []),
+        "--todo",
       ];
-      commands.push({ args, ...(r.task ? { stdin: r.task } : {}) });
+      commands.push({ args, stdin: r.task });
       details.push(
         tr("host.createBranchYearSlugFromBase", { branch: r.branch, year: r.year, slug: slug, base: base }),
         r.publish
@@ -793,6 +819,34 @@ export class TopicsDomain {
         ...new Set(r.topics ?? (r.target ? [r.target.topic] : [])),
       ];
       if (!topics.length) throw Error(tr("host.selectTopicsToRemove"));
+      if (d.primaryDeletion?.canSwitch && topics.includes(normalize(s.current))) {
+        const selected =
+          s.kind === "selected-delete"
+            ? s
+            : await readSelectedTopicDeletionSnapshot(d, r.year);
+        if (
+          selected.current !== s.current ||
+          JSON.stringify(selected.refs) !== JSON.stringify(s.refs)
+        )
+          throw stale();
+        const localBase = localDeletionBase(s.refs, topics, await d.baseRef());
+        if (!localBase)
+          throw Error(tr("host.topicDeletionNeedsAnotherLocalBase"));
+        primarySwitch = await prepareDeletionSwitch(
+          d.git,
+          d.root ?? d.project.path,
+          s.current,
+          localBase.name,
+        );
+        if (
+          primarySwitch.toHead !== localBase.commit ||
+          primarySwitch.fromHead !== s.refs.find((ref) =>
+            !ref.remote && ref.name === s.current,
+          )?.commit
+        )
+          throw stale();
+        deletionIdentity = selected.deletionIdentity;
+      }
       const identifiers = await this.deletion(
         d,
         r.year,
@@ -800,8 +854,14 @@ export class TopicsDomain {
         topics,
         details,
         guards,
+        localDeletes,
+        primarySwitch?.from,
       );
-      commands.push({ args: [...prefix, "delete", ...identifiers, "--yes"] });
+      if (identifiers.length)
+        commands.push({ args: [...prefix, "delete", ...identifiers, "--yes"] });
+      if (primarySwitch) details.unshift(tr("host.topicDeletionSwitchToBase", {
+        branch: primarySwitch.to,
+      }));
       details.push(
         tr("host.removeWithoutTrashIfALaterRemovalFailsPreviouslyRemoved"),
       );
@@ -926,6 +986,9 @@ export class TopicsDomain {
       request: r,
       commands,
       save,
+      primarySwitch,
+      deletionIdentity,
+      localDeletes,
       plan: {
         token: randomUUID(),
         projectId: r.projectId,
@@ -953,6 +1016,8 @@ export class TopicsDomain {
     topics: string[],
     details: string[],
     guards: string[],
+    localDeletes: TopicRef[],
+    primarySwitchFrom?: string,
   ) {
     const prefix = `.goga/history/${year}/`;
     const byCommit = new Map<string, Awaited<ReturnType<typeof hostedSlugs>>>();
@@ -973,7 +1038,8 @@ export class TopicsDomain {
     const identifiers: string[] = [];
     const removingRefs = new Set<TopicRef>();
     for (const topic of topics) {
-      if (normalize(s.current) === topic && d.deletionSwitchFrom !== s.current)
+      if (normalize(s.current) === topic && d.deletionSwitchFrom !== s.current &&
+          primarySwitchFrom !== s.current)
         throw Error(
           tr("host.theTopicForTheCurrentBranchCannotBeRemovedSwitch"),
         );
@@ -993,8 +1059,20 @@ export class TopicsDomain {
         throw Error(
           tr("host.thisTopicHasNoBranchOfItsOwnOnlyHistory"),
         );
-      // No CLI identifier may fall through to prefix matching.
-      if (!carried && !disk) throw Error(tr("host.topicTopicNotFound", { topic: topic }));
+      // Neither a selected slug nor a matching Git prefix proves that an
+      // arbitrary branch is a Desktop topic. Only an exact managed branch
+      // can use local-only deletion when Goga's history is absent.
+      if (!carried && !disk) {
+        const branch = local[0];
+        if (!branch || branch.name !== d.primaryDeletion?.managedBranches.get(topic))
+          throw Error(tr("host.topicTopicNotFound", { topic: topic }));
+        if (origin.length)
+          throw Error(tr("host.topicDeletionBranchWithoutHistoryExistsOnOrigin"));
+        localDeletes.push(branch);
+        removingRefs.add(branch);
+        details.push(tr("host.topicDeletionLocalBranchWithoutHistory", { branch: branch.name }));
+        continue;
+      }
       if (
         !disk &&
         !s.refs.some((r) => byCommit.get(r.commit)!.visible.has(topic))
@@ -1023,7 +1101,7 @@ export class TopicsDomain {
           tr("host.thereIsNoRemovableLocalBranchOrMatchingOriginBranch"),
         );
       // Guard the entire removable directory, not only todo.md: CLI recursively removes it.
-      if (removeDir) guards.push(await this.guardDirectory(directory));
+      if (removeDir) guards.push(JSON.stringify([topic, await this.guardDirectory(directory)]));
       details.push(
         tr("host.topicLocalBranchValue2RemoteBranchOriginValue3", { topic: topic, value2: local[0]?.name ?? tr("host.missing"), value3: origin[0] ? short(origin[0].name) : tr("host.missing2") }),
         removeDir
@@ -1034,8 +1112,16 @@ export class TopicsDomain {
     const localBranches = [...removingRefs]
       .filter((ref) => !ref.remote)
       .map((ref) => ref.name);
-    if (localBranches.length)
-      await d.assertBranchesAvailable?.(localBranches, "delete");
+    if (primarySwitchFrom && localBranches.includes(primarySwitchFrom))
+      await d.assertBranchesAvailable?.([primarySwitchFrom], "update");
+    const otherBranches = localBranches.filter((branch) => branch !== primarySwitchFrom);
+    if (otherBranches.length)
+      await d.assertBranchesAvailable?.(otherBranches, "delete");
+    if (localDeletes.length)
+      await d.primaryDeletion!.checkLocal(
+        localDeletes.map((ref) => ref.name),
+        !!primarySwitchFrom || !!d.deletionSwitchFrom,
+      );
     // Shared history is not ambiguity. Only stop if the whole selection
     // would remove the last carrier of an unselected, non-disk topic.
     const surviving = new Set(topics);
@@ -1099,12 +1185,18 @@ export class TopicsDomain {
         fresh.save,
         fresh.plan.details,
         fresh.guards,
+        fresh.primarySwitch,
+        fresh.deletionIdentity,
+        fresh.localDeletes,
       ]) !==
       JSON.stringify([
         ticket.commands,
         ticket.save,
         ticket.plan.details,
         ticket.guards,
+        ticket.primarySwitch,
+        ticket.deletionIdentity,
+        ticket.localDeletes,
       ])
     )
       throw stale();
@@ -1117,13 +1209,37 @@ export class TopicsDomain {
       message:tr("host.topicConflictLeftBeforeAction") };
     let completed = 0;
     try {
+      let execution = fresh;
+      if (fresh.primarySwitch) {
+        await d.primaryDeletion!.switch(fresh.primarySwitch);
+        completed++;
+        const after = await readSelectedTopicDeletionSnapshot(d, ticket.request.year);
+        if (after.current !== fresh.primarySwitch.to ||
+            after.deletionIdentity !== fresh.deletionIdentity)
+          throw stale();
+        execution = await this.resolve(d, {
+          ...ticket.request,
+          expectedRevision: after.revision,
+        }, after);
+        // Checkout can remove a previously tracked directory. It cannot
+        // authorize deleting a new or changed directory, ref or target.
+        if (execution.primarySwitch ||
+            JSON.stringify(execution.commands) !== JSON.stringify(fresh.commands) ||
+            JSON.stringify(execution.localDeletes) !== JSON.stringify(fresh.localDeletes) ||
+            !execution.guards.every((guard) => fresh.guards.includes(guard)))
+          throw stale();
+      }
       if (fresh.save) {
         const file = path.join(d.root ?? d.project.path, fresh.save.relative);
         await noSymlinks(file);
         await atomicWrite(file, fresh.save.text);
       }
-      for (const command of fresh.commands) {
+      for (const command of execution.commands) {
         await d.goga(command.args, command.stdin);
+        completed++;
+      }
+      for (const ref of execution.localDeletes) {
+        await d.primaryDeletion!.deleteLocal(ref);
         completed++;
       }
       return {

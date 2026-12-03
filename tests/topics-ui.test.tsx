@@ -16,6 +16,7 @@ import { TopicFeedback } from "../src/renderer/TopicsCommon";
 import { TopicCard } from "../src/renderer/TopicCard";
 import { createTopicsStore } from "../src/renderer/topics-model";
 import type { TopicBoardSnapshot } from "../src/shared/topics";
+import { topicOperationSchema } from "../src/shared/topics-schema";
 const project = { id: "p", name: "Project", path: "/fixture" };
 const row = (topic: string, branch: string, statuses: string[]) => ({
   topic,
@@ -159,6 +160,65 @@ it("keeps placements and task previews out of the compact table", async () => {
   expect(screen.queryByText("done")).toBeNull();
 });
 
+async function openTopicCreateForm() {
+  const create = (await screen.findByRole("button", {
+    name: "Создать топик",
+  })) as HTMLButtonElement;
+  await waitFor(() => expect(create.disabled).toBe(false));
+  fireEvent.click(create);
+  return waitFor(() => {
+    const dialog = screen.getByRole("dialog", { name: "Создать топик" });
+    return {
+      dialog,
+      branch: within(dialog).getByRole("textbox", { name: "Имя ветки / топика" }),
+    };
+  });
+}
+
+it.each([
+  [true, false],
+  [false, false],
+  [false, true],
+  [true, true],
+])(
+  "requires a non-blank task in the Topics form for publish=%s switch=%s",
+  async (publish, switchTo) => {
+    api.readTopicBoard.mockResolvedValue({ ...board, revision: "a".repeat(64) });
+    mount();
+    const { branch, dialog } = await openTopicCreateForm();
+    if (!publish)
+      fireEvent.click(within(dialog).getByRole("switch", { name: "Опубликовать" }));
+    if (switchTo)
+      fireEvent.click(
+        within(dialog).getByRole("switch", { name: "Переключиться на новый топик" }),
+      );
+    fireEvent.change(branch, { target: { value: "feature/new" } });
+    const task = within(dialog).getByLabelText("Задача") as HTMLTextAreaElement;
+    const submit = within(dialog).getByRole("button", {
+      name: "Продолжить",
+    }) as HTMLButtonElement;
+    for (const value of ["", "  \n\t "]) {
+      fireEvent.change(task, { target: { value } });
+      fireEvent.click(submit);
+      fireEvent.submit(task.form!);
+      expect(api.prepareTopicOperation).not.toHaveBeenCalled();
+      expect(task.required).toBe(true);
+      expect(submit.disabled).toBe(true);
+    }
+    fireEvent.change(task, { target: { value: "  Описание 🙂\n" } });
+    expect(submit.disabled).toBe(false);
+    fireEvent.click(submit);
+    await waitFor(() =>
+      expect(api.prepareTopicOperation).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "create", task: "  Описание 🙂\n" }),
+      ),
+    );
+    expect(
+      topicOperationSchema.parse(api.prepareTopicOperation.mock.calls[0][0]),
+    ).toMatchObject({ publish, switch: switchTo, task: "  Описание 🙂\n" });
+  },
+);
+
 it.each([
   [true, false],
   [false, false],
@@ -168,10 +228,7 @@ it.each([
   "create options %s/%s stay independent, require confirmation, preserve unicode",
   async (pub, sw) => {
     mount();
-    await screen.findByRole("button", { name: "Создать топик" });
-    fireEvent.click(screen.getByRole("button", { name: "Создать топик" }));
-    await screen.findByLabelText("Имя ветки / топика");
-    const dialog = screen.getByRole("dialog", { name: "Создать топик" });
+    const { branch, dialog } = await openTopicCreateForm();
     expect(
       within(dialog)
         .getByRole("switch", { name: "Опубликовать" })
@@ -192,7 +249,7 @@ it.each([
           name: "Переключиться на новый топик",
         }),
       );
-    fireEvent.change(within(dialog).getByLabelText("Имя ветки / топика"), {
+    fireEvent.change(branch, {
       target: { value: "feature/new" },
     });
     fireEvent.change(within(dialog).getByLabelText("Задача"), {
@@ -353,6 +410,42 @@ it("row deletion previews the exact topic and cancel never executes", async () =
   fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
   expect(api.executeTopicRemoval).not.toHaveBeenCalled();
   expect(api.executeTopicOperation).not.toHaveBeenCalled();
+});
+
+it("offers deletion for the selected taskless topic without waiting for a matching copy row", async () => {
+  api.readTopicBoard.mockResolvedValue({
+    ...board,
+    entries: board.entries.map((row) =>
+      row.topic === a.topic ? { ...row, todo: null } : row,
+    ),
+  });
+  render(
+    <TopicsWorkspace
+      project={project}
+      store={createTopicsStore()}
+      onOpenTopic={vi.fn()}
+      onChanged={vi.fn()}
+      selectedContext={{
+        projectId: "p",
+        year: "2026",
+        topic: a.topic,
+        branch: a.branch,
+      }}
+    />,
+  );
+  const remove = await screen.findByRole<HTMLButtonElement>("button", {
+    name: "Удалить топик feature-a",
+  });
+  expect(remove.disabled).toBe(false);
+  fireEvent.click(remove);
+  await screen.findByRole("button", { name: "Удалить топики" });
+  expect(api.prepareTopicRemoval).toHaveBeenCalledExactlyOnceWith({
+    projectId: "p",
+    year: "2026",
+    action: "delete",
+    topics: ["feature-a"],
+  });
+  expect(api.executeTopicRemoval).not.toHaveBeenCalled();
 });
 
 it("partial create outcome remains visible after board refresh and retains its draft", async () => {

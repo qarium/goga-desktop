@@ -232,6 +232,18 @@ it.each([
     );
   },
 );
+it.each([undefined, "", "  \n\t "])(
+  "rejects creation from Topics without a task (%j) even when switching locally",
+  async (task) => {
+    const f = await fixture();
+    await expect(
+      f.service.prepareTopicOperation(
+        await f.request({ publish: false, switch: true, task }),
+      ),
+    ).rejects.toThrow(/задач/i);
+    expect(f.mutations).toEqual([]);
+  },
+);
 it("reports partial create+publish+switch failure even with unrelated dirty files", async () => {
   const f = await fixture();
   await writeFile(path.join(f.repo, "dirty"), "x");

@@ -1139,6 +1139,70 @@ it("legacy recovery keeps selected context and card after failed clone trash", a
   expect(api.finishContextDeletion).not.toHaveBeenCalled();
 });
 
+it.each(["success", "partial"] as const)(
+  "only leaves a selected taskless topic after a confirmed logical removal (%s)",
+  async (status) => {
+    HTMLDialogElement.prototype.showModal = function () {
+      this.open = true;
+    };
+    HTMLDialogElement.prototype.close = function () {
+      this.open = false;
+    };
+    const board = await api.readTopicBoard("p");
+    board.entries = [ownerA, ownerB].map((owner) => ({
+      topic: owner.topic,
+      branch: owner.branch,
+      remote: false,
+      hosts: [owner.branch],
+      statuses: [],
+      divergence: null,
+      todo: null,
+    }));
+    board.records = board.entries;
+    api.readTopicTable = vi.fn(async () => board);
+    api.prepareTopicRemoval = vi.fn(async () => ({
+      token: "remove-alpha",
+      projectId: "p",
+      year: "2026",
+      action: "delete",
+      details: ["Exact preview"],
+      expiresAt: Date.now() + 120000,
+    }));
+    let complete!: () => void;
+    api.executeTopicRemoval = vi.fn(() => new Promise((resolve) => {
+      complete = () => resolve({
+        projectId: "p",
+        topics: { status, message: "Confirmed result" },
+        copies: [],
+        cleanup: [],
+      });
+    }));
+    await mount();
+    await choose("alpha");
+    fireEvent.click(screen.getByRole("button", { name: "Топики" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Удалить топик alpha" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Удалить топики" }));
+    await waitFor(() => expect(complete).toBeTypeOf("function"));
+    expect(screen.getByLabelText("Путь выбранного контекста").textContent).toBe(
+      ownerA.path,
+    );
+    await act(async () => complete());
+    await screen.findByText("Confirmed result");
+    expect(screen.getByLabelText("Путь выбранного контекста").textContent).toBe(
+      status === "success" ? "/fixture/project" : ownerA.path,
+    );
+    if (status === "success") {
+      expect(screen.getByRole("button", { name: "Без топика" })).toBeTruthy();
+      expect(api.selectTopicContext).toHaveBeenLastCalledWith(null);
+      expect(localStorage.getItem(
+        `goga.desktop.selection.v1:${JSON.stringify(["p", "/fixture/project", ""])}`,
+      )).toBe("null");
+    }
+  },
+);
+
 it("deletes a different topic without replacing the selected context", async () => {
   HTMLDialogElement.prototype.showModal = function () {
     this.open = true;

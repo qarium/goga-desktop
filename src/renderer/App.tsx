@@ -132,6 +132,7 @@ import {
   contextRunActivity,
   contextRef,
   contextKey,
+  contextRequestKey,
   draftKey,
   type RunWithContext,
   type RunKind,
@@ -1922,35 +1923,36 @@ export function App() {
       (project) => project.id === id && project.path === path,
     );
   };
-  const deletion = useContextDeletionController(async (owner) => {
+  function leaveDeletedTopicSelection(owner: TopicContextRef) {
     const saved = contextSelectionsRef.current[owner.projectId];
-    const matches = saved && contextKey(saved) === contextKey(owner);
-    const deletingProject = projects.find(
+    if (!saved || contextKey(saved) !== contextKey(owner)) return;
+    const next = {
+      ...contextSelectionsRef.current,
+      [owner.projectId]: null,
+    };
+    contextSelectionsRef.current = next;
+    setContextSelections(next);
+    restoration.current.delete(owner.projectId);
+    if (projectIdRef.current !== owner.projectId) return;
+    selectedContextRef.current = null;
+    selectedRef.current = null;
+    setSelected(null);
+    setActiveDraft("");
+    setPage(
+      pageRef.current === "terminal"
+        ? "terminal"
+        : pageRef.current === "topics"
+          ? "topics"
+          : "project-settings",
+    );
+  }
+  const deletion = useContextDeletionController(async (owner) => {
+    const deletingProject = projectsRef.current.find(
       (item) => item.id === owner.projectId,
     );
     // The operation outlives the card. Commit and persist navigation before Goga.
     flushSync(() => {
-      if (matches) {
-        const next = {
-          ...contextSelectionsRef.current,
-          [owner.projectId]: null,
-        };
-        contextSelectionsRef.current = next;
-        setContextSelections(next);
-        restoration.current.delete(owner.projectId);
-        if (projectId === owner.projectId) {
-          selectedContextRef.current = null;
-          selectedRef.current = null;
-          setSelected(null);
-          setPage(
-            pageRef.current === "terminal"
-              ? "terminal"
-              : pageRef.current === "topics"
-                ? "topics"
-                : "project-settings",
-          );
-        }
-      }
+      leaveDeletedTopicSelection(owner);
       setKnownContexts((values) =>
         values.map((record) =>
           record.contextId === owner.contextId
@@ -1971,7 +1973,7 @@ export function App() {
           : value,
       );
     });
-    const current = contextSelectionsRef.current[projectId];
+    const current = contextSelectionsRef.current[projectIdRef.current];
     await window.goga.selectTopicContext(
       current?.state === "ready" &&
         current.storageKind === "clone" &&
@@ -1987,7 +1989,38 @@ export function App() {
       throw Error(msg("shell.couldNotSaveTheSelectionTheProjectIsUnavailable"));
     persistDeletedWorkspaceSelection(deletingProject, owner);
   }, topicsChanged);
-  const topicRemoval = useTopicRemovalController(deletion.execute, topicsChanged);
+  const topicRemoval = useTopicRemovalController(
+    deletion.execute,
+    topicsChanged,
+    (plan, topics) => {
+      const saved = contextSelectionsRef.current[plan.projectId];
+      if (!saved || saved.year !== plan.year || !topics.includes(saved.topic))
+        return;
+      const owner = contextRef(saved);
+      return (result) => {
+        // A known copy is left by its cleanup controller only after Trash
+        // succeeds. A pending (or failed) cleanup is not a deletion of it.
+        if (
+          result.cleanup.some((item) => item.owner.contextId === owner.contextId) ||
+          result.copies.some((copy) => copy.contextId === owner.contextId)
+        )
+          return;
+        const current = contextSelectionsRef.current[plan.projectId];
+        const deletingProject = projectsRef.current.find(
+          (item) => item.id === owner.projectId && item.path === saved.projectPath,
+        );
+        if (
+          !current ||
+          contextRequestKey(current) !== contextRequestKey(owner) ||
+          current.path !== saved.path ||
+          !deletingProject
+        )
+          return;
+        flushSync(() => leaveDeletedTopicSelection(owner));
+        persistDeletedWorkspaceSelection(deletingProject, owner);
+      };
+    },
+  );
   useEffect(() => {
     const intent = initialPreparation;
     if (

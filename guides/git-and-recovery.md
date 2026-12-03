@@ -12,6 +12,21 @@ Header Sync exchanges the matching branch between the topic copy and the origina
 
 For an incoming merge, derive the recovery paths from Git's result, not from every file under the copy. A fast-forward has a known target tree; with divergent commits, Git can generate destinations not present in either input (for example, after a directory rename). Check those paths for local collisions again before writing. Keep the index, owner and ref checks, verify the resulting commit, and pass that exact commit to the outgoing step. An unrelated ignored cache is not part of the operation.
 
+## Delete a topic without a task
+
+The Topics form requires a non-blank task. The topic selector can still create
+a working copy without one. Deletion does not require inventing a task. If Goga
+has no topic history in the original project, Desktop can delete the exact
+confirmed local branch of a verified managed topic, not an arbitrary matching
+branch and not a branch on origin. The existing cleanup flow handles the copy
+only after primary removal is verified.
+
+When the selected branch is checked out in the original project, the deletion
+preview names the local base branch to switch to. The switch happens only
+after confirmation and is blocked by unsaved working-tree changes, an
+unfinished Git operation, or an occupied destination. After removal of the
+selected topic, Desktop shows the original project without a topic.
+
 ## Check topic conflicts before exchange
 
 Update, Sync, Propagate and Publish qualify a conflict against the exact topic
