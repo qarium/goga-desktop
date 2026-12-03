@@ -81,6 +81,32 @@ describe("header repository actions", () => {
     gitIntegrationBudget(15000),
   );
   it(
+    "does not publish to an origin added while syncing the topic locally",
+    fixtureScope.run(async () => {
+      const f = await fixture();
+      await f.git(["remote", "remove", "origin"]);
+      let installed = false;
+      f.intercept(async (_exe, args, cwd) => {
+        if (!installed && cwd === f.owner.path && args.includes("push")) {
+          installed = true;
+          await f.git(["remote", "add", "origin", f.remote]);
+        }
+      });
+      const result = await f.action("publish");
+      expect(installed).toBe(true);
+      expect(result.status).toBe("error");
+      expect(result.log).toMatch(/синхронизация.*завершена/i);
+      expect(await f.git(["rev-parse", "alpha"])).toBe(
+        await f.git(["rev-parse", "HEAD"], f.owner.path),
+      );
+      expect(f.calls.filter((c) => c.args.includes("push")).map((c) => c.cwd))
+        .toEqual([f.owner.path]);
+      await expect(f.git(["show-ref", "--verify", "--quiet", "refs/heads/alpha"], f.remote))
+        .rejects.toMatchObject({ exitCode: 1 });
+    }),
+    gitIntegrationBudget(15000),
+  );
+  it(
     "base publish sends dirty current branch without checkout or upstream fallback",
     fixtureScope.run(async () => {
       const f = await fixture();

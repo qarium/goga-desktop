@@ -14,6 +14,9 @@ import {
 } from "@testing-library/react";
 import { openFirstProject } from "./helpers/open-first-project";
 import { App } from "../src/renderer/App";
+import { t } from "../src/shared/i18n";
+import { contextRef } from "../src/renderer/topic-context";
+import type { ScopeRef } from "../src/shared/context";
 vi.mock("../src/renderer/ProjectSettings", () => ({
   ProjectSettings: ({ owner, project }: any) => {
     const [mountedOwner] = useState(owner?.contextId ?? project.id);
@@ -212,6 +215,64 @@ async function choose(name: string) {
     name: name === "Без топика" ? name : `Открыть карточку топика ${name}`,
   });
 }
+it.each(["primary", "same revision", "refreshed revision", "different path"] as const)(
+  "restores only the matching chat after visiting another project (%s)",
+  async (scenario) => {
+    api.listProjects.mockResolvedValue([
+      { id: "p", name: "Fixture", path: "/fixture/project" },
+      { id: "q", name: "Another project", path: "/fixture/other" },
+    ]);
+    let record = ownerA;
+    const primary = scenario === "primary";
+    api.listTopicContexts.mockImplementation(async (projectId: string) => projectId === "p" ? [record, ownerB] : []);
+    api.assistant = {
+      listConnections: vi.fn(async () => [{ id: "agent", name: "Assistant fixture", agent: "claude" }]),
+      open: vi.fn(async (scope: ScopeRef | null, connection: string) => {
+        expect(connection).toBe("agent");
+        if (scope === "q") return { handle: "other", generation: 0, messages: [] };
+        if (!primary && (!scope || typeof scope === "string" || scope.revision !== record.revision))
+          throw Error("Working copy changed");
+        expect(scope).toEqual(primary ? "p" : contextRef(record));
+        return {
+          handle: "original-chat",
+          generation: 0,
+          messages: [{ role: "assistant", text: "Saved reply from the original workspace" }],
+        };
+      }),
+      clear: vi.fn(),
+      beginReset: vi.fn(),
+      cancel: vi.fn(),
+      send: vi.fn(),
+    };
+    await mount();
+    if (!primary) await choose("alpha");
+    fireEvent.click(screen.getByRole("button", { name: t("assistant.name") }));
+    await screen.findByText("Saved reply from the original workspace");
+    fireEvent.click(screen.getByRole("button", { name: "Another project" }));
+    await waitFor(() => expect(api.assistant.open).toHaveBeenLastCalledWith("q", "agent"));
+    expect(screen.queryByText("Saved reply from the original workspace")).toBeNull();
+    if (scenario === "refreshed revision" || scenario === "different path")
+      record = {
+        ...ownerA,
+        revision: "00000000-0000-4000-8000-000000000002",
+        ...(scenario === "different path" && { path: "/fixture/replacement" }),
+      };
+    fireEvent.click(screen.getByRole("button", { name: "Fixture" }));
+    if (scenario === "different path") {
+      await screen.findByText("Working copy changed");
+      expect(screen.queryByText("Saved reply from the original workspace")).toBeNull();
+      expect(api.assistant.open).not.toHaveBeenCalledWith(contextRef(record), "agent");
+    } else {
+      await screen.findByText("Saved reply from the original workspace");
+      expect(api.assistant.open).toHaveBeenLastCalledWith(primary ? "p" : contextRef(record), "agent");
+    }
+    expect(api.assistant.clear).not.toHaveBeenCalled();
+    expect(api.assistant.beginReset).not.toHaveBeenCalled();
+    expect(api.assistant.cancel).not.toHaveBeenCalled();
+    expect(api.assistant.send).not.toHaveBeenCalled();
+  },
+);
+
 it.each(["Обзор", "Проект", "Терминал", "Топики"])(
   "keeps %s selected through primary, A, B and primary topic transitions",
   async (label) => {

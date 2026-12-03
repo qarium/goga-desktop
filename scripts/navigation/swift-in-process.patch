@@ -1,0 +1,104 @@
+--- a/Sources/SKCore/Toolchain.swift
++++ b/Sources/SKCore/Toolchain.swift
+@@ -169,7 +169,9 @@
+       dylibExt = ".so"
+     }
+ 
+-    let sourcekitdPath = libPath.appending(components: "sourcekitd.framework", "sourcekitd")
++    // Goga Desktop: use the installed toolchain in-process so the editor owns all work.
++    // Do not start an Xcode XPC service that survives the attached workspace.
++    let sourcekitdPath = libPath.appending(components: "sourcekitdInProc.framework", "sourcekitdInProc")
+     if fs.isFile(sourcekitdPath) {
+       self.sourcekitd = sourcekitdPath
+       foundAny = true
+--- a/Sources/SourceKitLSP/SourceKitServer.swift
++++ b/Sources/SourceKitLSP/SourceKitServer.swift
+@@ -18,6 +18,8 @@
+ import LSPLogging
+ import SKCore
+ import SKSupport
++import SwiftSyntax
++import SwiftParser
+ 
+ import PackageLoading
+ 
+@@ -1242,6 +1244,63 @@
+     )
+   }
+ 
++  /// Desktop: the index stores disk UTF-8 positions, not live LSP UTF-16 ranges.
++  /// Use the upstream Swift tokenizer at that exact position, never a name search.
++  private func desktopDefinitionLocation(_ occurrence: SymbolOccurrence) -> Location? {
++    let loc = occurrence.location
++    let url = URL(fileURLWithPath: loc.path)
++    guard url.pathExtension == "swift" else { return indexToLSPLocation(loc) }
++    let limit = 4 * 1024 * 1024 // Bounded by the desktop text editor's supported size.
++    guard loc.line > 0, loc.utf8Column > 0,
++          let attrs = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
++          attrs.isRegularFile == true, let size = attrs.fileSize, size <= limit,
++          let handle = try? FileHandle(forReadingFrom: url) else { return nil }
++    defer { handle.closeFile() }
++    let bytes = handle.readData(ofLength: limit + 1)
++    guard bytes.count <= limit, let text = String(data: bytes, encoding: .utf8) else { return nil }
++    let uri = DocumentURI(url), disk = LineTable(text)
++    let line = loc.line - 1, byteColumn = loc.utf8Column - 1
++    guard line < disk.count, byteColumn < disk[line].utf8.count,
++          let column = disk.utf16ColumnAt(line: line, utf8Column: byteColumn) else { return nil }
++    let live = documentManager.latestSnapshot(uri)?.lineTable ?? disk
++    guard live.content.utf8.count <= limit else { return nil }
++    var targetLine = line
++    if !text.utf8.elementsEqual(live.content.utf8) {
++      // Only shift an unchanged declaration line that has one unambiguous
++      // correspondence in a common prefix or suffix. Never guess inside a change.
++      func equal(_ a: Substring, _ b: Substring) -> Bool { a.utf8.elementsEqual(b.utf8) }
++      var prefix = 0, suffix = 0
++      let count = min(disk.count, live.count)
++      while prefix < count && equal(disk[prefix], live[prefix]) { prefix += 1 }
++      while suffix < count && equal(disk[disk.count - 1 - suffix], live[live.count - 1 - suffix]) { suffix += 1 }
++      let before = line < prefix, after = line >= disk.count - suffix
++      guard before || after else { return nil }
++      if before && after && disk.count != live.count { return nil }
++      targetLine = before ? line : live.count - (disk.count - line)
++      // Repetition cannot tell us which copy the index meant after insertion/deletion.
++      let original = disk[line]
++      guard !(0..<disk.count).contains(where: { $0 != line && equal(disk[$0], original) }),
++            !(0..<live.count).contains(where: { $0 != targetLine && equal(live[$0], original) }) else { return nil }
++    }
++    guard let offset = live.utf8OffsetOf(line: targetLine, utf16Column: column) else { return nil }
++    let tree = Parser.parse(source: live.content)
++    guard let token = tree.token(at: AbsolutePosition(utf8Offset: offset)),
++          token.positionAfterSkippingLeadingTrivia.utf8Offset == offset,
++          token.presence == .present else { return nil }
++    let indexedName = occurrence.symbol.name.prefix { $0 != "(" }
++    let spelling = token.text
++    // A stale or commented-out token must not redirect even if an index entry exists.
++    guard !spelling.isEmpty, !indexedName.isEmpty,
++          spelling.trimmingCharacters(in: CharacterSet(charactersIn: "`")) == indexedName else { return nil }
++    switch token.tokenKind {
++    case .identifier, .keyword, .binaryOperator, .prefixOperator, .postfixOperator: break
++    default: return nil
++    }
++    let start = Position(line: targetLine, utf16index: column)
++    let end = Position(line: targetLine, utf16index: column + spelling.utf16.count)
++    return Location(uri: uri, range: start..<end)
++  }
++
+   /// Extracts the locations of an indexed symbol's occurrences,
+   /// e.g. for definition or reference lookups.
+   /// 
+@@ -1278,12 +1337,13 @@
+ 
+     let occurs = extractOccurrences(usr, index)
+     let resolved = occurs.compactMap { occur in
+-      indexToLSPLocation(occur.location).map {
++      (useLocalFallback ? desktopDefinitionLocation(occur) : indexToLSPLocation(occur.location)).map {
+         (occurrence: occur, location: $0)
+       }
+     }
+ 
+-    return .success(resolved.isEmpty ? fallback : resolved)
++    // Existing indexed candidates that failed validation must not fall back to a stale position.
++    return .success(occurs.isEmpty ? fallback : resolved)
+   }
+ 
+   func declaration(

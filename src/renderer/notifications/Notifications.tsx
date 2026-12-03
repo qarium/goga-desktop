@@ -1,3 +1,5 @@
+import { t as trAssist } from "../../shared/i18n";
+import { FailureHelp } from "../assistant/FailureHelp";
 import { HintButton } from "../ActionHint";
 import { getLocale, t } from "../../shared/i18n";
 import { useLocale } from "../useLocale";
@@ -6,6 +8,7 @@ import {
   Bell,
   Check,
   CheckCheck,
+  Trash2,
   X,
   MessageCircleQuestion,
   CircleAlert,
@@ -81,7 +84,7 @@ export function NotificationBell({
       await dismissActiveTopicPopup();
       await onOpen(id);
     } catch (e) {
-      c.report(e);
+      c.report(e, "app.notification.open");
       c.setOpen(true);
     }
   };
@@ -141,6 +144,18 @@ export function NotificationBell({
                 >
                   <CheckCheck size={17} />
                 </HintButton>
+                {c.canClear && (
+                  <HintButton
+                    type="button"
+                    className="notification-icon"
+                    aria-label={t("general.clearNotificationHistory")}
+                    hint={t("general.clearNotificationHistory")}
+                    disabled={c.busy || !s.throughSequence}
+                    onClick={() => void c.clear()}
+                  >
+                    <Trash2 size={17} />
+                  </HintButton>
+                )}
                 <HintButton
                   type="button"
                   className="notification-icon"
@@ -154,7 +169,7 @@ export function NotificationBell({
             </header>
             {c.error && (
               <p className="notifications-error" role="alert">
-                {c.error}
+                {c.error}<FailureHelp owner={null} action={trAssist("assistantErrors.notifications")} error={c.error} diagnosticOperation={c.errorOperation} occurrenceId={c.errorOccurrenceId}/>
                 <button type="button" onClick={() => void c.latest()}>{t("general.retry")}</button>
               </p>
             )}

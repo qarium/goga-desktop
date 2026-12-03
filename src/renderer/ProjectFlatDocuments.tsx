@@ -1,3 +1,6 @@
+import { RefreshCw, Sparkles } from "lucide-react";
+import { FailureHelp } from "./assistant/FailureHelp";
+import { ProjectCatalogHelp } from "./assistant/ProjectCatalogHelp";
 import { HintButton } from "./ActionHint";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
@@ -12,6 +15,7 @@ import type { Project } from "../shared/types";
 import { documentScopeId, type SettingsDocuments } from "./settings-documents";
 import { SettingsDocument } from "./SettingsDocument";
 import { WorkflowNameInput } from "./WorkflowNameInput";
+import "./ProjectFlatDocuments.css";
 
 export function ProjectFlatDocuments({
   kind,
@@ -163,10 +167,17 @@ export function ProjectFlatDocuments({
       }).document
     );
   }
-  function create() {
+  const [helpFor,setHelpFor]=useState("");
+  const [createWithHelp,setCreateWithHelp]=useState("");
+  const helpKey=(name:string)=>JSON.stringify([scopeKey,kind,name]);
+  const createIcon=(start:()=>void)=>!window.goga?.assistant?null:<HintButton type="button" className="assistant-icon" hint={msg("assistantPlaces.create")} aria-label={msg("assistantPlaces.create")} disabled={refreshing||!!error} onClick={start}><Sparkles size={16} aria-hidden/></HintButton>;
+  const refreshCatalog = () => setAttempt((value) => value + 1);
+  function create(help=false) {
     if (refreshing || error) return;
     try {
       createDraft(scope, state.name, catalog);
+      if(help||createWithHelp===identity)setHelpFor(helpKey(state.name));
+      setCreateWithHelp("");
       setNameError("");
     } catch (e) {
       setNameError(e instanceof Error ? e.message : String(e));
@@ -177,13 +188,14 @@ export function ProjectFlatDocuments({
       pending={refreshing && !catalogLoaded}
       label={msg("project.loadingProjectCatalog")}
     >
-      <div className="tool-controls workflow-controls">
+      <div className={`tool-controls workflow-controls${profile ? "" : " project-catalog-toolbar"}`}>
         <button
           type="button"
           data-post-save-refresh={postSaveRefresh || undefined}
           disabled={refreshing || !!error}
           onClick={() => {
             if (refreshing || error) return;
+            setCreateWithHelp("");
             update(scope, { creating: true });
             setNameError("");
           }}
@@ -194,7 +206,31 @@ export function ProjectFlatDocuments({
               ? msg("project.createPipeline")
               : msg("project.createWorkflow")}
         </button>
+        {profile && !state.selected && !state.creating && createIcon(()=>{update(scope,{creating:true});setNameError("");setCreateWithHelp(identity);})}
         <small className="tool-root">{folder}/</small>
+        {kind !== "profile" && (
+          <div className="project-catalog-actions">
+            <ProjectCatalogHelp
+              kind={kind}
+              owner={scope}
+              catalog={catalog}
+              store={store}
+              active={viewActive}
+              disabled={refreshing || !!error}
+              selected={pipeline ? selected : undefined}
+            />
+            <HintButton
+              type="button"
+              className="quiet project-catalog-action"
+              aria-label={msg("project.refresh")}
+              hint={msg("project.refresh")}
+              disabled={!viewActive || refreshing}
+              onClick={refreshCatalog}
+            >
+              <RefreshCw size={16} aria-hidden="true" />
+            </HintButton>
+          </div>
+        )}
       </div>
       {profile && (
         <p className="description">{msg("project.aProjectProfileTakesPrecedenceOverAGlobalPersonalProfile")}</p>
@@ -240,6 +276,7 @@ export function ProjectFlatDocuments({
             data-post-save-refresh={postSaveRefresh || undefined}
             disabled={refreshing || !!error}
           >{msg("project.createDraft")}</button>
+          {profile && createIcon(()=>create(true))}
           <p className="hint">{msg("project.enterTheNameWithoutTheYmlExtensionTheDraftStays")}</p>
         </form>
       )}
@@ -251,9 +288,9 @@ export function ProjectFlatDocuments({
       {error && (
         <div>
           <p className="error" role="alert">
-            {error}
+            {error}<FailureHelp owner={scope} diagnosticOperation="file.read" action={folder} error={error}/>
           </p>
-          <button onClick={() => setAttempt((value) => value + 1)}>{msg("project.retryLoading")}</button>
+          <button disabled={refreshing} onClick={refreshCatalog}>{msg("project.retryLoading")}</button>
         </div>
       )}
       {catalogLoaded && !error && !hasDocuments && (
@@ -318,6 +355,7 @@ export function ProjectFlatDocuments({
           </div>
           {state.selected && (selected?.editable || selectedDraft) ? (
             <SettingsDocument
+              assistantCreate={profile && helpFor===helpKey(state.selected)?()=>setHelpFor(""):undefined}
               store={store}
               source={{
                 scope: "project",

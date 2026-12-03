@@ -1,3 +1,8 @@
+import { projectWorkflowAliasKey as fileAliasKey } from "../shared/project-documents";
+import type { ScopeRef as AssistantOwner } from "../shared/context";
+import type { DesktopDiagnosticOperation } from "../shared/desktop-diagnostics";
+import { FailureHelp } from "./assistant/FailureHelp";
+import { AssistantProvider, AssistantHeader } from "./assistant/AssistantContext";
 import { HintButton } from "./ActionHint";
 import type { MessageKey } from "../shared/locale-packs.generated";
 import { t as msg } from "../shared/i18n";
@@ -16,7 +21,7 @@ import { ProjectSidebar } from "./ProjectSidebar";
 import { useProjectOrganization } from "./useProjectOrganization";
 import { HomePage } from "./home/HomePage";
 import { createHomeVisits } from "./home/visits-store";
-import { resolveHomeOwner } from "./home/navigation";
+import { resolveHomeOwner, resolveExactTopicOwner, resolveExactConflictOwner } from "./home/navigation";
 import { useHomeSessions } from "./home/session-summary";
 import { SessionBuffer } from "./home/SessionBuffer";
 import type { HomeSection, HomeTarget, SessionEntry, WorkspaceAddress } from "./home/types";
@@ -66,9 +71,9 @@ import {
 import {
   matchesWorkspace,
   runMatchesWorkspace,
-  workspacePath,
   workspaceLaunchBlockReason,
 } from "./workspace-context";
+import { WorkspacePath } from "./WorkspacePath";
 import {
   dismissActiveTopicPopup,
   NativeTopicPopupProvider,
@@ -91,7 +96,7 @@ import {
   useMemo,
 } from "react";
 import type { Project, Run } from "../shared/types";
-import "../shared/bridge";
+import type { DiagnosticFailureResult } from "../shared/bridge";
 import { createDraftStore } from "./task-drafts";
 import {
   BuildForm,
@@ -103,6 +108,9 @@ import { LoadingBoundary, LoadingState } from "./LoadingBoundary";
 import { RunOutput, dashboardReady } from "./RunOutput";
 import { DEFAULT_SETTINGS_TAB, Settings } from "./Settings";
 import { createSettingsDocuments, documentScopeId } from "./settings-documents";
+import { createOpenCodeEditorLeaseGate } from "./assistant/opencode-editor-leases";
+import { publishOpenCodeEditorTicket } from "./assistant/opencode-publication-client";
+import type { OpenCodeEditorTicket } from "../shared/opencode-editor-publication";
 import {
   ProjectSettings,
   ProjectSettingsConfirmation,
@@ -128,7 +136,7 @@ import {
   type RunWithContext,
   type RunKind,
 } from "./topic-context";
-import type { TopicContextIdentity, WorktreeRecord } from "../shared/worktrees";
+import type { TopicContextIdentity, TopicContextRef, WorktreeRecord } from "../shared/worktrees";
 import {
   topicContextRefSchema,
   worktreeRecordSchema,
@@ -277,6 +285,7 @@ export function App() {
   const initialProjectsPending = useRef(true);
   const initialProjectChanges = useRef(new Map<string, Project | null>());
   const [gitRevision, setGitRevision] = useState<Record<string, number>>({});
+  const [assistantFileCreations, setAssistantFileCreations] = useState<Record<string, { revision: number; path: string }>>({});
   const [gitRepositories, setGitRepositories] = useState<
     ReadonlyMap<string, "missing" | "ready">
   >(new Map());
@@ -301,7 +310,21 @@ export function App() {
   const repeatFlight = useRef(false);
   const pipelineRepeatFlights = useRef(new Set<string>());
   const [repeatingPipelines, setRepeatingPipelines] = useState(new Set<string>());
-  const [settingsDocuments] = useState(createSettingsDocuments);
+  const publication = window.goga.openCodeEditorPublication;
+  const [editorLeases] = useState(createOpenCodeEditorLeaseGate);
+  const guardedEditors = publication ? editorLeases : undefined;
+  const [settingsDocuments] = useState(() => createSettingsDocuments(guardedEditors));
+  const [publicationReady, setPublicationReady] = useState(!publication);
+  const [publicationFailed, setPublicationFailed] = useState(false);
+  useEffect(() => {
+    if (!publication) return;
+    let alive = true;
+    void publication.enroll().then(
+      () => { if (alive) setPublicationReady(true); },
+      () => { if (alive) setPublicationFailed(true); },
+    );
+    return () => { alive = false; };
+  }, [publication]);
   const [specificationsState] = useState(createSpecificationsState);
   const [projectSettingsTabs, setProjectSettingsTabs] = useState<Record<string, string>>({});
   const documentActivity = useSyncExternalStore(
@@ -328,8 +351,34 @@ export function App() {
       | "changes"
       | "commits"
     >("home"),
-    [error, setError] = useState(""),
-    [viewErrors, setViewErrors] = useState<Record<string, string>>({});
+    [error, setErrorText] = useState(""),
+    [viewFailures, setViewFailures] = useState<Record<string, { error: string; diagnosticRef?: string }>>({});
+  const viewErrors = useMemo(() => Object.fromEntries(
+    Object.entries(viewFailures).map(([id, failure]) => [id, failure.error]),
+  ), [viewFailures]);
+  const [errorSource,setErrorSource]=useState<{owner:AssistantOwner|null;action:string;occurrenceId:string;
+    diagnosticOperation?:DesktopDiagnosticOperation;diagnosticRef?:string}|null>(null);
+  const setError=useCallback((text:string)=>{setErrorSource(null);setErrorText(text);},[]);
+  const ownedError=useCallback((owner:AssistantOwner|null,action:string,text:string,
+    diagnosticOperation?:DesktopDiagnosticOperation,diagnosticRef?:string)=>{
+    setErrorSource({owner,action,occurrenceId:diagnosticRef??crypto.randomUUID(),diagnosticOperation,diagnosticRef});
+    setErrorText(text);
+  },[]);
+  useEffect(()=>{
+    let live=true;
+    const show=(ref:string,operation:DesktopDiagnosticOperation,text:string)=>{
+      if (live) ownedError(null,msg("shell.operationFailed"),text,operation,ref);
+    };
+    const unsubscribe=window.goga.onDesktopDiagnosticFailure?.(({ref,operation,message})=>show(ref,operation,message));
+    void window.goga.getStartupDiagnostic?.().then(notice=>{
+      if (!live||!notice) return;
+      show(notice.ref,"app.startup",notice.message);
+      void window.goga.acknowledgeStartupDiagnostic?.(notice.ref).catch(()=>{});
+    }).catch(()=>{});
+    return ()=>{live=false;unsubscribe?.();};
+  },[ownedError]);
+  const assistantNavCancel=useRef<null|(()=>void)>(null);
+  const cancelAssistantNav=()=>{const cancel=assistantNavCancel.current;assistantNavCancel.current=null;cancel?.();};
   const attachedPanels=useAttachedPanels();
   const attachedRef=useRef(attachedPanels);attachedRef.current=attachedPanels;
   const [attachDialog,setAttachDialog]=useState<string|null>(null);
@@ -343,18 +392,81 @@ export function App() {
   projectsRef.current = projects;
   const launchOwnerErrors = useRef(new Map<string, string>());
   const viewportError = useCallback(
-    (error: unknown) => setError(message(error)),
-    [],
+    (error: unknown) => ownedError(null,msg("assistant.errorPanel"),message(error),"app.dashboard.viewport"),
+    [ownedError],
   );
   const dashboardViewport = useDashboardViewport(viewportError);
   const [documentStatusOutlet, setDocumentStatusOutlet] = useState<HTMLDivElement | null>(null);
   const [gitStage, setGitStage] = useState<HTMLDivElement | null>(null);
+  const gitConflictDraftGuards = useRef(
+    new Map<string, Set<(path?: string) => boolean>>(),
+  );
+  const registerGitConflictDraftGuard = useCallback(
+    (scope: AssistantOwner, blocks: (path?: string) => boolean) => {
+      const owner = documentScopeId(scope);
+      const guards =
+        gitConflictDraftGuards.current.get(owner) ?? new Set<typeof blocks>();
+      guards.add(blocks);
+      gitConflictDraftGuards.current.set(owner, guards);
+      return () => {
+        guards.delete(blocks);
+        if (!guards.size && gitConflictDraftGuards.current.get(owner) === guards)
+          gitConflictDraftGuards.current.delete(owner);
+      };
+    },
+    [],
+  );
+  const assistantFileDirty = useCallback((scope: AssistantOwner, path: string) =>
+    settingsDocuments.hasUnsavedFile(scope, path) ||
+    getOverviewLeaveFiles(sessionStore, scope).some(file => fileAliasKey(file.path) === fileAliasKey(path)) ||
+    [...(gitConflictDraftGuards.current.get(documentScopeId(scope)) ?? [])].some(blocks => blocks(path)),
+  [settingsDocuments, sessionStore]);
+  const assistantWorkspaceDirty = useCallback((scope: AssistantOwner) =>
+    settingsDocuments.hasUnsavedFile(scope) ||
+    getOverviewLeaveFiles(sessionStore, scope).length > 0 ||
+    [...(gitConflictDraftGuards.current.get(documentScopeId(scope)) ?? [])].some(blocks => blocks()),
+  [settingsDocuments, sessionStore]);
+  const assistantFileCreated = useCallback((scope: AssistantOwner, path: string) => {
+    settingsDocuments.assistantFileCreated(scope);
+    gitSummaryCacheFor(window.goga).invalidate(scope);
+    const key = documentScopeId(scope);
+    setGitRevision(previous => ({ ...previous, [key]: (previous[key] ?? 0) + 1 }));
+    setAssistantFileCreations(previous => ({ ...previous, [key]: { revision: (previous[key]?.revision ?? 0) + 1, path } }));
+  }, [settingsDocuments]);
+  const publishOpenCodeFile = useCallback(async (ticket: OpenCodeEditorTicket) => {
+    if (!publication || !publicationReady) throw Error(msg("assistant.stale"));
+    const result = await publishOpenCodeEditorTicket(
+      editorLeases,
+      ticket,
+      (scope, path) => !assistantFileDirty(scope, path),
+      approved => publication.submit(approved),
+    );
+    // The one-use Main ticket returns only after the real file is published.
+    // Refresh the ticket's owning catalog without waiting on a model reply.
+    if (result && typeof result === "object" &&
+        "created" in result && result.created === true &&
+        "path" in result && result.path === ticket.path) {
+      try { assistantFileCreated(ticket.scope, ticket.path); }
+      catch { /* A catalog refresh cannot turn an acknowledged write into a decline. */ }
+    }
+    return result;
+  }, [assistantFileCreated, assistantFileDirty, editorLeases, publication, publicationReady]);
+  // Only announce a listener after the editor tree and retained draft stores
+  // are mounted. Main sends this continuation only after native approval.
+  useEffect(() => {
+    if (!publication || !publicationReady) return;
+    return publication.onApprovedTicket(publishOpenCodeFile);
+  }, [publication, publicationReady, publishOpenCodeFile]);
+
   const gitReturnPages = useRef(new Map<string, typeof page>());
   const contextsEnabled = typeof window.goga.ensureTopicContext === "function";
   const [contextSelections, setContextSelections] = useState<
     Record<string, WorktreeRecord | null>
   >({});
   const restoration = useRef(new Map<string, WorktreeRecord>());
+  // Only host-verified record instances may access Changes while their ordinary
+  // workspace is unavailable. A cached or inventory conflict is never admission.
+  const conflictOwners = useRef(new WeakSet<WorktreeRecord>());
   const contextSelectionsRef = useRef(contextSelections);
   contextSelectionsRef.current = contextSelections;
   const selectedContext = contextSelections[projectId] ?? null;
@@ -389,7 +501,11 @@ export function App() {
           ? contextRef(selectedContext)
           : null,
       )
-      .catch((e) => setError(message(e)));
+      .catch((e) => {
+        if (selectedContext)
+          ownedError(contextRef(selectedContext),msg("assistantErrors.board"),message(e),"topic.switch");
+        else setError(message(e));
+      });
   }, [
     selectedContext?.contextId,
     selectedContext?.revision,
@@ -719,6 +835,7 @@ export function App() {
       projectIdRef.current === id &&
       documentScopeId(scope) === documentScopeId(outgoingOwner());
     return {
+      owner:scope,
       current,
       collect: () => [
         ...(all || from === "project-settings"
@@ -844,7 +961,8 @@ export function App() {
   openNotificationRef.current=openNotification;
   useEffect(()=>{
     if(typeof window.goga.onOpenNotification!=="function")return;
-    return window.goga.onOpenNotification(id=>{void openNotificationRef.current(id).catch(e=>setError(message(e)));});
+    return window.goga.onOpenNotification(id=>{void openNotificationRef.current(id).catch(e=>
+      ownedError(null,msg("assistantErrors.notifications"),message(e),"app.notification.open"));});
   },[]);
   const runsRef = useRef<Run[]>([]),
     selectedRef = useRef<string | null>(null);
@@ -900,7 +1018,7 @@ export function App() {
         Object.entries(values).filter(([id]) => next.some((r) => r.id === id)),
       ),
     );
-    setViewErrors((errors) =>
+    setViewFailures((errors) =>
       Object.fromEntries(
         Object.entries(errors).filter(([id]) => id.startsWith("attached:") || next.some((r) => r.id === id)),
       ),
@@ -926,6 +1044,7 @@ export function App() {
       return;
     }
     if (closing.current.has(id)) return;
+    const closeTarget = runs.find(record=>record.id===id);
     if ((document.activeElement as HTMLElement | null)?.dataset.closeRun === id)
       restoreTabFocus.current = id;
     closing.current.add(id);
@@ -937,7 +1056,8 @@ export function App() {
         restoreTabFocus.current = null;
     } catch (e) {
       if (restoreTabFocus.current === id) restoreTabFocus.current = null;
-      setError(message(e));
+      if (closeTarget) ownedError(closeTarget.context??closeTarget.projectId,msg("assistant.errorRun"),message(e),"run.close");
+      else setError(message(e));
     } finally {
       closing.current.delete(id);
       setClosingIds([...closing.current]);
@@ -982,12 +1102,50 @@ export function App() {
       }, true);
     },
   });
+  const [conflictLink, setConflictLink] = useState<{
+    scope: TopicContextRef; ticket: number; from: string; page: typeof page;
+  } | null>(null);
+  function openTopicConflict(scope: TopicContextRef) {
+    // Only an explicit click requests navigation; the operation completion merely displays the link.
+    setTopicCard(null);
+    setConflictLink({scope, ticket: ++notificationIntent.current, from: documentScopeId(outgoingOwner()), page: pageRef.current});
+  }
+  useEffect(() => {
+    if (!conflictLink) return;
+    const {scope,ticket,from,page:startPage} = conflictLink;
+    const target = projectsRef.current.find(p => p.id === scope.projectId);
+    let alive = true;
+    const current = (nonce: number) => notificationIntent.current === nonce &&
+      pageRef.current === startPage && documentScopeId(outgoingOwner()) === from &&
+      projectsRef.current.some(p => p.id === target?.id && p.path === target?.path);
+    void (async () => {
+      await dismissActiveTopicPopup();
+      if (!target || !alive || !current(ticket)) return;
+      const row = typeof window.goga.resolveTopicConflictContext === "function"
+        ? await resolveExactConflictOwner(target, scope, ref => readRequest("resolveTopicConflictContext", ref))
+        : await resolveExactTopicOwner(target, scope, ref => readRequest("resolveTopicContext", ref));
+      if (!alive || !current(ticket)) return;
+      const key = documentScopeId(scope);
+      navigateRef.current(() => {
+        // The unsaved-work guard may defer the click; never resume a superseded navigation.
+        if (!current(ticket + 1)) return;
+        gitSummaryCacheFor(window.goga).invalidate(scope);
+        setGitRevision(v => ({...v,[key]:(v[key] ?? 0) + 1}));
+        restoration.current.delete(target.id);
+        if (row.state === "conflict") conflictOwners.current.add(row);
+        setContextSelections(v => ({...v,[target.id]:row}));
+        setProjectId(target.id);
+        setSelected(null); setActiveDraft(""); setPage("changes");
+      },true,key === from ? "section" : "workspace");
+    })().catch(e => { if (alive && current(ticket)) setError(preparationErrorMessage(e)); })
+      .finally(() => { if (alive) setConflictLink(link => link === conflictLink ? null : link); });
+    return () => { alive = false; };
+  }, [conflictLink]);
   const openHandoff = (candidate: GitUpdateHandoffCandidate) => {
     setTopicCard(null);
     void handoff.open(candidate);
   };
 
-  const displayedPath = workspacePath(project, selectedContext);
   useEffect(() => {
     let alive = true;
     readRequest("listProjects").then(
@@ -1033,7 +1191,7 @@ export function App() {
       (e) => {
         if (alive && version === runStreamVersion.current) {
           setRunsError(preparationErrorMessage(e));
-          if (pageRef.current !== "home") setError(preparationErrorMessage(e));
+          if (pageRef.current !== "home") ownedError(null,msg("assistantErrors.runCatalog"),preparationErrorMessage(e),"run.catalog.read");
         }
       },
     );
@@ -1061,9 +1219,9 @@ export function App() {
           openRunRef.current(target);
         },false,"workspace");
       }),
-      failed = window.goga.onViewError(({ id, error }) => {
+      failed = window.goga.onViewError(({ id, error, diagnosticRef }) => {
         if (id.startsWith("attached:") || runsRef.current.some((r) => r.id === id))
-          setViewErrors((v) => ({ ...v, [id]: error }));
+          setViewFailures((v) => ({ ...v, [id]: { error, diagnosticRef } }));
       });
     return () => {
       alive = false;
@@ -1095,27 +1253,42 @@ export function App() {
         msg("shell.couldNotRestoreTheSelectedTopicTheOriginalProjectFolder", { topic: String(saved.topic), value2: String(message(e)) }),
       );
     };
-    void readRequest("resolveTopicContext", contextRef(saved))
-      .then((value) => {
-        const record = worktreeRecordSchema.parse(value);
-        if (
-          contextKey(record) !== contextKey(saved) ||
-          record.revision !== saved.revision ||
-          record.projectPath !== saved.projectPath ||
-          record.state !== "ready" ||
-          record.storageKind !== "clone" ||
-          record.ownership !== "managed" ||
-          record.preparation ||
-          record.deletedAt
-        )
-          throw Error(msg("shell.theSavedWorkingCopyIsUnavailableOrHasChanged"));
+    const target = projectsRef.current.find(p => p.id === saved.projectId && p.path === saved.projectPath);
+    if (!target) { fail(Error(msg("shell.theSavedWorkingCopyIsUnavailableOrHasChanged"))); return; }
+    const ref = contextRef(saved);
+    const initialPage = pageRef.current;
+    const ticket = notificationIntent.current;
+    void resolveExactTopicOwner(target, ref, candidate => readRequest("resolveTopicContext", candidate))
+      .then(
+        record => ({record, paused: false}),
+        async (error: unknown) => {
+          if (!alive || contextSelectionsRef.current[projectId] !== saved ||
+              typeof window.goga.resolveTopicConflictContext !== "function") throw error;
+          try {
+            const record = await resolveExactConflictOwner(target, ref, candidate =>
+              readRequest("resolveTopicConflictContext", candidate));
+            return {record, paused: true};
+          } catch {
+            // No verified pending operation: retain the ordinary restoration diagnostic.
+            throw error;
+          }
+        },
+      ).then(({record, paused}) => {
         if (!alive || contextSelectionsRef.current[projectId] !== saved) return;
+        if (saved.path && record.path !== saved.path)
+          throw Error(msg("shell.theSavedWorkingCopyIsUnavailableOrHasChanged"));
         restoration.current.delete(projectId);
-        setContextSelections((previous) =>
-          previous[projectId] === saved
-            ? { ...previous, [projectId]: record }
-            : previous,
-        );
+        if (paused && record.state === "conflict") conflictOwners.current.add(record);
+        setContextSelections(previous => previous[projectId] === saved
+          ? { ...previous, [projectId]: record } : previous);
+        if (paused && pageRef.current === initialPage && notificationIntent.current === ticket) {
+          navigateRef.current(() => {
+            if (projectIdRef.current !== projectId || pageRef.current !== initialPage ||
+                notificationIntent.current !== ticket + 1 ||
+                documentScopeId(outgoingOwner()) !== documentScopeId(ref)) return;
+            setActiveDraft(""); setSelected(null); setPage("changes");
+          }, true, "section");
+        }
       })
       .catch(fail);
     return () => {
@@ -1192,11 +1365,14 @@ export function App() {
       (e) => {
         if (!alive) return;
         if (visibleRun)
-          setViewErrors((previous) => ({
+          setViewFailures((previous) => ({
             ...previous,
-            [visibleRun]: message(e),
+            [visibleRun]: { error: message(e) },
           }));
-        setError(message(e));
+        const failedOwner = currentAttachment?.owner.context ?? currentAttachment?.owner.projectId ?? run?.context ?? run?.projectId;
+        if (failedOwner) ownedError(failedOwner,msg("assistant.errorPanel"),message(e),"run.dashboard.load");
+        else if (!visibleRun) ownedError(null,msg("assistant.errorPanel"),message(e),"app.dashboard.viewport");
+        else setError(message(e));
       },
     );
     return () => {
@@ -1213,7 +1389,7 @@ export function App() {
       if(!alive||notificationOpen.nonce!==notificationIntent.current)return;
       await window.goga.completeNotificationOpen(notificationOpen.ticket);
       if(alive)setNotificationOpen(null);
-    }).catch(e=>{if(alive){setNotificationOpen(null);setError(message(e));}});
+    }).catch(e=>{if(alive){setNotificationOpen(null);ownedError(null,msg("assistantErrors.notifications"),message(e),"app.notification.open");}});
     return()=>{alive=false;};
   },[notificationOpen,page,selected,visibleRun,run?.id]);
   useEffect(() => {
@@ -1240,8 +1416,15 @@ export function App() {
     const key=notificationIntent.current;
     refreshFlights.current.add(id);setRefreshingIds([...refreshFlights.current]);
     const req=window.goga.refreshDashboard(id,attached?activePanelScope:undefined,attached?!!viewErrors[id]:undefined);
-    void req.then(()=>setViewErrors(v=>{const next={...v};delete next[id];return next}))
-      .catch(e=>{if(pageRef.current==="project"&&selectedRef.current===id&&key===notificationIntent.current)setViewErrors(v=>({...v,[id]:preparationErrorMessage(e)}))})
+    const fail = (error: string, diagnosticRef?: string) => {
+      if (pageRef.current === "project" && selectedRef.current === id && key === notificationIntent.current)
+        setViewFailures(v => ({ ...v, [id]: { error, diagnosticRef } }));
+    };
+    void req.then(result => {
+      if (result) fail(result.diagnosticFailure.message, result.diagnosticFailure.ref);
+      else setViewFailures(v => { const next = { ...v }; delete next[id]; return next; });
+    })
+      .catch(e => fail(preparationErrorMessage(e)))
       .finally(()=>{refreshFlights.current.delete(id);setRefreshingIds([...refreshFlights.current])});
   };
   useEffect(()=>window.goga.onDashboardRefresh?.(id=>refreshAction.current(id)),[]);
@@ -1258,9 +1441,9 @@ export function App() {
   async function detachPanel(row:AttachedDashboard){
     try{
       await window.goga.detachDashboard!(row.owner.context??row.owner.projectId,row.id);
-      setViewErrors(v=>{const next={...v};delete next[row.id];return next});
+      setViewFailures(v=>{const next={...v};delete next[row.id];return next});
       if(selectedRef.current===row.id){setSelected(null);if(pageRef.current==="project")setPage("context-runs")}
-    }catch(e){setError(preparationErrorMessage(e))}
+    }catch(e){ownedError(row.owner.context??row.owner.projectId,msg("assistant.errorPanel"),preparationErrorMessage(e),"run.dashboard.detach")}
   }
   async function add() {
     setError("");
@@ -1281,7 +1464,7 @@ export function App() {
         setActiveDraft(saved?.activeDraft ?? "");
       },false,"workspace");
     } catch (e) {
-      setError(preparationErrorMessage(e));
+      ownedError(null,msg("assistant.errorAdd"),preparationErrorMessage(e),"project.add");
     }
   }
   const projectOverviewStates = (id: string) =>
@@ -1370,7 +1553,7 @@ export function App() {
     try {
       await window.goga.stopRun(run.id);
     } catch (e) {
-      setError(message(e));
+      ownedError(run.context??run.projectId,msg("assistant.errorRun"),message(e),"run.stop");
     }
   }
   async function reconcileRun(target: Run) {
@@ -1387,7 +1570,7 @@ export function App() {
           ),
         );
     } catch (error) {
-      setError(message(error));
+      ownedError(target.context??target.projectId,msg("assistant.errorRun"),message(error),"run.workspace.verify");
     } finally {
       setReconcilingRun(null);
     }
@@ -1469,7 +1652,7 @@ export function App() {
         applyRuns([...runsRef.current, next]);
       openRunRef.current(next);
     } catch (e) {
-      setError(message(e));
+      ownedError(target.context??target.projectId,msg("assistant.errorRepeat"),message(e),"run.repeat");
     } finally {
       repeatFlight.current = false;
       setRepeatBusy(false);
@@ -1490,7 +1673,7 @@ export function App() {
       if (pageRef.current === "project" && selectedRef.current === target.id && runMatchesWorkspace(target, projectIdRef.current, selectedContextRef.current))
         navigateRef.current(() => openRunRef.current(next));
     } catch (error) {
-      setError(preparationErrorMessage(error));
+      ownedError(target.context??target.projectId,msg("assistant.errorRepeat"),preparationErrorMessage(error),"run.repeat");
     } finally {
       pipelineRepeatFlights.current.delete(target.id);
       setRepeatingPipelines(new Set(pipelineRepeatFlights.current));
@@ -1553,6 +1736,7 @@ export function App() {
   useEffect(() => {
     let alive = true;
     if(!projectPageVisible)return;
+    const selectedAtRead = contextSelectionsRef.current[projectId];
     setKnownContexts([]);
     setContextsError("");
     setContextsLoading(contextsEnabled && Boolean(projectId) && (readTopicInventory || waitForTopicInventory));
@@ -1562,6 +1746,30 @@ export function App() {
           if (alive) {
             setKnownContexts(records);
             setContextsLoading(false);
+            // A background operation or reconciliation can advance the
+            // selected copy's revision while another project is visible.
+            // Reuse only the exact registered copy, never a matching slug,
+            // a replacement path or the primary project. An explicit
+            // selection made since this read started wins.
+            if (selectedAtRead?.storageKind === "clone" &&
+                selectedAtRead.ownership === "managed" &&
+                restoration.current.get(projectId) !== selectedAtRead) {
+              const latest = records.find(record =>
+                contextKey(record) === contextKey(selectedAtRead) &&
+                record.revision !== selectedAtRead.revision &&
+                record.projectPath === selectedAtRead.projectPath &&
+                record.path === selectedAtRead.path &&
+                record.repositoryKey === selectedAtRead.repositoryKey &&
+                record.gitCommonDir === selectedAtRead.gitCommonDir &&
+                record.state === "ready" && record.storageKind === "clone" &&
+                record.ownership === "managed" && record.compatibility !== "legacy-linked" &&
+                !record.preparation && !record.deletedAt &&
+                topicContextRefSchema.safeParse(contextRef(record)).success);
+              if (latest) setContextSelections(previous =>
+                previous[projectId] === selectedAtRead
+                  ? { ...previous, [projectId]: latest }
+                  : previous);
+            }
           }
         },
         (failure) => {
@@ -1602,6 +1810,7 @@ export function App() {
           ? msg("shell.theWorkingCopyIsNotReadyChooseAVerifiedStandalone")
           : ""
     : "";
+  const pausedRebase = !!displayOwner && conflictOwners.current.has(displayOwner);
   const repositoryMissing = Boolean(
     project &&
     gitRepositories.get(documentScopeId(displayOwner ? contextRef(displayOwner) : project.id)) === "missing",
@@ -1638,7 +1847,7 @@ export function App() {
         const reason = embeddedFailed ? message.slice(DEMO_EMBEDDED_START_ERROR.length) : message;
         if (!engine && embeddedFailed)
           setDemoRetry({key: demoKey, intent, reason});
-        setError(reason);
+        ownedError(demoScope,msg("assistant.errorDemo"),reason,"demo.start");
       },
     );
   }
@@ -1694,6 +1903,7 @@ export function App() {
       : null;
   const openGitView = (target: "changes" | "commits") =>
     navigate(() => {
+      if (contextUnavailable && !(pausedRebase && target === "changes")) return;
       const key = sectionKey("git");
       if (key && page !== "changes" && page !== "commits")
         gitReturnPages.current.set(key, page);
@@ -2028,13 +2238,14 @@ export function App() {
       else setError(preparationErrorMessage(e));
     });
   }
-  const restoringPanels = useRef(new Map<string, Promise<void>>());
+  const restoringPanels = useRef(new Map<string, Promise<void | DiagnosticFailureResult>>());
   function restorePanel(id: string) {
     const pending = restoringPanels.current.get(id);
     if (pending) return pending;
     const attempt = window.goga.restoreDashboard!(id)
-      .then(() => {
-        setViewErrors((previous) => {
+      .then(result => {
+        if (result) return result;
+        setViewFailures((previous) => {
           const next = { ...previous };
           delete next[id];
           return next;
@@ -2108,12 +2319,11 @@ export function App() {
       return;
     navigate(() => {
       if (openContextRun(r)) {
-        void restorePanel(id).catch((e) =>
-          setViewErrors((prev) => ({
-            ...prev,
-            [id]: preparationErrorMessage(e),
-          })),
-        );
+        const fail = (error: string, diagnosticRef?: string) =>
+          setViewFailures(prev => ({ ...prev, [id]: { error, diagnosticRef } }));
+        void restorePanel(id).then(result => {
+          if (result) fail(result.diagnosticFailure.message, result.diagnosticFailure.ref);
+        }).catch(e => fail(preparationErrorMessage(e)));
       }
     }, true);
   }
@@ -2126,6 +2336,7 @@ export function App() {
         <div className="wordmark">
           <b>Go</b>ga <small>DESKTOP</small>
         </div>
+        <AssistantHeader/>
         <NotificationBell controller={notifications} projects={projects} onOpen={openNotification}/>
       </header>
       <aside className="sidebar" aria-label={msg("shell.sidebar")}>
@@ -2146,7 +2357,8 @@ export function App() {
           onAdd={openAddMenu} addMenuOpen={!!projectAddMenu}
           onRemove={requestProjectRemoval} canOpenMenu={()=>!settingsBusy && !navigationBlocked()}
           unreadByProject={notifications.snapshot.byProject} onNotifications={()=>notifications.setOpen(true)}
-          onError={e=>setError(preparationErrorMessage(e))} onModalChange={setOrganizationModal}/>
+          onError={e=>ownedError(null,msg("assistantErrors.projectCatalog"),preparationErrorMessage(e),"project-group.save")}
+          onModalChange={setOrganizationModal}/>
         <button
           aria-label={msg("shell.settings")}
           className={`settings-button ${page === "settings" ? "active" : ""}`}
@@ -2361,7 +2573,7 @@ export function App() {
           )}
           <RepositoryOperationPopup
             anchor={repositoryPopupAnchor}
-            onHandoff={openHandoff}
+            onHandoff={openHandoff} onConflict={openTopicConflict}
           />
         </div>}
         {handoff.candidate && (
@@ -2380,6 +2592,7 @@ export function App() {
             onClose={() => { setError(""); setDemoRetry(null); }}
           >
             <pre role="alert">{error}</pre>
+            {errorSource&&<FailureHelp {...errorSource} error={error}/>}
             {canRetryDemo && <div className="form-actions">
               <button type="button" onClick={() => {
                 if (demoRetry?.intent !== notificationIntent.current || demoRetry.key !== demoKeyRef.current) return;
@@ -2641,13 +2854,11 @@ export function App() {
               })}
           </div>
           <div className="run-context" data-document-section={page === "project-settings" || undefined}>
-            <span
-              className="workspace-path"
-              aria-label={msg("shell.selectedContextPath")}
-              title={displayedPath.full}
-            >
-              {displayedPath.display}
-            </span>
+            <WorkspacePath
+              project={project}
+              owner={selectedContext}
+              onError={(error) => ownedError(activePanelScope,msg("assistantErrors.popup"),preparationErrorMessage(error),"workspace.path.copy")}
+            />
             <div className="document-status-outlet" ref={setDocumentStatusOutlet} />
             {attached&&page==="project"?<div className="run-actions"><span className="run-state">{viewErrors[attached.id]?msg("shell.panelUnavailable"):msg("shell.connectedReadOnly")}</span>
               <PanelRefreshButton busy={refreshingIds.includes(attached.id)} onClick={()=>refreshAction.current(attached.id)}/></div>:run && page === "project" ? (
@@ -2750,10 +2961,10 @@ export function App() {
                   )}
                 </div>
               </>
-            ) : page === "context-runs" && displayOwner ? (
-              <span>{msg("shell.workingCopy")}{" "}
-                {displayOwner.state === "ready" ? msg("shell.ready") : msg("shell.unavailable")}
-              </span>
+            ) : page === "context-runs" &&
+              displayOwner &&
+              displayOwner.state !== "ready" ? (
+              <span>{msg("shell.workingCopy")} {msg("shell.unavailable")}</span>
             ) : null}
             {project && typeof window.goga.readGitWorkspace === "function" && (
               <div className="git-workspace-controls-host">
@@ -2768,7 +2979,7 @@ export function App() {
                       }
                       open={page === "changes"}
                       historyOpen={page === "commits"}
-                      onHistoryOpen={() => openGitView("commits")}
+                      onHistoryOpen={pausedRebase ? undefined : () => openGitView("commits")}
                       onHistoryClose={closeGitView}
                       bodyContainer={gitStage}
                       revision={
@@ -2781,6 +2992,8 @@ export function App() {
                           )
                         ] ?? 0)
                       }
+                      onConflictDraftGuard={registerGitConflictDraftGuard}
+                      editorLeases={guardedEditors}
                       onBranchBusyChange={(
                         id,
                         busy,
@@ -2832,11 +3045,22 @@ export function App() {
                         // Reloading their catalogs would temporarily disable Git
                         // and dismiss the branch popup that owns this update.
                         if (change === "references-only") return;
+                        const pausedOwner = contextSelectionsRef.current[id];
+                        const target = projectsRef.current.find(p => p.id === id);
+                        if (pausedOwner && target && conflictOwners.current.has(pausedOwner) &&
+                            owner === documentScopeId(contextRef(pausedOwner))) {
+                          // Continue/abort restores the original checkout, often at the *same*
+                          // registry revision. Only strict admission can unlock ordinary actions.
+                          void resolveExactTopicOwner(target, contextRef(pausedOwner), ref => readRequest("resolveTopicContext",ref))
+                            .then(ready => { if (ready.path === pausedOwner.path)
+                              setContextSelections(old => old[id] === pausedOwner ? {...old,[id]:ready} : old); })
+                            .catch(() => {}); // An intermediate resolution still has a detached HEAD.
+                        }
                         topicsChanged(id);
                         void settingsDocuments.refreshProject(issuedScope);
                       }}
                       disabled={
-                        !!contextUnavailable || contextsLoading || settingsBusy
+                        (!!contextUnavailable && !pausedRebase) || contextsLoading || settingsBusy
                       }
                       onOpen={() => openGitView("changes")}
                       onClose={closeGitView}
@@ -2904,6 +3128,8 @@ export function App() {
                     displayOwner ? displayOwner.path : project.path
                   }
                   sessions={sessionStore} retainedViewKey={sectionKey("overview")!}
+                  editorLeases={guardedEditors}
+                  fileCreation={assistantFileCreations[documentScopeId(displayOwner ? contextRef(displayOwner) : project.id)]}
                   onMutation={() => {
                     gitSummaryCacheFor(window.goga).invalidate(displayOwner ? contextRef(displayOwner) : project.id);
                     const owner = documentScopeId(
@@ -3042,7 +3268,9 @@ export function App() {
                         <h2>{msg("shell.preparingPipeline")}</h2>
                         <p className="context-run-hint">{msg("shell.topic")}{topicCreation.identity.branch}
                         </p>
-                        <p className="error" role="alert">{topicCreation.message}</p>
+                        <p className="error" role="alert">{topicCreation.message}
+                          {topicCreation.message && topicCreation.failureSource &&
+                            <FailureHelp {...topicCreation.failureSource} error={topicCreation.message}/>}</p>
                         <button
                           type="button"
                           className="primary"
@@ -3497,7 +3725,10 @@ export function App() {
                 <small>{msg("shell.installGogaAndDockerToStartARun")}</small>
               </div>
             ) : page==="project"&&attached ? (
-              viewErrors[attached.id]?<section className="context-stage"><h2>{msg("shell.pipelinePanelUnavailable")}</h2><p className="error" role="alert">{viewErrors[attached.id]}</p>
+              viewErrors[attached.id]?<section className="context-stage"><h2>{msg("shell.pipelinePanelUnavailable")}</h2><p className="error" role="alert">{viewErrors[attached.id]}<FailureHelp
+                owner={attached.owner.context ?? attached.owner.projectId}
+                action={msg("assistantErrors.dashboard")} error={viewErrors[attached.id]} kind="runs.failure"
+                diagnosticRef={viewFailures[attached.id]?.diagnosticRef}/></p>
               <button disabled={refreshingIds.includes(attached.id)} onClick={()=>refreshAction.current(attached.id)}>{msg("shell.reconnectPanel")}</button></section>
               : <div className="afm-placeholder" aria-label={msg("shell.attachedPipelinePanel")}>{refreshingIds.includes(attached.id)&&<p role="status">{msg("shell.refreshingPanel")}</p>}</div>
             ) : page === "context-runs" ||
@@ -3535,7 +3766,7 @@ export function App() {
                 runs.some((run) => run.id === JSON.parse(key)[2])
               }
             >
-              {run && <LoadingBoundary pending={repeatingPipelines.has(run.id)} label={msg("shell.preparingToRepeatTheRun")}><RunOutput key={run.id} run={run} viewError={viewErrors[run.id]} onRestore={typeof window.goga.restoreDashboard === "function" ? () => restorePanel(run.id) : undefined} /></LoadingBoundary>}
+              {run && <LoadingBoundary pending={repeatingPipelines.has(run.id)} label={msg("shell.preparingToRepeatTheRun")}><RunOutput key={run.id} run={run} viewError={viewErrors[run.id]} viewDiagnosticRef={viewFailures[run.id]?.diagnosticRef} onRestore={typeof window.goga.restoreDashboard === "function" ? () => restorePanel(run.id) : undefined} /></LoadingBoundary>}
             </RetainedViews>
           </div>
         </div>
@@ -3565,7 +3796,7 @@ export function App() {
           onClose={() => setTopicCard(null)}
           onBusy={setTopicsBusy}
           onChanged={() => topicsChanged(topicCard.project.id)}
-          onHandoff={openHandoff}
+          onHandoff={openHandoff} onConflict={openTopicConflict}
           onPrepare={(target, year, text) => {
             if (year !== String(new Date().getFullYear()) || target.remote)
               return;
@@ -3614,7 +3845,7 @@ export function App() {
       {projectAddMenu && <ProjectAddMenu target={projectAddMenu}
         onClose={restoreFocus => { if (restoreFocus) projectAddMenu.trigger.focus(); setProjectAddMenu(null); }}
         onAction={action => navigateRef.current(() => action === "open" ? void add() : setProjectCreationOpen(true),false,"stay")}
-        onError={error => setError(preparationErrorMessage(error))} />}
+        onError={error => ownedError(null,msg("assistant.errorAdd"),preparationErrorMessage(error),"project.add")} />}
       {projectCreationOpen && <ProjectCreationDialog onClose={() => setProjectCreationOpen(false)}
         onOpenExisting={() => {setProjectCreationOpen(false);setOpenAfterCreation(true);}}
         onSuccess={(created, warning) => {
@@ -3638,7 +3869,7 @@ export function App() {
       {pendingNavigation && (
         <ProjectSettingsConfirmation
           busy={settingsBusy}
-          onCancel={() => setPendingNavigation(null)}
+          onCancel={() => {cancelAssistantNav();setPendingNavigation(null);}}
           onDiscard={() => {
             const action = pendingNavigation;
             settingsGuard.current?.discard();
@@ -3649,7 +3880,7 @@ export function App() {
             const action = pendingNavigation;
             void settingsGuard.current?.save().then((saved) => {
               setPendingNavigation(null);
-              if (saved) action();
+              if (saved) action(); else cancelAssistantNav();
             });
           }}
         />
@@ -3657,18 +3888,48 @@ export function App() {
       {leave.view && !leave.view.silent && (
         <WorkspaceLeaveDialog files={[...new Set(leave.view.intent.files.map(file=>file.path))]}
           launching={leave.view.intent.launching} busy={leave.view.busy} failure={leave.view.failure}
-          onStay={leave.stay} onSave={leave.save} onKeep={leave.keep}
-          onReveal={leave.view.failure?.reveal ? leave.reveal : undefined}/>
+          onStay={()=>{cancelAssistantNav();leave.stay();}} onSave={leave.save} onKeep={leave.keep}
+          onReveal={leave.view.failure?.reveal ? ()=>{cancelAssistantNav();leave.reveal();} : undefined}/>
       )}
       <ContextDeletionPopup controller={deletion} />
       <TopicRemovalPopup controller={topicRemoval} />
     </ProjectSaveGuardShell>
   );
+  if (!publicationReady) return (
+    <main className="loading-panel" role={publicationFailed ? "alert" : "status"}>
+      {publicationFailed ? msg("assistant.stale") : msg("shell.loadingProjects")}
+    </main>
+  );
   return (
     <ContextDeletionProvider value={deletion.execute}>
       <TopicRemovalProvider value={topicRemoval.execute}>
         <NativeTopicPopupProvider value={(!!visibleRun && !viewErrors[visibleRun]) || page === "terminal"}>
-          {content}
+          <AssistantProvider owner={projectPageVisible && project ? activePanelScope : null}
+            label={projectPageVisible && project ? project.name + " · " + headerTopic : msg("assistant.general")}
+            screen={page} section={page==="project-settings"?(projectSettingsTabs[projectId]??"launch"):undefined}
+            overviewDirty={(scope,path)=>getOverviewLeaveFiles(sessionStore,scope).some(f=>fileAliasKey(f.path)===fileAliasKey(path))}
+            dirty={assistantFileDirty}
+            workspaceDirty={assistantWorkspaceDirty}
+            publishOpenCodeFile={publication ? publishOpenCodeFile : undefined}
+            onFileCreated={assistantFileCreated}
+            settings={()=>navigate(()=>{settingsBack.current=page==="terminal"?"terminal":page==="demonstration"?"demonstration":page==="home"||!project?"home":"project-settings";settingsTerminalOwner.current=page==="terminal"?sectionKey("terminal",displayOwner):null;setGlobalSettingsTab("assistants");setPage("settings");},false,"workspace")}
+            navigate={(target,admitted,declined)=>{
+              cancelAssistantNav();if(navigationBlocked()){declined();return;}
+              assistantNavCancel.current=declined;
+              const accept=()=>{if(assistantNavCancel.current!==declined)return false;assistantNavCancel.current=null;admitted();return true;};
+              if(target===null){navigate(()=>{if(accept())setPage("home")},true,"workspace");return;}
+              const pid=typeof target==="string"?target:target.projectId;
+              const record=projectsRef.current.find(p=>p.id===pid);
+              if(!record){cancelAssistantNav();return;}
+              const ticket=++notificationIntent.current;
+              const current=()=>ticket===notificationIntent.current&&projectsRef.current.some(p=>p.id===pid&&p.path===record.path);
+              const dest:WorkspaceAddress=typeof target==="string"?{kind:"primary",projectId:pid}:{kind:"topic",ref:target};
+              void resolveHomeOwner(record,dest,r=>readRequest("resolveTopicContext",r),id=>readRequest("listTopicContexts",id),current).then(context=>{
+                if(assistantNavCancel.current!==declined)return;
+                if(!current()||navigationBlocked()||(typeof target!=="string"&&context?.revision!==target.revision)){cancelAssistantNav();return;}
+                navigate(()=>{if(!accept())return;setContextSelections(v=>({...v,[pid]:context}));setProjectId(pid);setActiveDraft("");setSelected(null);setPage("overview");},true,"workspace");
+              }).catch(e=>{if(assistantNavCancel.current===declined){cancelAssistantNav();if(current())setError(preparationErrorMessage(e));}});
+            }}>{content}</AssistantProvider>
         </NativeTopicPopupProvider>
       </TopicRemovalProvider>
     </ContextDeletionProvider>

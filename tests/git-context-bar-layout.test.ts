@@ -66,6 +66,13 @@ it("uses one compact icon-only pattern for pipeline toolbar actions", () => {
   );
 });
 
+it("reserves the copy action's slot and truncates only the workspace path text", () => {
+  const css = read("style.css");
+  expect(rule(css, ".run-context > .workspace-path")).toMatch(/gap: 4px;/);
+  expect(rule(css, ".run-context > .workspace-path-copyable")).toMatch(/min-width: 32px;/);
+  expect(rule(css, ".workspace-path-text")).toMatch(/text-overflow: ellipsis;/);
+});
+
 it("compacts Git by available editor-strip width, not by changes to the file", () => {
   // Container rules are exercised in Chromium; jsdom does not lay them out.
   const css = read("GitWorkspace.css");

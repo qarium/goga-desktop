@@ -84,6 +84,34 @@ it("acks only after actual write callback, including background screens", () => 
   f.surfaces[0].writes[0].done();
   expect(f.ack).toHaveBeenCalledTimes(2);
 });
+it("takes the parsed command snapshot even while later terminal output is queued", () => {
+  const f = fixture();
+  const snapshot = { command: "work", output: "parsed output", running: true } as const;
+  const capture = vi.fn((live: boolean) => (live ? snapshot : undefined));
+  f.surfaces[0].commandExcerpt = capture;
+  f.screens.select(grant);
+  f.screens.receive(frame(grant, 1, "later output"));
+  expect(f.screens.excerpt(grant)).toEqual(snapshot);
+  expect(f.ack).not.toHaveBeenCalled();
+  f.screens.exited(grant);
+  expect(f.screens.excerpt(grant)).toBe("");
+  expect(capture).toHaveBeenLastCalledWith(false);
+  capture.mockClear();
+  f.screens.select(grant, false, false);
+  expect(f.screens.excerpt(grant)).toBe("");
+  expect(capture).not.toHaveBeenCalled();
+});
+it("does not attach a manual selection until queued terminal output is parsed", () => {
+  const f = fixture();
+  const selection = vi.fn(() => "selected rows");
+  f.surfaces[0].excerpt = selection;
+  f.screens.select(grant);
+  f.screens.receive(frame(grant, 1));
+  expect(f.screens.excerpt(grant)).toBe("");
+  expect(selection).not.toHaveBeenCalled();
+  f.surfaces[0].writes[0].done();
+  expect(f.screens.excerpt(grant)).toBe("selected rows");
+});
 it("only the owning parser sends replies and input, even while hidden", () => {
   const f = fixture();
   f.screens.grant(other);

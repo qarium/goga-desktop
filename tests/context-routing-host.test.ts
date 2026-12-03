@@ -54,7 +54,7 @@ async function fixture(
   };
   vi.spyOn(CloneManager.prototype, "resolve").mockResolvedValue(record);
   vi.spyOn(CloneManager.prototype, "list").mockResolvedValue([record]);
-  vi.spyOn(CloneStore.prototype, "assertOwned").mockResolvedValue(undefined);
+  vi.spyOn(CloneStore.prototype, "assertOwned").mockResolvedValue("fixture-owner-nonce");
   const runner = {
     command: vi.fn(async (_exe: string, args: string[], cwd: string) => ({
       stdout: args.includes("--show-toplevel")
@@ -743,3 +743,40 @@ it.each(["external-content", "changed-owner"] as const)(
     }
   },
 );
+
+it("reads the navigation language only in the requested working copy and never uses the primary as fallback", async () => {
+  const f = await fixture();
+  const base = path.dirname(f.record.projectPath);
+  try {
+    await new DesktopStateStore(f.home, path.join(f.home, "data")).addProject(
+      f.project,
+    );
+    // The fixture runner returns an unsupported language in each scope. A language
+    // service must not be launched, but the cwd for the actual Goga lookup is observable.
+    const primary = "00000000-0000-4000-8000-000000000002",
+      topic = "00000000-0000-4000-8000-000000000003";
+    await f.service.startOverviewNavigation("p", primary);
+    expect(await f.service.startOverviewNavigation(f.ref, topic)).toEqual({
+      kind: "unavailable",
+      reason: "unsupported-language",
+    });
+    const reads = f.runner.command.mock.calls.filter(
+      (c) => c[1].join(" ") === "config language",
+    );
+    expect(reads.map((c) => c[2])).toEqual([
+      f.record.projectPath,
+      f.record.path,
+    ]);
+    expect(
+      (
+        await f.service.overviewDefinition("p", primary, [], "a.py", {
+          line: 0,
+          character: 0,
+        })
+      ).kind,
+    ).toBe("stale");
+  } finally {
+    await f.service.dispose();
+    await rm(base, { recursive: true, force: true });
+  }
+});

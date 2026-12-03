@@ -95,7 +95,9 @@ function Graph({
   selection,
   onDrill,
   onContract,
+  assistantProjection,
 }: {
+  assistantProjection?: React.RefObject<(() => {cells:string[]; edges:{from:string;to:string}[]; partial:boolean}) | null>;
   schema: SchemaCell[];
   scope: string;
   selection: string | null;
@@ -124,6 +126,18 @@ function Graph({
     () => geometry.select(selection),
     [geometry, selection],
   );
+  useEffect(()=>{
+    if(!assistantProjection)return;
+    // Reuse the already laid-out graph; asking the assistant must not rerun Dagre or schema.
+    const get=()=>{
+      const nodes=model.nodes.slice(0,40), names=new Map(nodes.map(n=>[n.id,n.data.cell]));
+      const valid=model.edges.filter(e=>names.has(e.source)&&names.has(e.target));
+      return {cells:nodes.map(n=>n.data.cell),edges:valid.slice(0,70).map(e=>({from:names.get(e.source)!,to:names.get(e.target)!})),
+        partial:model.tooLarge || model.nodes.length>40||model.edges.length!==valid.length||valid.length>70};
+    };
+    assistantProjection.current=get;
+    return()=>{if(assistantProjection.current===get)assistantProjection.current=null;};
+  },[assistantProjection,model]);
   const wasHidden = useRef(false),
     needsFit = useRef(true),
     fitFrame = useRef(0);

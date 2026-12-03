@@ -566,6 +566,214 @@ it(
   gitIntegrationBudget(15000),
 );
 
+it(
+  "incoming merge ignores unrelated cache size and unchanged tracked blobs when sealing its write set",
+  fixtureScope.run(async () => {
+    const f = await fixture("merge-rebase", false, 1, [1]);
+    const large = Buffer.alloc(8 * 1024 * 1024 + 1, 0x4d);
+    await fs.writeFile(path.join(f.root, "large.bin"), large);
+    await f.git(["add", "--", "large.bin"]);
+    await f.git(["commit", "-m", "shared large blob"]);
+    await f.git(["switch", "-c", "incoming"]);
+    await f.write("file-1", "incoming version\n");
+    await f.git(["commit", "-am", "incoming change"]);
+    const source = (await f.git(["rev-parse", "HEAD"])).trim();
+    await f.git(["switch", f.branch]);
+    const cache = path.join(f.root, "cache");
+    await fs.appendFile(path.join(f.root, ".git/info/exclude"), "\n/cache/\n");
+    await fs.mkdir(cache);
+    const count = 4101;
+    for (let i = 0; i < count; i += 32) {
+      await Promise.all(
+        Array.from({ length: Math.min(32, count - i) }, (_, j) =>
+          fs.writeFile(path.join(cache, String(i + j)), String(i + j)),
+        ),
+      );
+    }
+    const preview = await f.operations.prepareStart("p", {
+      operation: "merge",
+      source,
+    });
+    expect(preview.paths).not.toContain("large.bin");
+    expect(preview.paths.some((name) => name.startsWith("cache/"))).toBe(false);
+    // Independent work between admission and the write must survive, not invalidate the merge.
+    await f.write("cache/0", "updated while merging\n");
+    expect(await f.operations.execute(preview.token)).toMatchObject({
+      outcome: "completed",
+    });
+    expect((await f.git(["rev-parse", "HEAD"])).trim()).toBe(source);
+    expect(await f.read("file-1")).toBe("incoming version\n");
+    expect(
+      (await fs.readFile(path.join(f.root, "large.bin"))).equals(large),
+    ).toBe(true);
+    expect(await fs.readdir(cache)).toHaveLength(count);
+    expect(await f.read("cache/0")).toBe("updated while merging\n");
+    expect(await f.read("cache/4100")).toBe("4100");
+  }),
+  gitIntegrationBudget(20000),
+);
+
+it(
+  "incoming merge protects an ignored file created on its destination after preparation",
+  fixtureScope.run(async () => {
+    const f = await fixture("merge-rebase", false, 1, [1]);
+    await f.git(["switch", "-c", "incoming"]);
+    await f.write("destination", "incoming contents\n");
+    await f.git(["add", "--", "destination"]);
+    await f.git(["commit", "-m", "new destination"]);
+    const source = (await f.git(["rev-parse", "HEAD"])).trim();
+    await f.git(["switch", f.branch]);
+    await fs.appendFile(
+      path.join(f.root, ".git/info/exclude"),
+      "\n/destination\n",
+    );
+    const preview = await f.operations.prepareStart("p", {
+      operation: "merge",
+      source,
+    });
+    await f.write("destination", "local ignored contents\n");
+    const outcome = await f.operations.execute(preview.token).then(
+      ({ outcome }) => outcome,
+      () => "refused-before-write",
+    );
+    expect(["refused-before-write", "rejected"]).toContain(outcome);
+    expect((await f.git(["rev-parse", "HEAD"])).trim()).toBe(f.original);
+    expect(await f.read("destination")).toBe("local ignored contents\n");
+    expect((await f.reader.snapshot()).operation).toBe("none");
+  }),
+  gitIntegrationBudget(15000),
+);
+
+it(
+  "incoming merge protects an ignored file at a destination synthesized by a directory rename",
+  fixtureScope.run(async () => {
+    const f = await fixture("merge-rebase", false, 1, [1]);
+    await fs.mkdir(path.join(f.root, "old"));
+    await f.write("old/existing", "common\n");
+    await f.git(["add", "--", "old/existing"]);
+    await f.git(["commit", "-m", "shared directory"]);
+    await f.git(["switch", "-c", "incoming"]);
+    await f.write("old/new", "incoming work\n");
+    await f.git(["add", "--", "old/new"]);
+    await f.git(["commit", "-m", "add in original directory"]);
+    const source = (await f.git(["rev-parse", "HEAD"])).trim();
+    await f.git(["switch", f.branch]);
+    await f.git(["mv", "old", "renamed"]);
+    await f.git(["commit", "-m", "rename directory in working copy"]);
+    const head = (await f.git(["rev-parse", "HEAD"])).trim();
+    await f.git(["config", "merge.directoryRenames", "true"]);
+    await fs.appendFile(
+      path.join(f.root, ".git/info/exclude"),
+      "\n/renamed/new\n",
+    );
+    await f.write("renamed/new", "local ignored data\n");
+    const merge = async () => {
+      const preview = await f.operations.prepareStart("p", {
+        operation: "merge",
+        source,
+      });
+      return f.operations.execute(preview.token);
+    };
+    const outcome = await merge().then(
+      ({ outcome }) => outcome,
+      () => "refused-before-write",
+    );
+    expect(outcome).not.toBe("completed");
+    expect(await f.read("renamed/new")).toBe("local ignored data\n");
+    expect((await f.git(["rev-parse", "HEAD"])).trim()).toBe(head);
+    expect((await f.reader.snapshot()).operation).toBe("none");
+  }),
+  gitIntegrationBudget(15000),
+);
+
+it(
+  "incoming merge never reports success if the tip is replaced with the same tree but different parents",
+  fixtureScope.run(async () => {
+    const f = await fixture("merge-rebase", false, 1, [1]);
+    await f.git(["switch", "-c", "incoming", "HEAD^"]);
+    await f.write("incoming-file", "incoming contents\n");
+    await f.git(["add", "--", "incoming-file"]);
+    await f.git(["commit", "-m", "incoming work"]);
+    const source = (await f.git(["rev-parse", "HEAD"])).trim();
+    await f.git(["switch", f.branch]);
+    let replacement: string | undefined;
+    const create = f.context.native.client;
+    f.context.native.client = async (configuration) => {
+      const client = await create(configuration);
+      const run: typeof client.run = async (request) => {
+        const result = await client.run(request);
+        if (
+          request.command === "merge" &&
+          result.exitCode === 0 &&
+          !replacement
+        ) {
+          const genuine = (await f.git(["rev-parse", "HEAD"])).trim();
+          const tree = (await f.git(["rev-parse", "HEAD^{tree}"])).trim();
+          replacement = (
+            await f.git(["commit-tree", tree, "-m", "independent commit"])
+          ).trim();
+          await f.git([
+            "update-ref",
+            `refs/heads/${f.branch}`,
+            replacement,
+            genuine,
+          ]);
+        }
+        return result;
+      };
+      return { ...client, run };
+    };
+    const preview = await f.operations.prepareStart("p", {
+      operation: "merge",
+      source,
+    });
+    const result = await f.operations.execute(preview.token);
+    expect(replacement).toBeDefined();
+    expect((await f.git(["rev-parse", "HEAD"])).trim()).toBe(replacement);
+    expect(result).toMatchObject({
+      outcome: "uncertain",
+      recovery: "retained",
+    });
+  }),
+  gitIntegrationBudget(15000),
+);
+
+it(
+  "incoming merge does not grant conflict controls for a replaced merge head",
+  fixtureScope.run(async () => {
+    const f = await fixture("merge-rebase", false, 1, [1]);
+    let replaced = false;
+    const create = f.context.native.client;
+    f.context.native.client = async (configuration) => {
+      const client = await create(configuration);
+      const run: typeof client.run = async (request) => {
+        const result = await client.run(request);
+        if (request.command === "merge" && result.exitCode === 1 && !replaced) {
+          await fs.writeFile(
+            path.join(f.root, ".git/MERGE_HEAD"),
+            f.original + "\n",
+          );
+          replaced = true;
+        }
+        return result;
+      };
+      return { ...client, run };
+    };
+    const preview = await f.operations.prepareStart("p", {
+      operation: "merge",
+      source: f.onto,
+    });
+    expect(await f.operations.execute(preview.token)).toMatchObject({
+      outcome: "uncertain",
+      recovery: "retained",
+    });
+    expect(replaced).toBe(true);
+    expect(await f.conflicts()).toEqual(["file-1"]);
+    expect((await f.git(["rev-parse", "MERGE_HEAD"])).trim()).toBe(f.original);
+  }),
+  gitIntegrationBudget(15000),
+);
+
 it.each(["merge-rebase", "apply-rebase", "cherry-pick", "revert"] as const)(
   "N8 %s abort retains its recovery through outer context release",
   fixtureScope.run(async (scenario) => {

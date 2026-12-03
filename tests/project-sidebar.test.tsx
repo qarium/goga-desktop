@@ -63,6 +63,15 @@ beforeEach(() => {
   };
 });
 afterEach(cleanup);
+it.each([false, true])("keeps Home accessible without a redundant tooltip (collapsed=%s)", (collapsed) => {
+  render(<Sidebar collapsed={collapsed} />);
+  const home = screen.getByRole("button", { name: "Главная" });
+  fireEvent.mouseEnter(home);
+  fireEvent.focus(home);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  expect(home.getAttribute("aria-describedby")).toBeNull();
+  expect(home.getAttribute("title")).toBeNull();
+});
 it("distinguishes a group heading from its indented projects only in the expanded sidebar", () => {
   localStorage.setItem(
     organizationKey,

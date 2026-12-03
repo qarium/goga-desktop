@@ -1,0 +1,1393 @@
+{
+  "schema": [
+    {
+      "cell": "goga",
+      "description": "Инструменты разработки и работа с проектами",
+      "types": ["Goga"],
+      "usages": [],
+      "dependencies": {},
+      "children": [
+        {
+          "cell": "goga/agents",
+          "description": "Контракт из вашего примера",
+          "types": ["resolve_wrapper_path"],
+          "usages": [],
+          "dependencies": {},
+          "children": []
+        },
+        {
+          "cell": "goga/commands",
+          "description": "Команды и точки входа",
+          "types": ["Command", "CommandResult"],
+          "usages": [],
+          "dependencies": {
+            "goga/pipeline": {
+              "types": ["Pipeline", "PipelineRun"],
+              "usages": []
+            },
+            "goga/topics": {
+              "types": ["Topic", "TopicStatus", "TopicId"],
+              "usages": []
+            },
+            "goga/schema": {
+              "types": ["SchemaNode", "DependencyFacts"],
+              "usages": []
+            }
+          },
+          "children": [
+            {
+              "cell": "goga/commands/topics",
+              "description": "Команды топиков",
+              "types": ["Topics"],
+              "usages": [],
+              "dependencies": {},
+              "children": []
+            },
+            {
+              "cell": "goga/commands/schema",
+              "description": "Команда построения схемы",
+              "types": ["Schema"],
+              "usages": [],
+              "dependencies": {},
+              "children": []
+            }
+          ]
+        },
+        {
+          "cell": "goga/pipeline",
+          "description": "Выполнение рабочих процессов",
+          "types": ["Pipeline", "PipelineRun"],
+          "usages": [],
+          "dependencies": {
+            "goga/config": {
+              "types": ["ProjectConfig", "RuntimeOptions"],
+              "usages": []
+            }
+          },
+          "children": [
+            {
+              "cell": "goga/pipeline/runner",
+              "description": "Исполнение конвейера",
+              "types": ["Runner"],
+              "usages": [],
+              "dependencies": {
+                "goga/pipeline/stages": {
+                  "types": ["Stages"],
+                  "usages": []
+                },
+                "goga/pipeline/events": {
+                  "types": ["Events"],
+                  "usages": []
+                }
+              },
+              "children": []
+            },
+            {
+              "cell": "goga/pipeline/stages",
+              "description": "Этапы рабочего процесса",
+              "types": ["Stages"],
+              "usages": [],
+              "dependencies": {
+                "goga/pipeline/events": {
+                  "types": ["Events"],
+                  "usages": []
+                }
+              },
+              "children": []
+            },
+            {
+              "cell": "goga/pipeline/events",
+              "description": "События выполнения",
+              "types": ["Events"],
+              "usages": [],
+              "dependencies": {},
+              "children": []
+            }
+          ]
+        },
+        {
+          "cell": "goga/topics",
+          "description": "Жизненный цикл топиков",
+          "types": ["Topic", "TopicStatus", "TopicId"],
+          "usages": [],
+          "dependencies": {
+            "goga/config": {
+              "types": ["ProjectConfig", "RuntimeOptions"],
+              "usages": []
+            }
+          },
+          "children": [
+            {
+              "cell": "goga/topics/manager",
+              "description": "Создание и переключение",
+              "types": ["TopicManager", "CreateTopic"],
+              "usages": [],
+              "dependencies": {
+                "goga/topics/store": {
+                  "types": ["TopicStore", "TopicRecord"],
+                  "usages": []
+                },
+                "goga/topics/sync": {
+                  "types": ["SyncPlan", "SyncResult"],
+                  "usages": []
+                }
+              },
+              "children": []
+            },
+            {
+              "cell": "goga/topics/store",
+              "description": "Метаданные и размещения",
+              "types": ["TopicStore", "TopicRecord"],
+              "usages": [],
+              "dependencies": {},
+              "children": []
+            },
+            {
+              "cell": "goga/topics/sync",
+              "description": "Синхронизация изменений",
+              "types": ["SyncPlan", "SyncResult"],
+              "usages": [],
+              "dependencies": {
+                "goga/topics/store": {
+                  "types": ["TopicStore", "TopicRecord"],
+                  "usages": []
+                }
+              },
+              "children": [
+                {
+                  "cell": "goga/topics/sync/planner",
+                  "description": "Предварительная проверка",
+                  "types": ["SyncPlanner", "PlanChange"],
+                  "usages": [],
+                  "dependencies": {
+                    "goga/topics/sync/executor": {
+                      "types": ["SyncExecutor"],
+                      "usages": []
+                    }
+                  },
+                  "children": []
+                },
+                {
+                  "cell": "goga/topics/sync/executor",
+                  "description": "Применение изменений",
+                  "types": ["SyncExecutor"],
+                  "usages": [],
+                  "dependencies": {},
+                  "children": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "cell": "goga/schema",
+          "description": "Строит схему архитектуры проекта: собирает папки, их контракты и зависимости в единую карту. Помогает найти нужный участок кода и понять, с какими частями проекта он связан.\n\nПри переходе внутрь папки показывает следующий уровень и сохраняет связи с внешними элементами. Дерево файлов и схема работают вместе, а открытый файл остаётся доступным для просмотра и редактирования.",
+          "types": ["SchemaNode", "DependencyFacts"],
+          "usages": [],
+          "dependencies": {
+            "goga/ast": {
+              "types": ["AST", "DocumentRoot"],
+              "usages": []
+            }
+          },
+          "children": [
+            {
+              "cell": "goga/schema/builder",
+              "description": "Построение дерева",
+              "types": ["Builder"],
+              "usages": [],
+              "dependencies": {
+                "goga/schema/hooks": {
+                  "types": ["Hooks"],
+                  "usages": []
+                }
+              },
+              "children": []
+            },
+            {
+              "cell": "goga/schema/hooks",
+              "description": "Расширения схемы",
+              "types": ["Hooks"],
+              "usages": [],
+              "dependencies": {},
+              "children": []
+            }
+          ]
+        },
+        {
+          "cell": "goga/ast",
+          "description": "Разбор контрактов и типов",
+          "types": ["AST", "DocumentRoot"],
+          "usages": [],
+          "dependencies": {},
+          "children": [
+            {
+              "cell": "goga/ast/parser",
+              "description": "Разбор манифестов",
+              "types": ["Parser"],
+              "usages": [],
+              "dependencies": {
+                "goga/ast/nodes": {
+                  "types": ["Nodes"],
+                  "usages": []
+                }
+              },
+              "children": []
+            },
+            {
+              "cell": "goga/ast/nodes",
+              "description": "Типы узлов AST",
+              "types": ["Nodes"],
+              "usages": [],
+              "dependencies": {},
+              "children": []
+            }
+          ]
+        },
+        {
+          "cell": "goga/config",
+          "description": "Конфигурация проекта",
+          "types": ["ProjectConfig", "RuntimeOptions"],
+          "usages": [],
+          "dependencies": {
+            "goga/config/loader": {
+              "types": ["ConfigLoader", "ConfigSource"],
+              "usages": []
+            }
+          },
+          "children": [
+            {
+              "cell": "goga/config/loader",
+              "description": "Загрузка настроек",
+              "types": ["ConfigLoader", "ConfigSource"],
+              "usages": [],
+              "dependencies": {
+                "goga/config/models": {
+                  "types": ["ConfigDocument", "ValidationIssue"],
+                  "usages": []
+                }
+              },
+              "children": []
+            },
+            {
+              "cell": "goga/config/models",
+              "description": "Модель конфигурации",
+              "types": ["ConfigDocument", "ValidationIssue"],
+              "usages": [],
+              "dependencies": {},
+              "children": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "files": {
+    "README.md": {
+      "path": "README.md",
+      "name": "README.md",
+      "content": "# Goga\n\nИнструменты для разработки проектов с явными контрактами.\n\n## Архитектура\n\nКаждый элемент описывается в **CODEMANIFEST**. Схема связывает элементы, их типы и зависимости.\n\n- **commands** — пользовательские команды\n- **topics** — рабочие контексты проекта\n- **pipeline** — выполнение рабочих процессов\n- **schema** — представление архитектуры\n\n## Работа с проектом\n\nВыберите элемент на графе, чтобы перейти к его папке. Дерево и граф меняют уровень вместе; открытые документы остаются на своих вкладках.\n\n```python\nfrom goga.schema import schema\n\ncells = schema([], max_depth=1, depends_on=[])\n```\n\n> Это демонстрационный проект. Сохранение в прототипе меняет только данные текущей страницы.\n\n## Принципы\n\n| Принцип | Описание |\n| --- | --- |\n| Явные контракты | Связи и ответственность элементов видны в схеме |\n| Изоляция | Состояние принадлежит выбранному проекту и топику |\n| Безопасная запись | Внешние изменения проверяются до сохранения |\n"
+    },
+    "pyproject.toml": {
+      "path": "pyproject.toml",
+      "name": "pyproject.toml",
+      "content": "[project]\nname = \"goga\"\nversion = \"0.1.0\"\ndescription = \"Contract-driven development\"\nrequires-python = \">=3.11\"\n\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n"
+    },
+    ".goga/config.yml": {
+      "path": ".goga/config.yml",
+      "name": "config.yml",
+      "content": "project:\n  name: goga\n  language: python\n\nworkflow: development\n"
+    },
+    ".gitignore": {
+      "path": ".gitignore",
+      "name": ".gitignore",
+      "content": ".venv/\n__pycache__/\n*.pyc\n"
+    },
+    "tests/test_topics.py": {
+      "path": "tests/test_topics.py",
+      "name": "test_topics.py",
+      "content": "from goga.topics.manager import TopicManager\n\n\ndef test_creates_topic():\n    manager = TopicManager()\n    topic = manager.create(\"project-overview\")\n    assert topic.name == \"project-overview\"\n"
+    },
+    "tests/test_schema.py": {
+      "path": "tests/test_schema.py",
+      "name": "test_schema.py",
+      "content": "from goga.schema import schema\n\n\ndef test_schema_is_a_tree():\n    result = schema([], max_depth=1, depends_on=[])\n    assert isinstance(result, list)\n"
+    },
+    "goga/CODEMANIFEST": {
+      "path": "goga/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  []\n\n---\n\nGoga:\n  location: goga.py\n  annotations: |\n    Инструменты разработки и работа с проектами\n\n---\n\nDescription: |\n  Инструменты разработки и работа с проектами\n"
+    },
+    "goga/__init__.py": {
+      "path": "goga/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Инструменты разработки и работа с проектами.\"\"\"\n"
+    },
+    "goga/goga.py": {
+      "path": "goga/goga.py",
+      "name": "goga.py",
+      "content": "\"\"\"Инструменты разработки и работа с проектами.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Goga:\n    \"\"\"Контракт элемента goga.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/agents/CODEMANIFEST": {
+      "path": "goga/agents/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  []\n\n---\n\nresolve_wrapper_path:\n  location: agents.py\n  annotations: |\n    Пример ответа goga contract, переданный пользователем.\n\n---\n\nDescription: |\n  Контракт из вашего примера\n"
+    },
+    "goga/agents/__init__.py": {
+      "path": "goga/agents/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Контракт из вашего примера.\"\"\"\n"
+    },
+    "goga/agents/agents.py": {
+      "path": "goga/agents/agents.py",
+      "name": "agents.py",
+      "content": "\"\"\"Контракт из вашего примера.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Agents:\n    \"\"\"Контракт элемента agents.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/commands/CODEMANIFEST": {
+      "path": "goga/commands/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [Pipeline, PipelineRun]\n    From: goga/pipeline\n  - Types: [Topic, TopicStatus, TopicId]\n    From: goga/topics\n  - Types: [SchemaNode, DependencyFacts]\n    From: goga/schema\n\n---\n\nCommand:\n  location: commands.py\n  annotations: |\n    Точка входа в пользовательскую операцию.\n\nCommandResult:\n  location: commands.py\n  annotations: |\n    Результат выполнения команды.\n\n---\n\nDescription: |\n  Команды и точки входа\n"
+    },
+    "goga/commands/__init__.py": {
+      "path": "goga/commands/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Команды и точки входа.\"\"\"\n"
+    },
+    "goga/commands/commands.py": {
+      "path": "goga/commands/commands.py",
+      "name": "commands.py",
+      "content": "\"\"\"Команды и точки входа.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Commands:\n    \"\"\"Контракт элемента commands.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/pipeline/CODEMANIFEST": {
+      "path": "goga/pipeline/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [ProjectConfig, RuntimeOptions]\n    From: goga/config\n\n---\n\nPipeline:\n  location: pipeline.py\n  annotations: |\n    Определение рабочего процесса.\n\nPipelineRun:\n  location: pipeline.py\n  annotations: |\n    Один запуск конвейера.\n\n---\n\nDescription: |\n  Выполнение рабочих процессов\n"
+    },
+    "goga/pipeline/__init__.py": {
+      "path": "goga/pipeline/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Выполнение рабочих процессов.\"\"\"\n"
+    },
+    "goga/pipeline/pipeline.py": {
+      "path": "goga/pipeline/pipeline.py",
+      "name": "pipeline.py",
+      "content": "\"\"\"Выполнение рабочих процессов.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Pipeline:\n    \"\"\"Контракт элемента pipeline.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/topics/CODEMANIFEST": {
+      "path": "goga/topics/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [ProjectConfig, RuntimeOptions]\n    From: goga/config\n\n---\n\nTopic:\n  location: topics.py\n  annotations: |\n    Рабочий контекст отдельной задачи.\n\nTopicStatus:\n  location: topics.py\n  annotations: |\n    Состояние топика в его жизненном цикле.\n\nTopicId:\n  location: topics.py\n  annotations: |\n    Устойчивый идентификатор топика.\n\n---\n\nDescription: |\n  Жизненный цикл топиков\n"
+    },
+    "goga/topics/__init__.py": {
+      "path": "goga/topics/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Жизненный цикл топиков.\"\"\"\n"
+    },
+    "goga/topics/topics.py": {
+      "path": "goga/topics/topics.py",
+      "name": "topics.py",
+      "content": "\"\"\"Работа с топиками проекта.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass(frozen=True)\nclass Topic:\n    name: str\n    year: int\n    root: Path\n\n    @property\n    def path(self) -> Path:\n        \"\"\"Папка топика в текущем проекте.\"\"\"\n        return self.root / str(self.year) / self.name\n\n\ndef list_topics(root: Path, year: int) -> list[Topic]:\n    \"\"\"Получить топики выбранного года.\"\"\"\n    directory = root / str(year)\n    if not directory.exists():\n        return []\n\n    return [\n        Topic(name=entry.name, year=year, root=root)\n        for entry in sorted(directory.iterdir())\n        if entry.is_dir()\n    ]\n"
+    },
+    "goga/schema/CODEMANIFEST": {
+      "path": "goga/schema/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [AST, DocumentRoot]\n    From: goga/ast\n\n---\n\nSchemaNode:\n  location: schema.py\n  annotations: |\n    Элемент схемы, его типы и зависимости.\n\nDependencyFacts:\n  location: schema.py\n  annotations: |\n    Импортируемые типы и описания использования.\n\n---\n\nDescription: |\n  Строит схему архитектуры проекта: собирает папки, их контракты и зависимости в единую карту. Помогает найти нужный участок кода и понять, с какими частями проекта он связан.\n\nПри переходе внутрь папки показывает следующий уровень и сохраняет связи с внешними элементами. Дерево файлов и схема работают вместе, а открытый файл остаётся доступным для просмотра и редактирования.\n"
+    },
+    "goga/schema/__init__.py": {
+      "path": "goga/schema/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Строит схему архитектуры проекта: собирает папки, их контракты и зависимости в единую карту. Помогает найти нужный участок кода и понять, с какими частями проекта он связан.\n\nПри переходе внутрь папки показывает следующий уровень и сохраняет связи с внешними элементами. Дерево файлов и схема работают вместе, а открытый файл остаётся доступным для просмотра и редактирования..\"\"\"\n"
+    },
+    "goga/schema/schema.py": {
+      "path": "goga/schema/schema.py",
+      "name": "schema.py",
+      "content": "\"\"\"Строит схему архитектуры проекта: собирает папки, их контракты и зависимости в единую карту. Помогает найти нужный участок кода и понять, с какими частями проекта он связан.\n\nПри переходе внутрь папки показывает следующий уровень и сохраняет связи с внешними элементами. Дерево файлов и схема работают вместе, а открытый файл остаётся доступным для просмотра и редактирования..\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Schema:\n    \"\"\"Контракт элемента schema.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/ast/CODEMANIFEST": {
+      "path": "goga/ast/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  []\n\n---\n\nAST:\n  location: ast.py\n  annotations: |\n    Дерево разобранных контрактов.\n\nDocumentRoot:\n  location: ast.py\n  annotations: |\n    Контракт одного элемента схемы.\n\n---\n\nDescription: |\n  Разбор контрактов и типов\n"
+    },
+    "goga/ast/__init__.py": {
+      "path": "goga/ast/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Разбор контрактов и типов.\"\"\"\n"
+    },
+    "goga/ast/ast.py": {
+      "path": "goga/ast/ast.py",
+      "name": "ast.py",
+      "content": "\"\"\"Разбор контрактов и типов.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Ast:\n    \"\"\"Контракт элемента ast.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/config/CODEMANIFEST": {
+      "path": "goga/config/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [ConfigLoader, ConfigSource]\n    From: goga/config/loader\n\n---\n\nProjectConfig:\n  location: config.py\n  annotations: |\n    Настройки проекта, доступные другим частям проекта.\n\nRuntimeOptions:\n  location: config.py\n  annotations: |\n    Параметры одного запуска без изменения конфигурации.\n\n---\n\nDescription: |\n  Конфигурация проекта\n"
+    },
+    "goga/config/__init__.py": {
+      "path": "goga/config/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Конфигурация проекта.\"\"\"\n"
+    },
+    "goga/config/config.py": {
+      "path": "goga/config/config.py",
+      "name": "config.py",
+      "content": "\"\"\"Конфигурация проекта.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Config:\n    \"\"\"Контракт элемента config.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/topics/manager/CODEMANIFEST": {
+      "path": "goga/topics/manager/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [TopicStore, TopicRecord]\n    From: goga/topics/store\n  - Types: [SyncPlan, SyncResult]\n    From: goga/topics/sync\n\n---\n\nTopicManager:\n  location: manager.py\n  annotations: |\n    Создание и переключение топиков.\n\nCreateTopic:\n  location: manager.py\n  annotations: |\n    Запрос на создание топика.\n\n---\n\nDescription: |\n  Создание и переключение\n"
+    },
+    "goga/topics/manager/__init__.py": {
+      "path": "goga/topics/manager/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Создание и переключение.\"\"\"\n"
+    },
+    "goga/topics/manager/manager.py": {
+      "path": "goga/topics/manager/manager.py",
+      "name": "manager.py",
+      "content": "\"\"\"Создание и переключение.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Manager:\n    \"\"\"Контракт элемента manager.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/topics/store/CODEMANIFEST": {
+      "path": "goga/topics/store/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  []\n\n---\n\nTopicStore:\n  location: store.py\n  annotations: |\n    Хранилище метаданных топиков.\n\nTopicRecord:\n  location: store.py\n  annotations: |\n    Сохранённая запись о топике.\n\n---\n\nDescription: |\n  Метаданные и размещения\n"
+    },
+    "goga/topics/store/__init__.py": {
+      "path": "goga/topics/store/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Метаданные и размещения.\"\"\"\n"
+    },
+    "goga/topics/store/store.py": {
+      "path": "goga/topics/store/store.py",
+      "name": "store.py",
+      "content": "\"\"\"Метаданные и размещения.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Store:\n    \"\"\"Контракт элемента store.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/topics/sync/CODEMANIFEST": {
+      "path": "goga/topics/sync/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [TopicStore, TopicRecord]\n    From: goga/topics/store\n\n---\n\nSyncPlan:\n  location: sync.py\n  annotations: |\n    План синхронизации без побочных эффектов.\n\nSyncResult:\n  location: sync.py\n  annotations: |\n    Результат применения изменений.\n\n---\n\nDescription: |\n  Синхронизация изменений\n"
+    },
+    "goga/topics/sync/__init__.py": {
+      "path": "goga/topics/sync/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Синхронизация изменений.\"\"\"\n"
+    },
+    "goga/topics/sync/sync.py": {
+      "path": "goga/topics/sync/sync.py",
+      "name": "sync.py",
+      "content": "\"\"\"Синхронизация изменений.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Sync:\n    \"\"\"Контракт элемента sync.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/topics/sync/planner/CODEMANIFEST": {
+      "path": "goga/topics/sync/planner/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [SyncExecutor]\n    From: goga/topics/sync/executor\n\n---\n\nSyncPlanner:\n  location: planner.py\n  annotations: |\n    Готовит план с предварительными проверками.\n\nPlanChange:\n  location: planner.py\n  annotations: |\n    Одно изменение в плане синхронизации.\n\n---\n\nDescription: |\n  Предварительная проверка\n"
+    },
+    "goga/topics/sync/planner/__init__.py": {
+      "path": "goga/topics/sync/planner/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Предварительная проверка.\"\"\"\n"
+    },
+    "goga/topics/sync/planner/planner.py": {
+      "path": "goga/topics/sync/planner/planner.py",
+      "name": "planner.py",
+      "content": "\"\"\"Предварительная проверка.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Planner:\n    \"\"\"Контракт элемента planner.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/topics/sync/executor/CODEMANIFEST": {
+      "path": "goga/topics/sync/executor/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  []\n\n---\n\nSyncExecutor:\n  location: executor.py\n  annotations: |\n    Применяет подтверждённый план.\n\n---\n\nDescription: |\n  Применение изменений\n"
+    },
+    "goga/topics/sync/executor/__init__.py": {
+      "path": "goga/topics/sync/executor/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Применение изменений.\"\"\"\n"
+    },
+    "goga/topics/sync/executor/executor.py": {
+      "path": "goga/topics/sync/executor/executor.py",
+      "name": "executor.py",
+      "content": "\"\"\"Применение изменений.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Executor:\n    \"\"\"Контракт элемента executor.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/pipeline/runner/CODEMANIFEST": {
+      "path": "goga/pipeline/runner/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [Stages]\n    From: goga/pipeline/stages\n  - Types: [Events]\n    From: goga/pipeline/events\n\n---\n\nRunner:\n  location: runner.py\n  annotations: |\n    Исполнение конвейера\n\n---\n\nDescription: |\n  Исполнение конвейера\n"
+    },
+    "goga/pipeline/runner/__init__.py": {
+      "path": "goga/pipeline/runner/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Исполнение конвейера.\"\"\"\n"
+    },
+    "goga/pipeline/runner/runner.py": {
+      "path": "goga/pipeline/runner/runner.py",
+      "name": "runner.py",
+      "content": "\"\"\"Исполнение конвейера.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Runner:\n    \"\"\"Контракт элемента runner.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/pipeline/stages/CODEMANIFEST": {
+      "path": "goga/pipeline/stages/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [Events]\n    From: goga/pipeline/events\n\n---\n\nStages:\n  location: stages.py\n  annotations: |\n    Этапы рабочего процесса\n\n---\n\nDescription: |\n  Этапы рабочего процесса\n"
+    },
+    "goga/pipeline/stages/__init__.py": {
+      "path": "goga/pipeline/stages/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Этапы рабочего процесса.\"\"\"\n"
+    },
+    "goga/pipeline/stages/stages.py": {
+      "path": "goga/pipeline/stages/stages.py",
+      "name": "stages.py",
+      "content": "\"\"\"Этапы рабочего процесса.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Stages:\n    \"\"\"Контракт элемента stages.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/pipeline/events/CODEMANIFEST": {
+      "path": "goga/pipeline/events/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  []\n\n---\n\nEvents:\n  location: events.py\n  annotations: |\n    События выполнения\n\n---\n\nDescription: |\n  События выполнения\n"
+    },
+    "goga/pipeline/events/__init__.py": {
+      "path": "goga/pipeline/events/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"События выполнения.\"\"\"\n"
+    },
+    "goga/pipeline/events/events.py": {
+      "path": "goga/pipeline/events/events.py",
+      "name": "events.py",
+      "content": "\"\"\"События выполнения.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Events:\n    \"\"\"Контракт элемента events.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/schema/builder/CODEMANIFEST": {
+      "path": "goga/schema/builder/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [Hooks]\n    From: goga/schema/hooks\n\n---\n\nBuilder:\n  location: builder.py\n  annotations: |\n    Построение дерева\n\n---\n\nDescription: |\n  Построение дерева\n"
+    },
+    "goga/schema/builder/__init__.py": {
+      "path": "goga/schema/builder/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Построение дерева.\"\"\"\n"
+    },
+    "goga/schema/builder/builder.py": {
+      "path": "goga/schema/builder/builder.py",
+      "name": "builder.py",
+      "content": "\"\"\"Построение дерева.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Builder:\n    \"\"\"Контракт элемента builder.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/schema/hooks/CODEMANIFEST": {
+      "path": "goga/schema/hooks/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  []\n\n---\n\nHooks:\n  location: hooks.py\n  annotations: |\n    Расширения схемы\n\n---\n\nDescription: |\n  Расширения схемы\n"
+    },
+    "goga/schema/hooks/__init__.py": {
+      "path": "goga/schema/hooks/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Расширения схемы.\"\"\"\n"
+    },
+    "goga/schema/hooks/hooks.py": {
+      "path": "goga/schema/hooks/hooks.py",
+      "name": "hooks.py",
+      "content": "\"\"\"Расширения схемы.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Hooks:\n    \"\"\"Контракт элемента hooks.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/ast/parser/CODEMANIFEST": {
+      "path": "goga/ast/parser/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [Nodes]\n    From: goga/ast/nodes\n\n---\n\nParser:\n  location: parser.py\n  annotations: |\n    Разбор манифестов\n\n---\n\nDescription: |\n  Разбор манифестов\n"
+    },
+    "goga/ast/parser/__init__.py": {
+      "path": "goga/ast/parser/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Разбор манифестов.\"\"\"\n"
+    },
+    "goga/ast/parser/parser.py": {
+      "path": "goga/ast/parser/parser.py",
+      "name": "parser.py",
+      "content": "\"\"\"Разбор манифестов.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Parser:\n    \"\"\"Контракт элемента parser.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/ast/nodes/CODEMANIFEST": {
+      "path": "goga/ast/nodes/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  []\n\n---\n\nNodes:\n  location: nodes.py\n  annotations: |\n    Типы узлов AST\n\n---\n\nDescription: |\n  Типы узлов AST\n"
+    },
+    "goga/ast/nodes/__init__.py": {
+      "path": "goga/ast/nodes/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Типы узлов AST.\"\"\"\n"
+    },
+    "goga/ast/nodes/nodes.py": {
+      "path": "goga/ast/nodes/nodes.py",
+      "name": "nodes.py",
+      "content": "\"\"\"Типы узлов AST.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Nodes:\n    \"\"\"Контракт элемента nodes.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/config/loader/CODEMANIFEST": {
+      "path": "goga/config/loader/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  - Types: [ConfigDocument, ValidationIssue]\n    From: goga/config/models\n\n---\n\nConfigLoader:\n  location: loader.py\n  annotations: |\n    Читает и проверяет конфигурацию проекта.\n\nConfigSource:\n  location: loader.py\n  annotations: |\n    Источник настроек и его расположение.\n\n---\n\nDescription: |\n  Загрузка настроек\n"
+    },
+    "goga/config/loader/__init__.py": {
+      "path": "goga/config/loader/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Загрузка настроек.\"\"\"\n"
+    },
+    "goga/config/loader/loader.py": {
+      "path": "goga/config/loader/loader.py",
+      "name": "loader.py",
+      "content": "\"\"\"Загрузка настроек.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Loader:\n    \"\"\"Контракт элемента loader.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/config/models/CODEMANIFEST": {
+      "path": "goga/config/models/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  []\n\n---\n\nConfigDocument:\n  location: models.py\n  annotations: |\n    Структура файла конфигурации.\n\nValidationIssue:\n  location: models.py\n  annotations: |\n    Описание ошибки проверки настроек.\n\n---\n\nDescription: |\n  Модель конфигурации\n"
+    },
+    "goga/config/models/__init__.py": {
+      "path": "goga/config/models/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Модель конфигурации.\"\"\"\n"
+    },
+    "goga/config/models/models.py": {
+      "path": "goga/config/models/models.py",
+      "name": "models.py",
+      "content": "\"\"\"Модель конфигурации.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Models:\n    \"\"\"Контракт элемента models.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/commands/topics/CODEMANIFEST": {
+      "path": "goga/commands/topics/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  []\n\n---\n\nTopics:\n  location: topics.py\n  annotations: |\n    Команды топиков\n\n---\n\nDescription: |\n  Команды топиков\n"
+    },
+    "goga/commands/topics/__init__.py": {
+      "path": "goga/commands/topics/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Команды топиков.\"\"\"\n"
+    },
+    "goga/commands/topics/topics.py": {
+      "path": "goga/commands/topics/topics.py",
+      "name": "topics.py",
+      "content": "\"\"\"Команды топиков.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Topics:\n    \"\"\"Контракт элемента topics.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/commands/schema/CODEMANIFEST": {
+      "path": "goga/commands/schema/CODEMANIFEST",
+      "name": "CODEMANIFEST",
+      "content": "Imports:\n  []\n\n---\n\nSchema:\n  location: schema.py\n  annotations: |\n    Команда построения схемы\n\n---\n\nDescription: |\n  Команда построения схемы\n"
+    },
+    "goga/commands/schema/__init__.py": {
+      "path": "goga/commands/schema/__init__.py",
+      "name": "__init__.py",
+      "content": "\"\"\"Команда построения схемы.\"\"\"\n"
+    },
+    "goga/commands/schema/schema.py": {
+      "path": "goga/commands/schema/schema.py",
+      "name": "schema.py",
+      "content": "\"\"\"Команда построения схемы.\"\"\"\n\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom pathlib import Path\n\n\n@dataclass\nclass Schema:\n    \"\"\"Контракт элемента schema.\"\"\"\n\n    root: Path\n\n    def read(self) -> dict:\n        return {\"root\": str(self.root)}\n"
+    },
+    "goga/topics/README.md": {
+      "path": "goga/topics/README.md",
+      "name": "README.md",
+      "content": "# Топики\n\nТопик — изолированный контекст работы над задачей.\n\n## Состав элемента\n\n- **manager** — создание, переключение и удаление\n- **store** — чтение метаданных и размещений\n- **sync** — проверка и синхронизация изменений\n\n## Переключение\n\n1. Проверить доступность выбранного контекста.\n2. Подготовить рабочую папку при необходимости.\n3. Показать файлы и сохранённое состояние топика.\n\n```python\nmanager = TopicManager(root)\ntopic = manager.get(\"project-overview\")\n```\n\n## Контракт\n\nВыполняющиеся операции не переносятся между топиками. Открытые файлы и черновики принадлежат своему контексту.\n"
+    },
+    "goga/topics/.usages/topics.md": {
+      "path": "goga/topics/.usages/topics.md",
+      "name": "topics.md",
+      "content": "# Использование топиков\n\nМенеджер предоставляет чтение метаданных и явное переключение контекста.\n\n## Пример\n\n```python\nmanager.select(\"project-overview\")\n```\n"
+    },
+    "goga/topics/sync/planner/README.md": {
+      "path": "goga/topics/sync/planner/README.md",
+      "name": "README.md",
+      "content": "# План синхронизации\n\nПредварительный просмотр изменений без записи файлов.\n\n## Проверки\n\n- Рабочая папка принадлежит текущему контексту.\n- Состояние не изменилось после подтверждения.\n- Затрагиваются только выбранные файлы.\n"
+    },
+    "assets/logo.svg": {
+      "path": "assets/logo.svg",
+      "name": "logo.svg",
+      "content": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"420\" height=\"160\"><rect width=\"420\" height=\"160\" rx=\"24\" fill=\"#10162a\"/><text x=\"62\" y=\"108\" font-family=\"Arial\" font-weight=\"700\" font-size=\"82\"><tspan fill=\"#20d4bf\">Go</tspan><tspan fill=\"#e4ebf6\">ga</tspan></text></svg>",
+      "image": true
+    },
+    "assets/archive.zip": {
+      "path": "assets/archive.zip",
+      "name": "archive.zip",
+      "content": "",
+      "binary": true
+    }
+  },
+  "contracts": {
+    "goga/topics": {
+      "Topic": {
+        "signature": {
+          "codemanifest": "(id: str, title: str)",
+          "implementation": "(id: str, title: str)"
+        },
+        "properties": {
+          "id": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "title": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "status": {
+            "codemanifest": "TopicStatus",
+            "implementation": "TopicStatus"
+          }
+        },
+        "methods": {
+          "rename": {
+            "codemanifest": "(title: str) -> None",
+            "implementation": "(title: str) -> None"
+          },
+          "archive": {
+            "codemanifest": "() -> None",
+            "implementation": null
+          }
+        },
+        "tools": {
+          "example": {
+            "note": "Демонстрационное дополнение инструмента. Не заключение о качестве кода."
+          }
+        }
+      },
+      "TopicStatus": {
+        "signature": {
+          "codemanifest": "()",
+          "implementation": "()"
+        },
+        "properties": {
+          "value": {
+            "codemanifest": "str",
+            "implementation": "str"
+          }
+        },
+        "methods": {}
+      },
+      "TopicId": {
+        "signature": {
+          "codemanifest": "(value: str)",
+          "implementation": "(value: str)"
+        },
+        "properties": {
+          "value": {
+            "codemanifest": "str",
+            "implementation": "str"
+          }
+        },
+        "methods": {}
+      }
+    },
+    "goga/config": {
+      "ProjectConfig": {
+        "signature": {
+          "codemanifest": "(path: str)",
+          "implementation": "(path: str)"
+        },
+        "properties": {
+          "language": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "base_branch": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "timeout": {
+            "codemanifest": "int",
+            "implementation": "float"
+          }
+        },
+        "methods": {
+          "validate": {
+            "codemanifest": "() -> list[str]",
+            "implementation": "() -> list[str]"
+          }
+        }
+      },
+      "RuntimeOptions": {
+        "signature": {
+          "codemanifest": "()",
+          "implementation": "()"
+        },
+        "properties": {
+          "verbose": {
+            "codemanifest": "bool",
+            "implementation": "bool"
+          },
+          "workers": {
+            "codemanifest": "int",
+            "implementation": "int"
+          }
+        },
+        "methods": {}
+      }
+    },
+    "goga/config/loader": {
+      "ConfigLoader": {
+        "signature": {
+          "codemanifest": "(root: str)",
+          "implementation": "(root: str)"
+        },
+        "properties": {},
+        "methods": {
+          "load": {
+            "codemanifest": "(path: str) -> ConfigDocument",
+            "implementation": "(path: str) -> ConfigDocument"
+          },
+          "reload": {
+            "codemanifest": "() -> ConfigDocument",
+            "implementation": "() -> ConfigDocument"
+          }
+        }
+      },
+      "ConfigSource": {
+        "signature": {
+          "codemanifest": "(path: str)",
+          "implementation": "(path: str)"
+        },
+        "properties": {
+          "path": {
+            "codemanifest": "str",
+            "implementation": "str"
+          }
+        },
+        "methods": {}
+      }
+    },
+    "goga/config/models": {
+      "ConfigDocument": {
+        "signature": {
+          "codemanifest": "()",
+          "implementation": "()"
+        },
+        "properties": {
+          "language": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "version": {
+            "codemanifest": "int",
+            "implementation": "int"
+          }
+        },
+        "methods": {
+          "validate": {
+            "codemanifest": "() -> list[ValidationIssue]",
+            "implementation": "() -> list[ValidationIssue]"
+          }
+        }
+      },
+      "ValidationIssue": {
+        "signature": {
+          "codemanifest": "(path: str, message: str)",
+          "implementation": "(path: str, message: str)"
+        },
+        "properties": {
+          "path": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "message": {
+            "codemanifest": "str",
+            "implementation": "str"
+          }
+        },
+        "methods": {}
+      }
+    },
+    "goga/topics/manager": {
+      "CreateTopic": {
+        "signature": {
+          "codemanifest": "(name: str) -> Topic",
+          "implementation": "(name: str) -> Topic"
+        }
+      },
+      "TopicManager": {
+        "signature": {
+          "codemanifest": "(root: Path)",
+          "implementation": "(root: Path)"
+        },
+        "properties": {},
+        "methods": {
+          "create": {
+            "codemanifest": "(name: str) -> topic: Topic",
+            "implementation": "(name: str) -> topic: Topic"
+          },
+          "select": {
+            "codemanifest": "(topic_id: str) -> context: Topic",
+            "implementation": "(topic_id: str) -> context: Topic"
+          }
+        }
+      }
+    },
+    "goga": {
+      "Goga": {
+        "signature": {
+          "codemanifest": "(project: ProjectConfig)",
+          "implementation": "(project: ProjectConfig)"
+        },
+        "properties": {
+          "root": {
+            "codemanifest": "Path",
+            "implementation": "Path"
+          }
+        },
+        "methods": {
+          "run": {
+            "codemanifest": "(command: Command) -> result: CommandResult",
+            "implementation": "(command: Command) -> result: CommandResult"
+          }
+        }
+      }
+    },
+    "goga/commands": {
+      "Command": {
+        "signature": {
+          "codemanifest": "(name: str, arguments: list[str])",
+          "implementation": "(name: str, arguments: list[str])"
+        },
+        "properties": {
+          "name": {
+            "codemanifest": "str",
+            "implementation": "str"
+          }
+        },
+        "methods": {
+          "execute": {
+            "codemanifest": "(context: ProjectConfig) -> result: CommandResult",
+            "implementation": "(context: ProjectConfig) -> result: CommandResult"
+          }
+        }
+      },
+      "CommandResult": {
+        "signature": {
+          "codemanifest": "(exit_code: int, output: str)",
+          "implementation": "(exit_code: int, output: str)"
+        },
+        "properties": {
+          "exit_code": {
+            "codemanifest": "int",
+            "implementation": "int"
+          },
+          "output": {
+            "codemanifest": "str",
+            "implementation": "str"
+          }
+        },
+        "methods": {}
+      }
+    },
+    "goga/pipeline": {
+      "Pipeline": {
+        "signature": {
+          "codemanifest": "(name: str, stages: list[Stage])",
+          "implementation": "(name: str, stages: list[Stage])"
+        },
+        "properties": {
+          "name": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "stages": {
+            "codemanifest": "list[Stage]",
+            "implementation": "list[Stage]"
+          }
+        },
+        "methods": {
+          "start": {
+            "codemanifest": "(options: RuntimeOptions) -> run: PipelineRun",
+            "implementation": "(options: RuntimeOptions) -> run: PipelineRun"
+          }
+        }
+      },
+      "PipelineRun": {
+        "signature": {
+          "codemanifest": "(id: str, pipeline: Pipeline)",
+          "implementation": "(id: str, pipeline: Pipeline)"
+        },
+        "properties": {
+          "id": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "status": {
+            "codemanifest": "str",
+            "implementation": "str"
+          }
+        },
+        "methods": {
+          "cancel": {
+            "codemanifest": "() -> None",
+            "implementation": "() -> None"
+          }
+        }
+      }
+    },
+    "goga/schema": {
+      "SchemaNode": {
+        "signature": {
+          "codemanifest": "(cell: str, description: str)",
+          "implementation": "(cell: str, description: str)"
+        },
+        "properties": {
+          "cell": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "children": {
+            "codemanifest": "list[SchemaNode]",
+            "implementation": "list[SchemaNode]"
+          },
+          "dependencies": {
+            "codemanifest": "dict[str, DependencyFacts]",
+            "implementation": "dict[str, DependencyFacts]"
+          }
+        },
+        "methods": {
+          "to_dict": {
+            "codemanifest": "() -> result: dict",
+            "implementation": "() -> result: dict"
+          }
+        }
+      },
+      "DependencyFacts": {
+        "signature": {
+          "codemanifest": "(types: list[str], usages: list[str])",
+          "implementation": "(types: list[str], usages: list[str])"
+        },
+        "properties": {
+          "types": {
+            "codemanifest": "list[str]",
+            "implementation": "list[str]"
+          },
+          "usages": {
+            "codemanifest": "list[str]",
+            "implementation": "list[str]"
+          }
+        },
+        "methods": {}
+      }
+    },
+    "goga/ast": {
+      "AST": {
+        "signature": {
+          "codemanifest": "(root: str)",
+          "implementation": "(root: str)"
+        },
+        "properties": {
+          "root": {
+            "codemanifest": "str",
+            "implementation": "str"
+          }
+        },
+        "methods": {
+          "load": {
+            "codemanifest": "() -> None",
+            "implementation": "() -> None"
+          },
+          "document": {
+            "codemanifest": "(cell_path: str) -> document: DocumentRoot",
+            "implementation": "(cell_path: str) -> document: DocumentRoot"
+          }
+        }
+      },
+      "DocumentRoot": {
+        "signature": {
+          "codemanifest": "(path: str)",
+          "implementation": "(path: str)"
+        },
+        "properties": {
+          "path": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "entities": {
+            "codemanifest": "list[EntityNode]",
+            "implementation": "list[EntityNode]"
+          },
+          "routines": {
+            "codemanifest": "list[RoutineNode]",
+            "implementation": "list[RoutineNode]"
+          }
+        },
+        "methods": {}
+      }
+    },
+    "goga/topics/store": {
+      "TopicStore": {
+        "signature": {
+          "codemanifest": "(root: Path)",
+          "implementation": "(root: Path)"
+        },
+        "properties": {},
+        "methods": {
+          "list": {
+            "codemanifest": "(year: int) -> topics: list[TopicRecord]",
+            "implementation": "(year: int) -> topics: list[TopicRecord]"
+          },
+          "read": {
+            "codemanifest": "(topic_id: str) -> record: TopicRecord",
+            "implementation": "(topic_id: str) -> record: TopicRecord"
+          }
+        }
+      },
+      "TopicRecord": {
+        "signature": {
+          "codemanifest": "(id: str, branch: str)",
+          "implementation": "(id: str, branch: str)"
+        },
+        "properties": {
+          "id": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "branch": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "hosts": {
+            "codemanifest": "list[str]",
+            "implementation": "list[str]"
+          }
+        },
+        "methods": {}
+      }
+    },
+    "goga/topics/sync": {
+      "SyncPlan": {
+        "signature": {
+          "codemanifest": "(topic: Topic, source_branch: str)",
+          "implementation": "(topic: Topic, source_branch: str)"
+        },
+        "properties": {
+          "source_branch": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "changes": {
+            "codemanifest": "list[PlanChange]",
+            "implementation": "list[PlanChange]"
+          }
+        },
+        "methods": {}
+      },
+      "SyncResult": {
+        "signature": {
+          "codemanifest": "(applied: bool, message: str)",
+          "implementation": "(applied: bool, message: str)"
+        },
+        "properties": {
+          "applied": {
+            "codemanifest": "bool",
+            "implementation": "bool"
+          },
+          "message": {
+            "codemanifest": "str",
+            "implementation": "str"
+          }
+        },
+        "methods": {}
+      }
+    },
+    "goga/topics/sync/planner": {
+      "SyncPlanner": {
+        "signature": {
+          "codemanifest": "(root: Path)",
+          "implementation": "(root: Path)"
+        },
+        "properties": {},
+        "methods": {
+          "prepare": {
+            "codemanifest": "(topic: Topic, branch: str) -> plan: SyncPlan",
+            "implementation": "(topic: Topic, branch: str) -> plan: SyncPlan"
+          }
+        }
+      },
+      "PlanChange": {
+        "signature": {
+          "codemanifest": "(path: str, action: str)",
+          "implementation": "(path: str, action: str)"
+        },
+        "properties": {
+          "path": {
+            "codemanifest": "str",
+            "implementation": "str"
+          },
+          "action": {
+            "codemanifest": "str",
+            "implementation": "str"
+          }
+        },
+        "methods": {}
+      }
+    },
+    "goga/topics/sync/executor": {
+      "SyncExecutor": {
+        "signature": {
+          "codemanifest": "(root: Path)",
+          "implementation": "(root: Path)"
+        },
+        "properties": {},
+        "methods": {
+          "apply": {
+            "codemanifest": "(plan: SyncPlan) -> result: SyncResult",
+            "implementation": "(plan: SyncPlan) -> result: SyncResult"
+          }
+        }
+      }
+    },
+    "goga/pipeline/runner": {
+      "Runner": {
+        "signature": {
+          "codemanifest": "(options: RuntimeOptions)",
+          "implementation": "(options: RuntimeOptions)"
+        },
+        "properties": {},
+        "methods": {
+          "run": {
+            "codemanifest": "(pipeline: Pipeline) -> result: PipelineRun",
+            "implementation": "(pipeline: Pipeline) -> result: PipelineRun"
+          },
+          "stop": {
+            "codemanifest": "(run_id: str) -> None",
+            "implementation": "(run_id: str) -> None"
+          }
+        }
+      }
+    },
+    "goga/pipeline/stages": {
+      "Stages": {
+        "signature": {
+          "codemanifest": "(definitions: list[dict])",
+          "implementation": "(definitions: list[dict])"
+        },
+        "properties": {
+          "count": {
+            "codemanifest": "int",
+            "implementation": "int"
+          }
+        },
+        "methods": {
+          "resolve": {
+            "codemanifest": "(name: str) -> stage: dict",
+            "implementation": "(name: str) -> stage: dict"
+          }
+        }
+      }
+    },
+    "goga/pipeline/events": {
+      "Events": {
+        "signature": {
+          "codemanifest": "(run_id: str)",
+          "implementation": "(run_id: str)"
+        },
+        "properties": {},
+        "methods": {
+          "emit": {
+            "codemanifest": "(name: str, payload: dict) -> None",
+            "implementation": "(name: str, payload: dict) -> None"
+          },
+          "read": {
+            "codemanifest": "(after: int) -> events: list[dict]",
+            "implementation": "(after: int) -> events: list[dict]"
+          }
+        }
+      }
+    },
+    "goga/schema/builder": {
+      "Builder": {
+        "signature": {
+          "codemanifest": "(ast: AST)",
+          "implementation": "(ast: AST)"
+        },
+        "properties": {},
+        "methods": {
+          "build": {
+            "codemanifest": "(root: str, max_depth: int | None) -> nodes: list[SchemaNode]",
+            "implementation": "(root: str, max_depth: int | None) -> nodes: list[SchemaNode]"
+          }
+        }
+      }
+    },
+    "goga/schema/hooks": {
+      "Hooks": {
+        "signature": {
+          "codemanifest": "(registry: dict)",
+          "implementation": "(registry: dict)"
+        },
+        "properties": {},
+        "methods": {
+          "amend_schema": {
+            "codemanifest": "(node: SchemaNode) -> facts: dict",
+            "implementation": "(node: SchemaNode) -> facts: dict"
+          }
+        }
+      }
+    },
+    "goga/ast/parser": {
+      "Parser": {
+        "signature": {
+          "codemanifest": "(language: str)",
+          "implementation": "(language: str)"
+        },
+        "properties": {},
+        "methods": {
+          "parse": {
+            "codemanifest": "(text: str, path: str) -> document: DocumentRoot",
+            "implementation": "(text: str, path: str) -> document: DocumentRoot"
+          }
+        }
+      }
+    },
+    "goga/ast/nodes": {
+      "Nodes": {
+        "signature": {
+          "codemanifest": "(documents: list[DocumentRoot])",
+          "implementation": "(documents: list[DocumentRoot])"
+        },
+        "properties": {
+          "documents": {
+            "codemanifest": "list[DocumentRoot]",
+            "implementation": "list[DocumentRoot]"
+          }
+        },
+        "methods": {
+          "find": {
+            "codemanifest": "(path: str) -> node: DocumentRoot | None",
+            "implementation": "(path: str) -> node: DocumentRoot | None"
+          }
+        }
+      }
+    },
+    "goga/commands/topics": {
+      "Topics": {
+        "signature": {
+          "codemanifest": "(project_root: Path)",
+          "implementation": "(project_root: Path)"
+        },
+        "properties": {},
+        "methods": {
+          "list": {
+            "codemanifest": "(year: int | None) -> topics: list[Topic]",
+            "implementation": "(year: int | None) -> topics: list[Topic]"
+          },
+          "create": {
+            "codemanifest": "(name: str) -> topic: Topic",
+            "implementation": "(name: str) -> topic: Topic"
+          }
+        }
+      }
+    },
+    "goga/commands/schema": {
+      "Schema": {
+        "signature": {
+          "codemanifest": "(project_root: Path)",
+          "implementation": "(project_root: Path)"
+        },
+        "properties": {},
+        "methods": {
+          "export": {
+            "codemanifest": "(max_depth: int | None) -> result: dict",
+            "implementation": "(max_depth: int | None) -> result: dict"
+          }
+        }
+      }
+    },
+    "goga/agents": {
+      "resolve_wrapper_path": {
+        "signature": {
+          "codemanifest": "(agent: str) -> wrapper_path: str",
+          "implementation": null
+        }
+      }
+    }
+  }
+}

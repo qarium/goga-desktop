@@ -329,6 +329,25 @@ export class DesktopStateStore {
     return this.locked(async () => (await this.registry()).projects);
   }
 
+  /** A re-added registration must not inherit private conversations from its predecessor. */
+  async assistantRegistration(id: string) {
+    return this.locked(async () => {
+      const {projects,raw}=await this.registry();
+      const project=projects.find(p=>p.id===id);
+      if(!project) throw corrupt();
+      return {project, incarnation:this.registrationEpochs(raw,projects)[id]};
+    });
+  }
+  private registrationEpochs(raw:string, projects:Project[]):Record<string,string> {
+    const stored=parse(raw).assistantRegistrations;
+    if(stored!==undefined && !object(stored)) throw corrupt();
+    return Object.fromEntries(projects.map(p=>{
+      const epoch=stored && Object.hasOwn(stored,p.id) ? stored[p.id] : "legacy";
+      if(typeof epoch!=="string" || (epoch!=="legacy" && !/^[a-f0-9-]{36}$/.test(epoch))) throw corrupt();
+      return [p.id,epoch];
+    }));
+  }
+
   async addProject(project: Project): Promise<Project> {
     const candidate = validateProjects([project])[0];
     return this.locked(async () => {
@@ -337,10 +356,11 @@ export class DesktopStateStore {
       if (byId && byId.path !== candidate.path) throw conflict();
       const existing = projects.find((row) => row.path === candidate.path);
       if (existing) return existing;
+      const epochs=this.registrationEpochs(raw,projects);
       projects.push(candidate);
       await this.write(
         path.join(this.root, "projects.json"),
-        { schemaVersion: 1, revision: randomUUID(), projects },
+        { schemaVersion: 1, revision: randomUUID(), projects, assistantRegistrations:{...epochs,[candidate.id]:randomUUID()} },
         raw,
       );
       return candidate;
@@ -361,7 +381,7 @@ export class DesktopStateStore {
       const remaining = projects.filter((row) => row.id !== target.id);
       await this.write(
         path.join(this.root, "projects.json"),
-        { schemaVersion: 1, revision: randomUUID(), projects: remaining },
+        { schemaVersion: 1, revision: randomUUID(), projects: remaining, assistantRegistrations:this.registrationEpochs(raw,remaining) },
         raw,
       );
       return remaining;

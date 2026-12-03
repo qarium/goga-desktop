@@ -1,3 +1,4 @@
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
@@ -9,7 +10,7 @@ type Props = {
   files: readonly string[];
   launching?: boolean;
   busy?: boolean;
-  failure?: { path: string; message: string };
+  failure?: { owner?: import("../shared/context").ScopeRef; occurrenceId?: string; diagnostic?: boolean; path: string; message: string };
   onStay: () => void;
   onKeep: () => void;
   onSave: (remember: boolean) => void;
@@ -117,6 +118,7 @@ export function WorkspaceLeaveDialog({
         {failure ? (
           <p id={description} role="alert" className="error">
             {failure.message}
+            {failure.owner && failure.diagnostic !== false && <FailureHelp owner={failure.owner} diagnosticOperation="workspace.leave.save" occurrenceId={failure.occurrenceId} action={msg("assistantErrors.leaveSave")} error={failure.message}/>}
           </p>
         ) : (
           <>

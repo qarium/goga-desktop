@@ -8,6 +8,7 @@ vi.mock("../src/host/process", async (original) => ({
   watchDashboard: vi.fn(() => () => {}),
 }));
 import { HostService } from "../src/host/service";
+import { watchDashboard } from "../src/host/process";
 import { ContextRunsStore } from "../src/host/context-runs-store";
 import type { LaunchRequest } from "../src/shared/types";
 const roots: string[] = [];
@@ -124,6 +125,9 @@ it("captures the complete launch choices and repeats directly via the normal com
     clean: true,
     update: true,
   });
+  const callbacks = vi.mocked(watchDashboard).mock.lastCall?.[1];
+  expect(callbacks).toBeDefined();
+  callbacks?.onReady("http://127.0.0.1:52456");
   await f.service.dashboardFailed(first.id, "synthetic failure");
   const next = await f.service.repeatPipeline(first.id);
   expect(next.id).not.toBe(first.id);

@@ -39,6 +39,7 @@ function setup() {
     snapshot: () => ({ revision: 1 }),
     markRead: vi.fn(async () => ({ revision: 2 })),
     markAllRead: vi.fn(),
+    clearAll: vi.fn(async () => ({ revision: 2 })),
     setSystemEnabled: vi.fn(),
   };
   const d = {
@@ -110,6 +111,36 @@ it("denies non-shell senders and validates ids and sequence bounds", async () =>
   await handlers.get("goga:mark-notification-read")!(e, "n");
   expect(center.markRead).toHaveBeenCalledWith("n");
 });
+it("clears notification history only from the shell main frame through a valid observed sequence", async () => {
+  const { center, nav } = setup();
+  const handlers = new Map<string, Function>();
+  registerNotificationIPC(
+    { handle: (key: string, fn: Function) => handlers.set(key, fn) } as any,
+    {
+      center,
+      navigation: nav,
+      window: { webContents: { id: 1 } },
+      shellURL: "file:///shell",
+    } as any,
+  );
+  const clear = handlers.get("goga:clear-notifications");
+  expect(clear).toBeTypeOf("function");
+  const e = {
+    sender: { id: 1 },
+    senderFrame: { parent: null, url: "file:///shell" },
+  };
+  for (const foreignEvent of [
+    { ...e, sender: { id: 2 } },
+    { ...e, senderFrame: { ...e.senderFrame, parent: { id: 9 } } },
+    { ...e, senderFrame: { ...e.senderFrame, url: "file:///other" } },
+  ])
+    expect(() => clear!(foreignEvent, 7)).toThrow(/запрещ/);
+  for (const bound of [undefined, null, "7", -1, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1])
+    expect(() => clear!(e, bound)).toThrow();
+  expect(center.clearAll).not.toHaveBeenCalled();
+  await clear!(e, 7);
+  expect(center.clearAll).toHaveBeenCalledExactlyOnceWith(7);
+});
 it("a new navigation cancels and fences an older pending stage selection", async () => {
   const { center, d } = setup();
   let release!: (value: boolean) => void;
@@ -156,6 +187,7 @@ it("returns the same health-enriched snapshot from reads and every snapshot muta
     ["notifications", [{}]],
     ["mark-notification-read", ["n", 1]],
     ["mark-all-notifications-read", [1]],
+    ["clear-notifications", [1]],
     ["set-system-notifications", [true]],
     ["complete-notification-open", ["00000000-0000-4000-8000-000000000001"]],
   ] as const) {
@@ -163,7 +195,7 @@ it("returns the same health-enriched snapshot from reads and every snapshot muta
       healthyState,
     );
   }
-  expect(getSnapshot).toHaveBeenCalledTimes(5);
+  expect(getSnapshot).toHaveBeenCalledTimes(6);
 });
 
 function viewingSetup() {

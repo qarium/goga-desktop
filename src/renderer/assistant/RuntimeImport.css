@@ -1,0 +1,21 @@
+.assistant-runtime-import {
+  display: grid;
+  justify-items: start;
+  gap: 0.45rem;
+}
+.assistant-runtime-import small {
+  color: var(--muted);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.assistant-runtime-import [role="alert"] {
+  color: var(--danger, #f9a7a1);
+}
+.assistant-runtime-import progress {
+  width: min(100%, 18rem);
+  height: 0.75rem;
+  accent-color: var(--teal);
+}
+.assistant-runtime-bytes {
+  font-variant-numeric: tabular-nums;
+}

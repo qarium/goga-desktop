@@ -33,6 +33,8 @@ export interface TerminalLaunch {
   dispose?: () => void;
   /** Host-created private shim, never a project- or renderer-supplied file. */
   presetShellHooks?: { addZshHook(script: string): Promise<void> };
+  /** Host-generated private OSC marker token for this single PTY launch. */
+  commandToken?: string;
   /** Private shell integration; absence is unknown, never proof of idle. */
   activity?: { idle(shellPid: number): boolean; input(data: string): void };
 }
@@ -135,6 +137,7 @@ export async function prepareTerminalEnvironment(
       ? {
           dispose: prompt.dispose,
           activity: prompt.activity,
+          commandToken: prompt.commandToken,
           presetShellHooks: prompt.presetShellHooks,
         }
       : {}),

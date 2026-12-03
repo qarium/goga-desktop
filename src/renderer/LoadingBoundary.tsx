@@ -1,3 +1,5 @@
+import { FailureHelp } from "./assistant/FailureHelp";
+import type { FailureSource } from "./assistant/failure-evidence";
 import { t } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useLayoutEffect, useRef, type ReactNode } from "react";
@@ -24,6 +26,7 @@ export function LoadingBoundary({
   background = false,
   label,
   error,
+  failureSource,
   onRetry,
   retryLabel = t("general.retryLoading"),
   children,
@@ -32,6 +35,7 @@ export function LoadingBoundary({
   background?: boolean;
   label: string;
   error?: string;
+  failureSource?: FailureSource;
   onRetry?: () => void;
   retryLabel?: string;
   children: ReactNode;
@@ -67,7 +71,7 @@ export function LoadingBoundary({
       ) : error ? (
         <div className={background ? "loading-refresh-error" : "loading-error"}>
           <p className="error" role="alert">
-            {error}
+            {error}{failureSource && <FailureHelp {...failureSource} error={error}/>}
           </p>
           {onRetry && (
             <button type="button" onClick={onRetry}>

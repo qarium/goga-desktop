@@ -1,3 +1,5 @@
+import { t as trAssist } from "../shared/i18n";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import type {AttachedDashboard} from "../shared/attached-dashboard";
@@ -184,7 +186,7 @@ export function ContextRuns({
                 )}
                 {run.persistenceError && (
                   <p className="error" role="alert">{tr("launch.runHistoryCouldNotBeFullySaved")}{" "}
-                    {run.persistenceError}
+                    {run.persistenceError}<FailureHelp owner={run.context ? contextRef(run.context) : run.projectId} action={trAssist("assistantErrors.saveHistory")} error={run.persistenceError} kind="runs.failure" diagnosticOperation="run.history.save" occurrenceId={run.id}/>
                   </p>
                 )}
                 <details className="context-run-technical">

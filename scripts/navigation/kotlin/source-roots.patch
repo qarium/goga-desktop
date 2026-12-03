@@ -1,0 +1,40 @@
+--- SourceExclusions.kt
++++ SourceExclusions.kt
+@@ -13,6 +13,12 @@
+     private val workspaceRoots: Collection<Path>,
+     private val scriptsConfig: ScriptsConfiguration
+ ) {
++    // Goga Desktop modification of fwcd 1.3.13: the prepared Gradle model
++    // supplies real source directories for the active source set and its compile
++    // dependencies. Without this explicit input, the candidate fails closed.
++    private val visibleRoots = java.nio.file.Files.readAllLines(Paths.get(
++        requireNotNull(System.getenv("GOGA_KOTLIN_SOURCE_ROOTS_FILE"))
++    )).filter { it.isNotBlank() }.map { Paths.get(it).toRealPath() }
+     val excludedPatterns = (listOf(
+         ".git", ".hg", ".svn",                                                      // Version control systems
+         ".idea", ".idea_modules", ".vs", ".vscode", ".code-workspace", ".settings", // IDEs
+@@ -27,11 +33,14 @@
+         .map { FileSystems.getDefault().getPathMatcher("glob:$it") }
+ 
+     /** Finds all non-excluded files recursively. */
+-    fun walkIncluded(): Sequence<Path> = workspaceRoots.asSequence().flatMap { root ->
++    fun walkIncluded(): Sequence<Path> = visibleRoots.asSequence()
++        .filter { dir -> workspaceRoots.any { dir.startsWith(it) } }
++        .flatMap { root ->
+         root.toFile()
+             .walk()
+             .onEnter { isPathIncluded(it.toPath()) }
+             .map { it.toPath() }
++            .filter(::isPathIncluded)
+     }
+ 
+     /** Tests whether the given URI is not excluded. */
+@@ -39,6 +48,8 @@
+ 
+     /** Tests whether the given path is not excluded. */
+     fun isPathIncluded(file: Path): Boolean = workspaceRoots.any { file.startsWith(it) }
++        && visibleRoots.any { file.startsWith(it) }
++        && !java.nio.file.Files.isSymbolicLink(file)
+         && exclusionMatchers.none { matcher ->
+             workspaceRoots
+                 .mapNotNull { if (file.startsWith(it)) it.relativize(file) else null }

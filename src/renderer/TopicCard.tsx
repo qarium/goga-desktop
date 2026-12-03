@@ -1,3 +1,5 @@
+import type { OpenTopicConflict } from "./topic-conflict-navigation";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { ContextDeletionAction } from "./ContextDeletionAction";
@@ -62,7 +64,7 @@ export function TopicCard({
   ownerReadError,
   selectedContextId,
   runs = [],
-  onBusy,
+  onBusy, onConflict,
 }: {
   project: Project;
   year: string;
@@ -75,6 +77,7 @@ export function TopicCard({
   onChanged: () => void;
   onPrepare: (target: TopicTarget, year: string, text?: string) => void;
   onBusy?: (busy: boolean) => void;
+  onConflict?: OpenTopicConflict;
   minimal?: boolean;
   owner?: WorktreeRecord;
   deletionOwner?: WorktreeRecord;
@@ -346,7 +349,7 @@ export function TopicCard({
       )}
       {!missingOwner && (
         <LoadingBoundary pending={cardLoading} label={tr("topics.loadingTopic")}>
-          {!cardLoading && <TopicFeedback operation={operation} />}
+          {!cardLoading && <TopicFeedback operation={operation} handoffScope={owner ? contextRef(owner) : project.id} onConflict={onConflict}/>}
           {operation.plan ? (
             <TopicConfirmation
               operation={operation}
@@ -360,7 +363,8 @@ export function TopicCard({
             <div className="topic-card-state">
               <div role="alert">
                 <h3>{tr("topics.couldNotLoadTopic")}</h3>
-                <p className="error">{error}</p>
+                <p className="error">{error}<FailureHelp owner={owner ? contextRef(owner) : project.id}
+                  diagnosticOperation="topic.card.read" action={tr("topics.couldNotLoadTopic")} error={error}/></p>
               </div>
               {dirty && (
                 <p className="hint">{tr("topics.yourUnsavedDraftRemainsInMemory")}</p>

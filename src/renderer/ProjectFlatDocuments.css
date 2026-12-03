@@ -1,0 +1,23 @@
+.tool-controls.project-catalog-toolbar {
+  align-items: center;
+}
+
+.project-catalog-toolbar .tool-root {
+  padding-bottom: 0;
+}
+
+.project-catalog-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+}
+
+.project-catalog-actions .project-catalog-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  flex: none;
+}

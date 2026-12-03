@@ -1,0 +1,20 @@
+{
+  "id": "claude-acp-0.109.1-standalone-arm64-v1",
+  "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.109.1/claude-agent-acp-darwin-arm64.zip",
+  "archiveBytes": 202506243,
+  "archiveSha256": "becbcbb93bf4b0d0a47254324816d6fe60c4b22ab2a765adbceda4192e030d52",
+  "files": [
+    {
+      "name": "claude-agent-acp",
+      "bytes": 92594562,
+      "sha256": "4d091dbeac3271cd5fe0151d8f6e9aecfbac6ee4d8ac364fbe5e06ef7e3e8294",
+      "executable": true
+    },
+    {
+      "name": "claude",
+      "bytes": 363855808,
+      "sha256": "f7c5093b9dd6560d08af28bc27b123fb55091deae3180ac39df199522da86815",
+      "executable": true
+    }
+  ]
+}

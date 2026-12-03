@@ -1,3 +1,4 @@
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useViewActive } from "./RetainedViews";
@@ -120,7 +121,7 @@ export function ProjectDockerfile({
     >
       {error && (
         <>
-          <p role="alert">{error}</p>
+          <p role="alert">{error}<FailureHelp owner={scope} diagnosticOperation="file.read" action="Dockerfile" error={error}/></p>
           <button onClick={() => setAttempt((value) => value + 1)}>{msg("project.retryLoading")}</button>
         </>
       )}

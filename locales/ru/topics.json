@@ -33,6 +33,7 @@
   "operationFailed": "Ошибка операции",
   "closePopup": "Закрыть попап",
   "operationLog": "Лог операции",
+  "openConflictChanges": "Открыть изменения",
   "resolveConflictManually": "Разрешить конфликт вручную…",
   "remoteTopicOpenedForViewingOnlySelectA": "Удалённый топик открыт только для просмотра каталога. Для изменений выберите проверенную локальную копию.",
   "anIndependentCloneHasNotBeenPrepared": "Автономный клон не подготовлен.",

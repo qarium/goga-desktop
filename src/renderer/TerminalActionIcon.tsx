@@ -1,3 +1,5 @@
+import { RefreshCw } from "lucide-react";
+
 export function TerminalActionIcon({
   kind,
 }: {
@@ -15,11 +17,7 @@ export function TerminalActionIcon({
     | "folder";
 }) {
   if (kind === "refresh")
-    return (
-      <span className="terminal-refresh-icon" aria-hidden="true">
-        ↻
-      </span>
-    );
+    return <RefreshCw size={16} aria-hidden="true" />;
   const paths = {
     chevron: "m6 9 6 6 6-6",
     common: "M3 4h18v16H3Z M3 9h18 M9 9v11",

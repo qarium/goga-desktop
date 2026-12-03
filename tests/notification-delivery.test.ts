@@ -39,7 +39,7 @@ function setup() {
     badge: vi.fn(),
     open: vi.fn(),
     isViewing: vi.fn(() => false),
-    find: () => n,
+    find: (_id?: string) => n,
     onError: vi.fn(),
   };
   return { delivery: new NotificationDelivery(d), d, notices };
@@ -80,6 +80,26 @@ it("clears only its own banner on read and reports failed delivery without chang
   });
   expect(d.badge).toHaveBeenLastCalledWith("");
   expect(notices[0].close).toHaveBeenCalled();
+});
+it("closes a dismissed banner but keeps one for an arrival above the clear boundary", () => {
+  const { delivery, d, notices } = setup();
+  const newer = { ...n, id: "newer", sequence: 2 };
+  let cleared = false;
+  d.find = (id) => id === newer.id ? newer : cleared ? undefined : n;
+  delivery.update(snapshot, n);
+  delivery.update({
+    ...snapshot, revision: 2, records: [newer, n], throughSequence: 2, unreadCount: 2,
+  }, newer);
+
+  cleared = true;
+  delivery.update({
+    ...snapshot, revision: 3, records: [newer], throughSequence: 2,
+  });
+
+  expect(notices[0].close).toHaveBeenCalledOnce();
+  expect(notices[1].close).not.toHaveBeenCalled();
+  expect(d.create).toHaveBeenCalledTimes(2);
+  expect(d.badge).toHaveBeenLastCalledWith("1");
 });
 it("reattaches only known unread OS history without showing it again", () => {
   const { delivery, d } = setup();

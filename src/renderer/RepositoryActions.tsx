@@ -1,3 +1,7 @@
+import { retainedTopicConflict, type OpenTopicConflict } from "./topic-conflict-navigation";
+import { FailureHelp } from "./assistant/FailureHelp";
+import type { RepositoryActionFailure } from "./repository-action-controller";
+import { useAssistant } from "./assistant/AssistantContext";
 import { PopupClose } from "./PopupClose";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
@@ -208,14 +212,27 @@ export function RepositoryActions({
 export function RepositoryOperationPopup({
   anchor,
   onHandoff,
+  onConflict,
 }: {
   anchor: RefObject<HTMLDivElement | null>;
   onHandoff?: (candidate: GitUpdateHandoffCandidate) => void;
+  onConflict?: OpenTopicConflict;
 }) {
   useLocale();
   const nativePopup = useNativeTopicPopup();
   const controller = useRepositoryActionController();
   const failure = controller.failures[0];
+  const { isOpen: assistantOpen } = useAssistant();
+  const [parked, setParked] = useState<string>();
+  const held = useRef<string | undefined>(undefined);
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (wasOpen.current && !assistantOpen && parked) {
+      held.current = undefined;
+      setParked(undefined);
+    }
+    wasOpen.current = assistantOpen;
+  }, [assistantOpen, parked]);
   const [ready, setReady] = useState<{
     failure: typeof failure;
     modal: boolean;
@@ -242,8 +259,39 @@ export function RepositoryOperationPopup({
       alive = false;
     };
   }, [failure]);
-  if (!failure || ready?.failure !== failure) return null;
-  const candidate = failure.result.handoff;
+  if (!failure || ready?.failure !== failure || parked === failure.attemptId) return null;
+  const id = failure.attemptId;
+  const close = () => { if (held.current !== id) controller.close(id); };
+  const parent = ready.modal ? document.querySelector<HTMLDialogElement>(".topic-dialog[open]") : null;
+  const assist = {
+    failure,
+    suspend: async () => {
+      // Closing a native layer is asynchronous and can deliver a late onClose.
+      // Pin the attempt before releasing it so that callback cannot consume B.
+      held.current = id;
+      setParked(id);
+      parent?.close();
+      try { if (!ready.modal && nativePopup) await dismissActiveTopicPopup(); }
+      catch (error) {
+        held.current = undefined;
+        setParked(undefined);
+        if (parent?.isConnected && !parent.open) parent.showModal();
+        throw error;
+      }
+    },
+    resume: () => {
+      if (held.current !== id) return;
+      held.current = undefined;
+      if (parent?.isConnected && !parent.open) parent.showModal();
+      setParked(undefined);
+    },
+  };
+  const conflict = retainedTopicConflict(failure.scope, failure.result);
+  const openConflict = conflict && onConflict ? () => {
+    onConflict(conflict.scope);
+    if (ready.modal || !nativePopup) close();
+  } : undefined;
+  const candidate = !conflict && failure.result.handoff;
   const handoff =
     candidate &&
     onHandoff &&
@@ -251,43 +299,48 @@ export function RepositoryOperationPopup({
     documentScopeId(candidate.scope) === documentScopeId(failure.scope)
       ? () => {
           onHandoff(candidate);
-          if (ready.modal || !nativePopup) controller.close();
+          if (ready.modal || !nativePopup) close();
         }
       : undefined;
   if (ready.modal)
     return (
       <RepositoryFailureDialog
+        {...assist}
         label={failure.label}
         log={failure.result.log}
         error={failure.result.error || tr("topics.operationWasNotCompleted")}
-        onClose={controller.close}
+        onClose={close}
         onHandoff={handoff}
+        onConflict={openConflict}
       />
     );
   return (
     <TopicPickerPopup
       anchor={anchor}
-      onClose={controller.close}
+      onClose={close}
       label={tr("topics.operationFailed")}
     >
       <OperationFailure
+        {...assist}
         label={failure.label}
         log={failure.result.log}
         error={failure.result.error || tr("topics.operationWasNotCompleted")}
-        onClose={controller.close}
+        onClose={close}
         onHandoff={handoff}
+        onConflict={openConflict}
       />
     </TopicPickerPopup>
   );
 }
 /** Native dialog joins the top layer above an open topic card. A body portal
  * alone would be inert behind that modal in the browser fallback. */
-function RepositoryFailureDialog(props: {
+function RepositoryFailureDialog(props: FailureAssist & {
   label: string;
   log: string;
   error: string;
   onClose: () => void;
   onHandoff?: () => void;
+  onConflict?: () => void;
 }) {
   useLocale();
   const node = useRef<HTMLDialogElement>(null);
@@ -311,20 +364,27 @@ function RepositoryFailureDialog(props: {
     document.body,
   );
 }
+interface FailureAssist {
+  failure: RepositoryActionFailure;
+  suspend: () => Promise<void>;
+  resume: () => void;
+}
 function OperationFailure({
+  failure, suspend, resume,
   label,
   log,
   error,
   onClose,
   nested = false,
-  onHandoff,
-}: {
+  onHandoff, onConflict,
+}: FailureAssist & {
   label: string;
   log: string;
   error: string;
   onClose: () => void;
   nested?: boolean;
   onHandoff?: () => void;
+  onConflict?: () => void;
 }) {
   useLocale();
   const button = useRef<HTMLButtonElement>(null);
@@ -354,13 +414,28 @@ function OperationFailure({
         </div>
         <PopupClose label={tr("topics.closePopup")} onClick={onClose} buttonRef={button} />
       </header>
-      <pre aria-label={tr("topics.operationLog")}>{log}</pre>
-      {onHandoff && (
-        <button type="button" onClick={onHandoff}>{tr("topics.resolveConflictManually")}</button>
-      )}
       <p className="repository-operation-error" role="alert">
-        {error}
+        {error}<FailureHelp owner={failure.scope} occurrenceId={failure.attemptId}
+          diagnosticRef={failure.result.diagnosticRef?.errorRef}
+          action={tr("assistantErrors.operation", {action: failure.result.action})}
+          error={error} log={[
+            `attempt: ${failure.attemptId}`,
+            typeof failure.scope === "string" ? "workspace: primary" : `workspace: topic copy · ${failure.scope.year}/${failure.scope.topic} · branch ${failure.scope.branch}`,
+            failure.target ? `propagate: ${failure.target.branch} → ${failure.target.baseRef}` : "",
+            log,
+          ].filter(Boolean).join("\n")} kind="topics.operation-error" suspend={suspend} resume={resume}/>
       </p>
+      <pre aria-label={tr("topics.operationLog")}>{log}</pre>
+      {(onConflict || onHandoff) && (
+        <footer className="repository-operation-actions">
+          {onConflict && (
+            <button type="button" onClick={onConflict}>{tr("topics.openConflictChanges")}</button>
+          )}
+          {onHandoff && (
+            <button type="button" onClick={onHandoff}>{tr("topics.resolveConflictManually")}</button>
+          )}
+        </footer>
+      )}
     </section>
   );
 }

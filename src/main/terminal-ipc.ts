@@ -22,6 +22,7 @@ import {
 } from "../shared/terminal-control";
 import { TERMINAL_CONTROL_SCOPES } from "../shared/operation-scopes";
 import { validShellSender } from "./security";
+import type { TerminalExcerpt } from "../shared/terminal-screen";
 interface Dependencies {
   window: BrowserWindow;
   shellURL: string;
@@ -43,6 +44,7 @@ interface Dependencies {
   >;
   surface: {
     show(ref: TerminalSessionRef, bounds: TerminalSurfaceBounds): void;
+    excerpt?(ref:TerminalSessionRef):Promise<TerminalExcerpt>;
     preview?(ref: TerminalSessionRef, bounds: TerminalSurfaceBounds): void;
     hide(): void;
   };
@@ -166,7 +168,7 @@ export function registerTerminalIPC(
   const ownedSession = (
     request: Extract<
       TerminalControlRequest,
-      { kind: "show" | "preview" | "activate" | "prepare-refresh" }
+      { kind: "show" | "preview" | "activate" | "prepare-refresh" | "excerpt" }
     >,
   ): TerminalSessionView => {
     const session = d.sessions
@@ -300,6 +302,19 @@ export function registerTerminalIPC(
             terminalContextKey(s.context) === terminalContextKey(state.context),
         );
       return { ...state, sessions };
+    }
+    if(request.kind==="excerpt"){
+      const validate=()=>{
+        guard();const session=ownedSession(request);
+        if(showOrder!==presentation||!presented.has(presentationKey(request))||session.screen==="lost"||!["running","exited"].includes(session.state)) throw denied();
+      };
+      validate();
+      const catalog=await d.catalog.read(request.scope,guard);
+      validate();
+      if(catalog.selectedId!==request.tabId||catalog.revision!==request.revision||!d.surface.excerpt)throw denied();
+      const text=await d.surface.excerpt(request.ref);
+      validate();
+      return text;
     }
     if (request.kind === "preview") {
       if (!presented.has(presentationKey(request))) {

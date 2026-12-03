@@ -1,6 +1,25 @@
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { buildTerminalNative } from "./terminal-native-build.mjs";
 import { build } from "esbuild";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
+import { resolve } from "node:path";
+
+execFileSync(process.execPath, [fileURLToPath(new URL("./assistant-skill-source.mjs",import.meta.url)), "--check"], { stdio: "inherit" });
+
+// This is a compile-time input to the signed candidate, not a runtime switch.
+// Normal development and release builds do not admit the new runtime yet.
+let nativeOpenCodeSeal;
+const directOpenCodeCandidate = process.env.GOGA_BUILD_DIRECT_OPENCODE === "1";
+if (directOpenCodeCandidate && process.env.GOGA_BUILD_NATIVE_OPENCODE !== "1")
+  throw Error("The direct OpenCode candidate requires the sealed native SDK");
+if (process.env.GOGA_BUILD_NATIVE_OPENCODE === "1") {
+  if (process.platform !== "darwin" || process.arch !== "arm64")
+    throw Error("The native OpenCode candidate requires Apple Silicon");
+  const contents = await readFile("dist-electron/assistant-runtimes/opencode-sdk-arm64/integrity.json");
+  nativeOpenCodeSeal = createHash("sha256").update(contents).digest("hex");
+}
 await mkdir("dist-electron/assets", { recursive: true });
 await copyFile("resources/icon.png", "dist-electron/assets/icon.png");
 await build({
@@ -20,6 +39,18 @@ await build({
   external: ["electron", "node-pty"],
   target: "node22",
   sourcemap: true,
+  plugins: !nativeOpenCodeSeal ? [] : [{
+    name: "sealed-native-opencode-candidate",
+    setup(pipeline) {
+      const sealModule = resolve("src/main/opencode-native-build-seal.ts");
+      pipeline.onLoad({filter:/opencode-native-build-seal\.ts$/}, ({path}) => {
+        if (path !== sealModule) return;
+        return {contents:
+          "export const desktopNativeOpenCodeManifestSHA = " + JSON.stringify(nativeOpenCodeSeal) + ";\n" +
+          "export const desktopNativeOpenCodeDirect = " + JSON.stringify(directOpenCodeCandidate) + ";",loader:"ts"};
+      });
+    },
+  }],
 });
 
 await build({

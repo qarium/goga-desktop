@@ -1,0 +1,82 @@
+// Export the Kotlin/JVM Gradle model. No compile task is requested; no sources are copied.
+import groovy.json.JsonOutput
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.api.tasks.bundling.Jar
+
+// Pinned Gradle 8.12 build-operation shape: collect actual applied script files,
+// including "apply from" outside conventional folders. If the interface changes,
+// initialization fails; do not silently reuse a stale module model.
+import org.gradle.configuration.ApplyScriptPluginBuildOperationType
+import org.gradle.internal.operations.BuildOperationListener
+import org.gradle.internal.operations.BuildOperationListenerManager
+
+def scripts = Collections.synchronizedSet(new LinkedHashSet<String>())
+def listener = [
+    started: { operation, event ->
+        if (operation.details instanceof ApplyScriptPluginBuildOperationType.Details && operation.details.file)
+            scripts.add(new File(operation.details.file).canonicalPath)
+    },
+    progress: { id, event -> }, finished: { operation, event -> }
+] as BuildOperationListener
+gradle.services.get(BuildOperationListenerManager).addListener(listener)
+gradle.projectsEvaluated {
+    if (gradle.parent != null) return
+    def root = gradle.rootProject
+    root.tasks.register("gogaNavigationModel") {
+        doLast {
+            // Other models need explicit adapters; never approximate a multiplatform
+            // compilation or an included build by recursively indexing its sources.
+            if (!gradle.includedBuilds.empty) throw new GradleException("Unsupported composite model")
+            def entries = []
+            def byOutput = [:].withDefault { [] }
+            root.allprojects.each { p ->
+                p.extensions.findByName("sourceSets")?.each { ss ->
+                    def k = ss.extensions.findByName("kotlin")
+                    def entry = [project:p, ss:ss, id:p.path + "/" + ss.name, roots:(k?.srcDirs ?: []).findAll { it.isDirectory() }.collect { it.canonicalPath }.unique().sort(),
+                        unsupported: k != null && (!p.plugins.hasPlugin("org.jetbrains.kotlin.jvm") || !k.excludes.empty || !k.includes.empty)]
+                    entries << entry
+                    def artifacts = ss.output.files.toSet()
+                    def jar = p.tasks.findByName(ss.jarTaskName)
+                    if (jar instanceof Jar) artifacts << jar.archiveFile.get().asFile
+                    artifacts.each { byOutput[it.canonicalPath] << entry }
+                }
+            }
+            def rows = entries.findAll { !it.roots.empty }.collect { e ->
+                def row = [id:e.id, roots:e.roots]
+                try {
+                    def conf = e.project.configurations.getByName(e.ss.compileClasspathConfigurationName)
+                    def dirs = [e.roots] as List
+                    def cp = e.ss.compileClasspath.files.collect { it.canonicalPath }.toSet()
+                    // Relate Gradle's *selected artifact* to the producing source set. Do
+                    // not assume every project dependency is its main variant (e.g. fixtures).
+                    conf.incoming.artifacts.artifacts.each { a ->
+                        if (a.id.componentIdentifier instanceof ProjectComponentIdentifier) {
+                            def producer = byOutput[a.file.canonicalPath]
+                            if (producer.size() != 1 || producer[0].project.path != a.id.componentIdentifier.projectPath)
+                                throw new GradleException("Unmodeled project artifact")
+                        }
+                    }
+                    cp.each { f ->
+                        def producers = byOutput[f]
+                        if (producers.size() > 1 || producers.any { it.unsupported })
+                            throw new GradleException("Unmodeled source set")
+                        if (!producers.empty) dirs << producers[0].roots
+                    }
+                    if (e.unsupported) throw new GradleException("Unmodeled Kotlin sources")
+                    row.visible = dirs.flatten().unique().sort()
+                    // Project outputs are replaced by their *live* source definitions.
+                    row.classpath = cp.findAll { byOutput[it].empty }.sort()
+                } catch (Exception unavailable) {
+                    row.unavailable = true
+                }
+                return row
+            }
+            new File(System.getenv("GOGA_KOTLIN_MODEL_OUTPUT")).text = JsonOutput.toJson([
+                version: 2, rows: rows,
+                sourceDirectories: entries.collectMany { e -> (e.ss.extensions.findByName("kotlin")?.srcDirs ?: []).collect { it.canonicalPath } }.unique().sort(),
+                projectDirs: root.allprojects.collect { it.projectDir.canonicalPath }.unique().sort(),
+                inputs: (root.allprojects.collect { it.buildFile.canonicalPath } + scripts.toList()).unique().sort()
+            ])
+        }
+    }
+}

@@ -24,12 +24,15 @@ export function candidateSpace(view: EditorView): Rect {
   };
 }
 
-export function createCandidateTooltip(
+export function createCandidateTooltip<
+  T extends Pick<NavigationTarget, "name" | "signature" | "owner" | "line">,
+>(
   view: EditorView,
-  targets: readonly NavigationTarget[],
+  targets: readonly T[],
   valid: () => boolean,
-  choose: (target: NavigationTarget) => void,
+  choose: (target: T) => void,
   close: () => void,
+  project = false,
 ): TooltipView {
   const doc = view.dom.ownerDocument;
   const box = doc.createElement("div");
@@ -82,7 +85,9 @@ export function createCandidateTooltip(
     }
     const line = doc.createElement("span");
     line.className = "nav-candidate-line";
-    lineLabels.push(() => { line.textContent = msg("workspace.line", { line: target.line }); });
+    lineLabels.push(() => {
+      line.textContent = msg("workspace.line", { line: target.line });
+    });
     button.append(body, line);
     listen(button, "click", () => {
       if (valid()) choose(target);
@@ -123,12 +128,16 @@ export function createCandidateTooltip(
   const hint = doc.createElement("div");
   hint.className = "nav-candidates-footer";
   const refreshLabels = () => {
-    title.textContent = msg("workspace.candidatesInThisFile");
+    title.textContent = project
+      ? msg("overview.navigationCandidates")
+      : msg("workspace.candidatesInThisFile");
     box.setAttribute("aria-label", title.textContent);
     dismiss.setAttribute("aria-label", msg("workspace.closeCandidates"));
-    note.textContent = msg("workspace.severalDeclarationsMatchOrTheExactTargetCouldNotBe");
+    note.textContent = msg(
+      "workspace.severalDeclarationsMatchOrTheExactTargetCouldNotBe",
+    );
     hint.textContent = msg("workspace.selectEnterGoToDefinitionEscClose");
-    lineLabels.forEach(refresh => refresh());
+    lineLabels.forEach((refresh) => refresh());
   };
   refreshLabels();
   box.append(header, note, list, hint);

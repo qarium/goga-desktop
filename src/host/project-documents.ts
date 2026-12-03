@@ -1,4 +1,5 @@
 import { DOCUMENT_SAVE_CONFLICT_PREFIX } from "../shared/project-documents";
+import { isAssistantCatalogDocumentName } from "../shared/assistant";
 import { t as tr } from "../shared/i18n";
 import { isOverviewPath } from "../shared/project-overview";
 import path from "node:path";
@@ -56,6 +57,18 @@ class NotEditable extends Error {}
 interface DirectoryIdentity {
   path: string;
   info: Stats;
+}
+export interface SourceRootIdentity {
+  dev: bigint;
+  ino: bigint;
+}
+interface SourceWriteGuard {
+  expectedRoot: SourceRootIdentity;
+  beforePublish: () => void;
+}
+interface WorkspaceCreationScope extends SourceWriteGuard {
+  mode: "create-file";
+  allowParentCreation?: boolean;
 }
 interface ReadResult {
   document: ProjectDocument;
@@ -133,6 +146,7 @@ async function directories(
   root: string,
   relative: string,
   allowMissing = false,
+  expectedRoot?: SourceRootIdentity,
 ): Promise<{ identities: DirectoryIdentity[]; missing: boolean }> {
   if (!path.isAbsolute(root) || path.resolve(root) !== root)
     throw new Error(tr("host.theProjectPathChangedAddTheProjectAgain"));
@@ -153,6 +167,10 @@ async function directories(
       throw new Error(tr("host.symbolicLinksAreNotAllowed"));
     if (!info.isDirectory())
       throw new Error(tr("host.expectedARegularProjectDirectory"));
+    if (
+      expectedRoot && cursor === root &&
+      (BigInt(info.dev) !== expectedRoot.dev || BigInt(info.ino) !== expectedRoot.ino)
+    ) throw changed();
     result.push({ path: cursor, info });
   }
   if ((await realpath(root)) !== root) throw changed();
@@ -218,8 +236,9 @@ async function read(
   allowMissing: boolean,
   rawSource = false,
   allowMissingLeaf = allowMissing,
+  expectedRoot?: SourceRootIdentity,
 ): Promise<ReadResult> {
-  const parent = await directories(root, path.dirname(relative), allowMissing);
+  const parent = await directories(root, path.dirname(relative), allowMissing, expectedRoot);
   const missing = (): ReadResult => ({
     document: {
       text: "",
@@ -300,6 +319,19 @@ export function saveProjectDocument(
 ) {
   return saveSourceDocument(root, target, text, version, beforeMutation);
 }
+/** The caller validates owner, path, sensitive content and format. Enter the
+ * guarded create-only (atomic no-clobber) path, not the existing-file saver. */
+export function createAssistantWorkspaceDocument(
+  root: string,
+  target: { kind: "pipeline" | "workflow"; name: string } | { kind: "source"; path: string },
+  text: string, beforeMutation: () => Promise<void>,
+  scope: Omit<WorkspaceCreationScope, "mode">,
+) {
+  if (typeof text !== "string" || Buffer.byteLength(text) > 65_536 ||
+      (target.kind !== "source" && (!isAssistantCatalogDocumentName(target.name) ||
+        /[\p{Cf}\u2028\u2029]/u.test(target.name) || !text.trim()))) throw Error(tr("assistantHost.invalid"));
+  return saveSourceDocument(root, target, text, "missing", beforeMutation, { ...scope, mode: "create-file" });
+}
 export function savePersonalProfile(
   root: string,
   name: string,
@@ -379,24 +411,38 @@ async function saveSourceDocument(
   text: string,
   expectedVersion: string,
   beforeMutation?: () => Promise<void>,
+  writeScope?: SourceWriteGuard | WorkspaceCreationScope,
 ): Promise<ProjectDocument> {
   const relative = relativePath(target),
     file = path.join(root, relative);
+  const guardedCreate = writeScope && "mode" in writeScope;
+  if (guardedCreate && (!["pipeline", "workflow", "source"].includes(target.kind) || expectedVersion !== "missing"))
+    throw changed();
+  const existingOnly = !!writeScope && !guardedCreate;
+  // A native approval is an exact-file lease: its irreversible fence must
+  // run once at the leaf link, never for implicit parent-directory creation.
+  const existingParentOnly = guardedCreate && writeScope.allowParentCreation === false;
+  const allowMissing =
+    !existingOnly && (target.kind !== "tool" || expectedVersion === "missing");
   // Resolve an existing parent before queueing, then recheck every ancestor inside
   // the action so replacing the queued directory never silently retargets a save.
   const queuedParent = await directories(
     root,
-    isFlatDocument(target) || target.kind === "dockerfile"
+    (isFlatDocument(target) && !existingParentOnly) || target.kind === "dockerfile"
       ? ""
       : path.dirname(relative),
+    false,
+    writeScope?.expectedRoot,
   );
   const parentIdentity = queuedParent.identities.at(-1)!.info;
   const queueKey = `${parentIdentity.dev}:${parentIdentity.ino}`;
   const action = async () => {
     await verifyDirectories(queuedParent.identities);
     validateText(text, target);
-    if (typeof expectedVersion !== "string" || !expectedVersion)
-      throw changed();
+    if (
+      typeof expectedVersion !== "string" || !expectedVersion ||
+      (existingOnly && expectedVersion === "missing")
+    ) throw changed();
     if (isFlatDocument(target))
       await assertFlatSpelling(root, target.kind, target.name, {
         creating: expectedVersion === "missing",
@@ -406,7 +452,8 @@ async function saveSourceDocument(
       relative,
       target.kind !== "tool",
       isFlatDocument(target) || target.kind === "source",
-      target.kind !== "tool" || expectedVersion === "missing",
+      allowMissing,
+      writeScope?.expectedRoot,
     );
     if (initial.document.version !== expectedVersion) throw saveConflict();
     await beforeMutation?.();
@@ -417,11 +464,18 @@ async function saveSourceDocument(
         initial.directories,
       );
     // Flat source directories may be created ONLY by an explicit, validated save.
-    if (isFlatDocument(target))
-      await createFlatDirectories(root, target.kind, initial.directories);
+    if (isFlatDocument(target) && !existingParentOnly)
+      await createFlatDirectories(
+        root,
+        target.kind,
+        initial.directories,
+        guardedCreate ? writeScope.beforePublish : undefined,
+      );
     // Configuration creation still requires an existing .goga. Tool saves may
     // create only the missing leaf; their validated parent must already exist.
-    const parent = await directories(root, path.dirname(relative));
+    const parent = await directories(
+      root, path.dirname(relative), false, writeScope?.expectedRoot,
+    );
     await verifyDirectories(initial.directories);
     const tmp = path.join(
       path.dirname(file),
@@ -460,7 +514,8 @@ async function saveSourceDocument(
         relative,
         target.kind !== "tool",
         isFlatDocument(target) || target.kind === "source",
-        target.kind !== "tool" || expectedVersion === "missing",
+        allowMissing,
+        writeScope?.expectedRoot,
       );
       if (current.document.version !== expectedVersion) throw saveConflict();
       const staged = await lstat(tmp);
@@ -470,9 +525,11 @@ async function saveSourceDocument(
         const leaf = await lstat(file);
         if (!sameFile(leaf, current.info!) || leaf.isSymbolicLink())
           throw changed();
+        writeScope?.beforePublish();
         await rename(tmp, file);
       } else {
         // link is an atomic no-clobber create; unlike rename, it never overwrites a new external file.
+        writeScope?.beforePublish();
         await link(tmp, file);
         await unlink(tmp);
       }
@@ -482,6 +539,8 @@ async function saveSourceDocument(
         relative,
         false,
         isFlatDocument(target) || target.kind === "source",
+        false,
+        writeScope?.expectedRoot,
       );
       if (
         saved.document.text !== text ||
@@ -533,12 +592,14 @@ async function createFlatDirectories(
   root: string,
   kind: FlatDocumentKind,
   initial: DirectoryIdentity[],
+  beforeMkdir?: () => void,
 ) {
   await verifyDirectories(initial);
   for (const relative of [".goga", flatDirectory(kind)]) {
     const guard = await directories(root, relative, true);
     if (!guard.missing) continue;
     await verifyDirectories(guard.identities);
+    beforeMkdir?.();
     try {
       await mkdir(path.join(root, relative));
     } catch (error) {
@@ -1045,9 +1106,21 @@ async function createSourceDirectories(
 export async function readSourceFile(
   root: string,
   relative: string,
+  expectedRoot?: SourceRootIdentity,
 ): Promise<ProjectDocument> {
   if (!isOverviewPath(relative)) throw Error(tr("host.invalidFilePath"));
-  return (await read(root, relative, false, true)).document;
+  return (await read(root, relative, false, true, false, expectedRoot)).document;
+}
+/** Host-only preview of a removed path: only the bound root may exist. Links,
+ * nonregular nodes and unsafe byte streams still fail as for ordinary reads. */
+export async function readOptionalSourceFile(
+  root: string,
+  relative: string,
+  expectedRoot: SourceRootIdentity,
+) {
+  if (!isOverviewPath(relative)) throw Error(tr("host.invalidFilePath"));
+  const { document, info } = await read(root, relative, true, true, true, expectedRoot);
+  return { ...document, executable: !!info && (info.mode & 0o100) !== 0 };
 }
 export function saveSourceFile(
   root: string,
@@ -1055,6 +1128,7 @@ export function saveSourceFile(
   text: string,
   version: string,
   guard?: () => Promise<void>,
+  existingScope?: SourceWriteGuard,
 ) {
   return saveSourceDocument(
     root,
@@ -1062,6 +1136,7 @@ export function saveSourceFile(
     text,
     version,
     guard,
+    existingScope,
   );
 }
 export {

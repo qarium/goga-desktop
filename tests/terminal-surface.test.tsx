@@ -410,3 +410,147 @@ it("follows a centered terminal when its workspace shifts without resizing the t
     vi.unstubAllGlobals();
   }
 });
+
+it("hides the native console under shell modals until the last modal closes", async () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+    x: 10,
+    y: 20,
+    width: 400,
+    height: 300,
+  } as DOMRect);
+  const request = vi.fn(async () => true);
+  const surface = (
+    <TerminalSurface
+      api={{ request } as any}
+      scope="p"
+      revision="v"
+      tabId="t"
+      session={ref}
+      onError={() => {}}
+    />
+  );
+  const viewOf = (first = false, second = false) => (
+    <>
+      {surface}
+      {first && (
+        <div role="dialog" aria-modal="true">First confirmation</div>
+      )}
+      {second && (
+        <div role="alertdialog" aria-modal="true">Second confirmation</div>
+      )}
+    </>
+  );
+  const view = render(viewOf());
+  expect(request).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ kind: "activate", ref }),
+  );
+  request.mockClear();
+
+  view.rerender(viewOf(true));
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledExactlyOnceWith({ kind: "hide" }),
+  );
+  request.mockClear();
+
+  // Replacing one modal while opening another must not flash the console.
+  view.rerender(viewOf(false, true));
+  await act(async () => fireEvent.resize(window));
+  expect(request).not.toHaveBeenCalled();
+
+  view.rerender(viewOf());
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ kind: "activate", ref }),
+    ),
+  );
+});
+
+it("suppresses only top-layer native dialogs, not inline modeless readers", async () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+    x: 10,
+    y: 20,
+    width: 400,
+    height: 300,
+  } as DOMRect);
+  const dialog = document.createElement("dialog");
+  const matches = dialog.matches.bind(dialog);
+  let modal = false;
+  // jsdom has no showModal(); reproduce the browser's open attribute and :modal state.
+  vi.spyOn(dialog, "matches").mockImplementation((selector) =>
+    selector === ":modal" ? modal && dialog.open : matches(selector),
+  );
+  dialog.open = true;
+  document.body.append(dialog);
+  try {
+    const request = vi.fn(async () => true);
+    render(
+      <TerminalSurface
+        api={{ request } as any}
+        scope="p"
+        revision="v"
+        tabId="t"
+        session={ref}
+        onError={() => {}}
+      />,
+    );
+    expect(request).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ kind: "activate", ref }),
+    );
+    request.mockClear();
+
+    dialog.open = false; // close an inline reader before showModal()
+    modal = true;
+    dialog.open = true;
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledExactlyOnceWith({ kind: "hide" }),
+    );
+    request.mockClear();
+    dialog.open = false;
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ kind: "activate", ref }),
+      ),
+    );
+  } finally {
+    dialog.remove();
+  }
+});
+
+it("does not fall back to showing a console after a modal invalidates its activation", async () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+    x: 10,
+    y: 20,
+    width: 400,
+    height: 300,
+  } as DOMRect);
+  let resolveActivation!: (active: boolean) => void;
+  const activating = new Promise<boolean>((resolve) => {
+    resolveActivation = resolve;
+  });
+  const request = vi.fn(({ kind }: { kind: string }) =>
+    kind === "activate" ? activating : Promise.resolve(null),
+  );
+  const surface = (
+    <TerminalSurface
+      api={{ request } as any}
+      scope="p"
+      revision="v"
+      tabId="t"
+      session={ref}
+      onError={() => {}}
+    />
+  );
+  const view = render(<>{surface}</>);
+  expect(request).toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "activate" }),
+  );
+  view.rerender(
+    <>
+      {surface}
+      <div role="dialog" aria-modal="true">Confirmation</div>
+    </>,
+  );
+  await waitFor(() => expect(request).toHaveBeenLastCalledWith({ kind: "hide" }));
+  await act(async () => resolveActivation(false));
+  expect(request).toHaveBeenLastCalledWith({ kind: "hide" });
+});

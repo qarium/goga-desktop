@@ -9,7 +9,10 @@ import {
 import "./HistoryDocument.css";
 
 /** The same document stays mounted in normal flow and in the modal top layer. */
+import {FailureHelp} from "./assistant/FailureHelp";
+import type {FailureSource} from "./assistant/failure-evidence";
 export function HistoryDocument({
+  failureSource,
   identity,
   active,
   ready,
@@ -20,6 +23,7 @@ export function HistoryDocument({
   contextLabel,
   children,
 }: {
+  failureSource?: FailureSource;
   identity: string;
   active: boolean;
   ready: boolean;
@@ -159,7 +163,7 @@ export function HistoryDocument({
           </header>
           {error && (
             <p role="alert" className="error">
-              {error}
+              {error}{failureSource&&<FailureHelp {...failureSource} error={error}/>}
             </p>
           )}
           <HistoryScrollPane

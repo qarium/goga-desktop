@@ -552,6 +552,9 @@ export class CloneStore {
     }
   }
   async assertOwned(record: WorktreeRecord, requireGit = true) {
+    return (await this.assertOwnedIdentity(record, requireGit)).nonce;
+  }
+  async assertOwnedIdentity(record: WorktreeRecord, requireGit = true) {
     const owner = await this.owner(record);
     if (
       JSON.stringify(await this.fingerprint(record.projectPath)) !==
@@ -597,6 +600,7 @@ export class CloneStore {
       }
     }
     await this.assertRoot();
+    return { nonce: owner.nonce, root: owner.root };
   }
   /** Exclusively reserve a NEW empty directory before Git ever touches it. */
   async reserve(record: WorktreeRecord) {

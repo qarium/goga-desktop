@@ -1,0 +1,28 @@
+{
+  "claude": [
+    [
+      "@agentclientprotocol/claude-agent-acp/dist/index.js",
+      "f766071bfb432f79036ca90c67efc5306373be6b5129a240820d03146d2f4cb9"
+    ],
+    [
+      "@anthropic-ai/claude-agent-sdk-darwin-arm64/claude",
+      "f7c5093b9dd6560d08af28bc27b123fb55091deae3180ac39df199522da86815"
+    ]
+  ],
+  "codex": [
+    [
+      "@agentclientprotocol/codex-acp/dist/index.js",
+      "4b76310393d756a0f111687cd9df899720f36f7c59b1eb1d86429484034ff91b"
+    ],
+    [
+      "@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+      "4d210f7c5a18fd0386434df23b5bdbb8c0e7257d3e8a2b30b0769c8bbe99a878"
+    ]
+  ],
+  "opencode": [
+    [
+      "opencode-darwin-arm64/bin/opencode",
+      "7b63b34fafabded7d9231f6a9032755d0cdeaf8b9d2b70df8e25535471469eea"
+    ]
+  ]
+}

@@ -1,3 +1,5 @@
+import { useOperationResult } from "./assistant/useOperationResult";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import {
@@ -195,7 +197,7 @@ export function useGitRebaseOperation(options: Options) {
     null,
   );
   const [pending, setPending] = useState<"prepare" | "execute" | null>(null);
-  const [result, setResult] = useState("");
+  const [result, setResult, resultSource] = useOperationResult(options.scope, msg("assistantErrors.gitRebase"), "git.rebase");
   const [rereadAfter, setRereadAfter] = useState<number | null>(null);
   const [expired, setExpired] = useState(false);
   const alive = useRef(true),
@@ -377,7 +379,7 @@ export function useGitRebaseOperation(options: Options) {
           msg("git.theResultBelongsToAnotherContextOrActionItsData"),
         );
       const verified = verifiedResult(value, submitted);
-      setResult(diagnostics(value, verified));
+      setResult(diagnostics(value, verified), !verified);
       if (verified) latest.current.onSucceeded(submitted.scope);
     } catch (error) {
       if (alive.current) {
@@ -396,7 +398,7 @@ export function useGitRebaseOperation(options: Options) {
     pending,
     preview,
     action,
-    result,
+    result, resultSource,
     expired,
     needsRefresh,
     locked: !!pending || !!action,
@@ -588,6 +590,7 @@ export function GitRebaseOperationDialogs({ rebase }: { rebase: RebaseState }) {
             onClose={rebase.closeResult}
           >
             <pre>{rebase.result}</pre>
+            {rebase.resultSource && <FailureHelp {...rebase.resultSource} error={rebase.result}/>}
           </TopicModal>
         </div>
       )}

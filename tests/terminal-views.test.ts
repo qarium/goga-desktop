@@ -501,3 +501,73 @@ it("shows an existing screen read-only until authorization enables input and res
   expect(f.source.input).toHaveBeenCalledExactlyOnceWith("allowed");
   f.manager.dispose();
 });
+
+it("accepts a bounded excerpt only from the explicitly selected native view and current grant",async()=>{
+  const f=fixture();f.ready();const grant=f.manager.attach(ref,f.source);
+  await expect(f.manager.excerpt(ref)).rejects.toThrow();
+  f.manager.show(ref,{x:0,y:0,width:800,height:400});
+  const output=f.manager.excerpt(ref);const {requestId}=f.wc.send.mock.lastCall[1];
+  fake.ipc.emit("terminal-screen:excerpt", {sender:{},senderFrame:f.wc.mainFrame},{...grant,requestId,text:"other surface"});
+  fake.ipc.emit("terminal-screen:excerpt", f.event,{...grant,requestId,text:"verified output"});
+  expect(await output).toBe("verified output");const hidden=f.manager.excerpt(ref);
+  f.manager.hide();await expect(hidden).rejects.toThrow(); f.manager.dispose();
+});
+
+it("admits a command excerpt only from an instrumented terminal and never echoes its private marker token", async () => {
+  const f = fixture();
+  const commandToken = "f".repeat(32);
+  const commandExcerpt = { command: "goga schema", output: "invalid manifest", exitCode: 1 };
+  const bounds = { x: 0, y: 0, width: 800, height: 400 };
+  f.ready();
+  const grant = f.manager.attach(ref, { ...f.source, commandToken });
+  expect(f.wc.send).toHaveBeenCalledWith("terminal-screen:command", { kind: "grant", grant, commandToken });
+  expect(grant).not.toHaveProperty("commandToken");
+  f.manager.show(ref, bounds);
+  const capture = f.manager.excerpt(ref);
+  const { requestId } = f.wc.send.mock.lastCall[1];
+  const payload = { ...grant, requestId, commandExcerpt };
+  fake.ipc.emit("terminal-screen:excerpt", { sender: {}, senderFrame: f.wc.mainFrame }, {
+    ...payload, commandExcerpt: { ...commandExcerpt, output: "other session" },
+  });
+  fake.ipc.emit("terminal-screen:excerpt", f.event, { ...payload, text: "invalid mixed payload" });
+  fake.ipc.emit("terminal-screen:excerpt", f.event, {
+    ...payload, commandExcerpt: { ...commandExcerpt, exitCode: -1 },
+  });
+  fake.ipc.emit("terminal-screen:excerpt", f.event, payload);
+  expect(await capture).toEqual(commandExcerpt);
+
+  const ongoing = f.manager.excerpt(ref);
+  const running = { command: "dev-server", output: Array(50).fill("build running").join("\n"), running: true };
+  const ongoingRequest = f.wc.send.mock.lastCall[1].requestId;
+  fake.ipc.emit("terminal-screen:excerpt", f.event, {
+    ...grant, requestId: ongoingRequest, commandExcerpt: { ...running, exitCode: 0 },
+  });
+  // The sampled snapshot can arrive after the command exits. Only a request
+  // that starts after exit must refuse a running status.
+  f.manager.exited(ref);
+  fake.ipc.emit("terminal-screen:excerpt", f.event, {
+    ...grant, requestId: ongoingRequest, commandExcerpt: running,
+  });
+  expect(await ongoing).toEqual(running);
+
+  const afterExit = f.manager.excerpt(ref);
+  const exitRequest = f.wc.send.mock.lastCall[1].requestId;
+  fake.ipc.emit("terminal-screen:excerpt", f.event, {
+    ...grant, requestId: exitRequest, commandExcerpt: running,
+  });
+  fake.ipc.emit("terminal-screen:excerpt", f.event, {
+    ...grant, requestId: exitRequest, commandExcerpt,
+  });
+  expect(await afterExit).toEqual(commandExcerpt);
+
+  f.manager.remove(ref);
+  const plainRef = { ...ref, generation: crypto.randomUUID() };
+  const plainGrant = f.manager.attach(plainRef, f.source);
+  f.manager.show(plainRef, bounds);
+  const plainCapture = f.manager.excerpt(plainRef);
+  const plainRequest = f.wc.send.mock.lastCall[1].requestId;
+  fake.ipc.emit("terminal-screen:excerpt", f.event, { ...plainGrant, requestId: plainRequest, commandExcerpt });
+  fake.ipc.emit("terminal-screen:excerpt", f.event, { ...plainGrant, requestId: plainRequest, text: "selected output" });
+  expect(await plainCapture).toBe("selected output");
+  f.manager.dispose();
+});

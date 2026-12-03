@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   mkdtemp,
   mkdir,
@@ -22,6 +22,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 import { HostService } from "../src/host/service";
 import { DesktopStateStore } from "../src/host/desktop-state";
+import { DesktopDiagnosticsJournal, desktopDiagnosticOwner } from "../src/host/desktop-diagnostics";
 import type { ScopeRef } from "../src/shared/context";
 const clean: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -29,7 +30,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const f of clean.splice(0)) await f();
 });
-async function fixture() {
+async function fixture(diagnostics?: DesktopDiagnosticsJournal) {
   const dir = await mkdtemp("/private/tmp/overview-actions-");
   const root = path.join(dir, "project"),
     home = path.join(dir, "home"),
@@ -54,6 +55,7 @@ async function fixture() {
     home,
     dataDir,
     runner,
+    diagnostics,
     trashItem: trash,
     showItemInFolder: reveal,
   });
@@ -352,25 +354,42 @@ it("previews without writes, collapses nested selections and consumes confirmati
   expect(f.runner.command).not.toHaveBeenCalled();
 });
 it("reports confirmed successful subset and stops without retry after a failed trash", async () => {
-  const f = await fixture();
+  const journal = new DesktopDiagnosticsJournal();
+  const f = await fixture(journal);
+  const owner = desktopDiagnosticOwner("p", await f.host.assistantOwner("p"));
   for (const p of ["a", "b", "c"]) await f.file(p);
   f.trash.mockImplementation(async (p) => {
-    if (path.basename(p) === "b") throw Error("OS failure");
+    if (path.basename(p) === "b")
+      throw Object.assign(Error("private trash adapter canary " + p), { code: "EACCES" });
     await rename(p, path.join(f.dir, "trash", path.basename(p)));
   });
   const p = await f.host.prepareOverviewFileAction("p", {
     kind: "trash",
     paths: ["a", "b", "c"],
   });
-  expect(await f.host.executeOverviewFileAction(p.token)).toMatchObject({
+  const result = await f.host.executeOverviewFileAction(p.token);
+  expect(result).toMatchObject({
     status: "partial",
     completedPaths: ["a"],
+    diagnosticRef: expect.any(String),
   });
+  const focused = journal.read(owner, { view: "focused" }, result.diagnosticRef);
+  expect(focused).toMatchObject({ status: "ok", entries: [{
+    kind: "error", operationKey: "desktop.request", phase: "execute", outcome: "partial",
+    observedFailure: { code: "permission-denied" },
+    invocation: { kind: "request", method: "executeOverviewFileAction.trash" },
+  }] });
+  expect(JSON.stringify(focused)).not.toContain(f.root);
+  expect(JSON.stringify(focused)).not.toContain("private trash adapter canary");
+  expect(JSON.stringify(focused)).not.toContain(p.token);
+  expect(await f.host.executeOverviewFileAction(p.token)).not.toHaveProperty("diagnosticRef");
   expect(f.trash).toHaveBeenCalledTimes(2);
   expect(await readFile(path.join(f.root, "c"), "utf8")).toBe("contents");
 });
 it("reports an uncertain adapter failure with absent source without treating it as confirmed success", async () => {
-  const f = await fixture();
+  const journal = new DesktopDiagnosticsJournal();
+  const f = await fixture(journal);
+  const owner = desktopDiagnosticOwner("p", await f.host.assistantOwner("p"));
   await f.file("a");
   f.trash.mockImplementation(async (p) => {
     await rename(p, path.join(f.dir, "trash", "a"));
@@ -380,10 +399,10 @@ it("reports an uncertain adapter failure with absent source without treating it 
     kind: "trash",
     paths: ["a"],
   });
-  expect(await f.host.executeOverviewFileAction(p.token)).toMatchObject({
-    status: "uncertain",
-    completedPaths: [],
-  });
+  const result = await f.host.executeOverviewFileAction(p.token);
+  expect(result).toMatchObject({ status: "uncertain", completedPaths: [] });
+  expect(result).not.toHaveProperty("diagnosticRef");
+  expect(journal.read(owner, { view: "recent" })).toEqual({ status: "ok", entries: [] });
   await f.host.executeOverviewFileAction(p.token);
   expect(f.trash).toHaveBeenCalledOnce();
 });
@@ -781,4 +800,179 @@ it("rejects queued confirmations which expire before adapter entry", async () =>
   release();
   expect((await execution).status).toBe("not-done");
   expect(f.trash).not.toHaveBeenCalled();
+});
+
+it("explicit file-only moves validate both parent chains and do not replace a directory or destination", async()=>{
+  const f=await fixture(); await f.file("source/one"); await f.file("dest/keep");
+  await expect(f.host.prepareOverviewFileAction("p",{kind:"trash",paths:["source"],fileOnly:true})).rejects.toThrow();
+  const plan=await f.host.prepareOverviewFileAction("p",{kind:"rename",path:"source/one",destination:"dest/one",fileOnly:true});
+  await rename(path.join(f.root,"dest"),path.join(f.root,"was-dest")); await mkdir(path.join(f.root,"dest"));
+  expect((await f.host.executeOverviewFileAction(plan.token)).status).toBe("not-done");
+  expect(await readFile(path.join(f.root,"source/one"),"utf8")).toBe("contents");
+  const fresh=await f.host.prepareOverviewFileAction("p",{kind:"rename",path:"source/one",destination:"dest/moved",fileOnly:true});
+  expect((await f.host.executeOverviewFileAction(fresh.token)).status).toBe("done");
+  expect(await readFile(path.join(f.root,"dest/moved"),"utf8")).toBe("contents");
+});
+
+describe("assistant confirmed text replacement", () => {
+  async function setup(text = "start\r\nold part\r\nend\r\n") {
+    const { host, root, dir, file } = await fixture();
+    await file("source.txt", text);
+    const scope = "p";
+    const owner = await host.assistantOwner(scope);
+    const workdir = await host.assistantWorkingDirectory(scope, owner);
+    const request = {
+      path: "source.txt",
+      oldText: "old part",
+      newText: "new part",
+    };
+    const controller = new AbortController();
+    const verify = async () => {
+      expect(await host.assistantOwner(scope)).toBe(owner);
+    };
+    const replace = (
+      approve: (
+        value: Omit<
+          import("../src/shared/assistant").AssistantPermission,
+          "id"
+        >,
+      ) => Promise<boolean>,
+    ) =>
+      host.assistantReplaceWorkspace(
+        scope,
+        request,
+        workdir,
+        approve,
+        controller.signal,
+        verify,
+      );
+    const contents = () => readFile(path.join(root, "source.txt"), "utf8");
+    return { replace, contents, root, dir, request, controller };
+  }
+
+  it("presents the exact requested change and writes only after approval", async () => {
+    const f = await setup();
+    const approve = vi.fn(async (permission) => {
+      expect(permission).toMatchObject({ path: "source.txt", mutates: true });
+      expect(permission.detail).toContain("source.txt:2");
+      expect(permission.detail).toContain('"old part"');
+      expect(permission.detail).toContain('"new part"');
+      expect(await f.contents()).toBe("start\r\nold part\r\nend\r\n");
+      return true;
+    });
+    await expect(f.replace(approve)).resolves.toEqual({
+      path: "source.txt",
+      replaced: true,
+    });
+    expect(approve).toHaveBeenCalledTimes(1);
+    expect(await f.contents()).toBe("start\r\nnew part\r\nend\r\n");
+  });
+
+  it.each([
+    ["a sample assignment already in the file", "PASSWORD=fixture-marker\nold part", "new part"],
+    ["a sample assignment in the replacement", "old part", "PASSWORD=fixture-marker"],
+    ["a sample authentication header in the replacement", "prefixold part", "Bearer fixture-token"],
+  ])("requires normal approval for %s when no value was declared secret", async (_label, text, replacement) => {
+    const f = await setup(text);
+    f.request.newText = replacement;
+    const approve = vi.fn(async (permission) => {
+      expect(permission).toMatchObject({ path: "source.txt", mutates: true });
+      expect(permission.detail).toContain(JSON.stringify(replacement));
+      expect(await f.contents()).toBe(text);
+      return true;
+    });
+    await expect(f.replace(approve)).resolves.toEqual({
+      path: "source.txt",
+      replaced: true,
+    });
+    expect(approve).toHaveBeenCalledOnce();
+    expect(await f.contents()).toBe(text.replace("old part", replacement));
+  });
+
+  it("leaves the existing file intact when approval is refused", async () => {
+    const f = await setup("old part");
+    await expect(f.replace(async () => false)).rejects.toThrow();
+    expect(await f.contents()).toBe("old part");
+    expect(await readdir(f.root)).toEqual(["source.txt"]);
+  });
+
+  it("rejects stale approval even when the replacement target still matches", async () => {
+    const f = await setup("old part");
+    await expect(
+      f.replace(async () => {
+        await writeFile(
+          path.join(f.root, "source.txt"),
+          "external edit\nold part",
+        );
+        return true;
+      }),
+    ).rejects.toThrow();
+    expect(await f.contents()).toBe("external edit\nold part");
+    expect(await readdir(f.root)).toEqual(["source.txt"]);
+  });
+
+  it("does not write after the physical workspace was replaced", async () => {
+    const f = await setup("old part");
+    const original = path.join(f.dir, "previous-owner");
+    await expect(
+      f.replace(async () => {
+        await rename(f.root, original);
+        await mkdir(f.root);
+        await writeFile(path.join(f.root, "source.txt"), "old part");
+        return true;
+      }),
+    ).rejects.toThrow();
+    expect(await f.contents()).toBe("old part");
+    expect(await readFile(path.join(original, "source.txt"), "utf8")).toBe(
+      "old part",
+    );
+  });
+
+  it("does not write after cancellation during final filesystem validation", async () => {
+    const f = await setup("old part");
+    const actual =
+      await vi.importActual<typeof import("node:fs/promises")>(
+        "node:fs/promises",
+      );
+    const fs = await import("node:fs/promises");
+    const stat = vi.spyOn(fs, "lstat").mockImplementation((async (
+      p,
+      options,
+    ) => {
+      const result = await actual.lstat(p, options);
+      if (String(p).includes(".goga-document-")) f.controller.abort();
+      return result;
+    }) as typeof fs.lstat);
+    await expect(f.replace(async () => true)).rejects.toThrow();
+    expect(stat).toHaveBeenCalled();
+    expect(f.controller.signal.aborted).toBe(true);
+    expect(await f.contents()).toBe("old part");
+    expect(await readdir(f.root)).toEqual(["source.txt"]);
+  });
+
+  it.each([
+    ["ambiguous old fragment", "old part old part", {}],
+    ["absent old fragment", "different text", {}],
+    [
+      "recognized Git conflict",
+      "<<<<<<< HEAD\nold part\n=======\nother\n>>>>>>> topic",
+      {},
+    ],
+    ["non-text bytes", "old part\0", {}],
+    ["missing target", "old part", { path: "missing.txt" }],
+    ["credential path", "old part", { path: ".env" }],
+  ])(
+    "refuses %s without requesting permission",
+    async (_label, text, patch) => {
+      const f = await setup(text);
+      Object.assign(f.request, patch);
+      if ("path" in patch && patch.path === ".env") {
+        await writeFile(path.join(f.root, ".env"), text);
+      }
+      const approve = vi.fn(async () => true);
+      await expect(f.replace(approve)).rejects.toThrow();
+      expect(approve).not.toHaveBeenCalled();
+      expect(await f.contents()).toBe(text);
+    },
+  );
 });

@@ -1,4 +1,5 @@
 import { HintButton } from "./ActionHint";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import {
@@ -401,18 +402,17 @@ export function ProjectSidebar({
           : msg("shell.replaceSavedLayout");
   return (
     <>
-      <HintButton
+      <button
         type="button"
         className={"ps-home" + (homeActive ? " ps-home-active" : "")}
         aria-current={homeActive ? "page" : undefined}
         aria-label={msg("shell.home")}
-        hint={msg("shell.home")}
         disabled={disabled}
         onClick={onHome}
       >
         <House size={18} />
         {!collapsed && <span>{msg("shell.home")}</span>}
-      </HintButton>
+      </button>
       <div className="sidebar-heading ps-heading">
         <span className="eyebrow">{msg("shell.projects")}</span>
         <div>
@@ -452,6 +452,7 @@ export function ProjectSidebar({
         {controller.issue && (
           <div className="ps-warning" role="status">
             {!collapsed && controller.issue.message}
+            {controller.issue.source && <FailureHelp {...controller.issue.source} error={controller.issue.message}/>}
             <HintButton
               type="button"
               hint={controller.issue.message}

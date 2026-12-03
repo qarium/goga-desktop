@@ -64,8 +64,9 @@ export class NotificationDelivery {
         t("native.badgeFailed"),
       );
     }
-    for (const [id, n] of this.notices)
-      if (this.d.find(id)?.readAt || !s.systemEnabled) {
+    for (const [id, n] of this.notices) {
+      const record = this.d.find(id);
+      if (!record || record.readAt || !s.systemEnabled) {
         try {
           n.close();
         } catch {
@@ -73,6 +74,7 @@ export class NotificationDelivery {
         }
         this.notices.delete(id);
       }
+    }
     if (!added || this.attempted.get(added.id) === added.sequence) return;
     this.attempted.set(added.id, added.sequence);
     if (

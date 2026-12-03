@@ -6,10 +6,14 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { scopeRefSchema, type ScopeRef } from "../shared/context";
 import { withPrivateGitRead, type PrivateGitRead } from "./git-private-read";
+import { assertReadActive } from "./read-scope";
 import {
+  gitDiffBatchRequestSchema,
   gitDiffRequestSchema,
   gitFilePathSchema,
+  GitWorkspaceChangedError,
   type GitDiffPart,
+  type GitDiffBatchRequest,
   type GitDiffRequest,
   type GitWorkspaceDiff,
   type GitWorkspaceFile,
@@ -18,12 +22,26 @@ import {
 } from "../shared/git-workspace";
 
 const LIMIT = 1024 * 1024;
+const BATCH_PART_LIMIT = 16 * 1024;
 const EMPTY: GitDiffPart = { kind: "empty", text: "" };
 const unavailable = (text: string): GitDiffPart => ({
   kind: "unavailable",
   text,
 });
-const stale = () => new Error(gitMessage("gitHost.theGitSnapshotExpiredRefreshChanges"));
+const stale = () => new GitWorkspaceChangedError();
+function limitBatchPart(part: GitDiffPart): GitDiffPart {
+  if (Buffer.byteLength(part.text) <= BATCH_PART_LIMIT) return part;
+  const bytes = Buffer.from(part.text).subarray(0, BATCH_PART_LIMIT);
+  const newline = bytes.lastIndexOf(0x0a);
+  // Prefer a line boundary without losing most of a lone long line. The
+  // streaming decoder excludes any incomplete final UTF-8 codepoint.
+  const prefix = newline > BATCH_PART_LIMIT / 2 ? bytes.subarray(0, newline + 1) : bytes;
+  return {
+    ...part,
+    truncated: true,
+    text: new TextDecoder("utf-8", { ignoreBOM: true }).decode(prefix, { stream: true }),
+  };
+}
 const fingerprint = (stat: BigIntStats | null) =>
   stat
     ? [
@@ -353,6 +371,7 @@ export class GitWorkspaceReader {
   }
   private async withRead<T>(
     read: (context: PrivateGitRead) => Promise<T>,
+    options?: { restrictConfig?: boolean },
   ): Promise<T> {
     await this.options.verify();
     const initial = await this.identity(true);
@@ -369,12 +388,16 @@ export class GitWorkspaceReader {
         if ((await this.identity(true)) !== initial) throw stale();
         return result;
       },
+      options,
     );
   }
   /** Trusted host readers may inspect objects through the same audited private
    * Git context, without computing worktree status or a mutation revision. */
-  readObjects<T>(read: (context: PrivateGitRead) => Promise<T>): Promise<T> {
-    return this.withRead(read);
+  readObjects<T>(
+    read: (context: PrivateGitRead) => Promise<T>,
+    options?: { restrictConfig?: boolean },
+  ): Promise<T> {
+    return this.withRead(read, options);
   }
   private async fileStat(name: string) {
     const parts = gitFilePathSchema.parse(name).split("/");
@@ -508,9 +531,12 @@ export class GitWorkspaceReader {
     const before = await this.capture(context),
       after = await this.capture(context);
     if (before.value.revision !== after.value.revision) throw stale();
-    for (const [name, value] of after.fingerprints)
-      if (fingerprint(await this.fileStat(name)) !== value) throw stale();
+    await this.verifyFingerprints(after);
     return after;
+  }
+  private async verifyFingerprints(state: Capture) {
+    for (const [name, value] of state.fingerprints)
+      if (fingerprint(await this.fileStat(name)) !== value) throw stale();
   }
   async snapshot(): Promise<GitWorkspaceSnapshot> {
     return this.withRead(
@@ -573,8 +599,9 @@ export class GitWorkspaceReader {
   }
   private async patch(
     file: GitWorkspaceFile,
-    head: string,
+    head: string | null,
     context: PrivateGitRead,
+    staged = false,
   ): Promise<GitDiffPart> {
     let output: string;
     try {
@@ -587,10 +614,11 @@ export class GitWorkspaceReader {
         "--ignore-submodules=all",
         "--src-prefix=a/",
         "--dst-prefix=b/",
-        head,
+        ...(staged ? ["--cached", "--no-renames"] : []),
+        ...(head ? [head] : []),
         "--",
         file.path,
-        ...(file.originalPath ? [file.originalPath] : []),
+        ...(!staged && file.originalPath ? [file.originalPath] : []),
       ]);
     } catch (error) {
       // Runner aborts instead of returning a truncated >8 MiB stream. Do not
@@ -615,15 +643,47 @@ export class GitWorkspaceReader {
       };
     return { kind: "patch", text: output };
   }
-  async diff(input: GitDiffRequest): Promise<GitWorkspaceDiff> {
+  async diff(input: GitDiffRequest, staged = false): Promise<GitWorkspaceDiff> {
     const request = gitDiffRequestSchema.parse(input);
     if (JSON.stringify(request.scope) !== JSON.stringify(this.scope))
       throw new Error(gitMessage("gitHost.aDifferentGitContextWasRequested"));
-    return this.withRead((context) => this.diffState(request, context));
+    return this.withRead((context) => this.diffState(request, context, staged));
+  }
+  /** Read one exact selection in one private Git context. Reject the whole
+   * batch if ownership or the workspace revision changes while reading it. */
+  async diffBatch(input: GitDiffBatchRequest): Promise<GitWorkspaceDiff[]> {
+    const request = gitDiffBatchRequestSchema.parse(input);
+    if (JSON.stringify(request.scope) !== JSON.stringify(this.scope))
+      throw new Error(gitMessage("gitHost.aDifferentGitContextWasRequested"));
+    return this.withRead(async (context) => {
+      const state = await this.capture(context);
+      if (state.value.revision !== request.revision) throw stale();
+      const byPath = new Map(state.value.files.map(file => [file.path, file]));
+      const selected = request.paths.map((path) => {
+        const file = byPath.get(path);
+        if (!file) throw new Error(gitMessage("gitHost.theFileIsNotInTheListOfGit"));
+        return file;
+      });
+      const result: GitWorkspaceDiff[] = [];
+      for (const file of selected) {
+        assertReadActive();
+        result.push({
+          scope: this.scope,
+          path: file.path,
+          revision: request.revision,
+          changes: limitBatchPart(await this.diffPart(file, state, context, false)),
+        });
+      }
+      const after = await this.capture(context);
+      if (after.value.revision !== request.revision) throw stale();
+      await this.verifyFingerprints(after);
+      return result;
+    });
   }
   private async diffState(
     request: GitDiffRequest,
     context: PrivateGitRead,
+    staged: boolean,
   ): Promise<GitWorkspaceDiff> {
     // The entire public read shares pinned filter-free metadata. Final checks
     // establish freshness; executing a driver never depends on winning a race.
@@ -632,27 +692,7 @@ export class GitWorkspaceReader {
     if (before.revision !== request.revision) throw stale();
     const file = before.files.find((entry) => entry.path === request.path);
     if (!file) throw new Error(gitMessage("gitHost.theFileIsNotInTheListOfGit"));
-    const info = await this.fileStat(file.path);
-    let changes: GitDiffPart;
-    if (
-      file.kind === "conflict" ||
-      file.submodule ||
-      state.unsupportedPaths.has(file.path) ||
-      info?.isSymbolicLink() ||
-      (info && !info.isFile())
-    ) {
-      changes = unavailable(
-        file.kind === "conflict"
-          ? gitMessage("gitHost.thisFileHasConflictsARegularDiffIsUnavailable")
-          : gitMessage("gitHost.cannotPreviewLinksSubmodulesDirectoriesOrSpecialFiles"),
-      );
-    } else if (file.kind === "untracked" || before.head === null) {
-      // Without a first commit every current file is new. Reuse the bounded,
-      // no-follow reader instead of materializing a tree or temporary index.
-      changes = info ? await this.untracked(file.path) : EMPTY;
-    } else {
-      changes = await this.patch(file, before.head, context);
-    }
+    const changes = await this.diffPart(file, state, context, staged);
     if ((await this.snapshotState(context)).value.revision !== request.revision)
       throw stale();
     return {
@@ -661,5 +701,35 @@ export class GitWorkspaceReader {
       revision: request.revision,
       changes,
     };
+  }
+  private async diffPart(
+    file: GitWorkspaceFile,
+    state: Capture,
+    context: PrivateGitRead,
+    staged: boolean,
+  ): Promise<GitDiffPart> {
+    const info = await this.fileStat(file.path);
+    const { head } = state.value;
+    if (
+      file.kind === "conflict" ||
+      file.submodule ||
+      state.unsupportedPaths.has(file.path) ||
+      info?.isSymbolicLink() ||
+      (info && !info.isFile())
+    ) {
+      return unavailable(
+        file.kind === "conflict"
+          ? gitMessage("gitHost.thisFileHasConflictsARegularDiffIsUnavailable")
+          : gitMessage("gitHost.cannotPreviewLinksSubmodulesDirectoriesOrSpecialFiles"),
+      );
+    } else if (staged) {
+      // Read the actual pinned index; never substitute working-file bytes.
+      return file.kind === "untracked" ? EMPTY : this.patch(file, head, context, true);
+    } else if (file.kind === "untracked" || head === null) {
+      // Without a first commit every current file is new. Reuse the bounded,
+      // no-follow reader instead of materializing a tree or temporary index.
+      return info ? this.untracked(file.path) : EMPTY;
+    }
+    return this.patch(file, head, context);
   }
 }

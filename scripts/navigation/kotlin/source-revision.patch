@@ -1,0 +1,60 @@
+--- SourcePath.kt
++++ SourcePath.kt
+@@ -29,6 +29,11 @@
+     private val files = mutableMapOf<URI, SourceFile>()
+     private val parseDataWriteLock = ReentrantLock()
+ 
++    // Desktop: compiler descriptors are relative to the *whole* source context.
++    // Track content changes, not buffer versions, to avoid recompiling on warm F12.
++    private val sourceRevision = java.util.concurrent.atomic.AtomicLong()
++    private val compiledAtRevision = java.util.concurrent.ConcurrentHashMap<URI, Long>()
++
+     private val indexAsync = AsyncExecutor()
+     var indexEnabled: Boolean by indexingConfig::enabled
+     val index = SymbolIndex(databaseService)
+@@ -147,9 +152,14 @@
+         }
+ 
+         if (uri in files) {
+-            sourceFile(uri).put(content)
++            val existing = sourceFile(uri)
++            if (existing.content != content) {
++                existing.put(content)
++                sourceRevision.incrementAndGet()
++            }
+         } else {
+             files[uri] = SourceFile(uri, content, language = language, isTemporary = temporary)
++            sourceRevision.incrementAndGet()
+         }
+     }
+ 
+@@ -168,7 +178,8 @@
+             cp.compiler.removeGeneratedCode(listOfNotNull(it.lastSavedFile))
+         }
+ 
+-        files.remove(uri)
++        if (files.remove(uri) != null) sourceRevision.incrementAndGet()
++        compiledAtRevision.remove(uri)
+     }
+ 
+     /**
+@@ -187,8 +198,17 @@
+     /**
+      * Return whatever is the most-recent already-compiled version of `file`
+      */
+-    fun latestCompiledVersion(uri: URI): CompiledFile =
+-            sourceFile(uri).prepareCompiledFile()
++    fun latestCompiledVersion(uri: URI): CompiledFile {
++        val revision = sourceRevision.get()
++        val file = sourceFile(uri)
++        if (compiledAtRevision[uri] != revision) {
++            // Rebind the caller against the latest PSI of every visible source,
++            // even when only a hidden dependency changed since its last query.
++            file.compile()
++            compiledAtRevision[uri] = revision
++        }
++        return file.prepareCompiledFile()
++    }
+ 
+     /**
+      * Compile changed files

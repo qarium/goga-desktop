@@ -10,8 +10,16 @@ import {
   rename,
 } from "node:fs/promises";
 import path from "node:path";
-import { HostService } from "../src/host/service";
-import { NodeRunner, type Runner } from "../src/host/process";
+import http from "node:http";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { DesktopDiagnosticsJournal, desktopDiagnosticOwner } from "../src/host/desktop-diagnostics";
+import { HostService, PipelineLaunchDiagnosticError } from "../src/host/service";
+import { CommandExitError, NodeRunner, type Runner } from "../src/host/process";
+import { withReadScope } from "../src/host/read-scope";
+import type { FileClipboard } from "../src/shared/project-overview";
+import { worktreeContextRef } from "../src/shared/worktrees";
 import { gitIntegrationBudget } from "./helpers/git-integration";
 const dirs: string[] = [];
 const services: HostService[] = [];
@@ -21,7 +29,11 @@ afterEach(async () => {
     dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })),
   );
 });
-async function setup(own = false) {
+async function setup(
+  own = false,
+  fileClipboard?: FileClipboard,
+  diagnostics?: DesktopDiagnosticsJournal,
+) {
   const dir = await mkdtemp("/private/tmp/goga-service-");
   dirs.push(dir);
   const repo = path.join(dir, "repo"),
@@ -130,11 +142,308 @@ async function setup(own = false) {
     dataDir: path.join(dir, "data"),
     goga: "fake",
     runner,
+    fileClipboard,
+    diagnostics,
   });
   services.push(service);
   const project = await service.addProject(repo);
   return { service, project, repo, home, calls, node, runner };
 }
+it(
+  "copies the verified absolute topic working copy path, not the project's path",
+  async () => {
+    const clipboard = {
+      readFiles: vi.fn(async () => []),
+      writeFiles: vi.fn(async () => {}),
+      writeText: vi.fn(async (_text: string) => {}),
+    };
+    const { service, project, repo, calls } = await setup(false, clipboard);
+    const owner = await service.createTopicContext({
+      projectId: project.id,
+      year: "2026",
+      branch: "copyable-path",
+      baseRef: "HEAD",
+    });
+    const ref = worktreeContextRef(owner);
+    calls.length = 0;
+    expect(path.isAbsolute(owner.path)).toBe(true);
+    expect(owner.path).not.toBe(repo);
+    await service.copyTopicContextPath(ref);
+    expect(clipboard.writeText).toHaveBeenCalledExactlyOnceWith(owner.path);
+    expect(clipboard.readFiles).not.toHaveBeenCalled();
+    expect(clipboard.writeFiles).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+  },
+  gitIntegrationBudget(20000),
+);
+
+it(
+  "leaves the clipboard unchanged for stale, mismatched, or redirected working copies",
+  async () => {
+    const clipboard = {
+      readFiles: vi.fn(async () => []),
+      writeFiles: vi.fn(async () => {}),
+      writeText: vi.fn(async (_text: string) => {}),
+    };
+    const { service, project, repo } = await setup(false, clipboard);
+    const owner = await service.createTopicContext({
+      projectId: project.id,
+      year: "2026",
+      branch: "exact-owner",
+      baseRef: "HEAD",
+    });
+    const ref = worktreeContextRef(owner);
+    for (const invalid of [
+      { ...ref, revision: "66aab33a-89e0-4f65-a85a-be0a1de90c01" },
+      { ...ref, topic: "different-topic" },
+    ])
+      await expect(service.copyTopicContextPath(invalid)).rejects.toThrow();
+    await rename(owner.path, owner.path + "-moved");
+    await expect(service.copyTopicContextPath(ref)).rejects.toThrow();
+    await symlink(repo, owner.path);
+    await expect(service.copyTopicContextPath(ref)).rejects.toThrow();
+    expect(clipboard.writeText).not.toHaveBeenCalled();
+  },
+  gitIntegrationBudget(20000),
+);
+
+const noTopicDiagnosticRequest = (projectId: string) => ({
+  projectId,
+  pipeline: "build",
+  workflow: "auto",
+  profile: "",
+  skips: [],
+  topic: { mode: "none" as const },
+  task: "",
+  confirmEmptyTask: false,
+  expectedBranch: "main",
+  confirmBranchSwitch: false,
+  clean: false,
+});
+
+function fakeDiagnosticDashboard(runner: Runner) {
+  const origin = "http://127.0.0.1:8648";
+  const stdout = new PassThrough(),
+    stderr = new PassThrough(),
+    stdin = new PassThrough();
+  const child = Object.assign(new EventEmitter(), {
+    stdout, stderr, stdin, pid: 12031,
+  }) as unknown as ChildProcessWithoutNullStreams;
+  runner.start = () => child;
+  runner.kill = async () => { stdout.destroy(); stderr.destroy(); stdin.destroy(); };
+  const syntheticGet = (url: string, _options: http.RequestOptions, done: (response: http.IncomingMessage) => void) => {
+    if (url !== origin + "/api/status") throw Error("Unexpected synthetic Dashboard URL");
+    const response = Object.assign(new PassThrough(), { statusCode: 200 });
+    done(response as unknown as http.IncomingMessage);
+    response.end(JSON.stringify({ flow_name: "fixture", stages: [] }));
+    return new EventEmitter();
+  };
+  const probe = vi.spyOn(http, "get").mockImplementation(syntheticGet as unknown as typeof http.get);
+  return {
+    publish: () => stdout.write(`dashboard: ${origin}\n`),
+    exit: (code: number) => child.emit("close", code),
+    restore: () => probe.mockRestore(),
+  };
+}
+
+it("records a verified pre-run pipeline preparation failure without allocating a run", async () => {
+  const journal = new DesktopDiagnosticsJournal();
+  const { service, project, runner } = await setup(false, undefined, journal);
+  const command = runner.command.bind(runner);
+  const syntheticSecret = "synthetic Goga preparation failure";
+  runner.command = (exe, args, cwd, env, stdin) => {
+    if (exe === "fake" && args.includes("--info"))
+      throw Error(syntheticSecret);
+    return command(exe, args, cwd, env, stdin);
+  };
+  const result = await service.launch(noTopicDiagnosticRequest(project.id)).catch((error: unknown) => error);
+  expect(result).toBeInstanceOf(PipelineLaunchDiagnosticError);
+  if (!(result instanceof PipelineLaunchDiagnosticError)) return;
+  expect(result.scope).toBe(project.id);
+  const owner = desktopDiagnosticOwner(project.id, await service.assistantOwner(project.id));
+  const evidence = journal.read(owner, { view: "focused" }, result.diagnosticRef.errorRef);
+  expect(evidence).toMatchObject({
+    status: "ok",
+    entries: [{
+      kind: "error", operationKey: "run.pipeline.launch",
+      outcome: "failed", phase: "prepare", errorCode: "operation-failed",
+    }],
+  });
+  expect(JSON.stringify(evidence)).not.toContain(syntheticSecret);
+  expect(service.runs()).toEqual([]);
+});
+
+it("binds a preparation failure after clone creation to the new topic, not primary", async () => {
+  const journal = new DesktopDiagnosticsJournal();
+  const { service, project, repo, runner } = await setup(true, undefined, journal);
+  const command = runner.command.bind(runner);
+  runner.command = (exe, args, cwd, env, stdin) => {
+    if (exe === "fake" && args.includes("--info") && cwd !== repo)
+      throw Error("synthetic clone-scoped preparation failure");
+    return command(exe, args, cwd, env, stdin);
+  };
+  const result = await service.launch({
+    ...noTopicDiagnosticRequest(project.id),
+    topic: { mode: "new", name: "new-diagnostic-owner", baseRef: "HEAD" },
+    confirmBranchSwitch: true,
+  }).catch((error: unknown) => error);
+  expect(result).toBeInstanceOf(PipelineLaunchDiagnosticError);
+  if (!(result instanceof PipelineLaunchDiagnosticError)) return;
+  const [copy] = await service.listTopicContexts(project.id);
+  const ref = worktreeContextRef(copy);
+  expect(result.scope).toEqual(ref);
+  const topicOwner = desktopDiagnosticOwner(ref, await service.assistantOwner(ref));
+  const primaryOwner = desktopDiagnosticOwner(project.id, await service.assistantOwner(project.id));
+  expect(journal.read(topicOwner, { view: "focused" }, result.diagnosticRef.errorRef)).toMatchObject({
+    status: "ok", entries: [{ scope: "topic", outcome: "partial", phase: "prepare" }],
+  });
+  expect(journal.read(primaryOwner, { view: "focused" }, result.diagnosticRef.errorRef))
+    .toEqual({ status: "focus-unavailable" });
+  expect(service.runs()).toEqual([]);
+}, gitIntegrationBudget(20000));
+
+it("records an unsuccessful spawn apart from a prepared run and keeps the run failure", async () => {
+  const journal = new DesktopDiagnosticsJournal();
+  const { service, project, runner } = await setup(false, undefined, journal);
+  runner.start = () => { throw Error("synthetic spawn failure"); };
+  const result = await service.launch(noTopicDiagnosticRequest(project.id)).catch((error: unknown) => error);
+  expect(result).toBeInstanceOf(PipelineLaunchDiagnosticError);
+  if (!(result instanceof PipelineLaunchDiagnosticError)) return;
+  const [run] = service.runs();
+  expect(run?.status).toBe("failed");
+  expect(result.diagnosticRef.attemptId).toBe(run.id);
+  expect(service.pipelineLaunchFailure(run.id)).toEqual(result.diagnosticRef);
+  const owner = desktopDiagnosticOwner(project.id, await service.assistantOwner(project.id));
+  expect(journal.read(owner, { view: "focused" }, result.diagnosticRef.errorRef)).toMatchObject({
+    status: "ok", entries: [{
+      kind: "error", outcome: "failed", phase: "spawn", errorCode: "start-failed",
+      stages: [{ phase: "prepare", outcome: "succeeded" }],
+    }],
+  });
+});
+
+it("does not journal an expected launch admission rejection", async () => {
+  const journal = new DesktopDiagnosticsJournal();
+  const { service, project } = await setup(false, undefined, journal);
+  const owner = desktopDiagnosticOwner(project.id, await service.assistantOwner(project.id));
+  await expect(service.launch({
+    ...noTopicDiagnosticRequest(project.id), expectedBranch: "stale-selection",
+  })).rejects.toThrow();
+  expect(journal.read(owner, { view: "recent" })).toEqual({ status: "ok", entries: [] });
+  expect(service.runs()).toEqual([]);
+});
+
+it("does not restore cleared diagnostics when an active pipeline launch fails", async () => {
+  const journal = new DesktopDiagnosticsJournal();
+  const { service, project, runner } = await setup(false, undefined, journal);
+  const owner = desktopDiagnosticOwner(project.id, await service.assistantOwner(project.id));
+  const command = runner.command.bind(runner);
+  let reachedPreparation = false;
+  let release = () => {};
+  const blocker = new Promise<void>((resolve) => { release = resolve; });
+  runner.command = async (exe, args, cwd, env, stdin) => {
+    if (exe === "fake" && args.includes("--info")) {
+      reachedPreparation = true;
+      await blocker;
+      throw Error("synthetic delayed preparation failure");
+    }
+    return command(exe, args, cwd, env, stdin);
+  };
+  const failure = service.launch(noTopicDiagnosticRequest(project.id)).catch((error: unknown) => error);
+  try {
+    await vi.waitFor(() => expect(reachedPreparation).toBe(true));
+    await journal.clear();
+  } finally { release(); }
+  const error = await failure;
+  expect(error).toBeInstanceOf(Error);
+  expect(error).not.toBeInstanceOf(PipelineLaunchDiagnosticError);
+  expect(journal.read(owner, { view: "recent" })).toEqual({ status: "ok", entries: [] });
+});
+
+it("keeps the pipeline launch unconfirmed until trusted Dashboard load, not endpoint readiness", async () => {
+  const journal = new DesktopDiagnosticsJournal();
+  const { service, project, runner } = await setup(false, undefined, journal);
+  const dashboard = fakeDiagnosticDashboard(runner);
+  try {
+    const owner = desktopDiagnosticOwner(project.id, await service.assistantOwner(project.id));
+    const run = await service.launch(noTopicDiagnosticRequest(project.id));
+    const assertUnconfirmed = () => expect(journal.read(owner, { view: "recent" })).toMatchObject({
+      status: "ok", entries: [{ kind: "action", attemptId: run.id, outcome: "unconfirmed" }],
+    });
+    assertUnconfirmed();
+    dashboard.publish();
+    await vi.waitFor(() => expect(service.runs()[0]?.url).toBeTruthy());
+    assertUnconfirmed();
+    const url = service.runs()[0].url!;
+    expect(service.markDashboardOpened(run.id, url)).toBe(true);
+    expect(journal.read(owner, { view: "recent" })).toMatchObject({
+      status: "ok", entries: [{ kind: "action", attemptId: run.id, outcome: "succeeded", phase: "dashboard" }],
+    });
+  } finally { dashboard.restore(); }
+});
+
+it("records a Dashboard load failure separately from pipeline startup", async () => {
+  const journal = new DesktopDiagnosticsJournal();
+  const { service, project, runner } = await setup(false, undefined, journal);
+  const dashboard = fakeDiagnosticDashboard(runner);
+  try {
+    const owner = desktopDiagnosticOwner(project.id, await service.assistantOwner(project.id));
+    const run = await service.launch(noTopicDiagnosticRequest(project.id));
+    dashboard.publish();
+    await vi.waitFor(() => expect(service.runs()[0]?.url).toBeTruthy());
+    const ref = await service.dashboardFailed(run.id, "synthetic page URL or error");
+    expect(ref).toMatchObject({ attemptId: run.id, phase: "dashboard" });
+    expect(service.pipelineLaunchFailure(run.id)).toEqual(ref);
+    expect(service.runCatalog()[0].diagnosticRef).toBe(ref?.errorRef);
+    const evidence = journal.read(owner, { view: "focused" }, ref?.errorRef);
+    expect(evidence).toMatchObject({
+      status: "ok", entries: [{
+        kind: "error", attemptId: run.id, outcome: "partial", phase: "dashboard",
+        errorCode: "dashboard-load-failed",
+        stages: [
+          { phase: "prepare", outcome: "succeeded" },
+          { phase: "startup", outcome: "succeeded" },
+        ],
+      }],
+    });
+    expect(JSON.stringify(evidence)).not.toContain("synthetic page URL or error");
+    expect(service.runs()[0].status).toBe("failed");
+  } finally { dashboard.restore(); }
+});
+
+
+it("keeps a running Dashboard load error separate from the later pipeline exit", async () => {
+  const journal = new DesktopDiagnosticsJournal();
+  const { service, project, runner } = await setup(false, undefined, journal);
+  const dashboard = fakeDiagnosticDashboard(runner);
+  try {
+    const owner = desktopDiagnosticOwner(project.id, await service.assistantOwner(project.id));
+    const run = await service.launch(noTopicDiagnosticRequest(project.id));
+    dashboard.publish();
+    await vi.waitFor(() => expect(service.runs()[0]?.url).toBeTruthy());
+    expect(service.markDashboardOpened(run.id, service.runs()[0].url!)).toBe(true);
+    const ref = await service.dashboardFailed(run.id, "private page detail");
+    expect(ref).toMatchObject({ operationKey: "run.dashboard.load", phase: "dashboard" });
+    expect(service.runCatalog()[0]).toMatchObject({ status: "running" });
+    expect(service.runCatalog()[0].diagnosticRef).toBeUndefined();
+    const load = journal.read(owner, { view: "focused" }, ref?.errorRef);
+    expect(load).toMatchObject({ status: "ok", entries: [{ errorCode: "dashboard-load-failed" }] });
+    expect(JSON.stringify(load)).not.toContain("private page detail");
+
+    dashboard.exit(7);
+    await vi.waitFor(() => expect(service.runCatalog()[0].status).toBe("failed"));
+    const executionRef = service.runCatalog()[0].diagnosticRef;
+    expect(executionRef).toBeDefined();
+    expect(executionRef).not.toBe(ref?.errorRef);
+    expect(journal.read(owner, { view: "focused" }, executionRef)).toMatchObject({
+      status: "ok",
+      entries: [{ kind: "error", operationKey: "run.pipeline.execute", errorCode: "command-failed" }],
+    });
+    const recent = journal.read(owner, { view: "recent", operation: "run.pipeline.launch" });
+    expect(recent).toMatchObject({ status: "ok", entries: [{ kind: "action", outcome: "succeeded" }] });
+  } finally { dashboard.restore(); }
+});
+
 it("loads pipeline discovery in a local folder without invoking Git-only metadata", async () => {
   const { service, project, repo, calls } = await setup();
   await rename(path.join(repo, ".git"), repo + "-saved-git");
@@ -4197,4 +4506,155 @@ it("primary launch index keeps a separate project Git configuration home on the 
   await service.discover(project.id, {forLaunchForm: true});
   expect(calls.filter(args => args.includes("board"))).toHaveLength(1);
   expect(rank).not.toHaveBeenCalled();
+});
+
+it.each(["preview", "catalog"] as const)(
+  "records and admits only typed, attempt-scoped evidence for a launch form %s CLI failure",
+  async (method) => {
+    const journal = new DesktopDiagnosticsJournal();
+    const { service, project, repo, runner } = await setup(false, undefined, journal);
+    await writeFile(path.join(repo, ".goga/workflows/review.yml"), "extend: -\n  update-docs:\n    title: Update documentation\n");
+    await writeFile(path.join(repo, ".goga/profiles/goga.yml"), "{}");
+    const run = runner.command.bind(runner);
+    const raw = [
+      "unknown stage outside the diagnostic byte budget",
+      "я".repeat(8_192),
+      ...(method === "preview" ? ["invalid YAML while parsing /private/fixture-secret.yml at line 123, column 987"] : []),
+      "TOKEN=synthetic-secret-do-not-persist",
+    ].join("\n");
+    const request = { projectId: project.id, pipeline: "review", workflow:"auto", profile:"goga", skips:[] };
+    const exitCode = method === "preview" ? 1 : 17;
+    const actualCommands: string[][] = [];
+    runner.command = (exe, args, cwd, env, stdin) => {
+      if (exe === "fake" && args[0] === "pipeline" && args.includes("--info") &&
+          (method === "catalog" ? args.includes("--list") : args.includes("review"))) {
+        actualCommands.push([...args]);
+        throw new CommandExitError("Synthetic", exitCode, "invalid YAML stdout-canary-do-not-persist", raw);
+      }
+      if (exe === "fake" && args[0] === "pipeline" && args[1] === "neighbor" && args.includes("--info"))
+        throw new CommandExitError("Synthetic neighboring failure", 29, "", "unrecognized error with private text");
+      return run(exe, args, cwd, env, stdin);
+    };
+    const result = await (method === "preview" ? service.preview(request)
+      : service.discover(project.id, { forLaunchForm:true })).catch((error: unknown) => error);
+    expect(result).toMatchObject({ scope: project.id, diagnosticRef: { operationKey: "run.pipeline.prepare" } });
+    const owner = desktopDiagnosticOwner(project.id, await service.assistantOwner(project.id));
+    const { attemptId, errorRef: ref } = (result as PipelineLaunchDiagnosticError).diagnosticRef;
+    const focused = journal.read(owner, { view: "focused" }, ref);
+    expect(focused).toMatchObject({
+      status:"ok", entries:[{attemptId,kind:"error",operationKey:"run.pipeline.prepare",origin:"background",phase:"prepare",errorCode:"command-failed",outcome:"failed",
+        pipelinePreparation: {check:method === "preview" ? "composition" : "catalog", result:"exited",exitCode,
+          ...(method === "preview" && {reportedReason:"invalid_yaml"})},
+      }],
+    });
+    if (focused.status === "ok" && focused.entries[0]?.kind === "error") {
+      expect(focused.entries[0].pipelinePreparation).toEqual(method === "preview"
+        ? {check:"composition",result:"exited",exitCode,reportedReason:"invalid_yaml"}
+        : {check:"catalog",result:"exited",exitCode});
+    }
+    expect(actualCommands).toEqual([method === "preview"
+      ? ["pipeline", "review", "--profile", "goga", "--info"]
+      : ["pipeline", "--list", "--info"]]);
+    expect(focused).toMatchObject({ entries:[{
+      invocation: { kind:"command", program:"goga", args:actualCommands[0] },
+    }] });
+    expect(JSON.stringify(focused)).not.toMatch(/synthetic-secret|stdout-canary|fixture-secret|unknown stage|я|"line"|"column"|"redacted"/);
+    expect(await service.verifyDesktopFailure(project.id, ref)).toBe(method === "preview");
+    if (method === "preview") {
+      const newer = await service.preview({...request, pipeline:"neighbor", profile:""}).catch((error: unknown) => error);
+      expect(newer).toBeInstanceOf(PipelineLaunchDiagnosticError);
+      const { errorRef: newerRef } = (newer as PipelineLaunchDiagnosticError).diagnosticRef;
+      expect(newerRef).not.toBe(ref);
+      expect(journal.read(owner, {view:"focused"}, newerRef)).toMatchObject({status:"ok", entries:[{
+        invocation:{args:["pipeline","neighbor","--info"]},
+        pipelinePreparation:{check:"composition",result:"exited",exitCode:29},
+      }]});
+      expect(await service.verifyDesktopFailure(project.id, newerRef)).toBe(false);
+      expect(await service.verifyDesktopFailure(project.id, ref)).toBe(true);
+      expect(journal.read(owner, {view:"focused"}, ref)).toEqual(focused);
+    }
+    expect(service.runs()).toEqual([]);
+  },
+);
+
+
+it("masks unsafe preparation operands and bounds the actual argv without changing the command", async () => {
+  const journal = new DesktopDiagnosticsJournal();
+  const { service, project, repo, runner } = await setup(false, undefined, journal);
+  const secret = "fixture-private-profile-operand";
+  const token = "ghp_fixturecredentialcanary0123456789";
+  const settings = await service.readProjectSettings(project.id);
+  await service.saveProjectSettings(project.id, {
+    ...settings.value,
+    env:[...settings.value.env,{key:"PRIVATE_FIXTURE",value:secret,secret:true,runtime:false}],
+  }, settings.version);
+  await writeFile(path.join(repo, `.goga/profiles/${secret}.yml`), "{}");
+  const skips = [token, ...Array.from({length:18}, (_, i) => `safe-${i}`)];
+  const calls: string[][] = [];
+  const run = runner.command.bind(runner);
+  runner.command = (exe,args,cwd,env,stdin) => {
+    if (exe === "fake" && args[0] === "pipeline" && args.includes("--info")) {
+      calls.push([...args]);
+      throw new CommandExitError("Synthetic", 17);
+    }
+    return run(exe,args,cwd,env,stdin);
+  };
+  const error = await service.preview({projectId:project.id,pipeline:"обзор",workflow:"file:build",
+    profile:secret,skips}).catch((err: unknown) => err) as PipelineLaunchDiagnosticError;
+  const owner = desktopDiagnosticOwner(project.id, await service.assistantOwner(project.id));
+  const prefix = ["pipeline", "обзор", "--workflow", "build", "--profile", secret];
+  const actual = [...prefix, ...skips.flatMap(skip => ["--skip", skip]), "--info"];
+  expect(calls).toEqual([actual]);
+  const focused = journal.read(owner,{view:"focused"},error.diagnosticRef.errorRef);
+  expect(focused).toMatchObject({ entries:[{ invocation:{kind:"command",program:"goga",redacted:true,
+    args:["pipeline", "[redacted]", "--workflow", "build", "--profile", "[redacted]", "--skip", "[redacted]",
+      ...skips.slice(1,8).flatMap(skip => ["--skip",skip]), "--info"],
+  }}] });
+  expect(JSON.stringify(focused)).not.toContain(secret);
+  expect(JSON.stringify(focused)).not.toContain(token);
+});
+
+it("reports the actual preparation argv when successful execution returned an invalid stage card", async () => {
+  const journal = new DesktopDiagnosticsJournal();
+  const { service, project, runner } = await setup(false, undefined, journal);
+  const run = runner.command.bind(runner);
+  runner.command = async (exe,args,cwd,env,stdin) => {
+    if (exe === "fake" && args[0] === "pipeline" && args.includes("--info"))
+      return {stdout:"* duplicated-output-canary:\n* duplicated-output-canary:\n",stderr:"never-a-command"};
+    return run(exe,args,cwd,env,stdin);
+  };
+  const error = await service.preview({projectId:project.id,pipeline:"build",workflow:"none",
+    profile:"local",skips:[]}).catch((err: unknown) => err) as PipelineLaunchDiagnosticError;
+  const owner = desktopDiagnosticOwner(project.id, await service.assistantOwner(project.id));
+  const focused = journal.read(owner,{view:"focused"},error.diagnosticRef.errorRef);
+  expect(focused).toMatchObject({entries:[{
+    pipelinePreparation:{check:"composition",result:"invalid-output"},
+    invocation:{kind:"command",program:"goga",args:["pipeline","build","--no-workflow","--profile","local","--info"]},
+  }]});
+  expect(JSON.stringify(focused)).not.toMatch(/duplicated-output-canary|never-a-command/);
+});
+
+it("does not journal a missing profile or a cancelled physical pipeline info read", async () => {
+  const journal = new DesktopDiagnosticsJournal();
+  const { service, project, runner } = await setup(false, undefined, journal);
+  const request = { projectId: project.id, pipeline:"build", workflow:"auto", profile:"missing", skips:[] };
+  const owner = desktopDiagnosticOwner(project.id, await service.assistantOwner(project.id));
+  const validate = await service.preview(request).catch((error: unknown) => error);
+  expect(validate).toBeInstanceOf(Error);
+  expect(validate).not.toBeInstanceOf(PipelineLaunchDiagnosticError);
+  const cancel = new AbortController();
+  const run = runner.command.bind(runner);
+  runner.command = (exe,args,cwd,env,stdin) => {
+    if (exe === "fake" && args[0] === "pipeline" && args.includes("--info")) {
+      cancel.abort();
+      throw new CommandExitError("Cancelled", 1);
+    }
+    return run(exe,args,cwd,env,stdin);
+  };
+  const aborted = await withReadScope(cancel.signal, () => service.preview({...request,profile:"local"}))
+    .catch((error: unknown) => error);
+  expect(aborted).toBeInstanceOf(Error);
+  expect(aborted).not.toBeInstanceOf(PipelineLaunchDiagnosticError);
+  expect(journal.read(owner,{view:"recent",operation:"run.pipeline.prepare"}))
+    .toEqual({status:"ok",entries:[]});
 });

@@ -1,3 +1,4 @@
+import { FailureHelp } from "../assistant/FailureHelp";
 import { HintButton } from "../ActionHint";
 import { t } from "../../shared/i18n";
 import { useLocale } from "../useLocale";
@@ -14,10 +15,12 @@ type StopShow = (showId: string) => Promise<void>;
 function OpenShow({
   showId,
   label,
+  scope,
   stop,
 }: {
   showId: string;
   label: string;
+  scope: DemoShow["scope"];
   stop: StopShow;
 }) {
   useLocale();
@@ -60,7 +63,7 @@ function OpenShow({
       </HintButton>
       {error && (
         <p className="error" role="alert">
-          {error}
+          {error}<FailureHelp owner={scope} action={t("assistantErrors.demo")} error={error} diagnosticOperation="demo.stop"/>
         </p>
       )}
       {confirm &&
@@ -104,13 +107,14 @@ export function DemoOpenShows({
         <small>{t("general.demonstrationsWithTheSameNameAreNumberedInThe")}</small>
       )}
       <ul>
-        {shows.map(({ showId, label }) => {
+        {shows.map(({ showId, label, scope }) => {
           const n = (seen.get(label) ?? 0) + 1;
           seen.set(label, n);
           return (
             <OpenShow
               key={showId}
               showId={showId}
+              scope={scope}
               label={counts.get(label)! > 1 ? label + " · №" + n : label}
               stop={stop}
             />

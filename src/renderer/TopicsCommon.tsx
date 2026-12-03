@@ -1,3 +1,6 @@
+import { retainedTopicConflict, type OpenTopicConflict } from "./topic-conflict-navigation";
+import { FailureHelp } from "./assistant/FailureHelp";
+import type { FailureSource } from "./assistant/failure-evidence";
 import { PopupClose } from "./PopupClose";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
@@ -99,10 +102,12 @@ export function useTopicOperation(
   onChanged: () => void,
   onBusy?: (busy: boolean) => void,
 ) {
-  const [plan, setPlan] = useState<TopicOperationPlan | null>(null),
+  const [confirmation, setConfirmation] = useState<{ plan: TopicOperationPlan; source: FailureSource } | null>(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
-    [result, setResult] = useState<TopicOperationResult | null>(null);
+    [result, setResult] = useState<TopicOperationResult | null>(null),
+    [failureSource, setFailureSource] = useState<FailureSource>();
+  const plan = confirmation?.plan ?? null;
   const read = useReadScope(scope);
   const epoch = useRef(0),
     inFlight = useRef(false),
@@ -112,7 +117,8 @@ export function useTopicOperation(
     epoch.current++;
     inFlight.current = false;
     setBusy(false);
-    setPlan(null);
+    setConfirmation(null);
+    setFailureSource(undefined);
     setError("");
     setResult(null);
     return () => {
@@ -131,31 +137,49 @@ export function useTopicOperation(
     mark(true);
     setError("");
     setResult(null);
+    setFailureSource(undefined);
+    const source: FailureSource = {
+      owner: request.context ?? request.projectId,
+      action: tr("assistantErrors.board"),
+      diagnosticOperation: `topic.${request.action}`,
+      occurrenceId: crypto.randomUUID(),
+    };
     try {
       const next = await read("prepareTopicOperation", request);
-      if (id === epoch.current) setPlan(next);
+      if (next.projectId !== request.projectId || next.year !== request.year || next.action !== request.action)
+        throw Error(tr("topics.confirmationBelongsToAnotherAction"));
+      if (id === epoch.current) setConfirmation({ plan: next, source });
     } catch (e) {
-      if (id === epoch.current) setError(topicError(e));
+      if (id === epoch.current) {
+        setError(topicError(e));
+        setFailureSource(source);
+      }
     } finally {
       if (id === epoch.current) mark(false);
     }
   }
   async function execute(onSuccess?: () => void) {
-    if (!plan || inFlight.current) return;
+    if (!confirmation || inFlight.current) return;
+    const { plan } = confirmation;
+    const source = { ...confirmation.source, action: plan.title, occurrenceId: crypto.randomUUID() };
     const id = epoch.current;
     mark(true);
     setError("");
     try {
       const next = await window.goga.executeTopicOperation(plan.token);
       if (id !== epoch.current) return;
-      setPlan(null);
+      setConfirmation(null);
+      if (next.projectId !== plan.projectId)
+        throw Error(tr("topics.theResponseBelongsToAnotherProjectOrYear"));
       setResult(next);
+      if (next.status !== "success") setFailureSource(source);
       if (next.status === "success") onSuccess?.();
       callbacks.current.onChanged();
     } catch (e) {
       if (id === epoch.current) {
-        setPlan(null);
+        setConfirmation(null);
         setError(topicError(e));
+        setFailureSource(source);
       }
     } finally {
       if (id === epoch.current) mark(false);
@@ -166,10 +190,11 @@ export function useTopicOperation(
     busy,
     error,
     result,
+    failureSource,
     prepare,
     execute,
     cancel: () => {
-      if (!inFlight.current) setPlan(null);
+      if (!inFlight.current) setConfirmation(null);
     },
   };
 }
@@ -217,11 +242,12 @@ export function TopicConfirmation({
 export function TopicFeedback({
   operation,
   handoffScope,
-  onHandoff,
+  onHandoff, onConflict,
 }: {
   operation: ReturnType<typeof useTopicOperation>;
   handoffScope?: ScopeRef;
   onHandoff?: (candidate: GitUpdateHandoffCandidate) => void;
+  onConflict?: OpenTopicConflict;
 }) {
   useLocale();
   const notice = useRef<HTMLDivElement>(null);
@@ -235,18 +261,20 @@ export function TopicFeedback({
     operation.result?.status === "partial"
       ? operation.result.handoff
       : undefined;
+  const conflict = retainedTopicConflict(handoffScope, operation.result);
   const eligible =
-    candidate &&
+    !conflict && candidate &&
     handoffScope &&
     documentScopeId(candidate.scope) === documentScopeId(handoffScope);
   return (
     <div ref={notice} className="topic-feedback">
+      {conflict && onConflict && <button type="button" onClick={()=>onConflict(conflict.scope)}>{tr("topics.openConflictChanges")}</button>}
       {eligible && onHandoff && (
         <button type="button" onClick={() => onHandoff(candidate!)}>{tr("topics.resolveConflictManually")}</button>
       )}
       {operation.error && (
         <p role="alert" className="error">
-          {operation.error}
+          {operation.error}{operation.failureSource && <FailureHelp {...operation.failureSource} error={operation.error}/> }
         </p>
       )}
       {operation.result && (
@@ -256,7 +284,8 @@ export function TopicFeedback({
             operation.result.status === "success" ? "hint" : "topic-warning"
           }
         >
-          {operation.result.message}
+          {operation.result.message}{operation.result.status !== "success" && operation.failureSource &&
+            <FailureHelp {...operation.failureSource} error={operation.result.message}/> }
         </p>
       )}
     </div>

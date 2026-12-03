@@ -1,3 +1,7 @@
+import type { DiagnosticFailureResult } from "../shared/bridge";
+import { t as trAssist } from "../shared/i18n";
+import { contextRef } from "./topic-context";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { memo, useLayoutEffect, useRef, useState } from "react";
@@ -76,27 +80,29 @@ const OutputText = memo(function OutputText({
 export function RunOutput({
   run,
   viewError,
+  viewDiagnosticRef,
   onRestore,
 }: {
   run: Run;
   viewError?: string;
-  onRestore?: () => Promise<void>;
+  viewDiagnosticRef?: string;
+  onRestore?: () => Promise<void | DiagnosticFailureResult>;
 }) {
   useLocale();
   const [restoring, setRestoring] = useState(false);
   const restoreFlight = useRef(false);
-  const [restoreError, setRestoreError] = useState("");
+  const [restoreError, setRestoreError] = useState<{ error: string; diagnosticRef?: string }>();
   async function restore() {
     if (restoreFlight.current || !onRestore) return;
     restoreFlight.current = true;
     setRestoring(true);
-    setRestoreError("");
+    setRestoreError(undefined);
+    const error = tr("launch.theDashboardCouldNotBeRestoredTheProcess");
     try {
-      await onRestore();
+      const result = await onRestore();
+      if (result) setRestoreError({ error, diagnosticRef: result.diagnosticFailure.ref });
     } catch {
-      setRestoreError(
-        tr("launch.theDashboardCouldNotBeRestoredTheProcess"),
-      );
+      setRestoreError({ error });
     } finally {
       restoreFlight.current = false;
       setRestoring(false);
@@ -131,7 +137,7 @@ export function RunOutput({
         <p className="run-output-note" role="status">{tr("launch.commitSyncIsPendingThisIsSeparateFrom")}</p>
       )}
       {run.persistenceError && (
-        <p className="error" role="alert">{tr("launch.runHistoryWasNotFullySaved")}{run.persistenceError}{tr("launch.keepTheAppOpenUntilTheHistoryIs")}</p>
+        <p className="error" role="alert">{tr("launch.runHistoryWasNotFullySaved")}{run.persistenceError}{tr("launch.keepTheAppOpenUntilTheHistoryIs")}<FailureHelp owner={run.context ? contextRef(run.context) : run.projectId} action={trAssist("assistantErrors.saveHistory")} error={run.persistenceError} kind="runs.failure" diagnosticOperation="run.history.save" occurrenceId={run.id}/></p>
       )}
       {(!ready || failure) && (
         <div className="run-output-hero">
@@ -167,6 +173,8 @@ export function RunOutput({
                     : active
                       ? tr("launch.value1OutputAppearsBelowAsItArrives", { value1: run.update ? tr("launch.launchingWithAnImageUpdate") : tr("launch.standardLaunch") })
                       : tr("launch.outputFromThisRunIsSavedBelow"))}
+              {!unverified && failure && <FailureHelp owner={run.context ? contextRef(run.context) : run.projectId} action={trAssist(viewError ? "assistantErrors.dashboard" : "assistantErrors.processFailure")} error={failure} kind="runs.failure"
+                diagnosticRef={viewError ? viewDiagnosticRef : run.diagnosticRef}/>}
             </p>
             {onRestore && canRestoreRunDashboard(run,viewError) && (
                 <div className="run-output-reconnect">
@@ -180,7 +188,7 @@ export function RunOutput({
                   </button>
                   {restoreError && (
                     <p className="error" role="alert">
-                      {restoreError}
+                      {restoreError.error}<FailureHelp owner={run.context ? contextRef(run.context) : run.projectId} action={trAssist("assistantErrors.dashboard")} error={restoreError.error} kind="runs.failure" diagnosticRef={restoreError.diagnosticRef}/>
                     </p>
                   )}
                 </div>
@@ -201,7 +209,7 @@ export function RunOutput({
           <TerminalIcon />
           <h3>{tr("launch.output")}</h3>
         </header>
-        {journal.error && <p role="alert" className="run-output-note">{tr("launch.couldNotLoadOutput")}<button onClick={journal.retry}>{tr("launch.retryLoadingLog")}</button>
+        {journal.error && <p role="alert" className="run-output-note">{tr("launch.couldNotLoadOutput")}<FailureHelp owner={run.context ? contextRef(run.context) : run.projectId} action={trAssist("assistantErrors.journal")} error={tr("launch.couldNotLoadOutput")} kind="runs.failure" diagnosticOperation="run.output.read"/><button onClick={journal.retry}>{tr("launch.retryLoadingLog")}</button>
         </p>}
         {journal.loading ? <p className="run-output-note" role="status">{tr("launch.loadingLog")}</p> :
           (!journal.error || journal.output) && <OutputText text={journal.output?.text ?? ""} live={active && !confirmed} />}

@@ -1,3 +1,4 @@
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg, getLocale } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useEffect, useRef, useState } from "react";
@@ -52,7 +53,7 @@ function HistoryOwner({
     [file, setFile] = useState<GitHistoryFile | null>(null),
     [diff, setDiff] = useState<GitCommitDiff | null>(null);
   const [pending, setPending] = useState<Partial<Record<Job, boolean>>>({}),
-    [error, setError] = useState<string | null>(null);
+    [error, setError] = useState<{ text: string; owner: ScopeRef; occurrenceId: string } | null>(null);
   const [stale, setStale] = useState(false),
     [split, setSplit] = useState(42),
     [linePage, setLinePage] = useState(0);
@@ -107,7 +108,7 @@ function HistoryOwner({
       .catch((e) => {
         if (!controller.signal.aborted) {
           void dismissActiveTopicPopup().catch(() => {});
-          setError(topicError(e));
+          setError({ text: topicError(e), owner: scope, occurrenceId: crypto.randomUUID() });
         }
       })
       .finally(() => {
@@ -412,7 +413,7 @@ function HistoryOwner({
                 details && chooseCommit(selected, details.parentIndex, true)
               }
               onClose={clearCommit}
-              onError={(e) => setError(topicError(e))}
+              onError={(e) => setError({ text: topicError(e), owner: scope, occurrenceId: crypto.randomUUID() })}
             />
           </>
         )}
@@ -423,7 +424,9 @@ function HistoryOwner({
           closeLabel={msg("git.dismissHistoryError")}
           onClose={() => setError(null)}
         >
-          <pre className="git-history-error">{error}</pre>
+          <pre className="git-history-error">{error.text}</pre>
+          <FailureHelp owner={error.owner} diagnosticOperation="git.workspace.read-commits"
+            occurrenceId={error.occurrenceId} action={msg("git.couldNotReadHistory")} error={error.text}/>
         </TopicModal>
       )}
     </section>

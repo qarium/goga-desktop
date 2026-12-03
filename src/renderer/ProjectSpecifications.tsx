@@ -1,3 +1,6 @@
+import { ReaderHelp } from "./assistant/ReaderHelp";
+import { HintButton } from "./ActionHint";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import {
@@ -331,29 +334,32 @@ export function ProjectSpecifications({
         </div>
         <div>
           <span className="spec-readonly">{msg("project.readOnly")}</span>
-          <button
+          <ReaderHelp className="quiet spec-icon" owner={scope} kind="usages" paths={catalog?.paths??[]} enabled={catalogReady&&!!catalog?.paths.length} current={authority+":"+catalogKey}
+            reveal={id=>{const prefix=".goga/usages/";if(!id.startsWith(prefix))return false;const p=id.slice(prefix.length);if(tree.nodes.get(p)?.kind!=="file")return false;choose(p);return true;}}/>
+          <HintButton
             type="button"
             className="quiet spec-icon"
             disabled={catalogPending || documentPending}
             aria-label={msg("project.refreshUsages")}
+            hint={msg("project.refreshUsages")}
             onClick={() => setAttempt((value) => value + 1)}
           >
-            <RefreshCw size={16} />
-          </button>
+            <RefreshCw size={16} aria-hidden="true" />
+          </HintButton>
         </div>
       </div>
       <LoadingBoundary
         pending={catalogPending}
         background={!!catalog}
         label={msg("project.loadingUsages")}
-        error={catalog ? catalogError : undefined}
+        error={catalog ? catalogError : undefined} failureSource={{owner:scope,action:msg("project.loadingUsages"),diagnosticOperation:"project.usages.read"}}
         onRetry={() => setAttempt((value) => value + 1)}
       >
         {catalogError && !catalog && (
           <div className="spec-state" role="alert">
             <Info size={28} />
             <h3>{msg("project.couldNotLoadUsages")}</h3>
-            <p>{catalogError}</p>
+            <p>{catalogError}<FailureHelp owner={scope} diagnosticOperation="project.usages.read" action=".goga/usages/" error={catalogError}/></p>
             <button
               type="button"
               aria-label={msg("project.retryLoading")}
@@ -552,6 +558,7 @@ export function ProjectSpecifications({
             </div>
             {selected ? (
               <HistoryDocument
+                failureSource={{owner:scope,action:".goga/usages/"+selected}}
                 identity={`${ownerKey}:${selected}`}
                 active={active && panesVisible}
                 ready={active && !documentPending && !catalogPending}
@@ -564,7 +571,7 @@ export function ProjectSpecifications({
                 <p className="spec-document-path">.goga/usages/{selected}</p>
                 {linkError && (
                   <div className="spec-link-error" role="alert">
-                    <span>{linkError}</span>
+                    <span>{linkError}</span><FailureHelp owner={scope} diagnosticOperation="project.usages.link" action={selected} error={linkError}/>
                     <button
                       type="button"
                       className="quiet spec-icon"
@@ -579,7 +586,7 @@ export function ProjectSpecifications({
                   pending={documentPending}
                   background={!!document}
                   label={msg("project.loadingDocument")}
-                  error={documentError}
+                  error={documentError} failureSource={{owner:scope,action:selected,diagnosticOperation:"project.usages.read"}}
                   onRetry={() => setDocumentAttempt((value) => value + 1)}
                 >
                   {documentError && document && (

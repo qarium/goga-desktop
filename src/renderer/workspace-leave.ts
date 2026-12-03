@@ -19,6 +19,7 @@ class FileSaveFailure extends Error {
   constructor(
     readonly file: WorkspaceLeaveFile,
     cause: unknown,
+    readonly diagnostic = false,
   ) {
     super(preparationErrorMessage(cause));
   }
@@ -78,16 +79,22 @@ export async function saveLeaveFiles(
       for (const [index, file] of group.entries()) {
         active = file;
         check(file);
-        if (index === 0) await file.save();
-        else await file.acceptSavedText!();
+        if (index === 0) {
+          try {
+            await file.save();
+          } catch (cause) {
+            throw new FileSaveFailure(file, cause, true);
+          }
+        } else await file.acceptSavedText!();
       }
     }
   } catch (cause) {
-    throw new FileSaveFailure(active, cause);
+    throw cause instanceof FileSaveFailure ? cause : new FileSaveFailure(active, cause);
   }
 }
 
 type Intent = {
+  owner?: import("../shared/context").ScopeRef;
   files: WorkspaceLeaveFile[];
   collect: () => WorkspaceLeaveFile[];
   current: () => boolean;
@@ -98,7 +105,7 @@ type Pending = {
   intent: Intent;
   busy: boolean;
   silent: boolean;
-  failure?: { path: string; message: string; reveal?: () => void };
+  failure?: { owner?: import("../shared/context").ScopeRef; occurrenceId?: string; diagnostic: boolean; path: string; message: string; reveal?: () => void };
 };
 
 export function useWorkspaceLeave() {
@@ -153,6 +160,8 @@ export function useWorkspaceLeave() {
         busy: false,
         silent: false,
         failure: {
+          owner: intent.owner, occurrenceId: crypto.randomUUID(),
+          diagnostic: error instanceof FileSaveFailure && error.diagnostic,
           path: file?.path ?? "",
           message: preparationErrorMessage(error),
           reveal: file?.reveal,

@@ -3,6 +3,7 @@ import {
   NotificationSnapshotSchema,
   type NotificationSnapshot,
 } from "../../shared/notifications";
+import type { DesktopDiagnosticOperation } from "../../shared/desktop-diagnostics";
 import { preparationErrorMessage } from "../preparation-error";
 
 const empty: NotificationSnapshot = {
@@ -16,25 +17,36 @@ const empty: NotificationSnapshot = {
   unreadRunIds: [],
   systemEnabled: false,
 };
+type NotificationOperation = Extract<DesktopDiagnosticOperation, `app.notifications.${string}` | "app.notification.open">;
+type NotificationFailure = { message: string; operation: NotificationOperation; occurrenceId: string };
+
 export function useNotifications() {
   const [snapshot, setSnapshot] = useState(empty);
   const [open, setOpen] = useState(false),
-    [error, setError] = useState(""),
+    [failure, setFailure] = useState<NotificationFailure>(),
     [busy, setBusy] = useState(false);
   const [available, setAvailable] = useState(false);
   const revision = useRef(-1),
     cursor = useRef<number | undefined>(undefined),
     generation = useRef(0),
+    operationInFlight = useRef(false),
     alive = useRef(true);
-  const report = (e: unknown) => {
-    if (alive.current) setError(preparationErrorMessage(e));
+  const canClear = typeof window.goga.clearNotifications === "function";
+  const report = (e: unknown, operation: NotificationOperation) => {
+    if (alive.current) setFailure({
+      message: preparationErrorMessage(e), operation, occurrenceId: crypto.randomUUID(),
+    });
   };
   const apply = (value: unknown) => {
     const next = NotificationSnapshotSchema.parse(value);
     if (!alive.current || next.revision < revision.current) return;
     revision.current = next.revision;
     setSnapshot(next);
-    setError(next.error ?? "");
+    setFailure(previous => {
+      if (!next.error) return undefined;
+      if (previous?.operation === "app.notifications.read" && previous.message === next.error) return previous;
+      return { message: next.error, operation: "app.notifications.read", occurrenceId: crypto.randomUUID() };
+    });
   };
   const load = async (beforeSequence?: number) => {
     const request = ++generation.current;
@@ -43,7 +55,7 @@ export function useNotifications() {
       const next = await window.goga.notifications({ beforeSequence });
       if (request === generation.current) apply(next);
     } catch (e) {
-      report(e);
+      if (request === generation.current) report(e, "app.notifications.read");
     }
   };
   useEffect(() => {
@@ -76,16 +88,32 @@ export function useNotifications() {
       off();
     };
   }, []);
-  const execute = async (action: () => Promise<NotificationSnapshot>) => {
-    if (busy) return;
+  const execute = async (
+    action: () => Promise<NotificationSnapshot>,
+    operation: NotificationOperation,
+    returnToLatest = false,
+  ) => {
+    if (operationInFlight.current) return;
+    operationInFlight.current = true;
     setBusy(true);
     try {
       const value = await action();
-      if (cursor.current === undefined) apply(value);
+      if (!alive.current) return;
+      if (returnToLatest) {
+        const wasOlder = cursor.current !== undefined;
+        cursor.current = undefined;
+        // Never let an older page in flight restore the dismissed records.
+        generation.current++;
+        // Older pages retain their records when a push updates the counters.
+        // If the push was newer than this reply, fetch the latest full page.
+        if (wasOlder && value.revision < revision.current) await load();
+        else apply(value);
+      } else if (cursor.current === undefined) apply(value);
       else await load(cursor.current);
     } catch (e) {
-      report(e);
+      report(e, operation);
     } finally {
+      operationInFlight.current = false;
       if (alive.current) setBusy(false);
     }
   };
@@ -93,18 +121,27 @@ export function useNotifications() {
     snapshot,
     open,
     setOpen,
-    error,
+    error: failure?.message ?? "",
+    errorOperation: failure?.operation,
+    errorOccurrenceId: failure?.occurrenceId,
     report,
     busy,
     available,
+    canClear,
     read: (id: string, sequence?: number) =>
-      execute(() => window.goga.markNotificationRead(id, sequence)),
+      execute(() => window.goga.markNotificationRead(id, sequence), "app.notifications.mark-read"),
     readAll: () =>
-      execute(() =>
-        window.goga.markAllNotificationsRead(snapshot.throughSequence),
-      ),
+      execute(() => window.goga.markAllNotificationsRead(snapshot.throughSequence), "app.notifications.mark-read"),
+    clear: () => {
+      if (!canClear || !snapshot.throughSequence) return;
+      return execute(
+        () => window.goga.clearNotifications(snapshot.throughSequence),
+        "app.notifications.clear",
+        true,
+      );
+    },
     setSystem: (enabled: boolean) =>
-      execute(() => window.goga.setSystemNotifications(enabled)),
+      execute(() => window.goga.setSystemNotifications(enabled), "app.notifications.settings"),
     earlier: () => load(snapshot.records.at(-1)?.sequence),
     latest: () => load(),
     older: cursor.current !== undefined,

@@ -938,6 +938,41 @@ export class CloneManager {
       };
     });
   }
+  /** Assistant chat identity: verify the physical copy without a Git command or write. */
+  // Archive eligibility must not mistake a routine revision/HEAD change for
+  // deletion. Ask the private registry for the current reference; only a
+  // recorded deletion/absence is authoritative. I/O or owner doubt throws.
+  async assistantArchiveRef(ref:TopicContextRef):Promise<TopicContextRef|null>{
+    const record=(await this.readStore.read()).records.find(r=>r.contextId===ref.contextId);
+    if(!record||record.deletedAt)return null;
+    if(!sameIdentity(record,ref))throw changed();
+    return worktreeContextRef(record);
+  }
+  async assistantWorkspace(ref: TopicContextRef, primaryPath: string) {
+    const first = (await this.readStore.read()).records.find(
+      (r) => r.contextId === ref.contextId,
+    );
+    if (
+      !first ||
+      !sameIdentity(first, ref) ||
+      first.projectPath !== primaryPath ||
+      first.revision !== ref.revision ||
+      first.storageKind !== "clone" ||
+      first.ownership !== "managed" ||
+      first.preparation ||
+      first.deletedAt ||
+      !["ready", "conflict"].includes(first.state)
+    ) throw unavailable();
+    const { nonce, root } = await this.readStore.assertOwnedIdentity(first);
+    const current = (await this.readStore.read()).records.find(
+      (r) => r.contextId === ref.contextId,
+    );
+    if (JSON.stringify(first) !== JSON.stringify(current)) throw changed();
+    return {
+      nonce,
+      workdir: { path: first.path, dev: BigInt(root.dev), ino: BigInt(root.ino) },
+    };
+  }
   /** Host-only physical capability. No registry repair and no operation parsing.
    * Not a resolved launch/save context: native handlers still require a receipt. */
   async resolveNativeOperationOwner(

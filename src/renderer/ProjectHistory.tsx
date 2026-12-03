@@ -1,3 +1,6 @@
+import { ReaderHelp } from "./assistant/ReaderHelp";
+import { FailureHelp } from "./assistant/FailureHelp";
+import { RefreshCw } from "lucide-react";
 import { HintButton } from "./ActionHint";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
@@ -86,6 +89,7 @@ export function ProjectHistory({
   const scope = owner ? contextRef(owner) : project.id;
   const scopeKey = typeof scope === "string" ? scope : contextKey(scope);
   const [refresh, setRefresh] = useState(0);
+  const [revealArtifact,setRevealArtifact]=useState<{scopeKey:string;year:string;entry:string;path:string}>();
   const [prune, setPrune] = useState<{ scopeKey: string; year: string } | null>(
     null,
   );
@@ -103,33 +107,102 @@ export function ProjectHistory({
   );
   const entryKey = JSON.stringify([scopeKey, year]);
   const availableEntries = entries.data ?? [];
-  const entry = availableEntries.includes(choices[entryKey]!)
+  const yearWasRemoved = !!years.data && !!choices[scopeKey] && choices[scopeKey] !== year;
+  const entry = !yearWasRemoved && availableEntries.includes(choices[entryKey]!)
     ? choices[entryKey]!
     : "";
   useEffect(() => {
     setPrune(null);
-  }, [scopeKey, choices[scopeKey], active]);
+  }, [scopeKey, active]);
   useEffect(() => {
-    if (
-      entries.data &&
-      choices[entryKey] &&
-      !entries.data.includes(choices[entryKey])
-    )
-      setChoices((old) => {
-        const next = { ...old };
-        delete next[entryKey];
-        return next;
-      });
-  }, [entries.data, entryKey, choices]);
-  const invalidate = () => {
-    // A fresh catalog decides which selection still exists; do not choose another entry.
-    setRefresh((value) => value + 1);
+    const entryWasRemoved = entries.data && choices[entryKey] && !entries.data.includes(choices[entryKey]);
+    if (!yearWasRemoved && !entryWasRemoved) return;
+    setChoices((old) => {
+      const next = { ...old };
+      if (yearWasRemoved) {
+        delete next[JSON.stringify([scopeKey, old[scopeKey]])];
+        next[scopeKey] = year;
+      }
+      delete next[entryKey];
+      return next;
+    });
+  }, [entries.data, entryKey, choices, yearWasRemoved, scopeKey, year]);
+  const invalidate = () => setRefresh((value) => value + 1);
+  const refreshCatalog = () => {
+    // The implicit latest year is also a choice; keep it if a newer year appears.
+    if (year && choices[scopeKey] !== year)
+      setChoices((old) => ({ ...old, [scopeKey]: year }));
+    invalidate();
   };
   return (
     <section className="history-view" aria-label={msg("project.projectHistory")}>
+      <div className="tool-controls history-controls">
+        {availableYears.length > 0 && (
+          <>
+            <SearchablePicker
+              key={JSON.stringify([scopeKey, active])}
+              className="history-year-picker"
+              label={msg("project.year")}
+              entries={availableYears}
+              value={year}
+              disabled={!active}
+              placeholder={msg("project.selectAYear")}
+              emptyLabel={msg("project.noYears")}
+              searchLabel={msg("project.findAYear")}
+              searchPlaceholder={msg("project.year")}
+              listLabel={msg("project.historyYears")}
+              onChange={(value) => {
+                setPrune(null);
+                setChoices((old) => ({ ...old, [scopeKey]: value }));
+              }}
+            />
+            <HistoryEntryPicker
+              key={JSON.stringify([entryKey, active])}
+              entries={availableEntries}
+              value={entry}
+              disabled={
+                !active ||
+                !availableEntries.length ||
+                entries.pending ||
+                !!entries.error
+              }
+              onChange={(value) =>
+                setChoices((old) => ({ ...old, [entryKey]: value }))
+              }
+            />
+            {!owner && (
+              <button
+                type="button"
+                className="history-prune-trigger"
+                disabled={entries.pending || !!entries.error || !active}
+                onClick={() => {
+                  setPrune({ scopeKey, year });
+                }}
+              >{msg("project.clearHistory2")}</button>
+            )}
+          </>
+        )}
+        <div className="history-toolbar-actions">
+          <span className="history-readonly">{msg("project.readOnly")}</span>
+          <ReaderHelp className="quiet history-refresh" owner={scope} kind="history" year={year} entry={entry} entries={availableEntries} enabled={active&&availableEntries.length>0&&!entries.pending&&!years.pending} current={JSON.stringify([scopeKey,year,entry,refresh])}
+           reveal={id=>{const prefix=".goga/history/"+year+"/";if(!id.startsWith(prefix))return false;
+             const [target,...parts]=id.slice(prefix.length).split("/");if(!availableEntries.includes(target)||!parts.length)return false;
+             setChoices(old=>({...old,[entryKey]:target}));setRevealArtifact({scopeKey,year,entry:target,path:parts.join("/")});return true;}}/>
+          <HintButton
+            type="button"
+            className="quiet history-refresh"
+            aria-label={msg("project.refresh")}
+            hint={msg("project.refresh")}
+            disabled={!active || years.pending || entries.pending}
+            onClick={refreshCatalog}
+          >
+            <RefreshCw size={16} aria-hidden="true" />
+          </HintButton>
+        </div>
+      </div>
       <LoadingBoundary
         pending={years.pending}
-        error={years.error}
+        error={years.error} failureSource={{owner:scope,action:".goga/history/",diagnosticOperation:"project.history.read"}}
         onRetry={years.retry}
         label={msg("project.loadingHistory")}
       >
@@ -139,69 +212,24 @@ export function ProjectHistory({
             <p>{msg("project.entriesFromGogaHistoryForTheSelectedProjectOrTopic")}</p>
           </div>
         ) : (
-          <>
-            <div className="tool-controls history-controls">
-              <SearchablePicker
-                key={JSON.stringify([scopeKey, active])}
-                className="history-year-picker"
-                label={msg("project.year")}
-                entries={availableYears}
-                value={year}
-                disabled={!active}
-                placeholder={msg("project.selectAYear")}
-                emptyLabel={msg("project.noYears")}
-                searchLabel={msg("project.findAYear")}
-                searchPlaceholder={msg("project.year")}
-                listLabel={msg("project.historyYears")}
-                onChange={(value) =>
-                  setChoices((old) => ({ ...old, [scopeKey]: value }))
-                }
-              />
-              <HistoryEntryPicker
-                key={JSON.stringify([entryKey, active])}
-                entries={availableEntries}
-                value={entry}
-                disabled={
-                  !active ||
-                  !availableEntries.length ||
-                  entries.pending ||
-                  !!entries.error
-                }
-                onChange={(value) =>
-                  setChoices((old) => ({ ...old, [entryKey]: value }))
-                }
-              />
-              {!owner && (
-                <button
-                  type="button"
-                  className="history-prune-trigger"
-                  disabled={entries.pending || !!entries.error || !active}
-                  onClick={() => {
-                    setPrune({ scopeKey, year });
-                  }}
-                >{msg("project.clearHistory2")}</button>
-              )}
-              <span className="history-readonly">{msg("project.readOnly")}</span>
-            </div>
-            <LoadingBoundary
-              pending={entries.pending}
-              error={entries.error}
-              onRetry={entries.retry}
-              label={msg("project.loadingHistoryEntries")}
-            >
-              {!availableEntries.length ? (
-                <div className="empty-file">
-                  <h3>{msg("project.noHistoryForYear", { year })}</h3>
-                  <p>{msg("project.chooseAnotherYear")}</p>
-                </div>
-              ) : !entry ? (
-                <div className="empty-file">
-                  <h3>{msg("project.selectAHistoryEntry")}</h3>
-                  <p>{msg("project.thenSelectAFileToView")}</p>
-                </div>
-              ) : null}
-            </LoadingBoundary>
-          </>
+          <LoadingBoundary
+            pending={entries.pending}
+            error={entries.error} failureSource={{owner:scope,action:year,diagnosticOperation:"project.history.read"}}
+            onRetry={entries.retry}
+            label={msg("project.loadingHistoryEntries")}
+          >
+            {!availableEntries.length ? (
+              <div className="empty-file">
+                <h3>{msg("project.noHistoryForYear", { year })}</h3>
+                <p>{msg("project.chooseAnotherYear")}</p>
+              </div>
+            ) : !entry ? (
+              <div className="empty-file">
+                <h3>{msg("project.selectAHistoryEntry")}</h3>
+                <p>{msg("project.thenSelectAFileToView")}</p>
+              </div>
+            ) : null}
+          </LoadingBoundary>
         )}
       </LoadingBoundary>
       {/* Keep selection and folder state mounted during refreshes of the catalogs. */}
@@ -219,6 +247,7 @@ export function ProjectHistory({
           year={year}
           entry={entry}
           active={active && !!entry && !!entries.data && !!years.data}
+          requested={revealArtifact?.scopeKey===scopeKey && revealArtifact.year===year && revealArtifact.entry===entry?revealArtifact:undefined}
           refreshKey={refresh}
         />
       </div>
@@ -242,6 +271,7 @@ export function HistoryArtifacts({
   target,
   active: enabled = true,
   refreshKey,
+  requested,
 }: {
   scope: ScopeRef;
   year: string;
@@ -249,6 +279,7 @@ export function HistoryArtifacts({
   target?: TopicTarget;
   active?: boolean;
   refreshKey?: number;
+  requested?: {path:string};
 }) {
   useLocale();
   const active = useViewActive() && enabled;
@@ -297,10 +328,15 @@ export function HistoryArtifacts({
     },
     [key, tree.data],
   );
+  const opened=useRef<typeof requested>(undefined);
+  useEffect(()=>{if(!active||!tree.data||!requested||opened.current===requested)return;opened.current=requested;
+    if(files.some(f=>f.kind==="file"&&f.readable&&f.path===requested.path))choose(requested.path);
+  },[active,tree.data,requested,choose]);
   const doc = useHistoryRead(
     "readHistoryArtifact",
     [scope, year, entry, file?.path ?? "", target],
     active && !!tree.data && !!file?.readable,
+    refreshKey,
   );
   const relative = `.goga/history/${year}/${entry}/${file?.path ?? ""}`;
   const mismatch =
@@ -364,7 +400,7 @@ export function HistoryArtifacts({
     <div className="history-artifacts">
       <LoadingBoundary
         pending={tree.pending}
-        error={tree.error}
+        error={tree.error} failureSource={{owner:scope,action:entry,diagnosticOperation:"project.history.read"}}
         onRetry={tree.retry}
         label={msg("project.loadingArtifacts")}
       >
@@ -393,6 +429,7 @@ export function HistoryArtifacts({
             </div>
             {file ? (
               <HistoryDocument
+                failureSource={{owner:scope,action:relative}}
                 identity={JSON.stringify([key, "document", file.path])}
                 positions={scrollPositions.current}
                 active={active}
@@ -416,7 +453,7 @@ export function HistoryArtifacts({
               >
                 {linkError?.key === key && (
                   <p role="alert" className="error">
-                    {linkError.text}
+                    {linkError.text}<FailureHelp owner={scope} diagnosticOperation="project.history.link" action={relative} error={linkError.text}/>
                   </p>
                 )}
                 {!file.readable ? (
@@ -430,7 +467,7 @@ export function HistoryArtifacts({
                 ) : (
                   <LoadingBoundary
                     pending={doc.pending}
-                    error={doc.error || mismatch}
+                    error={doc.error || mismatch} failureSource={{owner:scope,action:relative,diagnosticOperation:"project.history.read"}}
                     onRetry={doc.retry}
                     label={msg("project.loadingFile")}
                   >

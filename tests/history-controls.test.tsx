@@ -343,3 +343,83 @@ it("uses the shared searchable year picker, preserving entry selection per year"
     ).toContain("alpha"),
   );
 });
+
+it("manually discovers history in an empty project and disables duplicate refreshes", async () => {
+  api.listHistoryYears.mockResolvedValue([]);
+  render(<ProjectHistory project={project} />);
+  const refresh = await screen.findByRole<HTMLButtonElement>("button", {
+    name: "Обновить",
+  });
+  await waitFor(() => expect(refresh.disabled).toBe(false));
+  let finish!: (years: string[]) => void;
+  api.listHistoryYears.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  fireEvent.click(refresh);
+  expect(refresh.disabled).toBe(true);
+  fireEvent.click(refresh);
+  expect(api.listHistoryYears).toHaveBeenCalledTimes(2);
+  await act(async () => finish(["2027"]));
+  await selector();
+  expect(api.listHistoryEntries).toHaveBeenCalledExactlyOnceWith("p", "2027");
+  expect(refresh.disabled).toBe(false);
+  expect(api.prepareHistoryPrune).not.toHaveBeenCalled();
+});
+
+it("refreshes the selected entry, tree and open file, without substituting a deleted entry", async () => {
+  render(<ProjectHistory project={project} />);
+  await selector();
+  fireEvent.click(screen.getByRole("option", { name: "orphan" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Файл todo.md" }));
+  await screen.findByRole("heading", { name: "Document" });
+  api.listHistoryYears.mockResolvedValue(["2027", "2026", "2025"]);
+  api.listHistoryEntries.mockResolvedValue(["orphan", "new-entry"]);
+  api.listHistoryArtifacts.mockResolvedValue([
+    { path: "todo.md", kind: "file", readable: true },
+    { path: "new.md", kind: "file", readable: true },
+  ]);
+  api.readHistoryArtifact.mockResolvedValue({
+    relativePath: ".goga/history/2026/orphan/todo.md",
+    text: "# Updated",
+    format: "markdown",
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Обновить" }));
+  await screen.findByRole("heading", { name: "Updated" });
+  expect(screen.getByRole("button", { name: "Файл new.md" })).toBeTruthy();
+  expect(
+    screen.getByRole("combobox", { name: "Запись истории" }).textContent,
+  ).toContain("orphan");
+  await selector();
+  expect(screen.getByRole("option", { name: "new-entry" })).toBeTruthy();
+  fireEvent.keyDown(screen.getByRole("searchbox"), { key: "Escape" });
+  fireEvent.click(screen.getByRole("combobox", { name: "Год" }));
+  expect(screen.getByRole("option", { name: "2027" })).toBeTruthy();
+  fireEvent.keyDown(screen.getByRole("searchbox"), { key: "Escape" });
+  api.listHistoryEntries.mockResolvedValue(["new-entry"]);
+  fireEvent.click(screen.getByRole("button", { name: "Обновить" }));
+  await screen.findByRole("heading", { name: "Выберите запись истории" });
+  expect(screen.queryByRole("heading", { name: "Updated" })).toBeNull();
+  expect(api.listHistoryArtifacts).toHaveBeenCalledTimes(2);
+});
+
+it("does not open a different remembered entry when the selected year disappears", async () => {
+  render(<ProjectHistory project={project} />);
+  await selector();
+  fireEvent.click(screen.getByRole("option", { name: "alpha" }));
+  await screen.findByRole("button", { name: "Файл todo.md" });
+  fireEvent.click(screen.getByRole("combobox", { name: "Год" }));
+  fireEvent.click(screen.getByRole("option", { name: "2025" }));
+  await selector();
+  fireEvent.click(screen.getByRole("option", { name: "orphan" }));
+  await screen.findByRole("button", { name: "Файл todo.md" });
+  api.listHistoryYears.mockResolvedValue(["2026"]);
+  fireEvent.click(screen.getByRole("button", { name: "Обновить" }));
+  await screen.findByRole("heading", { name: "Выберите запись истории" });
+  expect(screen.getByRole("combobox", { name: "Год" }).textContent).toContain(
+    "2026",
+  );
+  expect(api.listHistoryArtifacts).toHaveBeenCalledTimes(2);
+});

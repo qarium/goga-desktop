@@ -1,3 +1,4 @@
+import type { FailureSource } from "./assistant/failure-evidence";
 import { t as msg } from "../shared/i18n";
 import {
   useEffect,
@@ -16,6 +17,9 @@ import {
   formatGitDiagnostics,
   hasGitDiagnostics,
 } from "./git-operation-diagnostics";
+
+type BranchOperation = "git.branch.list" | "git.branch.fetch";
+type BranchDiagnostic = { text: string; source?: FailureSource };
 
 /** One retained primary-project owner. Reading is replaceable; an issued write is not. */
 export function useGitBranchMenu({
@@ -42,12 +46,16 @@ export function useGitBranchMenu({
   const [inventory, setInventory] = useState<GitBranchInventory | null>(null),
     [loading, setLoading] = useState(false),
     [fetching, setFetching] = useState(false);
-  const [executionDiagnostic, setExecutionDiagnostic] = useState("");
-  const [error, setError] = useState(""),
+  const [executionDiagnostic, setExecutionDiagnostic] = useState<BranchDiagnostic>();
+  const [error, setError] = useState<BranchDiagnostic>(),
     [notice, setNotice] = useState(""),
     [stale, setStale] = useState(false),
     [newRefs, setNewRefs] = useState<string[]>([]),
     [reviewRequired, setReviewRequired] = useState(false);
+  const noticeFor = (text: string, operation?: BranchOperation): BranchDiagnostic => ({
+    text, source: operation && { owner: projectId, diagnosticOperation: operation,
+      action: msg("assistantErrors.branches"), occurrenceId: crypto.randomUUID() },
+  });
   const admission = useRef<AbortController | null>(null);
   const alive = useRef(true),
     epoch = useRef(0),
@@ -71,7 +79,7 @@ export function useGitBranchMenu({
   useEffect(() => {
     if (!open) {
       setNewRefs([]);
-      setError("");
+      setError(undefined);
       setNotice("");
     }
   }, [open]);
@@ -103,7 +111,7 @@ export function useGitBranchMenu({
       .catch((e) => {
         if (controller.signal.aborted || id !== epoch.current || !alive.current)
           return;
-        setError(topicError(e));
+        setError(noticeFor(topicError(e), "git.branch.list"));
         setNotice("");
         setStale(true);
       })
@@ -121,13 +129,14 @@ export function useGitBranchMenu({
     read.current?.abort();
     setLoading(false);
     setFetching(true);
-    setError("");
+    setError(undefined);
     setNotice("");
     let issued = false,
       successful = false,
       before: GitBranchInventory | null = null,
       diagnostic = "",
       needsReview = false;
+    let failedOperation: BranchOperation | undefined;
     const controller = new AbortController();
     admission.current = controller;
     try {
@@ -155,7 +164,7 @@ export function useGitBranchMenu({
         );
       if (checkOnly) {
         setReviewRequired(false);
-        setExecutionDiagnostic("");
+        setExecutionDiagnostic(undefined);
         setStale(false);
         setInventory(before);
         setNotice(msg("git.stateVerifiedBranchesCanNowBeFetched"));
@@ -172,6 +181,8 @@ export function useGitBranchMenu({
         );
       successful = !hasGitDiagnostics(result);
       if (!successful) {
+        if (result.status !== "success" || result.lockRetained || result.recoveryUnverified)
+          failedOperation = "git.branch.fetch";
         diagnostic = formatGitDiagnostics(result);
         needsReview =
           result.status === "uncertain" ||
@@ -182,7 +193,10 @@ export function useGitBranchMenu({
           !!result.recoveryUnverified;
       }
     } catch (e) {
-      if (!controller.signal.aborted || issued) diagnostic = topicError(e);
+      if (!controller.signal.aborted || issued) {
+        diagnostic = topicError(e);
+        failedOperation = checkOnly || !before ? "git.branch.list" : "git.branch.fetch";
+      }
       needsReview = issued;
     } finally {
       // A failed online command may still have imported some refs. Never reuse its old revision.
@@ -212,6 +226,7 @@ export function useGitBranchMenu({
             }
           }
         } catch (e) {
+          failedOperation ??= "git.branch.list";
           diagnostic = [diagnostic, topicError(e)].filter(Boolean).join("\n\n");
           if (alive.current) {
             setStale(true);
@@ -222,10 +237,11 @@ export function useGitBranchMenu({
       // Notify the issuing owner even after unmount; never navigate or reopen its menu.
       if (issued) current.current.onChanged(projectId, "references-only");
       if (alive.current) {
-        setError(diagnostic);
+        const failure = diagnostic ? noticeFor(diagnostic, failedOperation) : undefined;
+        setError(failure);
         if (needsReview) {
           setReviewRequired(true);
-          setExecutionDiagnostic(diagnostic);
+          setExecutionDiagnostic(failure);
         }
         setFetching(false);
       }
@@ -234,14 +250,15 @@ export function useGitBranchMenu({
       flight.current = false;
     }
   }
+  const diagnostics = [...new Set([executionDiagnostic, error].filter((value): value is BranchDiagnostic => !!value))];
   return {
     inventory,
     setInventory,
     loading,
     fetching,
-    error: [...new Set([executionDiagnostic, error].filter(Boolean))].join(
-      "\n\n",
-    ),
+    error: diagnostics.map((value) => value.text).join("\n\n"),
+    failureSource: diagnostics.find((value) => value.source)?.source,
+    diagnostics,
     notice,
     stale,
     newRefs,

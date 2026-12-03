@@ -1,5 +1,7 @@
 import { useEffect, useMemo } from "react";
 import type { DesktopAPI } from "../shared/bridge";
+import { DesktopOperationError, readDesktopOperationFailure } from "../shared/desktop-operation-failure";
+import { GitWorkspaceChangedError, isGitWorkspaceReadChanged } from "../shared/git-workspace";
 import {
   READ_BUDGETS,
   ReadCoordinator,
@@ -40,7 +42,13 @@ function trackedRequest<M extends ReadMethod>(
       invoked = true;
       try {
         const physical = api.readRequest
-          ? (api.readRequest(id, method, args) as Promise<ReadResult<M>>)
+          ? api.readRequest(id, method, args).then(value => {
+              if ((method === "readGitWorkspace" || method === "readGitDiff") && isGitWorkspaceReadChanged(value))
+                throw new GitWorkspaceChangedError();
+              const failure = readDesktopOperationFailure(value);
+              if (failure) throw new DesktopOperationError(failure);
+              return value as ReadResult<M>;
+            })
           : (api[method] as (...args: ReadArgs<M>) => Promise<ReadResult<M>>)(
               ...args,
             );

@@ -1,5 +1,115 @@
 import { it, expect, vi } from "vitest";
 import { registerIPC } from "../src/main/ipc";
+import { PipelineLaunchDiagnosticError } from "../src/host/service";
+it("accepts Claude account controls only from the shell and with no renderer data", async () => {
+  const handlers = new Map<string, Function>();
+  const account = {
+    status:vi.fn(async () => ({state:"connected"})),
+    signIn:vi.fn(async () => ({state:"connected"})),
+    cancel:vi.fn(async () => ({state:"signed-out"})),
+    signOut:vi.fn(async () => ({state:"signed-out"})),
+  };
+  registerIPC({handle:(channel:string,fn:Function)=>handlers.set(channel,fn)} as any,{
+    service:{},settings:{},window:{webContents:{id:1}},shellURL:"file:///app/index.html",
+    nativeClaudeAccount:account,
+  } as any);
+  const event = {sender:{id:1},senderFrame:{url:"file:///app/index.html",parent:null}};
+  for (const [suffix,method] of [["status","status"],["sign-in","signIn"],["cancel","cancel"],["sign-out","signOut"]] as const) {
+    const call = handlers.get("goga:assistant-native-claude-" + suffix)!;
+    expect(() => call({...event,sender:{id:2}})).toThrow();
+    expect(() => call(event,{endpoint:"https://unexpected.example",profile:"/outside",key:"fixture"})).toThrow();
+    expect(account[method]).not.toHaveBeenCalled();
+    await expect(call(event)).resolves.toEqual({state:suffix === "status" || suffix === "sign-in" ? "connected" : "signed-out"});
+  }
+});
+it("lists Claude profiles and routes only validated account IDs or the explicit add action from the shell", async () => {
+  const handlers = new Map<string, Function>();
+  const id = "a1b2c3d4-1111-4111-8111-123456789abc";
+  const rows = [{ id, email: "work@example.invalid", state: "connected" }];
+  const account = {
+    list: vi.fn(async () => rows),
+    signIn: vi.fn(async () => ({ state: "connected" })),
+    cancel: vi.fn(async () => ({ state: "signed-out" })),
+    signOut: vi.fn(async () => ({ state: "signed-out" })),
+  };
+  registerIPC({ handle: (channel: string, fn: Function) => handlers.set(channel, fn) } as any, {
+    service: {}, settings: {}, window: { webContents: { id: 1 } },
+    shellURL: "file:///app/index.html", nativeClaudeAccount: account,
+  } as any);
+  const event = { sender: { id: 1 }, senderFrame: { url: "file:///app/index.html", parent: null } };
+  const list = handlers.get("goga:assistant-native-claude-accounts")!;
+  const signIn = handlers.get("goga:assistant-native-claude-sign-in")!;
+  const cancel = handlers.get("goga:assistant-native-claude-cancel")!;
+  const signOut = handlers.get("goga:assistant-native-claude-sign-out")!;
+
+  expect(() => list({ ...event, sender: { id: 2 } })).toThrow();
+  expect(() => list(event, id)).toThrow();
+  expect(() => signIn(event, { label: " ", accountId: id })).toThrow();
+  expect(() => signIn(event, { label: "Work", accountId: id })).toThrow();
+  expect(() => signIn(event, { label: "Work", profile: "/tmp/profile" })).toThrow();
+  expect(() => signIn(event, { accountId: "../../default" })).toThrow();
+  expect(() => cancel(event, "/tmp/profile")).toThrow();
+  expect(() => signOut(event, id, id)).toThrow();
+  expect(account.signIn).not.toHaveBeenCalled();
+  expect(account.cancel).not.toHaveBeenCalled();
+  expect(account.signOut).not.toHaveBeenCalled();
+  await expect(list(event)).resolves.toEqual(rows);
+  await signIn(event, { add: true });
+  await signIn(event, { accountId: id });
+  expect(account.signIn.mock.calls).toEqual([[{ add: true }], [{ accountId: id }]]);
+  expect(() => signIn(event, { label: "Work" })).toThrow();
+  expect(() => signIn(event, { add: false })).toThrow();
+  expect(() => signIn(event, { add: true, accountId: id })).toThrow();
+  expect(() => signIn(event, { add: true, email: "spoof@example.invalid" })).toThrow();
+  await cancel(event, id);
+  expect(account.cancel).toHaveBeenCalledExactlyOnceWith(id);
+  await signOut(event, id);
+  expect(account.signOut).toHaveBeenCalledExactlyOnceWith(id);
+});
+it("allows Claude installation only from the main shell and never accepts a renderer source or destination", async () => {
+  const handlers = new Map<string, Function>();
+  const runtime = {
+    status:vi.fn(async () => ({state:"missing"})),
+    install:vi.fn(async () => "installed"),
+    cancel:vi.fn(async () => {}),
+  };
+  registerIPC({handle:(channel:string,fn:Function)=>handlers.set(channel,fn)} as any,{
+    service:{},settings:{},window:{webContents:{id:1}},shellURL:"file:///app/index.html",
+    privateClaudeRuntime:runtime,
+  } as any);
+  const event = {sender:{id:1},senderFrame:{url:"file:///app/index.html",parent:null}};
+  const status = handlers.get("goga:assistant-private-claude-status")!;
+  const install = handlers.get("goga:assistant-private-claude-install")!;
+  const cancel = handlers.get("goga:assistant-private-claude-cancel")!;
+  expect(() => install({...event,sender:{id:2}})).toThrow();
+  expect(() => install(event,{url:"https://example.invalid",directory:"/outside"})).toThrow();
+  expect(() => cancel(event,"id")).toThrow();
+  expect(runtime.install).not.toHaveBeenCalled();
+  await expect(status(event)).resolves.toEqual({state:"missing"});
+  await expect(install(event)).resolves.toBe("installed");
+  await expect(cancel(event)).resolves.toBeUndefined();
+});
+it("loads native Claude model options only for a single account ID from the trusted shell", async () => {
+  const handlers = new Map<string, Function>();
+  const accountId = "a1b2c3d4-1111-4111-8111-123456789abc";
+  const choices = [{ id: "fixture-model", name: "Fixture model" }];
+  const listClaudeNativeModels = vi.fn(async (_id: string) => choices);
+  registerIPC({ handle: (channel: string, fn: Function) => handlers.set(channel, fn) } as any, {
+    service: {}, settings: {}, window: { webContents: { id: 1 } },
+    shellURL: "file:///app/index.html", assistant: { listClaudeNativeModels },
+  } as any);
+  const shell = { sender: { id: 1 }, senderFrame: { url: "file:///app/index.html", parent: null } };
+  const list = handlers.get("goga:assistant-native-claude-models")!;
+  expect(() => list({ ...shell, sender: { id: 2 } }, accountId)).toThrow();
+  expect(() => list({ ...shell, senderFrame: { ...shell.senderFrame, parent: {} } }, accountId)).toThrow();
+  expect(() => list(shell)).toThrow();
+  expect(() => list(shell, { accountId, path: "/tmp/other" })).toThrow();
+  expect(() => list(shell, accountId, "fixture-model")).toThrow();
+  expect(() => list(shell, "../../elsewhere")).toThrow();
+  expect(listClaudeNativeModels).not.toHaveBeenCalled();
+  await expect(list(shell, accountId)).resolves.toEqual(choices);
+  expect(listClaudeNativeModels).toHaveBeenCalledExactlyOnceWith(accountId);
+});
 it("accepts only shell main-frame calls; native chooser is the only add-project path", async () => {
   const handlers = new Map<string, Function>();
   const ipc = { handle: (key: string, fn: Function) => handlers.set(key, fn) };
@@ -88,10 +198,30 @@ it("validates clean as a required launch-only boolean without coercion", async (
     await handlers.get("goga:launch")!(event, { ...request, clean });
     expect(service.launch).toHaveBeenLastCalledWith({ ...request, clean });
   }
+  const errorRef = "ee89a66b-dd1d-4aca-b62b-c6b12f7848ca";
+  const error = new PipelineLaunchDiagnosticError("Pipeline preparation failed",{
+    owner:{kind:"project",projectIdentity:"a".repeat(64),workspaceIdentity:"b".repeat(64)},
+    errorRef,attemptId:"efbcfa51-b78c-47d9-9b81-716e3727bf36",
+    operationKey:"run.pipeline.launch",promptPresetId:"run.pipeline.launch",phase:"prepare",
+  });
+  service.launch.mockRejectedValueOnce(error);
+  await expect(handlers.get("goga:launch")!(event, { ...request, clean:false })).resolves.toEqual({
+    diagnosticFailure:{ message:"Pipeline preparation failed",ref:errorRef },
+  });
+  service.launch.mockRejectedValueOnce(new Error("unrelated error"));
+  await expect(handlers.get("goga:launch")!(event, { ...request, clean:false })).rejects.toThrow("unrelated error");
   expect(() =>
     handlers.get("goga:preview")!(event, { ...pipeline, clean: true }),
   ).toThrow();
   expect(service.preview).not.toHaveBeenCalled();
+  const preparation = new PipelineLaunchDiagnosticError("Pipeline info exited with code 1", {
+    owner: { kind:"project", projectIdentity:"a".repeat(64), workspaceIdentity:"b".repeat(64) },
+    errorRef, attemptId:"efbcfa51-b78c-47d9-9b81-716e3727bf36",
+    operationKey:"run.pipeline.prepare", promptPresetId:"run.pipeline.prepare", phase:"prepare",
+  }, "p");
+  service.preview.mockRejectedValueOnce(preparation);
+  await expect(handlers.get("goga:read-request")!(event, "preview-request", "preview", [pipeline]))
+    .resolves.toEqual({ diagnosticFailure:{ message:preparation.message, ref:errorRef, scope:"p" } });
 });
 
 it("close-run accepts only known shell/id and delegates authoritative confirmation to host", async () => {
@@ -845,4 +975,386 @@ it("only the trusted shell can read or change the interface language", () => {
   expect(handlers.get("goga:get-interface-language")!(shell)).toBe("ru");
   expect(handlers.get("goga:set-interface-language")!(shell, "en")).toBe("en");
   expect(preference.set).toHaveBeenCalledExactlyOnceWith("en");
+});
+
+it("keeps ChatGPT account and model IPC on dedicated trusted shell channels", () => {
+  const handlers = new Map<string, Function>();
+  const assistant = {
+    listChatGPTAccounts: vi.fn(() => [{ id: "id", linked: true }]),
+    signInChatGPTAccount: vi.fn(async () => ({ id: "id", linked: true })),
+    cancelChatGPTAccountSignIn: vi.fn(async () => {}),
+    signOutChatGPTAccount: vi.fn(async () => ({ remoteRevoked: true })),
+    listChatGPTModels: vi.fn(() => [{ id: "model", name: "Model" }]),
+  };
+  registerIPC(
+    { handle: (key: string, fn: Function) => handlers.set(key, fn) } as any,
+    {
+      assistant,
+      window: { webContents: { id: 1 } },
+      shellURL: "file:///app/index.html",
+    } as any,
+  );
+  const shell = {
+    sender: { id: 1 },
+    senderFrame: { url: "file:///app/index.html", parent: null },
+  };
+  const id = "a79a3b8b-d3ff-4899-89e6-4b232fd1f806";
+  const routes = [
+    ["assistant-chatgpt-accounts", assistant.listChatGPTAccounts, []],
+    ["assistant-chatgpt-account-sign-in", assistant.signInChatGPTAccount, [id]],
+    ["assistant-chatgpt-account-cancel", assistant.cancelChatGPTAccountSignIn, []],
+    ["assistant-chatgpt-account-sign-out", assistant.signOutChatGPTAccount, [id]],
+    ["assistant-chatgpt-models", assistant.listChatGPTModels, [id]],
+  ] as const;
+  for (const [channel, target, args] of routes) {
+    const handle = handlers.get("goga:" + channel);
+    expect(handle, channel).toBeDefined();
+    expect(() => handle!({ ...shell, sender: { id: 2 } }, ...args)).toThrow("IPC");
+    expect(() => handle!({
+      ...shell,
+      senderFrame: { ...shell.senderFrame, parent: {} },
+    }, ...args)).toThrow("IPC");
+    expect(() => handle!(shell, ...args, { injected: true })).toThrow();
+    expect(target).not.toHaveBeenCalled();
+    handle!(shell, ...args);
+    expect(target).toHaveBeenCalledExactlyOnceWith(...args);
+  }
+  for (const name of ["assistant-chatgpt-link", "assistant-chatgpt-status", "assistant-chatgpt-cancel"]) {
+    expect(handlers.has("goga:" + name)).toBe(false);
+  }
+  const signIn = handlers.get("goga:assistant-chatgpt-account-sign-in")!;
+  signIn(shell);
+  expect(assistant.signInChatGPTAccount).toHaveBeenLastCalledWith();
+});
+
+it("serves and answers assistant questions only on the trusted shell", () => {
+  const handlers = new Map<string, Function>();
+  const assistant = {
+    pendingQuestion: vi.fn(() => ({ id: "current" })),
+    answerQuestion: vi.fn(),
+  };
+  registerIPC(
+    { handle: (key: string, fn: Function) => handlers.set(key, fn) } as any,
+    { assistant, window: { webContents: { id: 1 } }, shellURL: "file:///app/index.html" } as any,
+  );
+  const shell = { sender: { id: 1 }, senderFrame: { url: "file:///app/index.html", parent: null } };
+  const handle = crypto.randomUUID(), question = crypto.randomUUID();
+  const answer = { action: "accept", optionIds: ["test"] };
+  const routes = [
+    ["assistant-pending-question", assistant.pendingQuestion, [handle, 0]],
+    ["assistant-answer-question", assistant.answerQuestion, [handle, 0, question, answer]],
+  ] as const;
+  for (const [channel, target, args] of routes) {
+    const call = handlers.get("goga:" + channel)!;
+    expect(() => call({ ...shell, sender: { id: 2 } }, ...args)).toThrow("IPC");
+    expect(() => call({ ...shell, senderFrame: { ...shell.senderFrame, parent: {} } }, ...args)).toThrow("IPC");
+    expect(() => call(shell, "bad handle", ...args.slice(1))).toThrow();
+    expect(() => call(shell, ...args, "unexpected")).toThrow();
+    expect(target).not.toHaveBeenCalled();
+    call(shell, ...args);
+    expect(target).toHaveBeenCalledExactlyOnceWith(...args);
+  }
+});
+
+it("serves assistant progress only to the main shell for a valid live turn ticket", () => {
+  const handlers = new Map<string, Function>();
+  const assistant = {
+    progress: vi.fn(() => ({ revision: 4, text: "Safe preview", tools: [] })),
+    send: vi.fn(),
+  };
+  const url = "file:///app/index.html";
+  registerIPC(
+    { handle: (key: string, fn: Function) => handlers.set(key, fn) } as any,
+    { assistant, window: { webContents: { id: 1 } }, shellURL: url } as any,
+  );
+  const shell = { sender: { id: 1 }, senderFrame: { url, parent: null } };
+  const handle = crypto.randomUUID(), ticket = crypto.randomUUID();
+  const live = handlers.get("goga:assistant-progress")!;
+  const send = handlers.get("goga:assistant-send")!;
+  expect(() => live({ ...shell, sender: { id: 2 } }, handle, 0, ticket, 3)).toThrow("IPC");
+  expect(() => live({ ...shell, senderFrame: { url, parent: {} } }, handle, 0, ticket, 3)).toThrow("IPC");
+  expect(() => live(shell, handle, 0, "not-a-ticket", 3)).toThrow();
+  expect(() => live(shell, handle, 0, ticket, -1)).toThrow();
+  expect(() => live(shell, handle, 0, ticket, Number.MAX_SAFE_INTEGER + 1)).toThrow();
+  expect(() => live(shell, handle, 0, ticket, 3, {})).toThrow();
+  expect(assistant.progress).not.toHaveBeenCalled();
+  expect(live(shell, handle, 0, ticket, 3)).toMatchObject({ revision: 4 });
+  expect(assistant.progress).toHaveBeenCalledExactlyOnceWith(handle, 0, ticket, 3);
+  const prompt = { question: "Synthetic" };
+  expect(() => send(shell, handle, 0, prompt, "not-a-ticket")).toThrow();
+  send(shell, handle, 0, prompt, ticket);
+  send(shell, handle, 0, prompt);
+  expect(assistant.send.mock.calls).toEqual([
+    [handle, 0, prompt, ticket],
+    [handle, 0, prompt],
+  ]);
+});
+
+it("validates the optional assistant cancel ticket on the trusted shell and preserves legacy calls", () => {
+  const handlers = new Map<string, Function>();
+  const cancel = vi.fn();
+  const url = "file:///app/index.html";
+  registerIPC(
+    { handle: (key: string, fn: Function) => handlers.set(key, fn) } as any,
+    { assistant: { cancel }, window: { webContents: { id: 1 } }, shellURL: url } as any,
+  );
+  const shell = { sender: { id: 1 }, senderFrame: { url, parent: null } };
+  const handle = crypto.randomUUID(), ticket = crypto.randomUUID();
+  const call = handlers.get("goga:assistant-cancel")!;
+  expect(() => call({ ...shell, sender: { id: 2 } }, handle, 0, ticket)).toThrow("IPC");
+  expect(() => call({ ...shell, senderFrame: { url, parent: {} } }, handle, 0, ticket)).toThrow("IPC");
+  expect(() => call(shell, handle, 0, "not-a-ticket")).toThrow();
+  expect(() => call(shell, handle, 0, ticket, "extra")).toThrow();
+  expect(cancel).not.toHaveBeenCalled();
+  call(shell, handle, 0, ticket);
+  call(shell, handle, 0);
+  expect(cancel.mock.calls).toEqual([[handle, 0, ticket], [handle, 0]]);
+});
+
+it("finishes from evidence only with a trusted shell and owner-issued checkpoint; renderer cannot provide evidence or commands", () => {
+  const handlers = new Map<string, Function>();
+  const finishFromEvidence = vi.fn();
+  const url = "file:///app/index.html";
+  registerIPC(
+    { handle: (key: string, fn: Function) => handlers.set(key, fn) } as any,
+    { assistant: { finishFromEvidence }, window: { webContents: { id: 1 } }, shellURL: url } as any,
+  );
+  const event = { sender: { id: 1 }, senderFrame: { url, parent: null } };
+  const h = crypto.randomUUID(), c = crypto.randomUUID(), token = crypto.randomUUID();
+  const call = handlers.get("goga:assistant-finish-from-evidence")!;
+  expect(() => call({ ...event, sender: { id: 2 } }, h, 1, c, token)).toThrow("IPC");
+  expect(() => call({ ...event, senderFrame: { url, parent: {} } }, h, 1, c)).toThrow("IPC");
+  expect(() => call(event, h, 1)).toThrow();
+  expect(() => call(event, h, -1, c)).toThrow();
+  expect(() => call(event, h, 1, "not-an-id")).toThrow();
+  expect(() => call(event, h, 1, c, token, { evidence: "untrusted" })).toThrow();
+  expect(finishFromEvidence).not.toHaveBeenCalled();
+  call(event, h, 1, c, token);
+  call(event, h, 1, c);
+  expect(finishFromEvidence.mock.calls).toEqual([[h, 1, c, token], [h, 1, c]]);
+});
+
+it("retries an assistant request only from the trusted shell and with a host ticket", () => {
+  const handlers = new Map<string, Function>();
+  const retry = vi.fn();
+  const url = "file:///app/index.html";
+  registerIPC(
+    { handle: (key: string, fn: Function) => handlers.set(key, fn) } as any,
+    { assistant: { retry }, window: { webContents: { id: 1 } }, shellURL: url } as any,
+  );
+  const shell = { sender: { id: 1 }, senderFrame: { url, parent: null } };
+  const h = crypto.randomUUID(), checkpoint = crypto.randomUUID(), token = crypto.randomUUID();
+  const call = handlers.get("goga:assistant-retry")!;
+  expect(call).toBeDefined();
+  expect(() => call({ ...shell, sender: { id: 2 } }, h, 0, checkpoint)).toThrow("IPC");
+  expect(() => call({ ...shell, senderFrame: { url, parent: {} } }, h, 0, checkpoint)).toThrow("IPC");
+  expect(() => call(shell, h, 0)).toThrow();
+  expect(() => call(shell, h, -1, checkpoint)).toThrow();
+  expect(() => call(shell, h, 0, "not-a-checkpoint")).toThrow();
+  expect(() => call(shell, h, 0, checkpoint, { question: "Untrusted replacement" })).toThrow();
+  expect(() => call(shell, h, 0, checkpoint, token, { operationMode: "auto" })).toThrow();
+  expect(retry).not.toHaveBeenCalled();
+  call(shell, h, 0, checkpoint);
+  call(shell, h, 0, checkpoint, token);
+  expect(retry.mock.calls).toEqual([[h, 0, checkpoint], [h, 0, checkpoint, token]]);
+});
+
+it("only dismisses a catalog proposal for the trusted shell and exact card identity", () => {
+  const handlers = new Map<string, Function>();
+  const assistant = { dismissCatalogProposal: vi.fn() };
+  const url = "file:///app/index.html";
+  registerIPC(
+    { handle: (key: string, fn: Function) => handlers.set(key, fn) } as any,
+    { assistant, window: { webContents: { id: 1 } }, shellURL: url } as any,
+  );
+  const shell = { sender: { id: 1 }, senderFrame: { url, parent: null } };
+  const call = handlers.get("goga:assistant-dismiss-catalog-proposal")!;
+  const h = crypto.randomUUID(), id = "a".repeat(64);
+  expect(call).toBeTypeOf("function");
+  expect(() => call({ ...shell, sender: { id: 2 } }, h, 0, 1, id)).toThrow("IPC");
+  for (const args of [[h, -1, 1, id], [h, 0, "1", id], [h, 0, 1, "filename"], [h, 0, 1, id, {}]])
+    expect(() => call(shell, ...args)).toThrow();
+  expect(assistant.dismissCatalogProposal).not.toHaveBeenCalled();
+  call(shell, h, 0, 1, id);
+  expect(assistant.dismissCatalogProposal).toHaveBeenCalledExactlyOnceWith(h, 0, 1, id);
+});
+
+it("resets assistant history only for the trusted shell and undoes only with a host-issued ticket", () => {
+  const handlers = new Map<string, Function>();
+  const assistant = { beginReset: vi.fn(), undoReset: vi.fn() };
+  const url = "file:///app/index.html";
+  registerIPC(
+    { handle: (key: string, fn: Function) => handlers.set(key, fn) } as any,
+    { assistant, window: { webContents: { id: 1 } }, shellURL: url } as any,
+  );
+  const shell = { sender: { id: 1 }, senderFrame: { url, parent: null } };
+  const handle = crypto.randomUUID(), ticket = crypto.randomUUID();
+  const begin = handlers.get("goga:assistant-begin-reset")!;
+  const undo = handlers.get("goga:assistant-undo-reset")!;
+  expect(begin).toBeTypeOf("function");
+  expect(undo).toBeTypeOf("function");
+  expect(() => begin({ ...shell, sender: { id: 2 } }, handle, 0)).toThrow("IPC");
+  expect(() => begin({ ...shell, sender: { id: 2 } }, handle, 0, true)).toThrow("IPC");
+  expect(() => begin(shell, handle, -1)).toThrow();
+  expect(() => begin(shell, handle, 0, false)).toThrow();
+  expect(() => begin(shell, handle, 0, { immediate: true })).toThrow();
+  expect(() => undo(shell, handle, 1)).toThrow();
+  expect(() => undo(shell, handle, 1, ticket, [])).toThrow();
+  expect(assistant.beginReset).not.toHaveBeenCalled();
+  expect(assistant.undoReset).not.toHaveBeenCalled();
+  begin(shell, handle, 0);
+  undo(shell, handle, 1, ticket);
+  expect(assistant.beginReset).toHaveBeenCalledExactlyOnceWith(handle, 0);
+  begin(shell, handle, 1, true);
+  expect(assistant.beginReset).toHaveBeenNthCalledWith(2, handle, 1, true);
+  expect(assistant.undoReset).toHaveBeenCalledExactlyOnceWith(handle, 1, ticket);
+});
+
+it("binds a live Auto switch to the trusted main frame and exact argument shape", () => {
+  const handlers = new Map<string, Function>();
+  const assistant = { setLiveAuto: vi.fn(async () => true) };
+  const url = "file:///app/index.html";
+  registerIPC(
+    { handle: (key: string, fn: Function) => handlers.set(key, fn) } as any,
+    { assistant, window: { webContents: { id: 1 } }, shellURL: url } as any,
+  );
+  const shell = { sender: { id: 1 }, senderFrame: { url, parent: null } };
+  const handle = crypto.randomUUID(), token = crypto.randomUUID();
+  const update = handlers.get("goga:assistant-set-live-auto")!;
+  expect(update).toBeTypeOf("function");
+  expect(() => update({ ...shell, senderFrame: { url, parent: {} } }, handle, 0, token, true)).toThrow("IPC");
+  expect(() => update(shell, handle, -1, token, true)).toThrow();
+  expect(() => update(shell, handle, 0, undefined, true)).toThrow();
+  expect(() => update(shell, handle, 0, token, "yes")).toThrow();
+  expect(() => update(shell, handle, 0, token, true, { approve: true })).toThrow();
+  expect(assistant.setLiveAuto).not.toHaveBeenCalled();
+  update(shell, handle, 0, token, true);
+  expect(assistant.setLiveAuto).toHaveBeenCalledExactlyOnceWith(handle, 0, token, true);
+});
+
+it("seals deferred interaction decisions behind the trusted assistant shell and a strict shape", () => {
+  const handlers = new Map<string, Function>();
+  const assistant = { resolveInteraction: vi.fn(), continueInteraction: vi.fn() };
+  const url = "file:///app/index.html";
+  registerIPC(
+    { handle: (key: string, fn: Function) => handlers.set(key, fn) } as any,
+    { assistant, window: { webContents: { id: 1 } }, shellURL: url } as any,
+  );
+  const shell = { sender: { id: 1 }, senderFrame: { url, parent: null } };
+  const handle = crypto.randomUUID(), interaction = crypto.randomUUID();
+  const resolve = handlers.get("goga:assistant-resolve-interaction")!;
+  const proceed = handlers.get("goga:assistant-continue-interaction")!;
+  expect(resolve).toBeDefined();
+  expect(proceed).toBeDefined();
+  const decision = { kind: "action", allow: true };
+  for (const bad of [
+    { kind: "action", allow: "yes" },
+    { ...decision, scope: "foreign" },
+    { kind: "question", answer: { action: "accept", text: "answer", autorun: true } },
+    { kind: "question", answer: { action: "decline", optionIds: ["still-accept"] } },
+    { kind: "question", answer: { action: "accept" } },
+  ]) expect(() => resolve(shell, handle, 0, interaction, bad)).toThrow();
+  expect(() => resolve({ ...shell, sender: { id: 2 } }, handle, 0, interaction, decision)).toThrow("IPC");
+  expect(() => proceed({ ...shell, senderFrame: { url, parent: {} } }, handle, 0, interaction)).toThrow("IPC");
+  expect(() => proceed(shell, handle, -1, interaction)).toThrow();
+  expect(() => proceed(shell, handle, 0, interaction, crypto.randomUUID(), "extra")).toThrow();
+  expect(assistant.resolveInteraction).not.toHaveBeenCalled();
+  expect(assistant.continueInteraction).not.toHaveBeenCalled();
+  resolve(shell, handle, 0, interaction, decision);
+  proceed(shell, handle, 0, interaction);
+  expect(assistant.resolveInteraction).toHaveBeenCalledExactlyOnceWith(handle, 0, interaction, decision);
+  expect(assistant.continueInteraction).toHaveBeenCalledExactlyOnceWith(handle, 0, interaction);
+  const turnToken = crypto.randomUUID();
+  const modes = { operationMode: "review", autonomous: false };
+  for (const bad of [
+    { operationMode: "unsafe" }, { autonomous: "yes" }, { ...modes, approve: true },
+  ]) expect(() => proceed(shell, handle, 0, interaction, turnToken, bad)).toThrow();
+  proceed(shell, handle, 0, interaction, turnToken, modes);
+  expect(assistant.continueInteraction).toHaveBeenNthCalledWith(2, handle, 0, interaction, turnToken, modes);
+  proceed(shell, handle, 0, interaction, null, { operationMode: "plan" });
+  expect(assistant.continueInteraction).toHaveBeenNthCalledWith(3, handle, 0, interaction, undefined, { operationMode: "plan" });
+});
+
+it("correlates identical failures to the exact validated read and keeps cancellation and malformed requests out", async () => {
+  const handlers = new Map<string, Function>();
+  const fileError = new Error("Same physical failure");
+  const contractError = new Error("Same physical failure");
+  const gitError = new Error("Same physical failure");
+  let failFile!: (error: Error) => void;
+  let failContract!: (error: Error) => void;
+  const refs = [
+    "ee89a66b-dd1d-4aca-b62b-c6b12f7848ca",
+    "70f35b93-4cd5-4c46-bc3c-58c6bb80e53c",
+    "1fca14fc-5b06-43a5-85a7-f81a11f7461d",
+  ];
+  const service = {
+    readOverviewFile: vi.fn(() => new Promise((_ok, fail) => { failFile = fail; })),
+    readOverviewContract: vi.fn(() => new Promise((_ok, fail) => { failContract = fail; })),
+    readGitSummary: vi.fn(async () => { throw gitError; }),
+    recordDesktopFailure: vi.fn(async (_scope, _method, error) =>
+      error === fileError ? refs[0] : error === contractError ? refs[1] : refs[2]),
+  };
+  registerIPC({ handle: (key: string, fn: Function) => handlers.set(key, fn) } as any, {
+    service, settings: {}, window: { webContents: { id: 1 } }, shellURL: "file:///app/index.html",
+  } as any);
+  const event = { sender: { id: 1 }, senderFrame: { url: "file:///app/index.html", parent: null } };
+  const read = handlers.get("goga:read-request")!;
+  const result = (diagnosticRef: string, scope: string) => ({
+    desktopOperationFailure: 1, message: "Same physical failure", diagnosticRef, scope,
+  });
+  const file = read(event, "file", "readOverviewFile", ["project-a", "src/README.md"]);
+  const contract = read(event, "contract", "readOverviewContract", ["project-b", "src/cell"]);
+  await Promise.resolve();
+  failContract(contractError);
+  await expect(contract).resolves.toEqual(result(refs[1]!, "project-b"));
+  failFile(fileError);
+  await expect(file).resolves.toEqual(result(refs[0]!, "project-a"));
+  await expect(read(event, "git", "readGitSummary", ["project-a"]))
+    .resolves.toEqual(result(refs[2]!, "project-a"));
+  expect(service.recordDesktopFailure.mock.calls.map(call => call.slice(0, 4))).toEqual([
+    ["project-b", "readOverviewContract", contractError, "src/cell"],
+    ["project-a", "readOverviewFile", fileError, "src/README.md"],
+    ["project-a", "readGitSummary", gitError, undefined],
+  ]);
+
+  await expect(read(event, "malformed", "readOverviewFile", ["project-a", "../private"]))
+    .rejects.toThrow();
+  const cancel = read(event, "cancelled", "readOverviewFile", ["project-a", "src/README.md"]);
+  await Promise.resolve();
+  handlers.get("goga:cancel-read")!(event, "cancelled");
+  await expect(cancel).rejects.toThrow();
+  failFile(fileError);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(service.recordDesktopFailure).toHaveBeenCalledTimes(3);
+});
+
+it("does not rebind a failed read to the replacement registered under the same project id", async () => {
+  const handlers = new Map<string, Function>();
+  const generation = Symbol("journal generation");
+  const error = new Error("Physical read failed");
+  const scope = "fixture-project";
+  let owner = "original physical workspace";
+  let fail!: () => void;
+  const service = {
+    readOverviewSchema: vi.fn(() => new Promise((_ok, reject) => { fail = () => reject(error); })),
+    desktopDiagnosticGeneration: vi.fn(() => generation),
+    assistantOwner: vi.fn(async () => owner),
+    recordDesktopFailure: vi.fn(async (_scope, _method, _error, _target, _outcome, _generation, expected) =>
+      expected === owner ? "ee89a66b-dd1d-4aca-b62b-c6b12f7848ca" : undefined),
+  };
+  registerIPC({ handle: (key: string, fn: Function) => handlers.set(key, fn) } as any, {
+    service, settings: {}, window: { webContents: { id: 1 } }, shellURL: "file:///app/index.html",
+  } as any);
+  const event = { sender: { id: 1 }, senderFrame: { url: "file:///app/index.html", parent: null } };
+  const result = handlers.get("goga:read-request")!(event, "map", "readOverviewSchema", [scope]);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(service.assistantOwner).toHaveBeenCalledExactlyOnceWith(scope);
+  owner = "replacement physical workspace";
+  fail();
+  await expect(result).rejects.toBe(error);
+  expect(service.recordDesktopFailure).toHaveBeenCalledExactlyOnceWith(
+    scope, "readOverviewSchema", error, undefined, undefined, generation, "original physical workspace",
+  );
 });

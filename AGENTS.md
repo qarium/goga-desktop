@@ -2,6 +2,12 @@
 
 Goga Desktop is a macOS Electron app for working with local projects, topic working copies, and Goga pipelines. Desktop manages the interface, host integration, and run state; Goga CLI defines and runs the pipelines, and Docker supplies their runtime. Change Desktop here, not the external Goga project. See the [README](README.md) for the user journey.
 
+## Assistant architecture
+
+- Use each agent's supported harness and its built-in tools as shipped. Let the harness own the agent loop, context management, questions, and tool calls. Desktop owns the UI, project/topic session routing, and how native approvals and tool activity are displayed.
+- Do not add, wrap, or substitute model-facing tools for ordinary shell, file, search, or Git work. For Git conflicts, use the harness's Bash and file tools to inspect the real working tree and index, apply the requested fix, and verify it. Do not expose or extend `git_conflict` / `resolve_git_conflict` as alternatives. Desktop's existing **Finish merge** and **Abort merge** remain user actions; resolving conflicts does not rerun the original Desktop operation.
+- The only permitted Desktop-owned assistant tool today is Desktop diagnostics, for state that belongs to the app and is not available to the harness. Add another only if the maintainer explicitly authorizes it for a Desktop-specific feature. Context badges and skills can guide the task; they do not grant permissions, replace tools, or change the tool set.
+
 ## Start a session
 
 1. Run `git rev-parse --show-toplevel` and `git status --short --branch`. Verify that `origin` identifies `qarium/goga-desktop` without copying private paths or credentials into reports. The primary branch is `main`, tracking `origin/main`. Preserve unrelated edits. Do not create another checkout or worktree without explicit permission.
@@ -12,6 +18,7 @@ Goga Desktop is a macOS Electron app for working with local projects, topic work
 
 | If the task concerns… | Start here |
 | --- | --- |
+| Contextual assistant, conversations and actions | [Panel and sources](src/renderer/assistant), [host-owned sessions and scoped tools](src/host/assistant), [runtime qualification](guides/assistant-runtimes.md). Opening a source must not send; a draft is not a file write. |
 | UI, project navigation, drafts | [React shell](src/renderer/App.tsx) and its feature components under [renderer](src/renderer/) |
 | Windows, native panels, preload or IPC | [Electron entry](src/main/index.ts), [preload](src/main/preload.ts), [IPC handlers](src/main/ipc.ts) |
 | Git, files, context ownership or launching Goga | [HostService](src/host/service.ts), then the corresponding [host module](src/host/) |

@@ -26,6 +26,7 @@ import { createNavigation } from "./navigation/extension";
 import type { NavigationPresentation } from "./navigation/types";
 
 export interface OverviewEditorCommands {
+  readAssistantState: () => import("@codemirror/state").EditorState | undefined;
   find: () => void;
   replace: () => void;
   goToDefinition: () => void;
@@ -33,11 +34,13 @@ export interface OverviewEditorCommands {
 }
 
 export interface OverviewEditorProps {
+  projectNavigation?: import("./navigation/project").ProjectNavigation;
   path: string;
   value: string;
   onChange: (value: string) => void;
   onSave?: () => void;
   readOnly?: boolean;
+  canEdit?: () => boolean;
   active?: boolean;
   onNavigationChange?: (state: NavigationPresentation) => void;
   /** Must belong to this file and context, just like the supplied source text. */
@@ -89,10 +92,12 @@ function OverviewFileEditor({
   onChange,
   onSave,
   readOnly,
+  canEdit,
   memory,
   commands,
   active = true,
   onNavigationChange,
+  projectNavigation,
 }: OverviewEditorProps) {
   const description = resolveOverviewLanguage(path);
   const builtin =
@@ -107,10 +112,12 @@ function OverviewFileEditor({
   save.current = onSave;
   const report = useRef(onNavigationChange);
   report.current = onNavigationChange;
+  const project = useRef(projectNavigation);
+  project.current = projectNavigation;
   const languageId = resolveNavigationLanguage(path);
   const [navigation] = useState(() =>
     createNavigation({
-      languageId,
+      languageId, path, project: () => project.current,
       ready: false,
       active,
       onReport: (presentation) => report.current?.(presentation),
@@ -119,6 +126,7 @@ function OverviewFileEditor({
   useImperativeHandle(
     commands,
     () => ({
+      readAssistantState(){return view.current?.state;},
       find() {
         if (view.current) openOverviewSearch(view.current);
       },
@@ -192,9 +200,11 @@ function OverviewFileEditor({
       <YamlEditor
         onView={(current) => {
           view.current = current;
+          if (current) project.current?.attach(path, current);
         }}
         value={value}
         onChange={onChange}
+        canEdit={canEdit}
         readOnly={readOnly}
         memory={memory}
         plainText={!builtin}

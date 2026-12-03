@@ -2,6 +2,8 @@ import { t } from "../shared/i18n";
 import type { TerminalSessionRef } from "../shared/terminal";
 
 export interface TerminalTransportSource {
+  /** Shell integration capability; forwarded only to the dedicated xterm view. */
+  commandToken?: string;
   pause(): void;
   resume(): void;
   input(text: string): void;
@@ -29,6 +31,7 @@ export type PrepareTerminalScreen = (
 import { terminalSessionRefSchema } from "../shared/terminal";
 import {
   TERMINAL_SOURCE_BYTES,
+  type TerminalExcerpt,
   type TerminalGrant,
 } from "../shared/terminal-screen";
 import { FLOW_LIMIT } from "./terminal-flow";
@@ -54,6 +57,7 @@ export interface TerminalTransportView {
     bounds: TerminalSurfaceBounds,
     interactive?: boolean,
   ): void;
+  excerpt?(ref:TerminalSessionRef):Promise<TerminalExcerpt>;
   hide(): void;
   dispose(): void;
 }
@@ -173,6 +177,7 @@ export class TerminalTransport {
     entry.bound = true;
     try {
       entry.view.attach(entry.ref, {
+        ...(source.commandToken && {commandToken:source.commandToken}),
         pause: () => {
           if (!entry.draining) source.pause();
         },
@@ -271,6 +276,14 @@ export class TerminalTransport {
       this.views.delete(entry.view);
       if (this.current === entry.view) this.current = undefined;
     }
+  }
+  async excerpt(ref:TerminalSessionRef):Promise<TerminalExcerpt>{
+    const entry=this.entries.get(this.key(ref));
+    if(!entry||!entry.bound||!entry.view.excerpt)throw Error(t("hostTerminal.screenMissing"));
+    this.assertReady(entry);
+    const text=await entry.view.excerpt(ref);
+    if(this.entries.get(this.key(ref))!==entry||entry.failed||entry.disposed)throw Error(t("hostTerminal.screenMissing"));
+    return text;
   }
   hide(): void {
     for (const view of this.views) view.hide();

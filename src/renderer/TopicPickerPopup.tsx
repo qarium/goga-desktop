@@ -1,3 +1,4 @@
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import {
@@ -37,6 +38,8 @@ const failureMessage = () =>
 // A native layer is necessary only above another native surface, not above
 // completed-run output or ordinary React pages. Standalone hosts keep it on.
 const NativeTopicPopupContext = createContext(true);
+const AssistPopupContext = createContext<{ suspend(): Promise<void>; resume(): void } | null>(null);
+export const useAssistPopup = () => useContext(AssistPopupContext);
 export const NativeTopicPopupProvider = NativeTopicPopupContext.Provider;
 export function useNativeTopicPopup() {
   return useContext(NativeTopicPopupContext) && hasNativeTopicPopup();
@@ -77,12 +80,34 @@ export function TopicPickerPopup({
   domPortal?: boolean;
 }) {
   useLocale();
-  const native = useNativeTopicPopup();
+  const nativeAvailable = useNativeTopicPopup();
+  const [paused, setPaused] = useState(false);
+  const [errorSuspended, setErrorSuspended] = useState(false);
+  const [error, setError] = useState<{ text: string; id: string }>();
+  const pausing = useRef(false);
+  const releaseOwned = useRef<(() => Promise<void>) | null>(null);
+  const native = nativeAvailable && !paused;
+  const assistLayer = {
+    suspend: async () => {
+      pausing.current = true;
+      // A failed launch already released its native view. Hide the exact
+      // surviving alert, rather than mounting a new native launch on return.
+      if (error) setErrorSuspended(true);
+      else setPaused(true);
+      try { await releaseOwned.current?.(); }
+      catch (e) {
+        pausing.current = false;
+        setPaused(false);
+        setErrorSuspended(false);
+        throw e;
+      }
+    },
+    resume: () => { pausing.current = false; setPaused(false); setErrorSuspended(false); },
+  };
   const close = useRef(onClose);
   close.current = onClose;
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
   const [styled, setStyled] = useState(false);
-  const [error, setError] = useState("");
   const layer = useRef<{ id: string; alive: boolean; fail: () => void } | null>(
     null,
   );
@@ -95,7 +120,7 @@ export function TopicPickerPopup({
     let timer: ReturnType<typeof setTimeout> | undefined;
     const listeners: (() => void)[] = [];
     const off = api.onTopicPopupClosed!((closedId) => {
-      if (!disposed && closedId === id) close.current();
+      if (!disposed && !pausing.current && closedId === id) close.current();
     });
     // React unmount only starts IPC cleanup. A replacement must keep the whole
     // release chain, including an intermediate menu cancelled before it opened.
@@ -122,6 +147,7 @@ export function TopicPickerPopup({
       },
       release,
     };
+    releaseOwned.current = release;
     activePopup = active;
     const state = {
       id,
@@ -132,13 +158,13 @@ export function TopicPickerPopup({
         off();
         void release().catch(() => {});
         setContainer(null);
-        setError(failureMessage());
+        setError({ text: failureMessage(), id });
       },
     };
     layer.current = state;
     setContainer(null);
     setStyled(false);
-    setError("");
+    setError(undefined);
     const open = () => {
       if (disposed || !state.alive) return;
       clearTimeout(timer);
@@ -234,6 +260,7 @@ export function TopicPickerPopup({
     } else open();
     return () => {
       disposed = true;
+      if (releaseOwned.current === release) releaseOwned.current = null;
       state.alive = false;
       if (layer.current === state) layer.current = null;
       clearTimeout(timer);
@@ -296,23 +323,27 @@ export function TopicPickerPopup({
     };
   }, [container, styled]);
 
+  if (paused) return null;
+  const wrapped = <AssistPopupContext.Provider value={assistLayer}>{children}</AssistPopupContext.Provider>;
   if (!native)
     return domPortal ? (
       <DomTopicPickerPopup anchor={anchor} width={preferredWidth}>
-        {children}
+        {wrapped}
       </DomTopicPickerPopup>
     ) : (
-      children
+      wrapped
     );
   if (error)
     return createPortal(
-      <div className="topic-popup-error" role="alert">
-        <p>{error}</p>
+      <div className="topic-popup-error" role="alert" style={errorSuspended ? { display: "none" } : undefined}>
+        <p>{error.text}<FailureHelp owner={null} occurrenceId={error.id}
+          diagnosticOperation="workspace.topic-picker.open" action={tr("assistantErrors.popup")}
+          error={error.text} suspend={assistLayer.suspend} resume={assistLayer.resume}/></p>
         <button type="button" onClick={onClose}>{tr("topics.closeMenu")}</button>
       </div>,
       document.body,
     );
-  return container ? createPortal(children, container) : null;
+  return container ? createPortal(wrapped, container) : null;
 }
 
 /** Escape clipped header/retained ancestors without creating a native surface.

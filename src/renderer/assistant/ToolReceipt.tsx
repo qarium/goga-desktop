@@ -1,0 +1,497 @@
+import { useState, type ReactNode } from "react";
+import { ChevronRight } from "lucide-react";
+import {
+  isAssistantCatalogDocumentName,
+  isAssistantPipelineCreateFailure,
+  isAssistantSkillId,
+  isAssistantWorkspaceToolArgument,
+  isAssistantWorkspaceReadFailure,
+  isAssistantWorkspaceToolName,
+  type AssistantToolActivity,
+} from "../../shared/assistant";
+import { t } from "../../shared/i18n";
+import { isAssistantWorkspaceLocatorPath } from "../../shared/assistant-workspace-path";
+import { isOverviewPath } from "../../shared/project-overview";
+import { useLocale } from "../useLocale";
+
+const operationLabels = {
+  "file.create": "assistant.interactionCreateFile",
+  patch: "assistant.interactionEditFile",
+  workspace_list: "assistant.toolListWorkspace",
+  workspace_find: "assistant.toolFindWorkspace",
+  workspace_search: "assistant.toolSearchWorkspace",
+  workspace_read: "assistant.toolReadWorkspace",
+  workspace_replace: "assistant.toolReplaceWorkspace",
+  create_project_pipeline: "assistant.toolCreatePipeline",
+  propose_action: "assistant.toolPrepareAction",
+  git_status: "assistant.toolGitStatus",
+  git_diff: "assistant.gitDiff",
+  git_conflict: "assistant.toolReadConflict",
+  resolve_git_conflict: "assistant.toolResolveConflict",
+  bash_check: "assistant.toolBashCheck",
+} as const;
+
+const workspaceToolLabels = {
+  read: ["assistant.toolReadWorkspace", "assistant.toolPath"],
+  glob: ["assistant.toolFindWorkspace", "assistant.toolPattern"],
+  grep: ["assistant.toolSearchWorkspace", "assistant.toolQuery"],
+} as const;
+
+const patchToolReasons = {
+  review_unavailable: "assistant.toolPatchReviewUnavailable",
+  save_unverified: "assistant.toolPatchSaveUnverified",
+} as const;
+
+const pipelineInfoReasons = {
+  invalid_request: "assistant.pipelineInfoReason.invalid_request",
+  file_unavailable: "assistant.pipelineInfoReason.file_unavailable",
+  changed: "assistant.pipelineInfoReason.changed",
+  command_failed: "assistant.pipelineInfoReason.command_failed",
+  invalid_card: "assistant.pipelineInfoReason.invalid_card",
+  unavailable: "assistant.pipelineInfoReason.unavailable",
+  timeout: "assistant.pipelineInfoReason.timeout",
+  output_limit: "assistant.pipelineInfoReason.output_limit",
+} as const;
+
+const webToolReasons = {
+  invalid_input: "assistant.webToolReason.invalid_input",
+  unsafe_url: "assistant.webToolReason.unsafe_url",
+  exa_access: "assistant.webToolReason.exa_access",
+  exa_rate_limit: "assistant.webToolReason.exa_rate_limit",
+  exa_response: "assistant.webToolReason.exa_response",
+  exa_unavailable: "assistant.webToolReason.exa_unavailable",
+  cancelled: "assistant.webToolReason.cancelled",
+  timeout: "assistant.webToolReason.timeout",
+} as const;
+
+const pipelineDiagnosticCodes = [
+  "unknown_stage", "duplicate_stage", "invalid_dependency", "invalid_workflow", "invalid_yaml",
+  "pipeline_missing", "invalid_pipeline", "template_error", "environment", "command_error",
+] as const;
+
+function pipelineDiagnostic(value: unknown) {
+  if (!value || typeof value !== "object") return undefined;
+  const { code, line, column } = value as Record<string, unknown>;
+  const known = pipelineDiagnosticCodes.find((item) => item === code);
+  if (!known) return undefined;
+  const position = typeof line === "number" && Number.isSafeInteger(line) && line > 0
+    ? typeof column === "number" && Number.isSafeInteger(column) && column > 0
+      ? t("assistant.pipelineInfoLineColumn", { line, column })
+      : t("assistant.pipelineInfoLine", { line })
+    : undefined;
+  return { message: t(`assistant.pipelineInfoDiagnostic.${known}`), position };
+}
+
+const stateLabels = {
+  running: "assistant.toolRunning",
+  completed: "assistant.toolCompleted",
+  failed: "assistant.toolFailed",
+  cancelled: "assistant.toolCancelled",
+  unknown: "assistant.toolUnknown",
+} as const;
+
+function decode(receipt?: string): Record<string, unknown> | undefined {
+  try {
+    const row: unknown = JSON.parse(receipt ?? "");
+    if (row && typeof row === "object" && !Array.isArray(row))
+      return row as Record<string, unknown>;
+  } catch {
+    /* Older host diagnostics can be plain text. */
+  }
+  return undefined;
+}
+
+/** Only a persisted host receipt can invalidate a newly created catalog file. */
+export function createdWorkspacePath(receipt?: string): string | undefined {
+  const row = decode(receipt);
+  if (
+    !row || Object.keys(row).length !== 3 ||
+    row.created !== true ||
+    typeof row.path !== "string"
+  ) return undefined;
+  if (row.operation === "file.create") return isOverviewPath(row.path) ? row.path : undefined;
+  if (row.operation !== "create_project_pipeline") return undefined;
+  const name = /^\.goga\/pipelines\/([^/]+)\.yml$/.exec(row.path)?.[1];
+  return isAssistantCatalogDocumentName(name) ? row.path : undefined;
+}
+
+function receiptState(
+  row?: Record<string, unknown>,
+): AssistantToolActivity["state"] | undefined {
+  if (!row) return undefined;
+  if (typeof row.exitCode === "number")
+    return row.exitCode === 0 ? "completed" : "failed";
+  if (row.exitCode === null) return "failed";
+  if (row.operation === "web_search" || row.operation === "web_fetch") {
+    if (typeof row.reason === "string" && Object.hasOwn(webToolReasons, row.reason))
+      return row.reason === "cancelled" ? "cancelled" : "failed";
+    if (row.reason !== undefined) return undefined;
+    const returned = row.operation === "web_search" ? Array.isArray(row.sources) : !!(text(row.title) || text(row.text));
+    return returned ? "completed" : undefined;
+  }
+  if (
+    row.status === "saved" ||
+    row.read === true ||
+    row.written === true ||
+    typeof row.diff === "string"
+  )
+    return "completed";
+  if (
+    typeof row.status === "string" &&
+    ["not-saved", "partial", "uncertain"].includes(row.status)
+  )
+    return "failed";
+  return undefined;
+}
+
+type Item = {
+  key: string;
+  name?: string;
+  state?: AssistantToolActivity["state"];
+  argument?: string;
+  receipt?: string;
+  pipelineCreateFailure?: AssistantToolActivity["pipelineCreateFailure"];
+  readFailure?: AssistantToolActivity["readFailure"];
+};
+
+function activityRows(
+  activity: readonly AssistantToolActivity[],
+  receipts: readonly string[],
+): Item[] {
+  const correlated = new Map<string, number>();
+  const items: Item[] = activity.map(
+    ({ id, name, state, argument, receipt, pipelineCreateFailure, readFailure }) => {
+      if (receipt !== undefined)
+        correlated.set(receipt, (correlated.get(receipt) ?? 0) + 1);
+      return { key: "call-" + id, name, state, argument, receipt, pipelineCreateFailure, readFailure };
+    },
+  );
+  receipts.forEach((receipt, index) => {
+    const matches = correlated.get(receipt) ?? 0;
+    if (matches > 0) {
+      correlated.set(receipt, matches - 1);
+    } else {
+      items.push({ key: "receipt-" + index, receipt });
+    }
+  });
+  return items;
+}
+
+type Receipt = NonNullable<ReturnType<typeof decode>>;
+type Field = { label: string; value: string };
+
+function text(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function pipelineInfo(row: Receipt) {
+  const stageIds = row.stageIds;
+  const ids = row.reason === undefined && row.exitCode === 0 &&
+    Array.isArray(stageIds) && row.stageCount === stageIds.length &&
+    stageIds.every((id): id is string => typeof id === "string" &&
+      /^[\p{L}\p{N}_][\p{L}\p{M}\p{N}._:@-]{0,179}$/u.test(id))
+    ? stageIds : undefined;
+  const diagnostic = ids ? undefined : pipelineDiagnostic(row.diagnostic);
+  const reason = ids ? undefined :
+    typeof row.reason === "string" && Object.hasOwn(pipelineInfoReasons, row.reason)
+      ? t(pipelineInfoReasons[row.reason as keyof typeof pipelineInfoReasons])
+      : t("assistantHost.pipelineInfoFailed");
+  return { ids, diagnostic, reason };
+}
+
+function commandFromPipelinePath(value: unknown): string | undefined {
+  const name = typeof value === "string" ? /^\.goga\/pipelines\/([^/]+)\.yml$/.exec(value)?.[1] : undefined;
+  if (!isAssistantCatalogDocumentName(name)) return undefined;
+  // Modern Bash accepts an unquoted catalog stem, unlike the legacy
+  // pipeline check's presentation of the configured Goga command.
+  return "goga pipeline " + name + " --info";
+}
+
+function Fields({ fields }: { fields: Field[] }) {
+  return <dl className="assistant-tool-fields">
+    {fields.map(({ label, value }) => <div key={label}>
+      <dt>{label}</dt><dd>{value}</dd>
+    </div>)}
+  </dl>;
+}
+
+function ToolDetails({ fields, result, state }: {
+  fields: Field[];
+  result?: ReactNode;
+  state?: Item["state"];
+}) {
+  return <div className="assistant-tool-details">
+    <section>
+      <h4>{t("assistant.toolCallContext")}</h4>
+      {fields.length ? <Fields fields={fields} /> : <p>{t("assistant.toolNoInput")}</p>}
+    </section>
+    <section>
+      <h4>{t("assistant.toolResult")}</h4>
+      {result ?? <p>{t(state === "running" ? "assistant.toolPendingResult" : "assistant.toolNoResult")}</p>}
+    </section>
+  </div>;
+}
+
+const exitCode = (value: unknown): string | undefined =>
+  typeof value === "number" && Number.isSafeInteger(value) ? String(value) : value === null ? "—" : undefined;
+
+function bashCommandReceipt(row?: Receipt): Receipt | undefined {
+  return row?.operation === "bash" && row.check === undefined && text(row.command)
+    ? row : undefined;
+}
+
+function BashOutput({ label, output }: { label: string; output: string }) {
+  return <div>
+    <span className="assistant-tool-hint">{label}</span>
+    <pre className="assistant-tool-log" aria-label={label} tabIndex={0}>{output}</pre>
+  </div>;
+}
+
+function StructuredToolDetails({ name, item, row, state }: {
+  name: "shell" | "bash" | "web_search" | "web_fetch";
+  item: Item;
+  row?: Receipt;
+  state?: Item["state"];
+}) {
+  // New tool details have a small fixed vocabulary. Never fall through to the
+  // legacy raw receipt display for them.
+  const receipt = row?.operation === name ? row : undefined;
+  let fields: Field[] = [];
+  let result: ReactNode;
+  if (name === "shell" || name === "bash") {
+    const info = name === "shell" && row?.operation === "pipeline_info" ? row
+      : name === "bash" && receipt?.check === "pipeline-info" ? receipt
+      : undefined;
+    const shellResult = bashCommandReceipt(row);
+    const command = text(shellResult?.command) ?? item.argument ?? commandFromPipelinePath(info?.path);
+    const directory = text(shellResult?.workingDirectory);
+    if (directory) fields.push({ label: t("assistant.bashWorkingDirectory"), value: directory });
+    if (command) fields.push({ label: t("assistant.toolCommand"), value: command });
+    if (shellResult) {
+      const code = exitCode(shellResult.exitCode);
+      const stdout = text(shellResult.stdout);
+      const stderr = text(shellResult.stderr);
+      if (code !== undefined || stdout || stderr || shellResult.truncated === true)
+        result = <>
+          {code !== undefined && <Fields fields={[{ label: t("assistant.toolExitCode"), value: code }]} />}
+          {stdout && <BashOutput label={t("assistant.toolStandardOutput")} output={stdout} />}
+          {stderr && <BashOutput label={t("assistant.toolStandardError")} output={stderr} />}
+          {shellResult.truncated === true && <p>{t("assistant.partialReceipt")}</p>}
+        </>;
+    } else if (name === "shell" && !info) {
+      const code = exitCode(receipt?.exitCode);
+      if (code !== undefined)
+        result = <Fields fields={[{ label: t("assistant.toolExitCode"), value: code }]} />;
+    } else if (info) {
+      const { ids, diagnostic, reason } = pipelineInfo(info);
+      const code = exitCode(info.exitCode);
+      result = <>
+        {code !== undefined && <Fields fields={[{ label: t("assistant.toolExitCode"), value: code }]} />}
+        {diagnostic && <p>{diagnostic.message}</p>}
+        {diagnostic?.position && <p>{diagnostic.position}</p>}
+        {reason && <p>{reason}</p>}
+        {!!ids?.length && <pre className="assistant-tool-log" tabIndex={0}
+          aria-label={t("assistant.toolCommandOutput")}>{ids.join("\n")}</pre>}
+      </>;
+    }
+  } else {
+    const argument = item.argument ?? text(name === "web_search" ? receipt?.query : receipt?.url);
+    if (argument) fields = [{ label: name === "web_search" ? t("assistant.toolQuery") : "URL", value: argument }];
+    if (typeof receipt?.reason === "string" && Object.hasOwn(webToolReasons, receipt.reason)) {
+      result = <p>{t(webToolReasons[receipt.reason as keyof typeof webToolReasons])}</p>;
+    } else if (name === "web_search" && Array.isArray(receipt?.sources)) {
+      const links = receipt.sources.flatMap((value: unknown) => {
+        if (!value || typeof value !== "object") return [];
+        const { title, url } = value as Receipt;
+        const address = text(url);
+        return address ? [{ title: text(title), url: address }] : [];
+      });
+      result = links.length ? <ol className="assistant-tool-links">
+        {links.map(({ title, url }, index) => <li key={index}>
+          {title && title !== url && <span>{title}</span>}<code>{url}</code>
+        </li>)}
+      </ol> : <p>{t("assistant.toolNoLinks")}</p>;
+    } else if (name === "web_fetch" && receipt) {
+      const title = text(receipt.title);
+      const excerpt = text(receipt.text);
+      const returned = text(receipt.returnedUrl);
+      const returnedFields: Field[] = [];
+      if (title) returnedFields.push({ label: t("assistant.toolPageTitle"), value: title });
+      if (excerpt) returnedFields.push({ label: t("assistant.toolExcerpt"), value: excerpt });
+      if (returned && returned !== argument)
+        returnedFields.push({ label: t("assistant.toolReturnedUrl"), value: returned });
+      if (returnedFields.length) result = <Fields fields={returnedFields} />;
+    }
+  }
+  return <ToolDetails fields={fields} result={result} state={state} />;
+}
+
+function LegacyToolDetails({ item, row, state, name, info, created }: {
+  item: Item;
+  row?: Receipt;
+  name?: string;
+  state?: Item["state"];
+  info?: ReturnType<typeof pipelineInfo>;
+  created?: string;
+}) {
+  if (name === "patch") {
+    const reason = state === "failed" && row?.operation === "patch" &&
+      typeof row.reason === "string" && Object.hasOwn(patchToolReasons, row.reason)
+      ? patchToolReasons[row.reason as keyof typeof patchToolReasons]
+      : undefined;
+    return <ToolDetails fields={[]} state={state}
+      result={reason && <span className="assistant-tool-hint">{t(reason)}</span>} />;
+  }
+  const raw = item.receipt;
+  const code = exitCode(row?.exitCode);
+  const knownOperation = !!name && Object.hasOwn(operationLabels, name);
+  const fields: Field[] = [];
+  const check = !info && text(row?.check);
+  const argument = item.argument;
+  const read = name === "workspace_read" || name === "workspace_list" || name === "git_diff" || name === "git_conflict";
+  const path = read && isAssistantWorkspaceLocatorPath(argument) ? argument
+    : (read || name === "workspace_find" || name === "workspace_search") && !isAssistantWorkspaceLocatorPath(row?.path)
+      ? undefined : text(row?.path);
+  if ((name === "git_status" && (row?.read === true || argument === ".")) ||
+      (name === "workspace_list" && (row?.path === "" || argument === "."))) {
+    fields.push({ label: t("assistant.toolPath"), value: t("assistant.toolWorkspaceRoot") });
+  } else if (path) {
+    fields.push({ label: t("assistant.toolPath"), value: path });
+  }
+  if ((name === "workspace_find" || name === "workspace_search") &&
+      isAssistantWorkspaceToolArgument(name === "workspace_find" ? "glob" : "grep", argument))
+    fields.push({ label: t(name === "workspace_find" ? "assistant.toolPattern" : "assistant.toolQuery"), value: argument });
+  if (check) fields.push({ label: t("assistant.toolCheck"), value: check });
+  const outputs: ReactNode[] = [];
+  const hint = (key: string, value: string) =>
+    outputs.push(<span key={key} className="assistant-tool-hint">{value}</span>);
+  const log = (key: string, value: string) =>
+    outputs.push(<pre key={key} className="assistant-tool-log" tabIndex={0}>{value}</pre>);
+  if ((item.name === "create_project_pipeline" || item.name === "propose_action") &&
+    state === "failed" && !raw && isAssistantPipelineCreateFailure(item.pipelineCreateFailure))
+    hint("createFailure", t(`assistant.pipelineCreateError.${item.pipelineCreateFailure}`));
+  if (state === "failed" && isAssistantWorkspaceReadFailure(item.readFailure))
+    hint("readFailure", t(`assistant.toolReadFailure.${item.readFailure}`));
+  if (state === "completed" && row?.read === true)
+    hint("readCompleted", t("assistant.toolReadCompleted"));
+  if (info?.ids) hint("stageCount", t("assistant.pipelineInfoStages", { count: info.ids.length }));
+  if (info?.ids?.length)
+    outputs.push(<code key="stageIds" className="assistant-tool-hint">{info.ids.join(", ")}</code>);
+  if (info?.diagnostic) hint("diagnostic", info.diagnostic.message);
+  if (info?.diagnostic?.position) hint("position", info.diagnostic.position);
+  if (info?.reason) hint("reason", info.reason);
+  if (code !== undefined) hint("code", t("assistant.exitCode", { code }));
+  if (row?.status === "saved") hint("saved", t("assistant.gitSaved"));
+  if (row?.status === "partial") hint("partial", t("assistant.toolPartialWrite"));
+  if (row?.status === "uncertain") hint("uncertain", t("assistant.toolUncertainWrite"));
+  if (state === "cancelled" && created)
+    hint("created", t(name === "file.create" ? "assistant.toolFileCreated" : "assistant.toolPipelineCreated"));
+  if (state === "cancelled" && row?.written === true)
+    hint("written", t("assistant.toolFileUpdated"));
+  if (!info) for (const key of ["comparison", "log", "output", "diff"]) {
+    const value = text(row?.[key]);
+    if (value) log(key, value);
+  }
+  if (raw && (!row || (!knownOperation && !state && !fields.length && !outputs.length)))
+    log("raw", raw);
+  if (row?.truncated === true) hint("truncated", t("assistant.partialReceipt"));
+  return <ToolDetails fields={fields} result={outputs.length ? outputs : undefined} state={state} />;
+}
+
+function ToolState({ state = "unknown" }: { state?: Item["state"] }) {
+  return <span className="assistant-tool-state" data-state={state}>
+    {t(stateLabels[state])}
+  </span>;
+}
+
+function ToolActivityItem({ item }: { item: Item }) {
+  const [open, setOpen] = useState(false);
+  const workspaceTool = isAssistantWorkspaceToolName(item.name) ? item.name : undefined;
+  // Native reads/searches show call metadata only, never result or receipt bytes.
+  const row = workspaceTool ? undefined : decode(item.receipt);
+  const name = item.name ?? text(row?.operation);
+  // A skill load deliberately has no expandable output. Only its validated
+  // identifier and lifecycle state belong in the chat, never its instructions.
+  if (name === "skill") {
+    const label = isAssistantSkillId(item.argument)
+      ? t("assistant.toolNamedSkill", { name: item.argument })
+      : t("assistant.toolSkill");
+    return <li className="assistant-tool-item">
+      <div className="assistant-tool-line assistant-tool-line-static">
+        <span className="assistant-tool-name" title={label}>{label}</span>
+        <ToolState state={item.state} />
+      </div>
+    </li>;
+  }
+  const legacyInfo = row?.operation === "bash_check" && row.check === "pipeline-info" ? pipelineInfo(row) : undefined;
+  const modernInfo = row?.operation === "bash" && row.check === "pipeline-info" ? pipelineInfo(row) : undefined;
+  const nativeInfo = name === "shell" && row?.operation === "pipeline_info" ? pipelineInfo(row) : undefined;
+  const label = workspaceTool ? t(workspaceToolLabels[workspaceTool][0])
+    : legacyInfo ? t("assistant.checkSavedPipeline")
+    : name === "read_desktop_diagnostics" ? t("assistant.toolDiagnostics")
+    : (name === "shell" || (name === "bash" && bashCommandReceipt(row))) ? t("assistant.toolNativeBash") :
+    name && Object.hasOwn(operationLabels, name)
+      ? t(operationLabels[name as keyof typeof operationLabels])
+      : name || t("assistant.receipt");
+  const created = workspaceTool ? undefined : createdWorkspacePath(item.receipt);
+  const info = legacyInfo ?? modernInfo ?? nativeInfo;
+  const state = item.state === "cancelled" || item.state === "running" ? item.state
+    : info ? (info.ids ? "completed" : "failed")
+      : item.state ?? (created ? "completed" : receiptState(row));
+  const structured = name === "shell" || name === "bash" || name === "web_search" || name === "web_fetch";
+  const argument = workspaceTool && isAssistantWorkspaceToolArgument(workspaceTool, item.argument) ? item.argument : undefined;
+  return (
+    <li className="assistant-tool-item">
+      <details className="assistant-tool-step" onToggle={(event) => {
+        if (event.target === event.currentTarget) setOpen(event.currentTarget.open);
+      }}>
+        <summary className="assistant-tool-line">
+          <ChevronRight className="assistant-tool-chevron" size={12} aria-hidden="true" />
+          {structured ? <code className="assistant-tool-name">{label}</code>
+            : <span className="assistant-tool-name">{label}</span>}
+          <ToolState state={state} />
+        </summary>
+        {open && (workspaceTool
+          ? <div className="assistant-tool-details">
+              {argument === undefined ? <p>{t("assistant.toolNoInput")}</p> : (
+                <Fields fields={[{ label: t(workspaceToolLabels[workspaceTool][1]), value: argument }]} />
+              )}
+            </div>
+          : structured
+          ? <StructuredToolDetails name={name} item={item} row={row} state={state} />
+          : <LegacyToolDetails item={item} row={row} state={state} name={name} info={legacyInfo} created={created} />
+        )}
+      </details>
+    </li>
+  );
+}
+
+export function ToolActivity({
+  activity = [],
+  receipts = [],
+}: {
+  activity?: readonly AssistantToolActivity[];
+  receipts?: readonly string[];
+}) {
+  const [open, setOpen] = useState(false);
+  useLocale();
+  if (!activity.length && !receipts.length) return null;
+  const rows = activityRows(activity, receipts);
+  return (
+    <details
+      className="assistant-tools"
+      onToggle={(event) => {
+        if (event.target === event.currentTarget) setOpen(event.currentTarget.open);
+      }}
+    >
+      <summary>{t("assistant.toolsSummary", { count: rows.length })}</summary>
+      {open && (
+        <ul className="assistant-tools-list">
+          {rows.map((item) => (
+            <ToolActivityItem key={item.key} item={item} />
+          ))}
+        </ul>
+      )}
+    </details>
+  );
+}

@@ -1,14 +1,19 @@
+import { DocumentRenameNotReady } from "./preparation-error";
 import { PopupClose } from "./PopupClose";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useEffect, useId, useRef, useState } from "react";
 
+import {FailureHelp} from "./assistant/FailureHelp";
+import type {FailureSource} from "./assistant/failure-evidence";
 export function DocumentRenameDialog({
+  failureSource,
   original,
   suffix,
   rename,
   onClose,
 }: {
+  failureSource?: FailureSource;
   original: string;
   suffix: string;
   rename: (name: string) => Promise<void>;
@@ -18,7 +23,7 @@ export function DocumentRenameDialog({
   const dialog = useRef<HTMLDialogElement>(null),
     input = useRef<HTMLInputElement>(null);
   const [name, setName] = useState(original),
-    [error, setError] = useState(""),
+    [error, setError] = useState<{ text: string; source?: FailureSource } | null>(null),
     [busy, setBusy] = useState(false);
   const locked = useRef(false),
     title = useId(),
@@ -55,14 +60,16 @@ export function DocumentRenameDialog({
           if (locked.current || !name || name === original) return;
           locked.current = true;
           setBusy(true);
-          setError("");
+          setError(null);
+          const source = failureSource && { ...failureSource, occurrenceId: crypto.randomUUID() };
           try {
             await rename(name);
             onClose();
           } catch (failure) {
-            setError(
-              failure instanceof Error ? failure.message : String(failure),
-            );
+            setError({
+              text: failure instanceof Error ? failure.message : String(failure),
+              source: failure instanceof DocumentRenameNotReady ? undefined : source,
+            });
           } finally {
             locked.current = false;
             setBusy(false);
@@ -84,7 +91,7 @@ export function DocumentRenameDialog({
               spellCheck={false}
               onChange={(e) => {
                 setName(e.target.value);
-                setError("");
+                setError(null);
               }}
             />
             {suffix && <code>{suffix}</code>}
@@ -93,7 +100,7 @@ export function DocumentRenameDialog({
         <p id={hint} className="hint">{msg("project.fileContentsWillNotChangeUpdateReferencesToTheOld")}</p>
         {error && (
           <p role="alert" className="error">
-            {error}
+            {error.text}{error.source && <FailureHelp {...error.source} error={error.text}/>}
           </p>
         )}
         <div className="form-actions">

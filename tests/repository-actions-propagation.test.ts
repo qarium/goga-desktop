@@ -1,3 +1,4 @@
+import { DesktopDiagnosticsJournal, desktopDiagnosticOwner } from "../src/host/desktop-diagnostics";
 import { gitIntegrationBudget } from "./helpers/git-integration";
 import { installGitFixtureScope } from "./helpers/git-test-scope";
 const fixtureScope = installGitFixtureScope();
@@ -10,9 +11,113 @@ import { DesktopStateStore } from "../src/host/desktop-state";
 import type { Run } from "../src/shared/types";
 
 import { repositoryActionsFixture } from "./helpers/repository-actions-fixture";
-const fixture = () => repositoryActionsFixture(fixtureScope);
+const fixture = (diagnostics?: DesktopDiagnosticsJournal) => repositoryActionsFixture(fixtureScope, diagnostics);
+const isPropagationCommand = ({ exe, args }: { exe: string; args: string[] }) =>
+  exe === "FAKE-GOGA" && args[0] === "topics" && args.includes("propagate");
 
 describe("native topic propagation", () => {
+  it.each(["header", "card"] as const)(
+    "%s propagation leaves an overlapping base conflict in the initiating topic before any export",
+    fixtureScope.run(async (entry) => {
+      const f = await fixture();
+      await fs.writeFile(path.join(f.repo, "base"), "base side\n");
+      await f.git(["commit", "-am", "change base"]);
+      await f.git(["push", "origin", "main"]);
+      const base = await f.git(["rev-parse", "HEAD"]);
+      const originalTopic = await f.git(["rev-parse", "alpha"]);
+      await fs.writeFile(path.join(f.owner.path, "base"), "topic side\n");
+      await f.git(["commit", "-am", "change topic"], f.owner.path);
+      const topic = await f.git(["rev-parse", "HEAD"], f.owner.path);
+      const propagate = () =>
+        entry === "header"
+          ? f.action("propagate")
+          : f.service.runRepositoryAction({
+              projectId: f.project.id,
+              context: f.ref,
+              action: "propagate",
+              propagation: {
+                year: "2026",
+                topic: "alpha",
+                branch: "alpha",
+                baseRef: "main",
+              },
+            });
+      f.calls.length = 0;
+
+      const result = await propagate();
+      expect(result, result.log).toMatchObject({
+        status: "error",
+        conflict: { scope: f.ref, operation: "merge", paths: ["base"] },
+      });
+      expect(await f.git(["rev-parse", "HEAD"], f.owner.path)).toBe(topic);
+      expect(await f.git(["rev-parse", "MERGE_HEAD"], f.owner.path)).toBe(base);
+      expect(
+        await f.git(["diff", "--name-only", "--diff-filter=U"], f.owner.path),
+      ).toBe("base");
+      expect(await f.git(["rev-parse", "HEAD"])).toBe(base);
+      expect(await f.git(["rev-parse", "alpha"])).toBe(originalTopic);
+      expect(await f.git(["status", "--porcelain"])).toBe("");
+      expect(await f.git(["rev-parse", "refs/heads/main"], f.remote)).toBe(base);
+      expect(
+        f.calls.some((call) => call.args.includes("push") || isPropagationCommand(call)),
+      ).toBe(false);
+
+      await fs.writeFile(path.join(f.owner.path, "base"), "resolved\n");
+      await f.git(["add", "base"], f.owner.path);
+      const paused = await f.service.readGitWorkspace(f.ref);
+      const continuation = await f.service.prepareGitMergeOperation({
+        scope: f.ref,
+        revision: paused.revision,
+        action: "continue",
+      });
+      expect(
+        await f.service.executeGitMergeOperation(continuation.token),
+      ).toMatchObject({ status: "success" });
+      const merged = await f.git(["rev-parse", "HEAD"], f.owner.path);
+      expect(await f.git(["rev-parse", "alpha"])).toBe(originalTopic);
+      const retried = await propagate();
+      expect(retried.status, retried.log).toBe("success");
+      expect(await f.git(["rev-parse", "alpha"])).toBe(merged);
+      expect(f.calls.filter(isPropagationCommand)).toHaveLength(1);
+    }),
+    gitIntegrationBudget(30000),
+  );
+
+  it(
+    "does not mistake a disagreement between the two base branches for a topic file conflict",
+    fixtureScope.run(async () => {
+      const f = await fixture();
+      const topic = await f.git(["rev-parse", "HEAD"], f.owner.path);
+      const originalTopic = await f.git(["rev-parse", "alpha"]);
+      await f.git(["switch", "-c", "upstream-base"]);
+      await fs.writeFile(path.join(f.repo, "base"), "remote base\n");
+      await f.git(["commit", "-am", "change remote base"]);
+      const remoteBase = await f.git(["rev-parse", "HEAD"]);
+      await f.git(["push", "origin", "HEAD:refs/heads/main"]);
+      await f.git(["switch", "main"]);
+      await fs.writeFile(path.join(f.repo, "base"), "local base\n");
+      await f.git(["commit", "-am", "change local base"]);
+      const localBase = await f.git(["rev-parse", "HEAD"]);
+      await expect(
+        f.git(["merge-tree", "--write-tree", localBase, remoteBase]),
+      ).rejects.toMatchObject({ exitCode: 1 });
+      f.calls.length = 0;
+
+      const result = await f.action("propagate");
+      expect(result.status, result.log).toBe("error");
+      expect(result).not.toHaveProperty("conflict");
+      expect((await f.service.readGitWorkspace(f.ref)).operation).toBe("none");
+      expect(await f.git(["rev-parse", "HEAD"], f.owner.path)).toBe(topic);
+      expect(await f.git(["rev-parse", "HEAD"])).toBe(localBase);
+      expect(await f.git(["rev-parse", "alpha"])).toBe(originalTopic);
+      expect(await f.git(["rev-parse", "refs/heads/main"], f.remote)).toBe(remoteBase);
+      expect(
+        f.calls.some((call) => call.args.includes("push") || isPropagationCommand(call)),
+      ).toBe(false);
+    }),
+    gitIntegrationBudget(20000),
+  );
+
   it(
     "syncs then temporarily switches the original to topic and returns to the advanced base",
     fixtureScope.run(async () => {
@@ -28,7 +133,7 @@ describe("native topic propagation", () => {
       await fs.writeFile(path.join(f.owner.path, "topic"), "dirty clone\n");
       const topicOid = await f.git(["rev-parse", "HEAD"], f.owner.path);
       f.intercept(async (exe, args, cwd) => {
-        if (exe === "FAKE-GOGA") {
+        if (isPropagationCommand({ exe, args })) {
           expect(cwd).toBe(f.repo);
           expect(await f.git(["rev-parse", "refs/heads/alpha"])).toBe(topicOid);
           expect(await f.git(["symbolic-ref", "--short", "HEAD"])).toBe(
@@ -47,7 +152,7 @@ describe("native topic propagation", () => {
       expect(result.log.indexOf("Переключение исходного проекта")).toBeLessThan(
         result.log.indexOf("Применение топика к базе:"),
       );
-      const native = f.calls.filter((c) => c.exe === "FAKE-GOGA");
+      const native = f.calls.filter(isPropagationCommand);
       expect(native).toEqual([
         {
           exe: "FAKE-GOGA",
@@ -64,7 +169,6 @@ describe("native topic propagation", () => {
         f.calls.some((c) =>
           c.args.some((arg) =>
             [
-              "fetch",
               "merge",
               "checkout",
               "reset",
@@ -115,7 +219,7 @@ describe("native topic propagation", () => {
       const result = await f.action("propagate");
       expect(result.status, result.log).toBe("error");
       expect(result.log).toMatch(/Синхронизация топика завершена/);
-      expect(f.calls.some((c) => c.exe === "FAKE-GOGA")).toBe(false);
+      expect(f.calls.some(isPropagationCommand)).toBe(false);
       expect(await f.git(["symbolic-ref", "--short", "HEAD"])).toBe("main");
       expect(await f.git(["rev-parse", "alpha"])).toBe(
         await f.git(["rev-parse", "HEAD"], f.owner.path),
@@ -135,9 +239,10 @@ describe("native topic propagation", () => {
   it.each(["success", "failure"])(
     "reports failed return without losing files or the CLI result: %s",
     fixtureScope.run(async (mode) => {
-      const f = await fixture();
-      f.intercept(async (exe) => {
-        if (exe !== "FAKE-GOGA") return;
+      const journal = new DesktopDiagnosticsJournal();
+      const f = await fixture(journal);
+      f.intercept(async (exe, args) => {
+        if (!isPropagationCommand({ exe, args })) return;
         await fs.writeFile(
           path.join(f.repo, "keep-during-command"),
           "do not discard\n",
@@ -152,6 +257,20 @@ describe("native topic propagation", () => {
       });
       const result = await f.action("propagate");
       expect(result.status, result.log).toBe("error");
+      const owner = desktopDiagnosticOwner(f.ref, await f.service.assistantOwner(f.ref));
+      const evidence = journal.read(owner, { view: "focused" }, result.diagnosticRef?.errorRef);
+      expect(evidence).toMatchObject({
+        status: "ok", entries: [{
+          kind: "error", operationKey: "repo.propagate", outcome: "partial",
+          phase: "restore", errorCode: "recovery-required", stages: [
+            { scope: "topic", phase: "prepare", outcome: "succeeded" },
+            { scope: "project", phase: "export", outcome: "succeeded" },
+            { scope: "project", phase: "propagate", outcome: mode === "success" ? "succeeded" : "failed" },
+            { scope: "project", phase: "restore", outcome: "partial" },
+          ],
+        }],
+      });
+      expect(JSON.stringify(evidence)).not.toContain("CLI diagnostic");
       expect(result.log).toMatch(/возврат|вернуть|возвращ/i);
       expect(result.log).toContain("main");
       expect(result.error).toMatch(/Не удалось вернуться.*main/);
@@ -164,7 +283,7 @@ describe("native topic propagation", () => {
       expect(
         await fs.readFile(path.join(f.repo, "keep-during-command"), "utf8"),
       ).toBe("do not discard\n");
-      expect(f.calls.filter((c) => c.exe === "FAKE-GOGA")).toHaveLength(1);
+      expect(f.calls.filter(isPropagationCommand)).toHaveLength(1);
       expect(
         f.calls.some((c) =>
           c.args.some((a) => ["reset", "stash", "--force"].includes(a)),
@@ -178,8 +297,9 @@ describe("native topic propagation", () => {
     fixtureScope.run(async () => {
       const f = await fixture();
       await f.git(["branch", "external"]);
-      f.intercept(async (exe) => {
-        if (exe === "FAKE-GOGA") await f.git(["switch", "external"]);
+      f.intercept(async (exe, args) => {
+        if (isPropagationCommand({ exe, args }))
+          await f.git(["switch", "external"]);
       });
       const result = await f.action("propagate");
       expect(result.status, result.log).toBe("error");
@@ -190,7 +310,7 @@ describe("native topic propagation", () => {
           .filter((c) => c.cwd === f.repo && c.args.includes("switch"))
           .map((c) => c.args.at(-1)),
       ).toEqual(["alpha"]);
-      expect(f.calls.filter((c) => c.exe === "FAKE-GOGA")).toHaveLength(1);
+      expect(f.calls.filter(isPropagationCommand)).toHaveLength(1);
     }),
     gitIntegrationBudget(15000),
   );
@@ -198,15 +318,16 @@ describe("native topic propagation", () => {
     "reports a deleted original branch without recreating it",
     fixtureScope.run(async () => {
       const f = await fixture();
-      f.intercept(async (exe) => {
-        if (exe === "FAKE-GOGA") await f.git(["branch", "-D", "main"]);
+      f.intercept(async (exe, args) => {
+        if (isPropagationCommand({ exe, args }))
+          await f.git(["branch", "-D", "main"]);
       });
       const result = await f.action("propagate");
       expect(result.status, result.log).toBe("error");
       expect(result.log).toMatch(/возврат|вернуть|возвращ/i);
       expect(await f.git(["symbolic-ref", "--short", "HEAD"])).toBe("alpha");
       expect(await f.git(["for-each-ref", "refs/heads/main"])).toBe("");
-      expect(f.calls.filter((c) => c.exe === "FAKE-GOGA")).toHaveLength(1);
+      expect(f.calls.filter(isPropagationCommand)).toHaveLength(1);
     }),
     gitIntegrationBudget(15000),
   );
@@ -239,7 +360,7 @@ describe("native topic propagation", () => {
       expect(
         f.calls.filter((c) => c.cwd === f.repo && c.args.includes("switch")),
       ).toHaveLength(1);
-      expect(f.calls.some((c) => c.exe === "FAKE-GOGA")).toBe(false);
+      expect(f.calls.some(isPropagationCommand)).toBe(false);
       const journal = path.join(f.home, ".goga/desktop/git-operations");
       const records = await fs.readdir(journal);
       const retained = await Promise.all(
@@ -261,8 +382,8 @@ describe("native topic propagation", () => {
     "returns using the original project even when settings change during a failed CLI",
     fixtureScope.run(async () => {
       const f = await fixture();
-      f.intercept(async (exe) => {
-        if (exe !== "FAKE-GOGA") return;
+      f.intercept(async (exe, args) => {
+        if (!isPropagationCommand({ exe, args })) return;
         const store = new DesktopStateStore(f.home, path.join(f.root, "data"));
         const doc = await store.read(f.project.id);
         await store.save(
@@ -282,7 +403,7 @@ describe("native topic propagation", () => {
       expect(result.log).toContain("command diagnostic");
       expect(result.log).toContain("Исходная ветка main восстановлена");
       expect(await f.git(["symbolic-ref", "--short", "HEAD"])).toBe("main");
-      expect(f.calls.filter((c) => c.exe === "FAKE-GOGA")).toHaveLength(1);
+      expect(f.calls.filter(isPropagationCommand)).toHaveLength(1);
     }),
     gitIntegrationBudget(15000),
   );
@@ -302,8 +423,8 @@ describe("native topic propagation", () => {
         );
       };
       let outwardId = "";
-      f.intercept(async (exe) => {
-        if (exe !== "FAKE-GOGA") return;
+      f.intercept(async (exe, args) => {
+        if (!isPropagationCommand({ exe, args })) return;
         expect(await f.git(["symbolic-ref", "--short", "HEAD"])).toBe("alpha");
         const outward = await readRecord();
         expect(outward).toMatchObject({ state: "completed", recovery: null });
@@ -354,7 +475,7 @@ describe("native topic propagation", () => {
       expect(
         f.calls.filter((c) => c.cwd === f.repo && c.args.includes("switch")),
       ).toHaveLength(2);
-      expect(f.calls.filter((c) => c.exe === "FAKE-GOGA")).toHaveLength(1);
+      expect(f.calls.filter(isPropagationCommand)).toHaveLength(1);
       const journal = path.join(f.home, ".goga/desktop/git-operations");
       const records = await Promise.all(
         (await fs.readdir(journal))
@@ -398,7 +519,7 @@ describe("native topic propagation", () => {
       const result = await f.action("propagate");
       expect(result.status).toBe("error");
       expect(result.log).toContain("local diagnostic");
-      expect(f.calls.some((c) => c.exe === "FAKE-GOGA")).toBe(false);
+      expect(f.calls.some(isPropagationCommand)).toBe(false);
     }),
     gitIntegrationBudget(15000),
   );
@@ -422,8 +543,8 @@ describe("native topic propagation", () => {
         },
         settings.version,
       );
-      f.intercept(async (exe) => {
-        if (exe === "FAKE-GOGA") {
+      f.intercept(async (exe, args) => {
+        if (isPropagationCommand({ exe, args })) {
           expect(await f.git(["symbolic-ref", "--short", "HEAD"])).toBe(
             "alpha",
           );
@@ -452,7 +573,7 @@ describe("native topic propagation", () => {
       expect(await f.git(["rev-parse", "alpha"])).toBe(
         await f.git(["rev-parse", "HEAD"], f.owner.path),
       );
-      expect(f.calls.filter((c) => c.exe === "FAKE-GOGA")).toHaveLength(1);
+      expect(f.calls.filter(isPropagationCommand)).toHaveLength(1);
       expect(
         f.calls.filter((c) => c.args.includes("push")).map((c) => c.cwd),
       ).toEqual([f.owner.path]);
@@ -485,8 +606,11 @@ describe("native topic propagation", () => {
     fixtureScope.run(async (change) => {
       const f = await fixture();
       let changed = false;
+      let exported = false;
       f.intercept(async (_exe, args, cwd) => {
+        if (cwd === f.owner.path && args.includes("push")) exported = true;
         if (
+          exported &&
           !changed &&
           cwd === f.repo &&
           args.includes("for-each-ref") &&
@@ -520,7 +644,7 @@ describe("native topic propagation", () => {
       expect(changed).toBe(true);
       expect(result.status).toBe("error");
       expect(result.log).toMatch(/Синхронизация топика завершена/);
-      expect(f.calls.some((c) => c.exe === "FAKE-GOGA")).toBe(false);
+      expect(f.calls.some(isPropagationCommand)).toBe(false);
     }),
     gitIntegrationBudget(15000),
   );

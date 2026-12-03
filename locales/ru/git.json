@@ -424,6 +424,8 @@
   "viewCommitsFilesAndDiffsWithoutSwitchingTheWorkingBranch": "Посмотреть коммиты, файлы и различия. Без переключения рабочей ветки.",
   "gitChanges": "Изменения Git",
   "fromTheLastCommitToTheCurrentWorkingFiles": "От последнего коммита до текущего состояния файлов",
+  "workingCopyStillChanging": "Рабочая копия всё ещё меняется.",
+  "retryChangesRead": "Повторить",
   "refreshChanges": "Обновить изменения",
   "rereadLocalFileChanges": "Перечитать изменения локальных файлов",
   "closeChanges": "Закрыть изменения",

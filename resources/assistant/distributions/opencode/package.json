@@ -1,0 +1,8 @@
+{
+  "name": "goga-desktop-opencode-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "opencode-darwin-arm64": "1.18.34"
+  }
+}

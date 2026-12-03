@@ -3,9 +3,14 @@ import {
   withNativeGitCompletion,
   deferNativeGitRecovery,
 } from "./git-native-completion";
-import { CommandExitError } from "./process";
+import { noSymlinks } from "./settings";
+import { NativeGitPreflightRejection } from "./git-native-journal";
+import { ByteCommandError, CommandExitError } from "./process";
 import {
   inspectNativeRebasePlan,
+  nativeMergeFootprint,
+  nativeRebaseConflicts,
+  mergeDeltaArgs,
   verifyNativeAutoMerge,
   verifyNativeConflictStages,
 } from "./git-native-result-verifier";
@@ -64,6 +69,10 @@ const startSchema = z.discriminatedUnion("operation", [
     .strict(),
 ]);
 export type NativeSequenceStart = z.infer<typeof startSchema>;
+export type NativeConflictGateStart = Extract<
+  NativeSequenceStart,
+  { operation: "merge" | "rebase" }
+>;
 const intentDetailsSchema = z.tuple([
   scopeRefSchema,
   startSchema,
@@ -152,6 +161,14 @@ interface Ticket {
   branch: string;
   command: NativeGitRequest;
   start?: NativeSequenceStart;
+  expectedConflicts?: string[];
+  /** Only native merge has a single, knowable write footprint; replays retain
+   * their conservative multi-step policy. Attribute files are read dependencies. */
+  mergeScope?: {
+    fastForward: boolean;
+    destinations: string[];
+    attributes: string[];
+  };
 }
 /** Host-only sequencer handler. Native Git owns replay/author/message/backend.
  * A start is a fixed command with durable recovery BEFORE mutation. Follow-ups
@@ -174,6 +191,21 @@ export class NativeGitSequence extends GitMergeSafety {
   }
   private now() {
     return this.options.now?.() ?? Date.now();
+  }
+  private client(ctx: GitMergeContext, state: State, branch: string) {
+    return ctx.native!.client([
+      ...state.config,
+      [`branch.${branch}.mergeOptions`, ""],
+      ["merge.autoStash", "false"],
+      ["rerere.enabled", "false"],
+      ["rerere.autoupdate", "false"],
+      ["rebase.autoStash", "false"],
+      ["rebase.updateRefs", "false"],
+      ["rebase.autoSquash", "false"],
+      ["rebase.rebaseMerges", "false"],
+      ["rebase.rescheduleFailedExec", "false"],
+      ["rebase.instructionFormat", "%s"],
+    ]);
   }
   private issue<T extends object = object>(ticket: Ticket, extra: T = {} as T) {
     for (const [key, value] of this.tickets)
@@ -258,6 +290,43 @@ export class NativeGitSequence extends GitMergeSafety {
       .filter(Boolean)
       .map((p) => gitFilePathSchema.parse(p));
   }
+  private async mergeAttributeFiles(
+    ctx: GitMergeContext,
+    treePaths: Iterable<string>,
+  ) {
+    const attributes: string[] = [];
+    for (const name of this.treeAttributePaths(treePaths)) {
+      const file = path.join(ctx.root, name);
+      try {
+        await noSymlinks(file);
+        if (await stat(file)) attributes.push(name);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+      }
+    }
+    return attributes;
+  }
+  private async mergeScope(
+    ctx: GitMergeContext,
+    state: State,
+    head: string,
+    source: string,
+    envelope: Set<string>,
+  ) {
+    const attributes = await this.mergeAttributeFiles(ctx, envelope);
+    let files: NativeGitState["files"] = [];
+    if (attributes.length) {
+      const guard = await this.nativeGuard(ctx, state, attributes, source);
+      files = (await guard.capture()).files;
+    }
+    const footprint = await nativeMergeFootprint(
+      await ctx.native!.client(state.config),
+      head,
+      source,
+      files,
+    );
+    return { ...footprint, attributes };
+  }
   private async refs(ctx: GitMergeContext, branch: string) {
     return (
       await this.git(ctx, [
@@ -318,26 +387,68 @@ export class NativeGitSequence extends GitMergeSafety {
   /** Private admission for a separately confirmed Desktop/Goga handoff. Never
    * expose arbitrary argv, backend or object lists directly to the renderer. */
   async prepareStart(scope: ScopeRef, input: NativeSequenceStart) {
+    const preview = await this.prepareStartWith(scope, input, false);
+    if (!preview) throw stale();
+    return preview;
+  }
+  private async prepareStartWith(
+    scope: ScopeRef,
+    input: NativeSequenceStart,
+    onlyConflicts: boolean,
+  ) {
     scope = scopeRefSchema.parse(scope);
     const start = startSchema.parse(input);
     return this.options.context(scope, async (ctx) => {
       const state = await this.capture(ctx, scope);
-      await this.policy(ctx, state);
-      await ctx.native!.journal.assertAdmission(
+      if (!ctx.native) throw external();
+      await ctx.native.journal.assertAdmission(
         ctx.root,
-        await ctx.native!.owner(),
+        await ctx.native.owner(),
       );
+      const dirty = state.snapshot.files.some((f) => f.kind !== "untracked");
+      const requiresClean = () =>
+        Error(
+          gitMessage("gitHost.startingThisOperationRequiresCleanTrackedFilesAndA"),
+        );
       if (
         state.snapshot.operation !== "none" ||
         !state.snapshot.branch ||
-        (typeof scope !== "string" && state.snapshot.branch !== scope.branch) ||
-        state.snapshot.files.some((f) => f.kind !== "untracked")
+        (typeof scope !== "string" && state.snapshot.branch !== scope.branch)
       )
-        throw Error(
-          gitMessage("gitHost.startingThisOperationRequiresCleanTrackedFilesAndA"),
-        );
+        throw requiresClean();
       const head = oid(state.snapshot.head!),
         branch = state.snapshot.branch;
+      const verifyRead = async () => {
+        if ((await this.capture(ctx, scope)).fingerprint !== state.fingerprint)
+          throw stale();
+      };
+      if (onlyConflicts && "source" in start) {
+        // A contained source or fast-forward never has a content conflict.
+        // In particular, do not require a clean worktree merely to publish
+        // commits whose incoming source is already included.
+        const ancestor = async (a: string, b: string) => {
+          try {
+            await this.git(ctx, ["merge-base", "--is-ancestor", a, b]);
+            return true;
+          } catch (error) {
+            if (error instanceof CommandExitError && error.exitCode === 1)
+              return false;
+            throw error;
+          }
+        };
+        if (
+          (await this.git(ctx, ["cat-file", "-t", start.source])).stdout.trim() !==
+          "commit"
+        )
+          throw stale();
+        if (await ancestor(start.source, head) || await ancestor(head, start.source)) {
+          await verifyRead();
+          return null;
+        }
+      }
+      await this.policy(ctx, state);
+      if (dirty && (!onlyConflicts || start.operation !== "merge"))
+        throw requiresClean();
       let commits: string[];
       if (start.operation === "merge") {
         if (
@@ -422,17 +533,42 @@ export class NativeGitSequence extends GitMergeSafety {
           prefix = parent;
         }
       }
-      const untracked = await this.others(ctx);
-      for (const p of untracked)
-        if (
-          [...envelope].some(
-            (q) => q === p || q.startsWith(p + "/") || p.startsWith(q + "/"),
+      const mergeScope =
+        start.operation === "merge"
+          ? await this.mergeScope(ctx, state, head, start.source, envelope)
+          : undefined;
+      if (onlyConflicts && mergeScope?.conflicts.length === 0) {
+        await verifyRead();
+        return null;
+      }
+      if (dirty) throw requiresClean();
+      const destinations = mergeScope
+        ? new Set(mergeScope.destinations)
+        : envelope;
+      const untracked = mergeScope
+        ? mergeScope.attributes
+        : await this.others(ctx);
+      if (!mergeScope) {
+        for (const p of untracked)
+          if (
+            [...envelope].some(
+              (q) => q === p || q.startsWith(p + "/") || p.startsWith(q + "/"),
+            )
           )
-        )
-          throw Error(
-            gitMessage("gitHost.anUntrackedOrIgnoredFileOccupiesAnOperationPath"),
-          );
-      const paths = [...new Set([...envelope, ...untracked])].sort();
+            throw Error(
+              gitMessage(
+                "gitHost.anUntrackedOrIgnoredFileOccupiesAnOperationPath",
+              ),
+            );
+      } else {
+        const current = new Set(await this.indexPaths(ctx));
+        await this.checkMergeDestinations(ctx, {
+          current,
+          tracked: current,
+          incoming: [...destinations],
+        });
+      }
+      const paths = [...new Set([...destinations, ...untracked])].sort();
       const guard =
           start.operation === "merge"
             ? await this.nativeGuard(ctx, state, paths, start.source)
@@ -442,15 +578,30 @@ export class NativeGitSequence extends GitMergeSafety {
         protectedFiles = files(snapshot);
       // Probe the destination itself, not only string equality with ls-files.
       // On case-insensitive filesystems an ignored `name` also occupies `NAME`.
-      for (const p of envelope)
+      for (const p of destinations)
         if (!originalIndex.has(p) && protectedFiles.get(p)?.data !== null)
           throw Error(
             gitMessage("gitHost.anUntrackedOrIgnoredFileOccupiesAPathThe"),
           );
-      await this.protectEmptyParents(ctx, [...envelope], originalIndex);
+      await this.protectEmptyParents(ctx, [...destinations], originalIndex);
       if ((await this.capture(ctx, scope)).fingerprint !== state.fingerprint)
         throw stale();
       const command = startCommand(start);
+      let expectedConflicts: string[] | undefined;
+      if (onlyConflicts) {
+        if (mergeScope) expectedConflicts = mergeScope.conflicts;
+        else {
+          if (start.operation !== "rebase" || command.policy !== "local-write" ||
+              command.command !== "rebase" || !command.args) throw stale();
+          expectedConflicts = await nativeRebaseConflicts(
+            await this.client(ctx, state, branch), head, command.args, snapshot.files,
+          );
+        }
+        // Bind the isolated calculation to the exact sealed live state. A
+        // no-conflict result must never authorize a write or register a ticket.
+        assertNativeGitState(snapshot, await guard.capture());
+        if (!expectedConflicts.length) return null;
+      }
       const details = intentDetailsSchema.parse([
         scope,
         start,
@@ -479,8 +630,50 @@ export class NativeGitSequence extends GitMergeSafety {
         branch,
         command,
         start,
+        mergeScope,
+        expectedConflicts,
       });
     });
+  }
+  /** A user-issued topic action may stop in a real Git conflict. Run the
+   * isolated witness first; only a witnessed stop permits the live command. */
+  async leaveIfConflicting(
+    scope: ScopeRef,
+    start: NativeConflictGateStart,
+    verify?: () => Promise<void>,
+  ): Promise<
+    | { outcome: "clean" }
+    | { outcome: "conflicts"; conflicts: string[]; log: string }
+    | { outcome: "blocked"; log: string }
+  > {
+    scope = scopeRefSchema.parse(scope);
+    if (start.operation !== "merge" && start.operation !== "rebase")
+      throw stale();
+    const result = await withNativeGitCompletion(() =>
+      this.options.context(scope, async (ctx) => {
+        if (!equal(scopeRefSchema.parse(ctx.scope), scope)) throw stale();
+        // Keep one owner lease around the witness, write and verification.
+        // The ordinary sequencer remains responsible for journal admission.
+        const engine = new NativeGitSequence({
+          ...this.options,
+          context: async (_scope, action) => action(ctx),
+        });
+        const preview = await engine.prepareStartWith(scope, start, true);
+        if (!preview) {
+          await ctx.verify();
+          return { outcome: "clean" as const, log: "" };
+        }
+        return engine.executeInCompletion(preview.token, verify);
+      }),
+    );
+    if (result.outcome === "clean") return { outcome: "clean" };
+    if (
+      result.outcome === "conflicts" &&
+      "conflicts" in result &&
+      !result.lockRetained
+    )
+      return { outcome: "conflicts", conflicts: result.conflicts, log: result.log };
+    return { outcome: "blocked", log: result.log };
   }
   private async admit(
     ctx: GitMergeContext,
@@ -659,7 +852,10 @@ export class NativeGitSequence extends GitMergeSafety {
   async execute(input: string) {
     return withNativeGitCompletion(() => this.executeInCompletion(input));
   }
-  private async executeInCompletion(input: string) {
+  private async executeInCompletion(
+    input: string,
+    verifySource?: () => Promise<void>,
+  ) {
     const token = z
         .string()
         .regex(/^[a-f0-9]{64}$/)
@@ -685,25 +881,15 @@ export class NativeGitSequence extends GitMergeSafety {
             )
           : await this.guard(ctx, state, ticket.paths, ticket.original);
       const baseline = ready?.record.recovery;
-      const othersBefore = await this.others(ctx),
+      const othersBefore =
+          ticket.mergeScope?.attributes ?? (await this.others(ctx)),
         refsBefore = await this.refs(ctx, ticket.branch);
       if (othersBefore.some((p) => !ticket.paths.includes(p))) throw stale();
       const lines: string[] = [];
-      const client = await ctx.native!.client([
-        ...state.config,
-        [`branch.${ticket.branch}.mergeOptions`, ""],
-        ["merge.autoStash", "false"],
-        ["rerere.enabled", "false"],
-        ["rerere.autoupdate", "false"],
-        ["rebase.autoStash", "false"],
-        ["rebase.updateRefs", "false"],
-        ["rebase.autoSquash", "false"],
-        ["rebase.rebaseMerges", "false"],
-        ["rebase.rescheduleFailedExec", "false"],
-        ["rebase.instructionFormat", "%s"],
-      ]);
+      const client = await this.client(ctx, state, ticket.branch);
       const origin = ticket.start ?? ready?.start;
-      let validatedControls: string | undefined;
+      let validatedControls: string | undefined,
+        expectedMergeTree: string | undefined;
       let cleanup: GitMetadataLockCleanupError | undefined;
       const result = await guard.journal.execute({
         deferRecoveryCleanup: deferNativeGitRecovery,
@@ -721,42 +907,46 @@ export class NativeGitSequence extends GitMergeSafety {
             if (ticket.start?.operation === "merge") {
               // Native merge-tree's destination discovery occurs AFTER durable
               // intent, and never supplies a hand-written index or ref result.
-              const probing: GitMergeContext = {
-                ...ctx,
-                git: async (args, stdin) => {
-                  const at = args.indexOf("merge-tree");
-                  if (at < 0) return ctx.git(args, stdin);
-                  const out = await client.run({
-                    policy: "local-write",
-                    command: "merge-tree",
-                    args: args.slice(at + 1),
-                  });
-                  if (out.exitCode !== 0)
-                    throw new CommandExitError(
-                      "Native merge-tree",
-                      out.exitCode ?? -1,
-                      out.stdout.toString("utf8"),
-                      out.stderr.toString("utf8"),
-                    );
-                  return {
-                    stdout: out.stdout.toString("utf8"),
-                    stderr: out.stderr.toString("utf8"),
-                  };
-                },
-              };
-              const destinations = await this.protectMergeDestinations(
-                probing,
-                state,
-                ticket.start.source,
-                [],
-              );
-              await this.checkMergeDestinations(ctx, {
-                ...destinations,
-                tracked: new Set([
-                  ...destinations.current,
-                  ...(await this.indexPaths(ctx)),
-                ]),
-              });
+              try {
+                const destinations = await this.protectMergeDestinations(
+                  ctx, state, ticket.start.source, client,
+                );
+                if (
+                  ticket.expectedConflicts &&
+                  !equal([...destinations.conflicts].sort(), ticket.expectedConflicts)
+                )
+                  throw stale();
+                expectedMergeTree = destinations.tree;
+                // Bind the planned recovery files to the actual native result, including
+                // conflicts created by a directory rename. Never write an unsealed path.
+                const affected = new Set(ticket.mergeScope!.destinations);
+                const diff = (
+                  await this.git(ctx, [
+                    "diff",
+                    ...mergeDeltaArgs(ticket.original, destinations.tree),
+                  ])
+                ).stdout;
+                for (const p of [
+                  ...diff.split("\0").filter(Boolean),
+                  ...destinations.conflicts,
+                ])
+                  if (!affected.has(gitFilePathSchema.parse(p))) throw stale();
+                await this.checkMergeDestinations(ctx, {
+                  ...destinations,
+                  tracked: new Set([
+                    ...destinations.current,
+                    ...(await this.indexPaths(ctx)),
+                  ]),
+                });
+              } catch (error) {
+                if (error instanceof ByteCommandError) throw error;
+                const message =
+                  error instanceof Error
+                    ? error.message
+                    : gitMessage("gitHost.preMergeChecksFailed");
+                lines.push(message);
+                throw new NativeGitPreflightRejection(message);
+              }
             }
             // Re-check the public plan inside the confirmed operation, never
             // inside read-only prepare. The previous durable seal is still required.
@@ -783,6 +973,18 @@ export class NativeGitSequence extends GitMergeSafety {
                   .map((f) => f.path),
                 originalIndex,
               );
+            }
+            if (verifySource) {
+              try {
+                await verifySource();
+              } catch (error) {
+                if (error instanceof ByteCommandError) throw error;
+                const message = error instanceof Error
+                  ? error.message
+                  : gitMessage("gitHost.preMergeChecksFailed");
+                lines.push(message);
+                throw new NativeGitPreflightRejection(message);
+              }
             }
             assertNativeGitState(confirmed, await guard.capture());
             if (ticket.expires <= this.now()) throw stale();
@@ -825,7 +1027,22 @@ export class NativeGitSequence extends GitMergeSafety {
           for (const p of othersBefore)
             if (!dataEqual(beforeFiles.get(p), afterFiles.get(p)))
               throw stale();
-          if ([...entries(after).keys()].some((p) => !ticket.paths.includes(p)))
+          if (ticket.mergeScope) {
+            const affected = new Set(ticket.mergeScope.destinations);
+            const baselineIndex = entries(before),
+              observedIndex = entries(after);
+            for (const p of new Set([
+              ...baselineIndex.keys(),
+              ...observedIndex.keys(),
+            ]))
+              if (
+                !affected.has(p) &&
+                !equal(baselineIndex.get(p), observedIndex.get(p))
+              )
+                throw stale();
+          } else if (
+            [...entries(after).keys()].some((p) => !ticket.paths.includes(p))
+          )
             throw stale();
           // A public workspace classification is not sufficient evidence that
           // no second operation appeared after the child settled. Keep foreign
@@ -856,6 +1073,11 @@ export class NativeGitSequence extends GitMergeSafety {
             .filter((f) => f.kind === "conflict")
             .map((f) => f.path);
           if (
+            ticket.expectedConflicts &&
+            !equal([...conflicts].sort(), ticket.expectedConflicts)
+          )
+            throw stale();
+          if (
             command.exitCode !== 0 &&
             actual.operation === ticket.operation &&
             conflicts.length
@@ -885,6 +1107,17 @@ export class NativeGitSequence extends GitMergeSafety {
             )
               throw stale();
             if (!origin) throw stale();
+            if (
+              origin.operation === "merge" &&
+              (
+                await this.git(ctx, [
+                  "rev-parse",
+                  "--verify",
+                  "MERGE_HEAD^{commit}",
+                ])
+              ).stdout.trim() !== origin.source
+            )
+              throw stale();
             const independentConflicts = await verifyNativeConflictStages(
               client,
               after,
@@ -966,6 +1199,35 @@ export class NativeGitSequence extends GitMergeSafety {
                 throw stale();
           } else if (actual.files.some((f) => f.kind !== "untracked"))
             throw stale();
+          if (ticket.start?.operation === "merge" && ticket.mergeScope) {
+            // A clean tree alone is not evidence that the requested commits
+            // were joined: a terminal can move the branch to a different commit.
+            if (!after.head || !expectedMergeTree) throw stale();
+            const [tree, parents] = (
+              await this.git(ctx, [
+                "show",
+                "-s",
+                "--no-show-signature",
+                "--format=%T%x00%P",
+                after.head,
+                "--",
+              ])
+            ).stdout
+              .trimEnd()
+              .split("\0");
+            if (tree !== expectedMergeTree) throw stale();
+            if (ticket.mergeScope.fastForward) {
+              if (after.head !== ticket.start.source) throw stale();
+            } else if (after.head === ticket.original) {
+              await this.git(ctx, [
+                "merge-base",
+                "--is-ancestor",
+                ticket.start.source,
+                ticket.original,
+              ]);
+            } else if (parents !== `${ticket.original} ${ticket.start.source}`)
+              throw stale();
+          }
           return {
             outcome: "completed",
             afterHead: after.head,

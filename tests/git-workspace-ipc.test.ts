@@ -3,6 +3,8 @@ import { registerIPC } from "../src/main/ipc";
 import { READ_BUDGETS } from "../src/shared/read-deadlines";
 import { IPC_SCOPES } from "../src/shared/operation-scopes";
 import { readSignal } from "../src/host/read-scope";
+import { GitWorkspaceChangedError } from "../src/shared/git-workspace";
+import { readRequest } from "../src/renderer/read-request";
 const event = {
   sender: { id: 1 },
   senderFrame: { url: "file:///app/index.html", parent: null },
@@ -20,6 +22,37 @@ function setup(service: object) {
   );
   return handlers;
 }
+it.each([false, true])("marks passive snapshot races without recording diagnostics (journal=%s)", async (journal) => {
+  const changed = new GitWorkspaceChangedError("localized stale read");
+  const recordDesktopFailure = vi.fn(async () => crypto.randomUUID());
+  const service = {
+    readGitWorkspace: vi.fn(async () => { throw changed; }),
+    readGitDiff: vi.fn(async () => { throw changed; }),
+    readGitDiffBatch: vi.fn(async () => { throw changed; }),
+    ...(journal && { recordDesktopFailure }),
+  };
+  const handlers = setup(service);
+  const bounded = handlers.get("goga:read-request")!;
+  const direct = handlers.get("goga:read-git-workspace")!;
+  const request = { scope: "p", revision: "a".repeat(64), path: "file" };
+  await expect(bounded(event, "stale-snapshot", "readGitWorkspace", ["p"]))
+    .resolves.toEqual({ gitWorkspaceReadChanged: 1 });
+  await expect(bounded(event, "stale-diff", "readGitDiff", [request]))
+    .resolves.toEqual({ gitWorkspaceReadChanged: 1 });
+  await expect(direct(event, "p")).rejects.toBe(changed);
+  expect(recordDesktopFailure).not.toHaveBeenCalled();
+  const batch = bounded(event, "stale-batch", "readGitDiffBatch", [{
+    scope: request.scope, revision: request.revision, paths: [request.path],
+  }]);
+  if (journal) await expect(batch).resolves.toMatchObject({ desktopOperationFailure: 1, message: changed.message });
+  else await expect(batch).rejects.toBe(changed);
+
+  vi.stubGlobal("window", { goga: { readRequest: (id: string, method: string, args: unknown[]) =>
+    bounded(event, id, method, args) } });
+  try {
+    await expect(readRequest("readGitDiff", request)).rejects.toBeInstanceOf(GitWorkspaceChangedError);
+  } finally { vi.unstubAllGlobals(); }
+});
 it.each([
   ["readGitWorkspace", "read-git-workspace", ["p"]],
   ["readGitSummary", "read-git-summary", ["p"]],
@@ -50,6 +83,11 @@ it.each([
     "readGitDiff",
     "read-git-diff",
     [{ scope: "p", path: "a file.txt", revision: "a".repeat(64) }],
+  ],
+  [
+    "readGitDiffBatch",
+    "read-git-diff-batch",
+    [{ scope: "p", paths: ["file.txt", "a file.txt"], revision: "a".repeat(64) }],
   ],
 ] as const)(
   "%s is a scoped, cancellable finite read",
@@ -115,6 +153,25 @@ it("rejects forged scope, paths, revisions and extra diff authority before host 
     ).toThrow();
   expect(service.readGitWorkspace).not.toHaveBeenCalled();
   expect(service.readGitDiff).not.toHaveBeenCalled();
+});
+it("rejects duplicate, escaped, empty and oversized batches before host calls", () => {
+  const service = { readGitDiffBatch: vi.fn() };
+  const h = setup(service);
+  const request = { scope: "p", paths: ["ok.txt"], revision: "a".repeat(64) };
+  expect(h.has("goga:read-git-diff-batch")).toBe(true);
+  for (const patch of [
+    { paths: ["ok.txt", "ok.txt"] },
+    { paths: ["../out"] },
+    { paths: [".git/config"] },
+    { paths: [] },
+    { paths: Array.from({ length: 65 }, (_, i) => String(i)) },
+    { revision: "HEAD" },
+    { root: "/other" },
+  ])
+    expect(() =>
+      h.get("goga:read-git-diff-batch")!(event, { ...request, ...patch }),
+    ).toThrow();
+  expect(service.readGitDiffBatch).not.toHaveBeenCalled();
 });
 it("validates commit preview and only accepts an opaque execute ticket from the shell", async () => {
   const service = {

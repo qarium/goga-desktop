@@ -10,17 +10,22 @@ import { readWithSignal } from "./read-request";
 import { LoadingState } from "./LoadingBoundary";
 import { TopicModal } from "./TopicsCommon";
 
-export function HistoryPrune({
-  project,
-  year,
-  onClose,
-  onChanged,
-}: {
+import {FailureHelp} from "./assistant/FailureHelp";
+export function HistoryPrune(props: HistoryPruneProps) {
+  return <HistoryPruneOwner key={JSON.stringify([props.project.id, props.year])} {...props}/>;
+}
+type HistoryPruneProps = {
   project: Project;
   year: string;
   onClose(): void;
   onChanged(): void;
-}) {
+};
+function HistoryPruneOwner({
+  project,
+  year,
+  onClose,
+  onChanged,
+}: HistoryPruneProps) {
   useLocale();
   const [preview, setPreview] = useState<HistoryPrunePreview>();
   const [result, setResult] = useState<HistoryPruneResult>();
@@ -103,7 +108,7 @@ export function HistoryPrune({
         <>
           {error ? (
             <p className="error" role="alert">
-              {error}
+              {error}<FailureHelp owner={project.id} diagnosticOperation="project.history.prune" action={msg("project.clearHistory",{year:String(year)})} error={error} log={result?.log}/>
             </p>
           ) : result?.status === "ok" ? (
             <h3>{msg("project.historyCleared")}</h3>

@@ -170,5 +170,16 @@
   "showPathOnGraph": "Show on graph: {path}",
   "showCellContract": "Show contract {path}",
   "showFolderOnGraph": "Show folder {path} on graph",
-  "pasteConflictsRemaining": "Conflicts remaining: {count}. Folders will be merged; other files will be kept."
+  "pasteConflictsRemaining": "Conflicts remaining: {count}. Folders will be merged; other files will be kept.",
+  "navigationFallback": "Project navigation is unavailable. Looking only in this file.",
+  "definitionLookupPending": "Looking up the definition…",
+  "navigationJavaHomeFallback": "Kotlin needs JDK 17 or newer. Set JAVA_HOME to the installed project JDK. Looking only in this file.",
+  "navigationGradleHomeFallback": "The project’s Gradle installation was not found. Prepare its wrapper distribution in advance or set GRADLE_HOME. Looking only in this file.",
+  "navigationGradleFallback": "Gradle could not resolve the source files for this module offline. Looking only in this file.",
+  "navigationToolchainFallback": "The project toolchain is unavailable. Looking only in this file.",
+  "navigationIndexFallback": "The project index is unavailable. Looking only in this file.",
+  "navigationLanguageFallback": "Project navigation does not support this language. Looking only in this file.",
+  "navigationCandidates": "Definitions in this workspace",
+  "navigationMissing": "No definition was found in this workspace.",
+  "navigationCannotOpen": "Could not open the requested location."
 }

@@ -22,7 +22,13 @@
     "package:release": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dmg --publish never",
     "postinstall": "node scripts/patch-yaml-parser.mjs",
     "locales:generate": "node scripts/locales.mjs",
-    "locales:check": "node scripts/locales.mjs --check"
+    "locales:check": "node scripts/locales.mjs --check",
+    "assistant:stage": "node scripts/stage-assistant-runtimes.mjs",
+    "assistant:stage:opencode-guest": "node scripts/opencode-guest-assets.mjs",
+    "prepackage": "npm run assistant:stage && npm run navigation:stage -- --if-enabled",
+    "prepackage:release": "npm run assistant:stage && npm run navigation:stage -- --if-enabled",
+    "navigation:stage": "node scripts/navigation/stage.mjs",
+    "navigation:qualify": "node scripts/navigation/qualify.mjs"
   },
   "dependencies": {
     "@codemirror/commands": "6.11.1",
@@ -51,13 +57,17 @@
     "node-pty": "1.1.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
+    "undici": "7.30.1",
+    "vscode-jsonrpc": "8.2.1",
     "ws": "8.22.0",
     "yaml": "^2.8.1",
     "zod": "^4.1.12"
   },
   "devDependencies": {
+    "@agentclientprotocol/sdk": "0.11.0",
     "@electron/osx-sign": "1.3.3",
     "@electron/rebuild": "4.2.1",
+    "@qwen-code/qwen-code": "0.21.1",
     "@testing-library/react": "^16.3.0",
     "@testing-library/user-event": "^14.6.1",
     "@types/node": "^24.10.0",
@@ -83,10 +93,13 @@
       "dist-electron/**",
       "package.json",
       "!dist-electron/native/**",
+      "!dist-electron/assistant-runtimes/**",
+      "!dist-electron/assistant-private-import/**",
       "!node_modules/node-pty/prebuilds/**",
       "!node_modules/node-pty/build/Debug/**",
       "!node_modules/node-pty/build/Release/obj*/**",
-      "!**/[dD][oO][cC][sS]/**"
+      "!**/[dD][oO][cC][sS]/**",
+      "!dist-electron/navigation-runtimes/**"
     ],
     "mac": {
       "icon": "resources/icon.icns",
@@ -131,6 +144,32 @@
         "filter": [
           "terminal-inspect",
           "manifest.json"
+        ]
+      },
+      {
+        "from": "node_modules/@qwen-code/qwen-code",
+        "to": "assistant-runtimes/qwen",
+        "filter": [
+          "package.json",
+          "LICENSE",
+          "cli.js",
+          "chunks/**",
+          "bundled/**",
+          "locales/**"
+        ]
+      },
+      {
+        "from": "dist-electron/assistant-runtimes/codex",
+        "to": "assistant-runtimes/codex",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "dist-electron/assistant-runtimes/opencode",
+        "to": "assistant-runtimes/opencode",
+        "filter": [
+          "**/*"
         ]
       }
     ]

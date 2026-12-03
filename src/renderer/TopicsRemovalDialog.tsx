@@ -1,3 +1,5 @@
+import { t as trAssist } from "../shared/i18n";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useEffect, useRef, useState } from "react";
@@ -218,7 +220,7 @@ export function TopicsRemovalDialog({
             )}
             {error && (
               <p role="alert" className="error">
-                {error}
+                {error}<FailureHelp owner={project.id} diagnosticOperation={`topic.${action}`} action={trAssist("assistantErrors.removeTopics")} error={error}/>
               </p>
             )}
             {plan && (

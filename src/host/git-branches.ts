@@ -1102,34 +1102,8 @@ export class GitBranchActions extends GitMergeSafety {
               // Native merge-tree may write immutable objects: it too is after the
               // durable intent, not an unjournalled trial mutation during prepare.
               try {
-                const probing: GitMergeContext = {
-                  ...ctx,
-                  git: async (args, stdin) => {
-                    const at = args.indexOf("merge-tree");
-                    if (at < 0) return ctx.git(args, stdin);
-                    const output = await client.run({
-                      policy: "local-write",
-                      command: "merge-tree",
-                      args: args.slice(at + 1),
-                    });
-                    if (output.exitCode !== 0)
-                      throw new CommandExitError(
-                        gitMessage("gitHost.gitMergeTreeRejectedThePreparation"),
-                        output.exitCode,
-                        output.stdout.toString("utf8"),
-                        output.stderr.toString("utf8"),
-                      );
-                    return {
-                      stdout: output.stdout.toString("utf8"),
-                      stderr: output.stderr.toString("utf8"),
-                    };
-                  },
-                };
                 const destinations = await this.protectMergeDestinations(
-                  probing,
-                  before,
-                  preview.sourceOid!,
-                  overrides.flatMap(([k, v]) => ["-c", k + "=" + v]),
+                  ctx, before, preview.sourceOid!, client,
                 );
                 if (
                   (await this.capture(ctx, request.projectId)).fingerprint !==

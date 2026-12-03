@@ -1,0 +1,1 @@
+{"name":"goga-opencode-native-qualification","private":true,"type":"module","dependencies":{"@opencode/sdk":"2.4.1","@oven/bun-darwin-aarch64":"1.3.14"}}

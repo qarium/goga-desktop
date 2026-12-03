@@ -262,6 +262,83 @@ async function chooseFeature() {
   await screen.findByRole("region", { name: "Запуски выбранного топика" });
 }
 
+it("does not show a readiness label in the Runs toolbar for a ready topic", async () => {
+  await mountContexts();
+  await chooseFeature();
+  const toolbar = within(document.querySelector<HTMLElement>(".run-context")!);
+  expect(toolbar.queryByText("Рабочая копия готова")).toBeNull();
+});
+
+it("keeps the Runs toolbar warning when a historical working copy is missing", async () => {
+  let focusRun!: (id: string) => void;
+  api.onFocusRun = (cb: typeof focusRun) => {
+    focusRun = cb;
+    return () => {};
+  };
+  const historical = {
+    ...run,
+    id: "historical",
+    context: {
+      ...contextB,
+      topic: "missing",
+      branch: "missing",
+      contextId: "ctx-" + "c".repeat(64),
+    },
+  };
+  await mountContexts([historical]);
+  act(() => focusRun(historical.id));
+  fireEvent.click(await screen.findByRole("button", { name: "Запуски" }));
+  await screen.findByRole("region", { name: "Запуски выбранного топика" });
+  const toolbar = within(document.querySelector<HTMLElement>(".run-context")!);
+  expect(toolbar.getByText("Рабочая копия недоступна")).toBeTruthy();
+  expect(api.ensureTopicContext).not.toHaveBeenCalled();
+});
+
+it("copies only the displayed topic working copy and confirms a successful write", async () => {
+  api.copyTopicContextPath = vi.fn(async () => {});
+  await mountContexts();
+  expect(screen.queryByRole("button", { name: "Скопировать полный путь" })).toBeNull();
+  await chooseFeature();
+  expect(screen.getByTitle(contextB.path)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Скопировать полный путь" }));
+  expect(api.copyTopicContextPath).toHaveBeenCalledExactlyOnceWith({
+    projectId: contextB.projectId,
+    year: contextB.year,
+    topic: contextB.topic,
+    branch: contextB.branch,
+    contextId: contextB.contextId,
+    revision: contextB.revision,
+  });
+  expect(await screen.findByText("Скопировано")).toBeTruthy();
+});
+
+it("does not carry pending copy feedback into the original project", async () => {
+  let finish!: () => void;
+  api.copyTopicContextPath = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+  await mountContexts();
+  await chooseFeature();
+  const copy = screen.getByRole<HTMLButtonElement>("button", { name: "Скопировать полный путь" });
+  fireEvent.click(copy);
+  expect(copy.disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Выбрать другой топик" }));
+  fireEvent.click(await screen.findByRole("row", { name: /^Без топика / }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Скопировать полный путь" })).toBeNull());
+  await act(async () => finish());
+  expect(screen.queryByText("Скопировано")).toBeNull();
+  expect(document.querySelector(".workspace-path-text")?.getAttribute("title")).toBe("/fixture/a");
+});
+
+it("shows a clipboard failure without presenting success", async () => {
+  api.copyTopicContextPath = vi.fn(async () => {
+    throw Error("Error invoking remote method 'goga:copy-topic-context-path': Error: Буфер недоступен");
+  });
+  await mountContexts();
+  await chooseFeature();
+  fireEvent.click(screen.getByRole("button", { name: "Скопировать полный путь" }));
+  expect(await screen.findByText("Буфер недоступен")).toBeTruthy();
+  expect(screen.queryByText("Скопировано")).toBeNull();
+});
+
 it("opens a full clone-bound preparation without intermediate blocker or a second selector", async () => {
   await mountContexts();
   await chooseFeature();

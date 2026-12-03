@@ -117,6 +117,7 @@ export function GitConflictCodePane({
   memory,
   anchors,
   onEdit,
+  canEdit,
   externalChange,
   onExternalChangeRejected,
   onView,
@@ -129,6 +130,7 @@ export function GitConflictCodePane({
   memory: YamlEditorMemory;
   anchors: ConflictPaneAnchor[];
   onEdit?(changes: ChangeSet): void;
+  canEdit?: () => boolean;
   externalChange?: YamlEditorExternalChange;
   onExternalChangeRejected?(actual: string): void;
   onView(view: EditorView | null): void;
@@ -191,6 +193,7 @@ export function GitConflictCodePane({
       plainText
       label={label}
       readOnly={readOnly}
+      canEdit={canEdit}
       memory={memory}
       extensions={extension}
       externalChange={externalChange}

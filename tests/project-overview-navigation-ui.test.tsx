@@ -218,7 +218,7 @@ it("disables only Go until the async grammar is installed", async () => {
   await ready();
 });
 
-it("uses only local navigation, preserves footer save status and existing find/replace/save/close actions", async () => {
+it("retains local navigation without a project navigation bridge, preserving footer status and find/replace/save/close actions", async () => {
   const { desktop, api } = fixture();
   render(<ProjectOverview scope="A" api={desktop} />);
   await open();
@@ -230,16 +230,15 @@ it("uses only local navigation, preserves footer save status and existing find/r
     ".ov-status [role='status']",
   )!;
   expect(message).not.toBeNull();
-  expect(message.textContent).toBe(
-    "Установите курсор на имя в месте использования.",
-  );
+  expect(message.textContent).toContain("Установите курсор на имя в месте использования.");
+  expect(message.textContent).toMatch(/только в этом файле/i);
   expect(message.title).toBe(message.textContent);
   expect(
     document.querySelector(".ov-document .ov-status")!.textContent,
   ).toContain("Сохранено");
   jump();
   expect(button(backName).disabled).toBe(false);
-  expect(document.querySelector(".ov-status [role='status']")).toBeNull();
+  expect(document.querySelector(".ov-status [role='status']")?.textContent).toMatch(/только в этом файле/i);
   candidates();
   fireEvent.mouseDown(button("Найти в файле"), { composed: true });
   fireEvent.click(button("Найти в файле"));

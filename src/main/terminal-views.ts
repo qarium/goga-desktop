@@ -17,13 +17,15 @@ import {
   type TerminalSessionRef,
 } from "../shared/terminal";
 import {
-  terminalGrantSchema,
+  terminalGrantSchema, terminalExcerptReplySchema, terminalCommandTokenSchema,
   terminalScreenInputSchema,
   terminalScreenLinkSchema,
   terminalScreenResizeSchema,
   type TerminalGrant,
+  type TerminalExcerpt,
 } from "../shared/terminal-screen";
 export interface TerminalViewSource {
+  commandToken?: string;
   pause(): void;
   resume(): void;
   input(text: string): void;
@@ -52,6 +54,7 @@ export class TerminalViews {
   private view: WebContentsView;
   private entries = new Map<string, Entry>();
   private retired = new Set<string>();
+  private capture?: {id:string; entry:Entry; epoch:number; liveAtRequest:boolean; finish:(value?:TerminalExcerpt)=>void};
   private ready = false;
   private selected?: Entry;
   private presentation = 0;
@@ -94,6 +97,7 @@ export class TerminalViews {
       preload: string;
       state(ref: TerminalSessionRef, state: "renderer-lost"): void;
       canFocus?: () => boolean;
+      reportExternalLinkFailure?: () => Promise<boolean>;
     },
   ) {
     if (
@@ -176,6 +180,16 @@ export class TerminalViews {
     this.listen("link", (_event, raw) => {
       void this.openLink(raw);
     });
+    this.listen("excerpt", (_event, raw) => {
+      const parsed=terminalExcerptReplySchema.safeParse(raw), cap=this.capture;
+      if(!parsed.success||!cap||parsed.data.requestId!==cap.id) return;
+      const entry=this.authorized(parsed.data);
+      if (entry!==cap.entry || entry!==this.selected || entry.interactive===false ||
+          this.presentation!==cap.epoch) return cap.finish();
+      const command = parsed.data.commandExcerpt;
+      if (command && (!entry.source.commandToken || ("running" in command && !cap.liveAtRequest))) return;
+      cap.finish(command ?? parsed.data.text);
+    });
     this.listen("ack", (_event, raw) => {
       // The flow validates the full strict schema, sequence and capability.
       const ref = this.readRef(raw);
@@ -224,7 +238,9 @@ export class TerminalViews {
       try {
         await shell.openExternal(parsed.data.url);
       } catch {
-        if (!this.win.isDestroyed())
+        if (!this.win.isDestroyed() &&
+            !await this.options.reportExternalLinkFailure?.().catch(()=>false) &&
+            !this.win.isDestroyed())
           await dialog.showMessageBox(this.win, {
             type: "error",
             message: t("native.openLinkFailed"),
@@ -303,6 +319,7 @@ export class TerminalViews {
       throw Error(t("native.terminalScreenRetry"));
     if (this.entries.has(ref.sessionId))
       throw Error(t("native.terminalScreenExists"));
+    const commandToken = terminalCommandTokenSchema.optional().parse(source.commandToken);
     const flow = new TerminalFlow(ref, {
       send: (frame) =>
         this.view.webContents.send("terminal-screen:frame", frame),
@@ -316,7 +333,7 @@ export class TerminalViews {
     });
     this.entries.set(ref.sessionId, { ref, source, flow, exited: false });
     try {
-      this.command({ kind: "grant", grant: flow.grant });
+      this.command({ kind: "grant", grant: flow.grant, ...(commandToken && {commandToken}) });
     } catch {
       flow.rendererLost();
     }
@@ -355,6 +372,7 @@ export class TerminalViews {
       throw error;
     }
     const changed = this.selected !== entry;
+    if(changed||!interactive)this.capture?.finish();
     const inputChanged = (entry.interactive !== false) !== interactive;
     entry.interactive = interactive;
     // Switching live screens is one select command, never a blank hide/select pair.
@@ -380,7 +398,22 @@ export class TerminalViews {
       if (focus) this.view.webContents.focus();
     }
   }
+  async excerpt(ref:TerminalSessionRef):Promise<TerminalExcerpt>{
+    const entry=this.entry(ref);
+    if(this.capture||this.lost||this.disposed||!this.ready||this.selected!==entry||entry.interactive===false) throw Error(t("assistantPlaces.scopeError"));
+    const id=randomUUID();
+    return new Promise<TerminalExcerpt>((resolve,reject)=>{
+      const finish=(value?:TerminalExcerpt)=>{
+        clearTimeout(timer); if(this.capture?.id===id)this.capture=undefined;
+        if(value===undefined)reject(Error(t("assistantPlaces.scopeError")));else resolve(value);
+      };
+      const timer=setTimeout(()=>finish(),1000);
+      this.capture={id,entry,epoch:this.presentation,liveAtRequest:!entry.exited,finish};
+      this.command({kind:"excerpt",grant:entry.flow.grant,requestId:id});
+    });
+  }
   hide(): void {
+    this.capture?.finish();
     this.selected = undefined;
     this.presentation++;
     if (this.disposed) return;
@@ -421,6 +454,7 @@ export class TerminalViews {
   dispose = () => {
     if (this.disposed) return;
     this.lose();
+    this.capture?.finish();
     this.disposed = true;
     this.win.webContents.removeListener(
       "did-start-navigation",

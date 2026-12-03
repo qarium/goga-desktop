@@ -150,6 +150,8 @@ export interface Run {
   startupTimeoutMs?: number;
   /** Live UI metadata only; raw diagnostics are not written to the Desktop journal. */
   failureReason?: import("./run-failure").RunFailureReason;
+  /** Main-issued reference for this live failure only; omitted from run history. */
+  diagnosticRef?: string;
   update?: boolean;
   /** Opt-in set only for launches created with durable dashboard recovery. */
   dashboardRecoveryVersion?: 1;

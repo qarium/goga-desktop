@@ -32,7 +32,7 @@ export function DocumentDeleteConfirmation({
   return (
     <dialog
       ref={dialog}
-      className="task-reload-dialog"
+      className="task-reload-dialog document-delete-dialog"
       aria-labelledby={title}
       aria-describedby={description}
       onCancel={(event) => {

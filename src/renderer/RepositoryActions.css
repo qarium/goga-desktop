@@ -27,6 +27,9 @@
   padding: 6px;
 }
 .repository-operation-popup {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
@@ -58,6 +61,7 @@
   flex-shrink: 0;
 }
 .repository-operation-popup pre {
+  margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   background: var(--bg);
@@ -70,7 +74,13 @@
 }
 .repository-operation-error {
   color: var(--feedback-error-fg);
-  margin-bottom: 0;
+  margin: 0;
+  line-height: 1.5;
+}
+.repository-operation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .topic-context-native-root .repository-operation-popup {
   position: relative;

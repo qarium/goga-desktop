@@ -68,3 +68,25 @@ it("separates branch search and its fixed-size refresh icon with a 14px gap", ()
     /width: 36px/,
   );
 });
+
+it("shares the notification bell's resting fill with the assistant without overriding hover", () => {
+  const base = rule(".titlebar :is(.notification-bell, .assistant-header)");
+  expect(base).toMatch(/background:\s*var\(--surface\);/);
+  // Keep the shared resting selector less specific than the global hover rule.
+  expect(
+    rule("button:hover:is(:enabled, [data-project-save-guard], [data-post-save-refresh])"),
+  ).toMatch(/background:\s*#[\da-f]+;/i);
+
+  const notifications = readFileSync(
+    new URL("../src/renderer/notifications/Notifications.css", import.meta.url),
+    "utf8",
+  );
+  const assistant = readFileSync(
+    new URL("../src/renderer/assistant/assistant.css", import.meta.url),
+    "utf8",
+  );
+  expect(rule(".notification-bell", notifications)).not.toMatch(/background/);
+  expect(rule(".titlebar button.assistant-header", assistant)).not.toMatch(
+    /background/,
+  );
+});

@@ -7,6 +7,7 @@ import { deflateSync } from "node:zlib";
 import { NodeRunner, CommandExitError } from "../src/host/process";
 import { GitWorkspaceReader } from "../src/host/git-workspace-reader";
 import { withOfflineGitReadScope } from "../src/host/read-scope";
+import { GitWorkspaceChangedError } from "../src/shared/git-workspace";
 
 vi.setConfig({ testTimeout: 15000 });
 const cleanup: (() => Promise<void>)[] = [];
@@ -226,6 +227,95 @@ describe("read-only Git workspace", () => {
       );
   });
 
+  it("reads only selected paths in order across a single pair of Git snapshots", async () => {
+    const f = await fixture();
+    for (const name of ["a", "b", "not selected"]) await f.write(name, "base\n");
+    await f.commit();
+    await f.write("a", "staged\n");
+    await f.git(["add", "a"]);
+    await f.write("a", "final a\n");
+    await f.write("b", "final b\n");
+    await f.write("new file", "untracked text\n");
+    await f.write("not selected", "do not include this\n");
+    const before = await fs.readFile(path.join(f.root, ".git/index"));
+    const snap = await f.reader.snapshot();
+    f.calls.length = 0;
+    f.verify.mockClear();
+    const results = await f.reader.diffBatch({
+      scope: "project",
+      revision: snap.revision,
+      paths: ["new file", "b", "a"],
+    });
+    expect(results.map(({ path, changes }) => [path, changes.kind])).toEqual([
+      ["new file", "text"], ["b", "patch"], ["a", "patch"],
+    ]);
+    expect(results.every(row => row.scope === "project" && row.revision === snap.revision)).toBe(true);
+    expect(results[0].changes.text).toBe("untracked text\n");
+    expect(results[1].changes.text).toContain("+final b");
+    expect(results[2].changes.text).toContain("+final a");
+    expect(results[2].changes.text).not.toContain("staged");
+    expect(f.calls.filter(args => args.includes("status"))).toHaveLength(2);
+    expect(f.calls.filter(args => args.includes("diff") && args.includes(snap.head!))
+      .map(args => args.at(-1))).toEqual(["b", "a"]);
+    expect(f.verify).toHaveBeenCalledTimes(2);
+    expect(await fs.readFile(path.join(f.root, ".git/index"))).toEqual(before);
+  });
+
+  it("does not disclose a partial batch for a foreign path, duplicate or stale snapshot", async () => {
+    const f = await fixture();
+    await f.write("a", "base\n");
+    await f.commit();
+    await f.write("a", "selected\n");
+    const { revision, head } = await f.reader.snapshot();
+    const request = { scope: "project", revision, paths: ["a"] };
+    f.calls.length = 0;
+    await expect(f.reader.diffBatch({ ...request, paths: ["a", "does-not-belong"] })).rejects.toThrow();
+    await expect(f.reader.diffBatch({ ...request, paths: ["a", "a"] })).rejects.toThrow();
+    await expect(f.reader.diffBatch({ ...request, scope: "another-owner" })).rejects.toThrow();
+    await f.write("a", "changed after selection\n");
+    await expect(f.reader.diffBatch(request)).rejects.toThrow();
+    expect(f.calls.some(args => args.includes("diff") && args.includes(head!))).toBe(false);
+  });
+
+  it("rejects the entire batch if another selected file changes mid-read", async () => {
+    const f = await fixture();
+    await f.write("a", "base a\n");
+    await f.write("b", "base b\n");
+    await f.commit();
+    await f.write("a", "working a\n");
+    await f.write("b", "working b\n");
+    const { revision, head } = await f.reader.snapshot();
+    const reader = new GitWorkspaceReader({
+      scope: "project",
+      root: f.root,
+      verify: async () => {},
+      git: async args => {
+        const output = await f.git(args);
+        if (args.includes("diff") && args.includes(head!) && args.at(-1) === "a")
+          await f.write("b", "another edit during read\n");
+        return output;
+      },
+    });
+    await expect(reader.diffBatch({ scope: "project", revision, paths: ["a", "b"] })).rejects.toThrow();
+  });
+
+  it("bounds large batch parts by UTF-8 bytes and marks a clipped result", async () => {
+    const f = await fixture();
+    const source = "🙂".repeat(4_200);
+    await f.write("new.txt", source);
+    const { revision } = await f.reader.snapshot();
+    const [single] = await f.reader.diffBatch({
+      scope: "project", revision, paths: ["new.txt"],
+    });
+    expect(single.changes).toMatchObject({ kind: "text", truncated: true });
+    expect(single.changes.text).not.toContain("\uFFFD");
+    expect(Buffer.byteLength(single.changes.text)).toBeLessThanOrEqual(16 * 1024);
+    expect(single.changes.text.length).toBeGreaterThan(0);
+    expect(source.startsWith(single.changes.text)).toBe(true);
+    expect((await f.reader.diff({ scope: "project", revision, path: "new.txt" })).changes)
+      .toEqual({ kind: "text", text: source });
+  });
+
   it.each([false, true])(
     "includes indexed edits with later working edits=%s in one final diff",
     async (workingEdit) => {
@@ -368,7 +458,7 @@ describe("read-only Git workspace", () => {
     expect(after.revision).not.toBe(before.revision);
     await expect(
       f.reader.diff({ scope: "project", path: "a", revision: before.revision }),
-    ).rejects.toThrow(/устарел/i);
+    ).rejects.toBeInstanceOf(GitWorkspaceChangedError);
     await expect(
       f.reader.diff({ scope: "other", path: "a", revision: after.revision }),
     ).rejects.toThrow(/контекст/i);
@@ -588,7 +678,7 @@ describe("read-only Git workspace", () => {
           return f.git(args);
         },
       });
-      await expect(reader.snapshot()).rejects.toThrow(/устарел/i);
+      await expect(reader.snapshot()).rejects.toBeInstanceOf(GitWorkspaceChangedError);
       expect(installed).toBe(true);
       expect(
         await fs.stat(marker).then(
@@ -1151,7 +1241,7 @@ describe("read-only Git workspace", () => {
     const snap = await reader.snapshot();
     await expect(
       reader.diff({ scope: "project", path: "a", revision: snap.revision }),
-    ).rejects.toThrow(/устарел/i);
+    ).rejects.toBeInstanceOf(GitWorkspaceChangedError);
   });
 
   it("marks tracked binary and oversized patches explicitly", async () => {
@@ -1320,7 +1410,7 @@ describe("read-only Git workspace", () => {
         await fs.mkdir(f.root);
         await fs.mkdir(path.join(f.root, ".git"));
       });
-    await expect(f.reader.snapshot()).rejects.toThrow(/устарел|Git/i);
+    await expect(f.reader.snapshot()).rejects.toBeInstanceOf(GitWorkspaceChangedError);
   });
 
   it("preserves untracked UTF-8 BOM, CRLF and missing final newline", async () => {

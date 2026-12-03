@@ -1,0 +1,18 @@
+{
+  "en": {
+    "search": "\\b(?:search (?:the )?(?:web|internet)|web search|find (?:official|public) (?:documentation|docs)|look up online)\\b",
+    "explicitlyOnline": "\\b(?:web|internet|online)\\b",
+    "explicitlyLocal": "\\b(?:locally|local docs|in (?:this |the )?(?:repo(?:sitory)?|project|workspace))\\b",
+    "reading": "\\b(?:read|open|fetch|visit)(?:\\s+(?:the|this|public|documentation|docs?|page|url|link|at|from))*\\s*:?\\s*(?:\\[[^\\]\\n]{1,60}\\]\\(|[<(\\x60])?$",
+    "noWeb": "\\b(?:do not|don't|never|without|no)\\s+(?:go online|(?:use |search )?(?:the )?(?:web|internet)|(?:search|browse|fetch|open|read))\\b",
+    "stopSearch": "[;\\n.!?](?:\\s|$)|\\s+(?:and|then)\\s+(?:inspect|read|fetch|open|review|check|run|summarize|update|write|print|show|save)\\b"
+  },
+  "ru": {
+    "search": "(?<!\\p{L})(?:найди|поищи|поищем|ищи|посмотри|поиск)\\s+(?:в\\s+интернете|в\\s+сети|(?:официальн|публичн)\\p{L}*\\s+документаци\\p{L}*)(?!\\p{L})",
+    "explicitlyOnline": "в\\s+(?:интернете|сети)",
+    "explicitlyLocal": "(?:в|по)\\s+(?:этом\\s+)?(?:репозитори[ию]|проекте|рабочей\\s+папке)|локальн\\p{L}*",
+    "reading": "(?<!\\p{L})(?:прочитай|прочти|открой|посмотри)(?:\\s+(?:эту|этот|публичную|страницу|ссылку|документацию|по|адресу|ссылке))*\\s*:?\\s*(?:\\[[^\\]\\n]{1,60}\\]\\(|[<(\\x60])?$",
+    "noWeb": "(?:^|\\s)(?:без\\s+(?:интернета|веба|сети|поиска)|не\\s+(?:ищи|поищи|поищем|найди|открывай|читай|используй\\s+(?:интернет|сеть)))",
+    "stopSearch": "[;\\n.!?](?:\\s|$)|\\s+(?:и|затем|потом)\\s+(?:посмотри|прочитай|прочти|открой|проверь|запусти|резюмируй|обнови|добавим|добавь|запиши|покажи|сохрани)(?!\\p{L})"
+  }
+}

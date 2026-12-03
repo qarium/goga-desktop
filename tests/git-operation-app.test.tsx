@@ -52,6 +52,7 @@ vi.mock("../src/renderer/RepositoryActions", async (importOriginal) => ({
   ...(await importOriginal<
     typeof import("../src/renderer/RepositoryActions")
   >()),
+  RepositoryOperationPopup: ({ onConflict }: any) => <button onClick={()=>onConflict(topic)}>Fixture open topic conflicts</button>,
   RepositoryActions: ({ disabled }: any) => (
     <button disabled={disabled}>Fixture repository action</button>
   ),
@@ -450,4 +451,27 @@ it("checks the original project even if its Git bar has no subscriber (a clone i
     window.dispatchEvent(new Event("focus"));
   });
   await screen.findByText("available");
+});
+
+const conflictRow = {...topic,projectPath:"/fixture/p",path:"/fixture/copies/feature",gitCommonDir:"/fixture/copies/feature/.git",repositoryKey:"d".repeat(64),storageKind:"clone",ownership:"managed",state:"ready"};
+it("navigates to Changes in the exact issuing copy only after an explicit conflict link", async () => {
+  api.resolveTopicContext = vi.fn(async () => conflictRow);
+  await open();
+  expect(api.resolveTopicContext).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("Fixture open topic conflicts"));
+  await waitFor(()=>expect(fixture.props.get(topic.contextId)?.open).toBe(true));
+  expect(api.resolveTopicContext).toHaveBeenCalledWith(topic);
+  expect(fixture.props.get(topic.contextId).scope).toEqual(topic);
+  expect(fixture.props.get("p")?.open).not.toBe(true);
+});
+it("a late conflict link lookup cannot switch away from the project the user just selected", async () => {
+  let complete!: (value: typeof conflictRow)=>void;
+  api.resolveTopicContext = vi.fn(()=>new Promise(r=>{complete=r}));
+  await open();fireEvent.click(screen.getByText("Fixture open topic conflicts"));
+  await waitFor(()=>expect(api.resolveTopicContext).toHaveBeenCalled());
+  fireEvent.click(screen.getByRole("button",{name:"Beta"}));
+  await waitFor(()=>expect(fixture.props.has("q")).toBe(true));
+  await act(async()=>complete(conflictRow));
+  expect(fixture.props.get(topic.contextId)?.open).not.toBe(true);
+  expect(fixture.props.get("q").scope).toBe("q");
 });

@@ -33,6 +33,7 @@
   "operationFailed": "Operation failed",
   "closePopup": "Close popup",
   "operationLog": "Operation log",
+  "openConflictChanges": "Open Changes",
   "resolveConflictManually": "Resolve conflict manually…",
   "remoteTopicOpenedForViewingOnlySelectA": "Remote topic opened for viewing only. Select a verified local copy to make changes.",
   "anIndependentCloneHasNotBeenPrepared": "An independent clone has not been prepared.",

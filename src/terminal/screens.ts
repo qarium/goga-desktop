@@ -8,8 +8,12 @@ import {
   sameTerminalGrant,
   type TerminalGrant,
   type TerminalAck,
+  type TerminalCommandExcerpt,
+  type TerminalExcerpt,
 } from "../shared/terminal-screen";
 export interface TerminalScreenSurface {
+  commandExcerpt?(live: boolean): TerminalCommandExcerpt | undefined;
+  excerpt?(live: boolean): string;
   write(text: string, parsed: () => void): void;
   onData(listener: (text: string) => void): { dispose(): void };
   visible(shown: boolean, focus?: boolean): void;
@@ -21,6 +25,7 @@ export interface TerminalScreenDependencies {
   create(
     grant: TerminalGrant,
     options: { scrollback: number },
+    commandToken?: string,
   ): TerminalScreenSurface;
   ack(value: TerminalAck): void;
   input(value: TerminalGrant & { text: string }): void;
@@ -47,7 +52,7 @@ export class TerminalScreens {
   private selected: Entry | undefined;
   private lost = false;
   constructor(private dependencies: TerminalScreenDependencies) {}
-  grant(raw: TerminalGrant): void {
+  grant(raw: TerminalGrant, commandToken?: string): void {
     const grant = terminalGrantSchema.parse(raw);
     if (this.lost || this.retired.has(this.key(grant)))
       throw Error(t("native.terminalNewSession"));
@@ -59,6 +64,7 @@ export class TerminalScreens {
     const surface = this.dependencies.create(
       { ...grant },
       { scrollback: 5000 },
+      ...(commandToken ? [commandToken] as const : []),
     );
     const entry: Entry = {
       grant,
@@ -159,6 +165,17 @@ export class TerminalScreens {
       entry.surface.inputEnabled(interactive && entry.state === "live");
     }
     this.fit();
+  }
+  excerpt(grant: TerminalGrant): TerminalExcerpt {
+    const entry = this.find(grant);
+    if (!entry || entry !== this.selected || entry.state === "lost" ||
+        entry.interactive === false)
+      return "";
+    const live = entry.state === "live";
+    // Shell markers delimit already parsed cells. Later, queued output must
+    // not prevent a capture; only the unmarked selection fallback waits.
+    return entry.surface.commandExcerpt?.(live) ??
+      (entry.pending.length ? "" : entry.surface.excerpt?.(live) ?? "");
   }
   fit(): void {
     const entry = this.selected;

@@ -273,6 +273,7 @@
   "unread": "Unread: {unreadCount}",
   "allCaughtUp": "All caught up",
   "markAllAsRead": "Mark all as read",
+  "clearNotificationHistory": "Clear notification history",
   "closeNotifications": "Close notifications",
   "openNotification": "Open notification: {value1}, {projectId}, {pipeline}",
   "read": " · Read",

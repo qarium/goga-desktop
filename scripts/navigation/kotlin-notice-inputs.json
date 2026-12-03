@@ -1,0 +1,718 @@
+{
+  "schemaVersion": 1,
+  "inputZIP": {
+    "url": "https://github.com/fwcd/kotlin-language-server/releases/download/1.3.13/server.zip",
+    "sha256": "4fe7d71d087b307c7869036171bd9d8c6a4284cd7c25b89098b0a24eb2d9b6d2"
+  },
+  "jars": [
+    {
+      "artifact": "annotations-13.0.jar",
+      "binarySHA256": "ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains:annotations:13.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache Software License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/annotations/13.0/annotations-13.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/annotations/13.0/annotations-13.0-sources.jar",
+        "sha256": "42a5e144b8e81d50d6913d1007b695e62e614705268d8cf9f13dbdc478c2c68e",
+        "bytes": 17566
+      }
+    },
+    {
+      "artifact": "checker-qual-3.43.0.jar",
+      "binarySHA256": "3fbc2e98f05854c3df16df9abaa955b91b15b3ecac33623208ed6424640ef0f6",
+      "archiveNotices": [
+        "META-INF/LICENSE.txt"
+      ],
+      "coordinate": "org.checkerframework:checker-qual:3.43.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The MIT License",
+          "url": "http://opensource.org/licenses/MIT"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/checkerframework/checker-qual/3.43.0/checker-qual-3.43.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/checkerframework/checker-qual/3.43.0/checker-qual-3.43.0-sources.jar",
+        "sha256": "d6bdee58964cd05aabfca4e44947d3cbdada6bf617ed618b62b3b0d5a21de339",
+        "bytes": 263512
+      }
+    },
+    {
+      "artifact": "error_prone_annotations-2.28.0.jar",
+      "binarySHA256": "f3fc8a3a0a4020706a373b00e7f57c2512dd26d1f83d28c7d38768f8682b231e",
+      "archiveNotices": [],
+      "coordinate": "com.google.errorprone:error_prone_annotations:2.28.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "Apache 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/com/google/errorprone/error_prone_annotations/2.28.0/error_prone_annotations-2.28.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/com/google/errorprone/error_prone_annotations/2.28.0/error_prone_annotations-2.28.0-sources.jar",
+        "sha256": "2936e9b315d790d8a6364f0574bcec9c8b2d78688b317e1765c4a16f9ef80632",
+        "bytes": 37565
+      }
+    },
+    {
+      "artifact": "exposed-core-0.37.3.jar",
+      "binarySHA256": "29aef18679de8728a409a4c2ce727586e35a7d632217545e86060ddf1f15aece",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.exposed:exposed-core:0.37.3",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache Software License, Version 2.0",
+          "url": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/exposed/exposed-core/0.37.3/exposed-core-0.37.3.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/exposed/exposed-core/0.37.3/exposed-core-0.37.3-sources.jar",
+        "sha256": "5e27b67e31d4071fc0b2e0f2d3bedc5300423f8d1491c265124ff4578f82e962",
+        "bytes": 118245
+      }
+    },
+    {
+      "artifact": "exposed-dao-0.37.3.jar",
+      "binarySHA256": "f50ac718b8f6b89384ba915e93ee8f59bd90fe8fff27e4d24fed26b89acf8bca",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.exposed:exposed-dao:0.37.3",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache Software License, Version 2.0",
+          "url": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/exposed/exposed-dao/0.37.3/exposed-dao-0.37.3.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/exposed/exposed-dao/0.37.3/exposed-dao-0.37.3-sources.jar",
+        "sha256": "b092de2dd0a2c3551e09426300e956f78588dc39d50de32529764254221a0b7e",
+        "bytes": 22405
+      }
+    },
+    {
+      "artifact": "exposed-jdbc-0.37.3.jar",
+      "binarySHA256": "8c9ecb69d5951e8dfbf136b373448687d807d5c369515e7ba175fd9d1d7070ef",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.exposed:exposed-jdbc:0.37.3",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache Software License, Version 2.0",
+          "url": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/exposed/exposed-jdbc/0.37.3/exposed-jdbc-0.37.3.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/exposed/exposed-jdbc/0.37.3/exposed-jdbc-0.37.3-sources.jar",
+        "sha256": "8f8b7b88832bcb6942d0a9cf4d723e28e33ece8c978777cd3f9f5aaace2519a9",
+        "bytes": 8356
+      }
+    },
+    {
+      "artifact": "failureaccess-1.0.2.jar",
+      "binarySHA256": "8a8f81cf9b359e3f6dfa691a1e776985c061ef2f223c9b2c80753e1b458e8064",
+      "archiveNotices": [],
+      "coordinate": "com.google.guava:failureaccess:1.0.2",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache Software License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/com/google/guava/guava-parent/26.0-android/guava-parent-26.0-android.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/com/google/guava/failureaccess/1.0.2/failureaccess-1.0.2-sources.jar",
+        "sha256": "dd3bfa5e2ec5bc5397efb2c3cef044c192313ff77089573667ff97a60c6978e0",
+        "bytes": 3489
+      }
+    },
+    {
+      "artifact": "fernflower-1.0.jar",
+      "binarySHA256": "47e3a95e9026c50de766dfbeb5c03d47c8c5271bb426aa9c3c601585e64c8991",
+      "archiveNotices": [],
+      "custom": "fernflower"
+    },
+    {
+      "artifact": "google-java-format-1.8.jar",
+      "binarySHA256": "4e12b232d7f65cb1dcfffe0b44f97f20977288162dcdec9df09255f298003b98",
+      "archiveNotices": [],
+      "coordinate": "com.google.googlejavaformat:google-java-format:1.8",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache Software License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/com/google/googlejavaformat/google-java-format-parent/1.8/google-java-format-parent-1.8.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/com/google/googlejavaformat/google-java-format/1.8/google-java-format-1.8-sources.jar",
+        "sha256": "e38c13ca1663e7ccce2f2bfb95c4df43bc3d2a086ddd0aa0696df48c6c73da48",
+        "bytes": 129731
+      }
+    },
+    {
+      "artifact": "gson-2.10.1.jar",
+      "binarySHA256": "4241c14a7727c34feea6507ec801318a3d4a90f070e4525681079fb94ee4c593",
+      "archiveNotices": [],
+      "coordinate": "com.google.code.gson:gson:2.10.1",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "Apache-2.0",
+          "url": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.10.1/gson-2.10.1.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/com/google/code/gson/gson/2.10.1/gson-2.10.1-sources.jar",
+        "sha256": "eee1cc5c1f4267ee194cc245777e68084738ef390acd763354ce0ff6bfb7bcc1",
+        "bytes": 181840
+      }
+    },
+    {
+      "artifact": "guava-33.3.0-jre.jar",
+      "binarySHA256": "dfadc3bce3101eff1452aae47d7c833fee443b47bdf9ef13311b6c7cab663ddf",
+      "archiveNotices": [
+        "META-INF/LICENSE"
+      ],
+      "coordinate": "com.google.guava:guava:33.3.0-jre",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/com/google/guava/guava-parent/33.3.0-jre/guava-parent-33.3.0-jre.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/com/google/guava/guava/33.3.0-jre/guava-33.3.0-jre-sources.jar",
+        "sha256": "f91f8619f533db55f37d13369c2fee39d5e1d2f72cef7f69f735d5be1a601f14",
+        "bytes": 1878615
+      }
+    },
+    {
+      "artifact": "h2-1.4.200.jar",
+      "binarySHA256": "3ad9ac4b6aae9cd9d3ac1c447465e1ed06019b851b893dd6a8d76ddb6d85bca6",
+      "archiveNotices": [],
+      "coordinate": "com.h2database:h2:1.4.200",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "MPL-2.0 or EPL-1.0",
+          "url": "https://h2database.com/html/license.html"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/com/h2database/h2/1.4.200/h2-1.4.200.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/com/h2database/h2/1.4.200/h2-1.4.200-sources.jar",
+        "sha256": "fca88125d94f5dd732c9287c82b8052a8e3efce048e7ba2bbb6acd154d520693",
+        "bytes": 1598533
+      }
+    },
+    {
+      "artifact": "jcommander-1.78.jar",
+      "binarySHA256": "7891debb84b5f83e9bd57593ebece3399abbe0fd938cf306b3534c57913b9615",
+      "archiveNotices": [],
+      "coordinate": "com.beust:jcommander:1.78",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/com/beust/jcommander/1.78/jcommander-1.78.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/com/beust/jcommander/1.78/jcommander-1.78-sources.jar",
+        "sha256": "9e2aee95666a586918d0931bd1bee02628167da907e6adab86489708bbf2b39a",
+        "bytes": 67176
+      }
+    },
+    {
+      "artifact": "jline-3.24.1.jar",
+      "binarySHA256": "bd0e64bc24b21a975d47f9d12d73119ab51dce7639f0b45889d89f6325679c6d",
+      "archiveNotices": [],
+      "coordinate": "org.jline:jline:3.24.1",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The BSD License",
+          "url": "https://opensource.org/licenses/BSD-3-Clause"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jline/jline-parent/3.24.1/jline-parent-3.24.1.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jline/jline/3.24.1/jline-3.24.1-sources.jar",
+        "sha256": "27767056354a9e48a856e8d74ce61a55e5ec9bab2292fd6846dc72148e567cfd",
+        "bytes": 766452
+      }
+    },
+    {
+      "artifact": "jna-4.2.2.jar",
+      "binarySHA256": "1f38af54e06c6e6f6dbf39ba2c052b952dea5dddb4871127b34639ddeb11bdbe",
+      "archiveNotices": [],
+      "coordinate": "net.java.dev.jna:jna:4.2.2",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "LGPL, version 2.1",
+          "url": "http://www.gnu.org/licenses/licenses.html"
+        },
+        {
+          "name": "ASL, version 2",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/4.2.2/jna-4.2.2.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/4.2.2/jna-4.2.2-sources.jar",
+        "sha256": "ac751642584d37ac60f1654dddaa76883aafb4851301039f2b983e914dd5646f",
+        "bytes": 141409
+      }
+    },
+    {
+      "artifact": "jsr305-3.0.2.jar",
+      "binarySHA256": "766ad2a0783f2687962c8ad74ceecc38a28b9f72a2d085ee438b7813e928d0c7",
+      "archiveNotices": [],
+      "coordinate": "com.google.code.findbugs:jsr305:3.0.2",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache Software License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/com/google/code/findbugs/jsr305/3.0.2/jsr305-3.0.2.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/com/google/code/findbugs/jsr305/3.0.2/jsr305-3.0.2-sources.jar",
+        "sha256": "1c9e85e272d0708c6a591dc74828c71603053b48cc75ae83cce56912a2aa063b",
+        "bytes": 18102
+      }
+    },
+    {
+      "artifact": "kotlin-compiler-2.1.0.jar",
+      "binarySHA256": "f6838d76c4a65da83e446ec7091b3f36195a90043010c67c79ddac0b3c8be08e",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlin:kotlin-compiler:2.1.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-compiler/2.1.0/kotlin-compiler-2.1.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-compiler/2.1.0/kotlin-compiler-2.1.0-sources.jar",
+        "sha256": "dd966fb4fd739f810c5ddf780fadbb4117f2fd029253ba363306af2bf698f9e9",
+        "bytes": 11538113
+      }
+    },
+    {
+      "artifact": "kotlin-reflect-2.1.0.jar",
+      "binarySHA256": "b5f608edfa98a8cfa2372cc12d18ada974be1c56c1093eff06cc061f4fc088b2",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlin:kotlin-reflect:2.1.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-reflect/2.1.0/kotlin-reflect-2.1.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-reflect/2.1.0/kotlin-reflect-2.1.0-sources.jar",
+        "sha256": "f2c3487b5109eb67edc065e96421fc00d587cc7f51bdc50129f4218f5a7c7790",
+        "bytes": 736390
+      }
+    },
+    {
+      "artifact": "kotlin-sam-with-receiver-compiler-plugin-2.1.0.jar",
+      "binarySHA256": "1d621aeb47d09a5eb09a456b9e5e8783b675a1ecc76aa2fb9187834ee456aee2",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlin:kotlin-sam-with-receiver-compiler-plugin:2.1.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-sam-with-receiver-compiler-plugin/2.1.0/kotlin-sam-with-receiver-compiler-plugin-2.1.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-sam-with-receiver-compiler-plugin/2.1.0/kotlin-sam-with-receiver-compiler-plugin-2.1.0-sources.jar",
+        "sha256": "5e05b15e0aa8d25e201b80e34618f5ed26f2b0cc3c4d36f92c0774513d668007",
+        "bytes": 5627
+      }
+    },
+    {
+      "artifact": "kotlin-script-runtime-2.1.0.jar",
+      "binarySHA256": "15a2b82119e9f145ea028029bd31166584648a419157c20948c124fa33d40e50",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlin:kotlin-script-runtime:2.1.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-script-runtime/2.1.0/kotlin-script-runtime-2.1.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-script-runtime/2.1.0/kotlin-script-runtime-2.1.0-sources.jar",
+        "sha256": "d9d6b416bf1267d5d9a2fffb309c8d02fa707608154d7b0d7dd318d2dd7daa96",
+        "bytes": 9912
+      }
+    },
+    {
+      "artifact": "kotlin-scripting-common-2.1.0.jar",
+      "binarySHA256": "d3ebe15699ec1a7fb6c3b5fa939eb6b888b3273e6c0597d2c2e3aaa0e46afa45",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlin:kotlin-scripting-common:2.1.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-scripting-common/2.1.0/kotlin-scripting-common-2.1.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-scripting-common/2.1.0/kotlin-scripting-common-2.1.0-sources.jar",
+        "sha256": "dccef7e9566175ef2c4e27b76571ef1533c77327327736c8c922d80742a31534",
+        "bytes": 32041
+      }
+    },
+    {
+      "artifact": "kotlin-scripting-compiler-2.1.0.jar",
+      "binarySHA256": "adcf5cac84b01bd39b3f706eb94e2d142612471a83dd9e9305b7bc200ecd6ec9",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlin:kotlin-scripting-compiler:2.1.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-scripting-compiler/2.1.0/kotlin-scripting-compiler-2.1.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-scripting-compiler/2.1.0/kotlin-scripting-compiler-2.1.0-sources.jar",
+        "sha256": "496e1cbc539165303e933ef6a7a47becffeae781880a5c64528b5764f08df59f",
+        "bytes": 86406
+      }
+    },
+    {
+      "artifact": "kotlin-scripting-compiler-impl-2.1.0.jar",
+      "binarySHA256": "958d3ac8d007550e903e56f9f424b0a2bc47b4e391220d4604a7419f5d95c1a7",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlin:kotlin-scripting-compiler-impl:2.1.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-scripting-compiler-impl/2.1.0/kotlin-scripting-compiler-impl-2.1.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-scripting-compiler-impl/2.1.0/kotlin-scripting-compiler-impl-2.1.0-sources.jar",
+        "sha256": "2f0c5d6b669bd0f56ea1113fca14a04c553e9a10afb921526e449a3d398741e7",
+        "bytes": 48639
+      }
+    },
+    {
+      "artifact": "kotlin-scripting-jvm-2.1.0.jar",
+      "binarySHA256": "c5a21b6d07ef677970b328f9ebff115282285e62c85fa1866e84e4d7be3a44a3",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlin:kotlin-scripting-jvm:2.1.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-scripting-jvm/2.1.0/kotlin-scripting-jvm-2.1.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-scripting-jvm/2.1.0/kotlin-scripting-jvm-2.1.0-sources.jar",
+        "sha256": "d004e488333841aeec11752846358a37967f0893822954a5f72a5a8087d79860",
+        "bytes": 29365
+      }
+    },
+    {
+      "artifact": "kotlin-scripting-jvm-host-unshaded-2.1.0.jar",
+      "binarySHA256": "befab7c37f13b9d4b966cc5a7b82e4e42d56b74f055d4b079f7b63a12e93e778",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlin:kotlin-scripting-jvm-host-unshaded:2.1.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-scripting-jvm-host-unshaded/2.1.0/kotlin-scripting-jvm-host-unshaded-2.1.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-scripting-jvm-host-unshaded/2.1.0/kotlin-scripting-jvm-host-unshaded-2.1.0-sources.jar",
+        "sha256": "fa79fde4b1f8e5b2c3ff4cfcc6c56f2bd5241e54ec4bbcea730e39062afdc0ec",
+        "bytes": 15178
+      }
+    },
+    {
+      "artifact": "kotlin-stdlib-2.1.0.jar",
+      "binarySHA256": "d6f91b7b0f306cca299fec74fb7c34e4874d6f5ec5b925a0b4de21901e119c3f",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlin:kotlin-stdlib:2.1.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.1.0/kotlin-stdlib-2.1.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.1.0/kotlin-stdlib-2.1.0-sources.jar",
+        "sha256": "45ec2fee0e5112387a8b91ffe78541b8a78148fc95d04cc709deef53627ef46c",
+        "bytes": 656534
+      }
+    },
+    {
+      "artifact": "kotlin-stdlib-jdk7-2.1.0.jar",
+      "binarySHA256": "fdea6c4203724f42e8e64bef2f0bf79129ccd1df1edf1ccffdc22de7df498c76",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlin:kotlin-stdlib-jdk7:2.1.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk7/2.1.0/kotlin-stdlib-jdk7-2.1.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk7/2.1.0/kotlin-stdlib-jdk7-2.1.0-sources.jar",
+        "sha256": "2534c8908432e06de73177509903d405b55f423dd4c2f747e16b92a2162611e6",
+        "bytes": 580
+      }
+    },
+    {
+      "artifact": "kotlin-stdlib-jdk8-2.1.0.jar",
+      "binarySHA256": "238d3c7e492f119b50da1c22546dd762462e55f22409611f5e53dd77625cd544",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlin:kotlin-stdlib-jdk8:2.1.0",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk8/2.1.0/kotlin-stdlib-jdk8-2.1.0.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk8/2.1.0/kotlin-stdlib-jdk8-2.1.0-sources.jar",
+        "sha256": "3cb6895054a0985bba591c165503fe4dd63a215af53263b67a071ccdc242bf6e",
+        "bytes": 556
+      }
+    },
+    {
+      "artifact": "kotlinx-coroutines-core-jvm-1.6.4.jar",
+      "binarySHA256": "c24c8bb27bb320c4a93871501a7e5e0c61607638907b197aef675513d4c820be",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.6.4",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache Software License, Version 2.0",
+          "url": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.6.4/kotlinx-coroutines-core-jvm-1.6.4.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.6.4/kotlinx-coroutines-core-jvm-1.6.4-sources.jar",
+        "sha256": "aa1335ddb56712a4acca7bb0a2dc0870818b508b6054feb3be253075b6a9ed03",
+        "bytes": 368181
+      }
+    },
+    {
+      "artifact": "ktfmt-b5d31d1.jar",
+      "binarySHA256": "5233fe280d75d27405166785afc948b6ede2339a5b7851f7956a399420f3a09f",
+      "archiveNotices": [],
+      "custom": "ktfmt",
+      "source": {
+        "url": "https://codeload.github.com/fwcd/ktfmt/tar.gz/b5d31d139c0bb1c909d3b3213a878483199054e7",
+        "sha256": "0da319d8f8a189081ab9d9edf064b0204e5a5740d39081cd583843aa59ae1eeb"
+      }
+    },
+    {
+      "artifact": "listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar",
+      "binarySHA256": "b372a037d4230aa57fbeffdef30fd6123f9c0c2db85d0aced00c91b974f33f99",
+      "archiveNotices": [],
+      "coordinate": "com.google.guava:listenablefuture:9999.0-empty-to-avoid-conflict-with-guava",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache Software License, Version 2.0",
+          "url": "http://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/com/google/guava/guava-parent/26.0-android/guava-parent-26.0-android.pom"
+    },
+    {
+      "artifact": "org.eclipse.lsp4j-0.21.2.jar",
+      "binarySHA256": "584470047893197916445f50fca93d18ad326756d55c5ae7ffb8dc0ef81c25b5",
+      "archiveNotices": [
+        "about.html"
+      ],
+      "coordinate": "org.eclipse.lsp4j:org.eclipse.lsp4j:0.21.2",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "Eclipse Public License, Version 2.0",
+          "url": "http://www.eclipse.org/legal/epl-2.0"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/eclipse/lsp4j/org.eclipse.lsp4j/0.21.2/org.eclipse.lsp4j-0.21.2.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/eclipse/lsp4j/org.eclipse.lsp4j/0.21.2/org.eclipse.lsp4j-0.21.2-sources.jar",
+        "sha256": "2796a9b6eaf8ac4582335dafc32ad5c8e400660c6ee3c0dc7d8900bae24f003a",
+        "bytes": 977176
+      }
+    },
+    {
+      "artifact": "org.eclipse.lsp4j.jsonrpc-0.21.2.jar",
+      "binarySHA256": "cb871751dffbabfac0b43a84309625ab6ea4e4eb08805b32144d20c5dfcdf282",
+      "archiveNotices": [
+        "about.html"
+      ],
+      "coordinate": "org.eclipse.lsp4j:org.eclipse.lsp4j.jsonrpc:0.21.2",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "Eclipse Public License, Version 2.0",
+          "url": "http://www.eclipse.org/legal/epl-2.0"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/eclipse/lsp4j/org.eclipse.lsp4j.jsonrpc/0.21.2/org.eclipse.lsp4j.jsonrpc-0.21.2.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/eclipse/lsp4j/org.eclipse.lsp4j.jsonrpc/0.21.2/org.eclipse.lsp4j.jsonrpc-0.21.2-sources.jar",
+        "sha256": "68b5b1dd4c90b146d1735e950ee938f93cbae95883a4c8d84c89318c6d57663b",
+        "bytes": 89504
+      }
+    },
+    {
+      "artifact": "server-1.3.13.jar",
+      "binarySHA256": "2357d7dd331a08d503c5ca85e95f1d7b6498aafb130cec0489eae3e478a845c3",
+      "archiveNotices": [],
+      "custom": "server",
+      "source": {
+        "url": "https://codeload.github.com/fwcd/kotlin-language-server/tar.gz/refs/tags/1.3.13",
+        "sha256": "4cb346f989ef114f6073cb9401968a7dd27eb5cd96993fa6856203610a13f96e"
+      }
+    },
+    {
+      "artifact": "shared-1.3.13.jar",
+      "binarySHA256": "88188b86df633ef0acb356e61d18d5b942e840656772a10f36038bf15e93beed",
+      "archiveNotices": [],
+      "custom": "shared",
+      "source": {
+        "url": "https://codeload.github.com/fwcd/kotlin-language-server/tar.gz/refs/tags/1.3.13",
+        "sha256": "4cb346f989ef114f6073cb9401968a7dd27eb5cd96993fa6856203610a13f96e"
+      }
+    },
+    {
+      "artifact": "slf4j-api-1.7.25.jar",
+      "binarySHA256": "18c4a0095d5c1da6b817592e767bb23d29dd2f560ad74df75ff3961dbde25b79",
+      "archiveNotices": [],
+      "coordinate": "org.slf4j:slf4j-api:1.7.25",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "MIT License",
+          "url": "http://www.opensource.org/licenses/mit-license.php"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-parent/1.7.25/slf4j-parent-1.7.25.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.25/slf4j-api-1.7.25-sources.jar",
+        "sha256": "c4bc93180a4f0aceec3b057a2514abe04a79f06c174bbed910a2afb227b79366",
+        "bytes": 55539
+      }
+    },
+    {
+      "artifact": "sqlite-jdbc-3.41.2.1.jar",
+      "binarySHA256": "b3141057bfb685ea9f9ab200c2158bc28b47c4a2d42c88fcb0a1a00954fad26d",
+      "archiveNotices": [
+        "META-INF/maven/org.xerial/sqlite-jdbc/LICENSE",
+        "META-INF/maven/org.xerial/sqlite-jdbc/LICENSE.zentus"
+      ],
+      "coordinate": "org.xerial:sqlite-jdbc:3.41.2.1",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "The Apache Software License, Version 2.0",
+          "url": "https://www.apache.org/licenses/LICENSE-2.0.txt"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/xerial/sqlite-jdbc/3.41.2.1/sqlite-jdbc-3.41.2.1.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/xerial/sqlite-jdbc/3.41.2.1/sqlite-jdbc-3.41.2.1-sources.jar",
+        "sha256": "b3aa204619921c3a468a4261763699c315122b5cff3b828b540231c2a810f54c",
+        "bytes": 12776027
+      }
+    },
+    {
+      "artifact": "trove4j-1.0.20200330.jar",
+      "binarySHA256": "c5fd725bffab51846bf3c77db1383c60aaaebfe1b7fe2f00d23fe1b7df0a439d",
+      "archiveNotices": [],
+      "coordinate": "org.jetbrains.intellij.deps:trove4j:1.0.20200330",
+      "mavenBinaryMatches": true,
+      "licenses": [
+        {
+          "name": "GNU LESSER GENERAL PUBLIC LICENSE 2.1",
+          "url": "https://www.gnu.org/licenses/old-licenses/lgpl-2.1.en.html"
+        }
+      ],
+      "licenseDescriptor": "https://repo.maven.apache.org/maven2/org/jetbrains/intellij/deps/trove4j/1.0.20200330/trove4j-1.0.20200330.pom",
+      "source": {
+        "url": "https://repo.maven.apache.org/maven2/org/jetbrains/intellij/deps/trove4j/1.0.20200330/trove4j-1.0.20200330-sources.jar",
+        "sha256": "2e0174e80b989eb5deafcfb77407c908a0abe1f67a80306f98aeca63246e5481",
+        "bytes": 477097
+      }
+    }
+  ],
+  "additionalSourceInputs": [
+    {
+      "name": "JetBrains JNA 5.9.0.26 Java sources",
+      "url": "https://packages.jetbrains.team/maven/p/ij/intellij-dependencies/org/jetbrains/intellij/deps/jna/jna/5.9.0.26/jna-5.9.0.26-sources.jar",
+      "sha256": "be0cafe7912c958953e081ec210293cc5b6daecac211b3c246ea67e23bfe64d6"
+    },
+    {
+      "name": "Jansi 2.4.0 Java sources",
+      "url": "https://repo.maven.apache.org/maven2/org/fusesource/jansi/jansi/2.4.0/jansi-2.4.0-sources.jar",
+      "sha256": "421d7445328342d5bb80d3a4ad8c6af0cec61cd66f85e3164c0652d5720bb33d"
+    },
+    {
+      "name": "Trove4J 1.0.20200330 source, templates and build scripts",
+      "url": "https://codeload.github.com/JetBrains/intellij-deps-trove4j/tar.gz/c08db9d834c03142d11435369446a978056c0da3",
+      "sha256": "13c71ef339f33711a25e22ddb7e0cf9440a491c79e401dc5e5738355898e6008"
+    }
+  ]
+}

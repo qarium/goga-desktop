@@ -1,8 +1,11 @@
+import { t as trAssist } from "../shared/i18n";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { pipelineDisplayMetadata } from "../shared/pipeline-display";
 import { preparationErrorMessage } from "./preparation-error";
 import type { TopicContextRef } from "../shared/worktrees";
+import type { ScopeRef } from "../shared/context";
 import { contextRef, contextRequestKey, draftKey } from "./topic-context";
 import { readRequest, useReadScope } from "./read-request";
 import { LoadingBoundary } from "./LoadingBoundary";
@@ -14,7 +17,7 @@ import type {
   Run,
   LaunchRequest,
 } from "../shared/types";
-import "../shared/bridge";
+import type { DiagnosticFailureResult } from "../shared/bridge";
 import type { TopicTarget } from "../shared/topics";
 import { TopicSelect } from "./TopicSelect";
 import {
@@ -38,6 +41,16 @@ const missingProfileName = (data: Discovery, profile: string) => {
     : "";
 };
 const message = preparationErrorMessage;
+type PipelineDiagnostic = DiagnosticFailureResult["diagnosticFailure"];
+class PipelinePreparationError extends Error {
+  constructor(readonly diagnostic: PipelineDiagnostic) { super(diagnostic.message); }
+}
+const preparationDiagnostic = (error: unknown) =>
+  error instanceof PipelinePreparationError ? error.diagnostic : undefined;
+function requirePreparation<T extends Discovery | Preview>(result: T | DiagnosticFailureResult): T {
+  if ("diagnosticFailure" in result) throw new PipelinePreparationError(result.diagnosticFailure);
+  return result;
+}
 
 export function LaunchForm({
   project,
@@ -95,8 +108,10 @@ export function LaunchForm({
   const catalogKey = JSON.stringify([ownerKey, catalogAttempt]);
   const [catalogSettled, setCatalogSettled] = useState("");
   const [catalogData, setData] = useState<Discovery | null>(null),
-    [error, setError] = useState(""),
+    [errorState, setErrorState] = useState<{ text: string; diagnostic?: PipelineDiagnostic }>({ text: "" }),
     [pipeline, setPipeline] = useState("");
+  const error = errorState.text;
+  const setError = (text: string, diagnostic?: PipelineDiagnostic) => setErrorState({ text, diagnostic });
   // A changed owner/revision must not start its initial reads with the catalog
   // still in state from the preceding render.
   const data = catalogSettled === catalogKey ? catalogData : null;
@@ -113,6 +128,7 @@ export function LaunchForm({
   }, [catalogReadId]);
   // Catalog/preview refreshes must not erase a failed submitted operation.
   const [launchError, setLaunchError] = useState("");
+  const [launchDiagnostic, setLaunchDiagnostic] = useState<{ref:string; scope?:ScopeRef}>();
   const [workflow, setWorkflow] = useState("auto"),
     [profile, setProfile] = useState(initial?.profile ?? ""),
     [skips, setSkips] = useState<string[]>([]);
@@ -147,11 +163,13 @@ export function LaunchForm({
   // Even an instantly refreshed catalog re-arms the exact selection check.
   // A full preview is already exact when no stages were skipped.
   const [appliedCatalogEpoch, setAppliedCatalogEpoch] = useState(0);
-  const [settingsRefreshError, setSettingsRefreshError] = useState("");
+  const [settingsRefreshFailure, setSettingsRefreshFailure] = useState<{ text: string; diagnostic?: PipelineDiagnostic }>({ text: "" });
+  const settingsRefreshError = settingsRefreshFailure.text;
   const [settingsPreviewFailure, setSettingsPreviewFailure] = useState(false);
   const [previewAttempt, setPreviewAttempt] = useState(0);
   const [previewSettled, setPreviewSettled] = useState("");
-  const [previewError, setPreviewError] = useState("");
+  const [previewFailure, setPreviewFailure] = useState<{ text: string; diagnostic?: PipelineDiagnostic }>({ text: "" });
+  const previewError = previewFailure.text;
   const initialSettingsRevision = useRef(settingsRevision);
   // A hidden form retains its draft, not permission to do discovery work.
   // Lifetime is separate from explicit task reload/reset and branch observation.
@@ -179,7 +197,7 @@ export function LaunchForm({
     setPending(true);
     currentBranchRef.current = null;
     setError("");
-    readCatalog("discover", scope, { forLaunchForm: true }).then(
+    readCatalog("discover", scope, { forLaunchForm: true }).then(requirePreparation).then(
       (d) => {
         if (!alive || epoch !== discoveryGeneration.current) return;
         discoveryInFlight.current = false;
@@ -210,7 +228,7 @@ export function LaunchForm({
           discoveryInFlight.current = false;
           setCatalogSettled(catalogKey);
           setPending(false);
-          setError(message(e));
+          setError(message(e), preparationDiagnostic(e));
         }
       },
     );
@@ -233,13 +251,13 @@ export function LaunchForm({
     setReadyKey("");
     setClean(false);
     setSettingsRefreshing(true);
-    setSettingsRefreshError("");
+    setSettingsRefreshFailure({ text: "" });
     setSettingsPreviewFailure(false);
     const selectedTopic = data?.topics[Number(topicIndex)];
     (async () => {
       let readingPreview = false;
       try {
-        const fresh = await readCatalog("discover", scope, { forLaunchForm: true });
+        const fresh = await readCatalog("discover", scope, { forLaunchForm: true }).then(requirePreparation);
         if (!alive || epoch !== discoveryGeneration.current) return;
         // No prior catalog means no user selection to preserve. A genuinely
         // missing selection must instead stay visible until explicitly changed.
@@ -301,7 +319,7 @@ export function LaunchForm({
           profile: profile === "__auto__" ? "" : profile,
           ...(profile === "__auto__" ? { profileMode: "auto" as const } : {}),
           skips: [],
-        });
+        }).then(requirePreparation);
         if (!alive || epoch !== discoveryGeneration.current) return;
         currentBranchRef.current = fresh.currentBranch;
         setCards(complete.stages);
@@ -326,7 +344,7 @@ export function LaunchForm({
         // cannot launch until an explicit retry or selection change succeeds.
         failedRefreshKey.current = discoveryKey;
         setSettingsPreviewFailure(readingPreview);
-        setSettingsRefreshError(message(e));
+        setSettingsRefreshFailure({ text: message(e), diagnostic: preparationDiagnostic(e) });
         setSettingsRefreshing(false);
         setPending(false);
       } finally {
@@ -358,7 +376,7 @@ export function LaunchForm({
   const preparedPreviewKey = useRef<string | null>(null);
   useEffect(() => {
     const missingProfile = data && missingProfileName(data, profile);
-    setPreviewError("");
+    setPreviewFailure({ text: "" });
     if (missingProfile) {
       generation.current++;
       setPreview(null);
@@ -397,7 +415,7 @@ export function LaunchForm({
       workflow,
       ...profileRequest,
       skips,
-    }).then(
+    }).then(requirePreparation).then(
       (p) => {
         if (epoch !== generation.current) return;
         setPreview(p);
@@ -408,8 +426,9 @@ export function LaunchForm({
       },
       (e) => {
         if (epoch === generation.current) {
-          setError(message(e));
-          setPreviewError(message(e));
+          const diagnostic = preparationDiagnostic(e);
+          setError(message(e), diagnostic);
+          setPreviewFailure({ text: message(e), diagnostic });
           setPreviewSettled(compositionKey);
           setPending(false);
         }
@@ -719,7 +738,7 @@ export function LaunchForm({
     setReloadConfirmation(null);
     setError("");
     try {
-      const fresh = await read("discover", scope, { forLaunchForm: true });
+      const fresh = await read("discover", scope, { forLaunchForm: true }).then(requirePreparation);
       if (!current()) return;
       let index = Number(topicIndex);
       let nextMode =
@@ -788,7 +807,7 @@ export function LaunchForm({
         workflow: "auto",
         profile: "",
         skips: [],
-      });
+      }).then(requirePreparation);
       if (!current() || drafts.tasks.get(nextKey) !== previousTarget) return;
       const nextCompositionKey = keyForPreview(nextPipeline, "auto", "", [], fresh);
       // No await after this point: publish one prepared state, never a partial reset.
@@ -801,7 +820,7 @@ export function LaunchForm({
           ? nextCompositionKey : null;
       initialSettingsRevision.current = settingsRevision;
       failedRefreshKey.current = undefined;
-      setSettingsRefreshError("");
+      setSettingsRefreshFailure({ text: "" });
       setSettingsPreviewFailure(false);
       if (nextMode !== "none")
         drafts.tasks.set(nextKey, {
@@ -841,7 +860,7 @@ export function LaunchForm({
       setPreviewRefresh(null);
       setReadyKey(nextCompositionKey);
       setPreviewSettled(nextCompositionKey);
-      setPreviewError("");
+      setPreviewFailure({ text: "" });
       setCards(prepared.stages);
       setPending(false);
       setResetNote("");
@@ -849,7 +868,7 @@ export function LaunchForm({
       setLaunchError("");
       drafts.listeners.forEach((fn) => fn());
     } catch (e) {
-      if (current()) setError(preparationErrorMessage(e));
+      if (current()) setError(preparationErrorMessage(e), preparationDiagnostic(e));
     } finally {
       if (epoch === discoveryGeneration.current)
         discoveryInFlight.current = false;
@@ -1093,6 +1112,8 @@ export function LaunchForm({
     onLaunchStarted?.();
     setError("");
     setLaunchError("");
+    setLaunchDiagnostic(undefined);
+    let diagnostic: typeof launchDiagnostic;
     try {
       // This preflight belongs to the accepted operation, not a cancellable
       // view read. Navigation, UI busy flags and preview refreshes cannot revoke
@@ -1109,6 +1130,10 @@ export function LaunchForm({
         );
       }
       const run = await window.goga.launch(intent.request);
+      if ("diagnosticFailure" in run) {
+        diagnostic = run.diagnosticFailure;
+        throw new Error(run.diagnosticFailure.message);
+      }
       const stale =
         !mounted.current || draftIntentRef.current !== intent.draftContext;
       if (!stale) {
@@ -1127,6 +1152,7 @@ export function LaunchForm({
     } catch (e) {
       if (mounted.current && draftIntentRef.current === intent.draftContext) {
         setLaunchError(message(e));
+        setLaunchDiagnostic(diagnostic);
         try {
           const branch = await read(
             "checkoutBranch",
@@ -1171,6 +1197,16 @@ export function LaunchForm({
     (editor.draft?.status === "error" ? editor.draft.error : "");
   const correctionError =
     launchError || (settingsPreviewFailure ? settingsRefreshError : error);
+  const correctionDiagnostic = launchError ? launchDiagnostic :
+    settingsPreviewFailure ? settingsRefreshFailure.diagnostic : errorState.diagnostic;
+  const loadDiagnostic = !data && !catalogLoading && error ? errorState.diagnostic :
+    !settingsPreviewFailure && settingsRefreshError ? settingsRefreshFailure.diagnostic : undefined;
+  const preparationSource = (action: string, diagnostic?: { ref: string; scope?: ScopeRef }) => ({
+    owner: diagnostic?.scope ?? scope,
+    action,
+    kind: "runs.failure" as const,
+    diagnosticRef: diagnostic?.ref,
+  });
   const formLoading =
     !suspended &&
     !loadFailure &&
@@ -1232,7 +1268,7 @@ export function LaunchForm({
             ? tr("launch.preparingRun")
             : tr("launch.loadingPipelineSettings")
         }
-        error={loadFailure}
+        failureSource={preparationSource(trAssist("assistantErrors.preparation"), loadDiagnostic)} error={loadFailure}
         retryLabel={
           settingsRefreshError ? tr("launch.retryCatalogRefresh") : undefined
         }
@@ -1654,7 +1690,7 @@ export function LaunchForm({
               <LoadingBoundary
                 pending={stageLoading}
                 label={tr("launch.loadingPipelineStages")}
-                error={stageError}
+                failureSource={preparationSource(trAssist("assistantErrors.stages"), previewFailure.diagnostic)} error={stageError}
                 onRetry={retryPreparation}
               >
                 <div className="stage-cards" aria-busy={pending}>
@@ -1705,7 +1741,9 @@ export function LaunchForm({
         )}
         {data && correctionError && !loadFailure && !stageError && (
           <div role="alert" className="error">
-            {correctionError}
+            {correctionError}<FailureHelp {...preparationSource(
+              trAssist(launchError ? "assistantErrors.submit" : "assistantErrors.preparation"), correctionDiagnostic,
+            )} error={correctionError}/>
           </div>
         )}
         {data && correctionError && !pending && !stageError && (

@@ -1,0 +1,72 @@
+[
+  {
+    "name": "sourcekit-lsp",
+    "url": "https://codeload.github.com/swiftlang/sourcekit-lsp/tar.gz/refs/tags/swift-5.9.2-RELEASE",
+    "sha256": "0db3e5c56f2889a3be2ff4e9b5a285085459dee6f821c0cdf513eb5c9cc94ae4"
+  },
+  {
+    "name": "swiftpm",
+    "url": "https://codeload.github.com/swiftlang/swift-package-manager/tar.gz/refs/tags/swift-5.9.2-RELEASE",
+    "sha256": "132ae4908fa9c8f10265585f593dc748a021a18b11d6a1881e22d2db2dd1e162"
+  },
+  {
+    "name": "swift-tools-support-core",
+    "url": "https://codeload.github.com/swiftlang/swift-tools-support-core/tar.gz/refs/tags/swift-5.9.2-RELEASE",
+    "sha256": "e0ab6f07998865549ad4bff34c91a3947a50a0085890d2d32605dfff296980c8"
+  },
+  {
+    "name": "indexstore-db",
+    "url": "https://codeload.github.com/swiftlang/indexstore-db/tar.gz/refs/tags/swift-5.9.2-RELEASE",
+    "sha256": "a907c8fce27e718c179f6a92b73df62675e44b86612116468ff6ebd3f2997b31"
+  },
+  {
+    "name": "swift-driver",
+    "url": "https://codeload.github.com/swiftlang/swift-driver/tar.gz/refs/tags/swift-5.9.2-RELEASE",
+    "sha256": "e4db5194e99ebbd605a14b86965b301b5a060482ecd1c5c94a4a099de5754e35"
+  },
+  {
+    "name": "llbuild",
+    "url": "https://codeload.github.com/swiftlang/swift-llbuild/tar.gz/refs/tags/swift-5.9.2-RELEASE",
+    "sha256": "44bcb0f8c6fa6cccdc16b7e75c996987568d8fde3caf8bc83c24a2e10383406f"
+  },
+  {
+    "name": "swift-syntax",
+    "url": "https://codeload.github.com/swiftlang/swift-syntax/tar.gz/refs/tags/swift-5.9.2-RELEASE",
+    "sha256": "b1918519f5bc6c7820f14242adfe26d9520a91896349a486359d9809b4e89351"
+  },
+  {
+    "name": "swift-argument-parser",
+    "url": "https://codeload.github.com/apple/swift-argument-parser/tar.gz/refs/tags/1.2.2",
+    "sha256": "44782ba7180f924f72661b8f457c268929ccd20441eac17301f18eff3b91ce0c"
+  },
+  {
+    "name": "swift-system",
+    "url": "https://codeload.github.com/apple/swift-system/tar.gz/refs/tags/1.1.1",
+    "sha256": "865b8c380455eef27e73109835142920c60ae4c4f4178a3d12ad04acc83f1371"
+  },
+  {
+    "name": "swift-collections",
+    "url": "https://codeload.github.com/apple/swift-collections/tar.gz/refs/tags/1.0.4",
+    "sha256": "d9e4c8a91c60fb9c92a04caccbb10ded42f4cb47b26a212bc6b39cc390a4b096"
+  },
+  {
+    "name": "swift-crypto",
+    "url": "https://codeload.github.com/apple/swift-crypto/tar.gz/refs/tags/2.5.0",
+    "sha256": "a7b2f5c4887ccd728cdff5d1162b4d4d36bd6c2df9c0c31d5b9b73d341c5c1bb"
+  },
+  {
+    "name": "swift-certificates",
+    "url": "https://codeload.github.com/apple/swift-certificates/tar.gz/refs/tags/0.4.1",
+    "sha256": "d7699ce91d65a622c1b9aaa0235cbbbd1be4ddc42a90fce007ff74bef50e8985"
+  },
+  {
+    "name": "swift-asn1",
+    "url": "https://codeload.github.com/apple/swift-asn1/tar.gz/refs/tags/0.7.0",
+    "sha256": "d4470d61788194abbd60ed73965ee0722cc25037e83d41226a8a780088ba524e"
+  },
+  {
+    "name": "yams",
+    "url": "https://codeload.github.com/jpsim/Yams/tar.gz/refs/tags/5.0.6",
+    "sha256": "a81c6b93f5d26bae1b619b7f8babbfe7c8abacf95b85916961d488888df886fb"
+  }
+]

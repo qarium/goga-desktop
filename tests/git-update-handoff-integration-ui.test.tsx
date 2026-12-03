@@ -66,9 +66,10 @@ afterEach(() => {
   vi.useRealTimers();
 });
 function Failure({
-  onHandoff,
+  onHandoff, onConflict,
 }: {
   onHandoff: (c: GitUpdateHandoffCandidate) => void;
+  onConflict?: (ref: typeof scope) => void;
 }) {
   const controller = useRepositoryActionController();
   const anchor = createRef<HTMLDivElement>();
@@ -85,7 +86,7 @@ function Failure({
       >
         Run
       </button>
-      <RepositoryOperationPopup anchor={anchor} onHandoff={onHandoff} />
+      <RepositoryOperationPopup anchor={anchor} onHandoff={onHandoff} onConflict={onConflict} />
     </>
   );
 }
@@ -327,4 +328,48 @@ it("moves native popup handoff to a main-document confirmation after close ackno
     frame.remove();
     vi.unstubAllGlobals();
   }
+});
+
+const topicConflict = {scope, operation: "merge" as const, paths:["workflow.yml"]};
+it.each(["popup","card"] as const)("offers Changes only on click for a verified conflict in the captured copy (%s)", async surface => {
+  const open = vi.fn(), legacy = vi.fn();
+  if (surface==="popup") {
+    api.runRepositoryAction.mockResolvedValue({projectId:"p",contextId:scope.contextId,action:"update-base",status:"error",log:"log",error:"paused",conflict:topicConflict, handoff:candidate});
+    render(<Failure onHandoff={legacy} onConflict={open}/>);
+    fireEvent.click(screen.getByText("Run"));
+  } else {
+    render(<TopicFeedback operation={{result:{projectId:"p",status:"partial",message:"paused",conflict:topicConflict,handoff:candidate}} as any} handoffScope={scope} onHandoff={legacy} onConflict={open}/>);
+  }
+  const button=await screen.findByRole("button",{name:"Открыть изменения"});
+  if (surface === "popup") {
+    const dialog = screen.getByRole("dialog", { name: "Ошибка операции" });
+    const summary = within(dialog).getByRole("alert");
+    const log = within(dialog).getByText("log", { selector: "pre" });
+    expect(summary.textContent).toBe("paused");
+    expect(summary.compareDocumentPosition(log)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(log.compareDocumentPosition(button)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+  expect(open).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button",{name:"Разрешить конфликт вручную…"})).toBeNull();
+  fireEvent.click(button);
+  expect(open).toHaveBeenCalledExactlyOnceWith(scope);
+  expect(legacy).not.toHaveBeenCalled();
+});
+it.each([
+  ["another revision",{...scope,revision:"22222222-2222-4222-8222-222222222222"},"partial"],
+  ["other copy",{...scope,contextId:"ctx-"+"b".repeat(64)},"failed"],
+  ["primary", "p","failed"],
+  ["success", scope,"success"]
+])("does not treat %s as an owned conflict",(_label,owner,status)=>{
+  render(<TopicFeedback operation={{result:{projectId:"p",status,message:"conflict",conflict:topicConflict}} as any} handoffScope={owner as typeof scope} onConflict={vi.fn()}/>);
+  expect(screen.queryByRole("button",{name:"Открыть изменения"})).toBeNull();
+});
+
+it("does not authorize a link for a receipt from another project or a failed check without conflicts", () => {
+  const open=vi.fn();
+  const feedback=(projectId: string, conflict: unknown)=><TopicFeedback operation={{result:{projectId,status:"partial",message:"conflict",conflict}} as any} handoffScope={scope} onConflict={open}/>;
+  const view=render(feedback("another", topicConflict));
+  expect(screen.queryByRole("button",{name:"Открыть изменения"})).toBeNull();
+  view.rerender(feedback("p",{...topicConflict,paths:[]}));
+  expect(screen.queryByRole("button",{name:"Открыть изменения"})).toBeNull();
 });

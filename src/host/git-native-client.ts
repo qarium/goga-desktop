@@ -401,9 +401,10 @@ export async function createNativeGitClient(
     ): Promise<T> {
       // Separate gitdir is mandatory: merge backends may write AUTO_MERGE even
       // with an alternate index/worktree. Nothing here publishes into the source.
-      const scratch = await fs.mkdtemp(
-        path.join(await fs.realpath(os.tmpdir()), "goga-native-witness-"),
-      );
+      const temp = await fs.realpath(os.tmpdir());
+      if (temp === root || temp.startsWith(root + path.sep))
+        throw Error(gitMessage("gitHost.couldNotPrepareIsolatedGitVerification"));
+      const scratch = await fs.mkdtemp(path.join(temp, "goga-native-witness-"));
       let settled = true;
       try {
         const isolated = await createNativeGitClient({

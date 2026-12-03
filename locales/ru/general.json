@@ -273,6 +273,7 @@
   "unread": "Непрочитанных: {unreadCount}",
   "allCaughtUp": "Всё прочитано",
   "markAllAsRead": "Отметить все прочитанными",
+  "clearNotificationHistory": "Очистить историю уведомлений",
   "closeNotifications": "Закрыть уведомления",
   "openNotification": "Открыть уведомление: {value1}, {projectId}, {pipeline}",
   "read": " · Прочитано",

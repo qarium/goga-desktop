@@ -79,6 +79,7 @@ export function createWindowTerminal(options: {
   packaged: boolean;
   host: TerminalRuntimeOptions["host"];
   canFocus?: () => boolean;
+  reportExternalLinkFailure?: () => Promise<boolean>;
 }) {
   const assets = terminalAssets(
     options.appRoot,
@@ -103,6 +104,7 @@ export function createWindowTerminal(options: {
         preload: assets.preload,
         state: lost,
         canFocus: options.canFocus,
+        reportExternalLinkFailure: options.reportExternalLinkFailure,
       });
       views.add(view);
       return view;

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { scopeRefSchema, type ScopeRef } from "./context";
+import type { TerminalExcerpt } from "./terminal-screen";
 import {
   terminalCatalogChangeSchema,
   type TerminalCatalogSnapshot,
@@ -28,6 +29,7 @@ export const terminalSurfaceBoundsSchema = z
 export const terminalControlRequestSchema = z.discriminatedUnion("kind", [
   ...terminalCatalogChangeSchema.options,
   z.object({ kind: z.literal("read"), scope: scopeRefSchema }).strict(),
+  target.extend({kind:z.literal("excerpt"),ref:terminalSessionRefSchema}).strict(),
   target.extend({ kind: z.literal("open") }).strict(),
   target
     .extend({
@@ -106,6 +108,7 @@ export interface TerminalControlResponses {
   move: TerminalCatalogSnapshot;
   reorder: TerminalCatalogSnapshot;
   open: TerminalSessionInfo;
+  excerpt: TerminalExcerpt;
   show: null;
   preview: null;
   activate: boolean;

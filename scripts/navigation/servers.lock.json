@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "platform": "darwin",
+  "servers": {
+    "javascript": {
+      "version": "4.3.4 / TypeScript 5.9.3",
+      "entry": "javascript/typescript-language-server/lib/cli.mjs",
+      "license": "Apache-2.0 and bundled MIT notices; TypeScript Apache-2.0",
+      "prerequisites": "None; use the Electron Node runtime and pinned bundled tsserver",
+      "inputs": [
+        {
+          "name": "typescript-language-server",
+          "version": "4.3.4",
+          "url": "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-4.3.4.tgz",
+          "integrity": "sha512-0pQ4ffAarsf10VwFhyyyqNJhuDd4r6f4dSsQN38WdbQ3WVxqi08p/bI//v1VnOV5CSVd4AeOUY/jfJYheHTQPQ=="
+        },
+        {
+          "name": "typescript",
+          "version": "5.9.3",
+          "url": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz",
+          "integrity": "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=="
+        }
+      ],
+      "architectures": ["arm64", "x64"],
+      "required": [
+        "javascript/typescript/lib/tsserver.js",
+        "javascript/typescript/lib/_tsserver.js",
+        "javascript/typescript/lib/typescript.js",
+        "javascript/typescript/LICENSE.txt",
+        "javascript/typescript/ThirdPartyNoticeText.txt",
+        "javascript/typescript-language-server/LICENSE"
+      ]
+    },
+    "python": {
+      "version": "1.1.408",
+      "entry": "python/pyright/langserver.index.js",
+      "license": "MIT, bundled vendor and typeshed notices",
+      "prerequisites": "None for first-party imports; configured project environment for external imports. Optional fsevents not used.",
+      "inputs": [
+        {
+          "name": "pyright",
+          "version": "1.1.408",
+          "url": "https://registry.npmjs.org/pyright/-/pyright-1.1.408.tgz",
+          "integrity": "sha512-N61pxaLLCsPcUuPPHMNIrGoZgGBgrbjBX5UqkaT5UV8NVZdL7ExsO6N3ectv1DzAUsLOzdlyqoYtX76u8eF4YA=="
+        }
+      ],
+      "architectures": ["arm64", "x64"],
+      "required": [
+        "python/pyright/dist/pyright-langserver.js",
+        "python/pyright/dist/pyright-internal.js",
+        "python/pyright/dist/vendor.js",
+        "python/pyright/dist/vendor.js.LICENSE.txt",
+        "python/pyright/dist/typeshed-fallback/LICENSE",
+        "python/pyright/LICENSE.txt"
+      ]
+    },
+    "golang": {
+      "version": "v0.21.1",
+      "entry": "golang/gopls",
+      "license": "BSD-3-Clause and linked module notices",
+      "prerequisites": "Project Go and locally available dependencies; GOPROXY=off, GOTOOLCHAIN=local",
+      "inputs": [
+        {
+          "module": "golang.org/x/tools/gopls",
+          "toolchain": "go1.26.0",
+          "modules": "go-inputs.json",
+          "integrity": "h1:1/o9z5Brdero4jFm9Jr46Uwj8GU9lQdoSXHMlwRHb/w=",
+          "binarySha256": {
+            "arm64": "28f2d4b23a504e8b09214e30cd826e7189753254b356ef72a6ebca146c1f122c",
+            "x64": "84a0c17ebeae588f7ffe231ac55a2594bca5294585cdbdc941d630ec1a2d1361"
+          },
+          "buildToolchains": {
+            "arm64": {
+              "url": "https://go.dev/dl/go1.26.0.darwin-arm64.tar.gz",
+              "integrity": "sha256:b1640525dfe68f066d56f200bef7bf4dce955a1a893bd061de6754c211431023"
+            },
+            "x64": {
+              "url": "https://go.dev/dl/go1.26.0.darwin-amd64.tar.gz",
+              "integrity": "sha256:1ca28b7703cbea05a65b2a1d92d6b308610ef92f8824578a0874f2e60c9d5a22"
+            }
+          }
+        }
+      ],
+      "architectures": ["arm64", "x64"],
+      "required": ["golang/notices/go-runtime/LICENSE"]
+    },
+    "kotlin": {
+      "version": "ktlsp v0.1.0",
+      "entry": "kotlin/ktlsp",
+      "license": "Upstream README declares MIT. Release archive has no complete third-party notices. Candidate only; not distributed.",
+      "prerequisites": "Pre-provisioned Gradle project, JDK and caches. Upstream defaults allow Maven downloads; do not ship.",
+      "excluded": true,
+      "inputs": [
+        {
+          "arch": "arm64",
+          "url": "https://github.com/pepegar/ktlsp/releases/download/v0.1.0/ktlsp-aarch64-apple-darwin.tar.gz",
+          "integrity": "sha256:9ba346b20fb0beedff9524d690c32db01c3297795b9a0a4365c1176d88c92a2a"
+        },
+        {
+          "arch": "x64",
+          "url": "https://github.com/pepegar/ktlsp/releases/download/v0.1.0/ktlsp-x86_64-apple-darwin.tar.gz",
+          "integrity": "sha256:0f9f6b8411f882dbb74e9f439fab5393723fbfd587b83bc8df4e02b9581c0d48"
+        }
+      ],
+      "architectures": ["arm64", "x64"],
+      "rejectedAlternatives": [
+        {
+          "name": "fwcd/kotlin-language-server",
+          "version": "1.3.13",
+          "url": "https://github.com/fwcd/kotlin-language-server/releases/download/1.3.13/server.zip",
+          "integrity": "sha256:4fe7d71d087b307c7869036171bd9d8c6a4284cd7c25b89098b0a24eb2d9b6d2",
+          "reason": "Resolves an unrelated Gradle module which is not a dependency of the caller."
+        }
+      ]
+    },
+    "swift": {
+      "version": "swift-5.9.2-RELEASE",
+      "entry": "swift/bin/sourcekit-lsp",
+      "license": "Apache-2.0 with Swift exceptions, linked component notices",
+      "prerequisites": "Matching Swift 5.9.2 toolchain with macOS SDK, prebuilt SwiftPM index. No Xcode files redistributed.",
+      "inputs": [
+        {
+          "sourceLock": "swift-inputs.json",
+          "swiftVersion": "5.9.2",
+          "patch": {
+            "name": "swift-in-process.patch",
+            "sha256": "12903470c5f6de3886ee50c4e223dd3d31ad6c94cdad500780a286b30a4a5de8"
+          }
+        }
+      ],
+      "architectures": ["arm64", "x64"],
+      "required": [
+        "swift/notices/sourcekit-lsp/LICENSE.txt",
+        "swift/notices/sourcekit-lsp/swift-in-process.patch"
+      ]
+    }
+  }
+}

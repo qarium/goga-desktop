@@ -78,6 +78,34 @@ it("passes only narrow context refs to owner-scoped readers and lifecycle writes
   ).toThrow();
 });
 
+it("copies a worktree path only from the top-level shell with a strict topic reference", async () => {
+  const handlers = new Map<string, Function>();
+  const copyTopicContextPath = vi.fn(async (_ref: typeof ref) => {});
+  registerIPC(
+    { handle: (name: string, fn: Function) => handlers.set(name, fn) } as any,
+    {
+      service: { copyTopicContextPath },
+      window: { webContents: { id: 1 } },
+      shellURL: "file:///app/index.html",
+    } as any,
+  );
+  const event = {
+    sender: { id: 1 },
+    senderFrame: { url: "file:///app/index.html", parent: null },
+  };
+  const copy = handlers.get("goga:copy-topic-context-path");
+  expect(copy).toBeTypeOf("function");
+  for (const invalid of ["/target", "p", { ...ref, path: "/target" }])
+    expect(() => copy!(event, invalid)).toThrow();
+  expect(() => copy!({ ...event, sender: { id: 2 } }, ref)).toThrow();
+  expect(() =>
+    copy!({ ...event, senderFrame: { ...event.senderFrame, parent: {} } }, ref),
+  ).toThrow();
+  expect(copyTopicContextPath).not.toHaveBeenCalled();
+  await expect(copy!(event, ref)).resolves.toBeUndefined();
+  expect(copyTopicContextPath).toHaveBeenCalledExactlyOnceWith(ref);
+});
+
 it("accepts a form read id only in read requests; never as launch authority", async () => {
   const handlers = new Map<string, Function>();
   const service = {

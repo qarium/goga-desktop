@@ -1,3 +1,5 @@
+import { useOperationResult } from "./assistant/useOperationResult";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useEffect, useRef, useState } from "react";
@@ -18,7 +20,7 @@ export function useGitCommit(scope: ScopeRef, onCommitted: () => void) {
   const [message, setMessage] = useState("");
   const [pending, setPending] = useState<"prepare" | "execute" | null>(null);
   const [preview, setPreview] = useState<GitCommitPreview | null>(null);
-  const [result, setResult] = useState("");
+  const [result, setResult, resultSource] = useOperationResult(scope, msg("assistantErrors.gitCommit"), "git.commit");
   const [uncertain, setUncertain] = useState(false);
   const alive = useRef(true);
   const flight = useRef(false);
@@ -69,7 +71,7 @@ export function useGitCommit(scope: ScopeRef, onCommitted: () => void) {
         throw Error(msg("git.theConfirmationBelongsToAnotherContext"));
       setPreview(value);
     } catch (error) {
-      if (alive.current) setResult(topicError(error));
+      if (alive.current && !controller.signal.aborted) setResult(topicError(error));
     } finally {
       flight.current = false;
       if (alive.current) setPending(null);
@@ -133,7 +135,7 @@ export function useGitCommit(scope: ScopeRef, onCommitted: () => void) {
     setMessage,
     pending,
     preview,
-    result,
+    result, resultSource,
     uncertain,
     supported,
     toggle,
@@ -313,6 +315,7 @@ export function GitCommitFooter({
           onClose={commit.closeResult}
         >
           <pre>{commit.result}</pre>
+            {commit.resultSource && <FailureHelp {...commit.resultSource} error={commit.result}/>}
         </TopicModal>
       )}
     </>

@@ -1,3 +1,5 @@
+import { t as trAssist } from "../../shared/i18n";
+import { FailureHelp } from "../assistant/FailureHelp";
 import type { MessageKey } from "../../shared/locale-packs.generated";
 import { t as msg } from "../../shared/i18n";
 import { useLocale } from "../useLocale";
@@ -165,7 +167,7 @@ export function HomePage(props: HomePageProps) {
         </header>
         {catalogError && (
           <div role="alert" className="home-notice">
-            {catalogError}{" "}
+            {catalogError}{" "}<FailureHelp owner={null} action={trAssist("assistantErrors.projectCatalog")} error={catalogError} diagnosticOperation="app.project-catalog.read"/>
             {props.onRetry && (
               <button onClick={props.onRetry}>{msg("shell.retryLoadingProjects")}</button>
             )}
@@ -242,7 +244,7 @@ export function HomePage(props: HomePageProps) {
               </header>
               {runsError && (
                 <p className="home-notice" role="alert">
-                  {runsError}{" "}
+                  {runsError}{" "}<FailureHelp owner={null} action={trAssist("assistantErrors.runCatalog")} error={runsError} diagnosticOperation="run.catalog.read"/>
                   {props.onRetryRuns && (
                     <button onClick={props.onRetryRuns}>{msg("shell.retryLoadingRuns")}</button>
                   )}

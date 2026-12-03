@@ -1,3 +1,5 @@
+import { t as trAssist } from "../shared/i18n";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import type { BuildRepeatPreparation } from "../shared/build-repeat";
@@ -191,10 +193,15 @@ export function BuildForm({
       return next;
     });
   }
-  const [error, setError] = useState(""),
+  const [error, setErrorText] = useState(""),
+    [buildDiagnosticRef, setBuildDiagnosticRef] = useState<string>(),
     [busy, setBusy] = useState(false),
     [chooser, setChooser] = useState(false),
     [preview, setPreview] = useState(false);
+  function setError(error: string) {
+    setErrorText(error);
+    setBuildDiagnosticRef(undefined);
+  }
   useEffect(() => {
     onBusyChange?.(storageKey, busy);
     return () => onBusyChange?.(storageKey, false);
@@ -265,8 +272,13 @@ export function BuildForm({
     setContextError("");
     setContextReadFailed(false);
     setContext(null);
+    const selection = {
+      ...(draft.workflow ? { workflow: draft.workflow } : {}),
+      env: draft.env,
+      ...(draft.profile !== "__project__" ? { profile: draft.profile } : {}),
+    };
     try {
-      validateBuildOptions({ env: draft.env });
+      validateBuildOptions(selection);
     } catch (e) {
       setContextError(errorText(e));
       setLoading(false);
@@ -274,11 +286,7 @@ export function BuildForm({
       return;
     }
     const timer = window.setTimeout(() => {
-      readContext("buildContext", scope, {
-        ...(draft.workflow ? { workflow: draft.workflow } : {}),
-        env: draft.env,
-        ...(draft.profile !== "__project__" ? { profile: draft.profile } : {}),
-      }).then(
+      readContext("buildContext", scope, selection).then(
         (c) => {
           if (!valid) return;
           setContext(c);
@@ -473,17 +481,23 @@ export function BuildForm({
     setConfirmation(null);
     setError("");
     const generation = epoch.current, version = inputVersion.current;
+    let diagnosticRef: string | undefined;
     try {
       const run = await window.goga.launchBuild(request);
+      if ("diagnosticFailure" in run) {
+        diagnosticRef = run.diagnosticFailure.ref;
+        throw new Error(run.diagnosticFailure.message);
+      }
       if (!alive.current || current.current.ownerKey !== ownerKey || current.current.storageKey !== storageKey || inputVersion.current !== version)
         onLaunched(run, true, true);
       else onLaunched(run, current.current.suspended || epoch.current !== generation);
     } catch (e) {
-      if (alive.current) {
+      if (alive.current && current.current.ownerKey === ownerKey && current.current.storageKey === storageKey) {
         let s = errorText(e);
         for (const v of [...draft.env.map((x) => x.value), draft.proxy])
           if (v) s = s.split(v).join(tr("launch.hidden"));
         setError(s);
+        setBuildDiagnosticRef(diagnosticRef);
       }
     } finally {
       flight.current = false;
@@ -540,13 +554,13 @@ export function BuildForm({
       <LoadingBoundary
         pending={formLoading}
         label={tr("launch.loadingBuildSettings")}
-        error={contextReadFailed ? contextError : undefined}
+        failureSource={{owner: scope, action: trAssist("assistantErrors.prepareBuild"), kind: "runs.failure", diagnosticOperation: "run.build.prepare"}} error={contextReadFailed ? contextError : undefined}
         onRetry={() => setAttempt((n) => n + 1)}
       >
         {!contextReadFailed &&
           (contextError || error || Object.values(inputErrors)[0]) && (
             <p className="error" role="alert">
-              {contextError || error || Object.values(inputErrors)[0]}
+              {contextError || error || Object.values(inputErrors)[0]}{!contextError && error && buildDiagnosticRef && <FailureHelp owner={scope} action={trAssist("assistantErrors.build")} error={error} kind="runs.failure" diagnosticRef={buildDiagnosticRef}/>}
             </p>
           )}
         <fieldset disabled={busy || suspended}>
@@ -1061,7 +1075,7 @@ function BuildFileChooser({
   useLocale();
   const [directory, setDirectory] = useState(""),
     [list, setList] = useState<BuildFileList | null>(null),
-    [error, setError] = useState(""),
+    [problem, setProblem] = useState<ReturnType<typeof buildPlanProblem>>(),
     [attempt, setAttempt] = useState(0);
   const ownerKey = owner ? contextRequestKey(owner) : project.id;
   const scope = owner ? contextRef(owner) : project.id;
@@ -1071,7 +1085,7 @@ function BuildFileChooser({
   useEffect(() => {
     let alive = true;
     setList(null);
-    setError("");
+    setProblem(undefined);
     read("listBuildFiles", scope, directory).then(
       (l) => {
         if (alive) {
@@ -1081,7 +1095,7 @@ function BuildFileChooser({
       },
       (e) => {
         if (alive) {
-          setError(buildPlanProblem(e).message);
+          setProblem(buildPlanProblem(e));
           setSettled(loadKey);
         }
       },
@@ -1111,10 +1125,11 @@ function BuildFileChooser({
         <p className="build-file-location">
           {directory || "/ · " + project.name}
         </p>
-        {error ? (
+        {problem ? (
           <>
             <p className="error" role="alert">
-              {error}
+              {problem.message}{(problem.code === "denied" || problem.code === "read") &&
+                <FailureHelp owner={scope} action={trAssist("assistantErrors.buildFiles")} error={problem.message} kind="runs.failure" diagnosticOperation="file.read"/>}
             </p>
             <button type="button" onClick={() => setAttempt((n) => n + 1)}>{tr("launch.retry")}</button>
           </>

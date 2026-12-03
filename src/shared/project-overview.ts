@@ -39,12 +39,14 @@ export const overviewFileActionRequestSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("trash"),
+      fileOnly: z.literal(true).optional(),
       paths: z.array(overviewPathSchema).min(1).max(128),
     })
     .strict(),
   z
     .object({
       kind: z.literal("rename"),
+      fileOnly: z.literal(true).optional(),
       path: overviewPathSchema,
       destination: overviewPathSchema,
     })
@@ -64,6 +66,8 @@ export interface OverviewFileActionResult {
   status: "done" | "partial" | "not-done" | "uncertain";
   completedPaths: string[];
   message: string;
+  /** Exact Main-owned diagnostic for a verified execution failure, when recorded. */
+  diagnosticRef?: string;
 }
 
 /** Main-process clipboard authority. Renderer callers never supply absolute sources. */

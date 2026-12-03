@@ -5,6 +5,7 @@ import { LoadingState } from "./LoadingBoundary";
 import { useViewActive } from "./RetainedViews";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ScopeRef } from "../shared/context";
+import type { DesktopDiagnosticOperation } from "../shared/desktop-diagnostics";
 import {
   TERMINAL_SELECTION_STALE,
   type TerminalCatalogChange,
@@ -19,6 +20,9 @@ import type {
 import { TerminalSurface } from "./TerminalSurface";
 import "./TerminalWorkspace.css";
 import { preparationErrorMessage } from "./preparation-error";
+import { AssistantIcon } from "./assistant/AssistantContext";
+import { FailureHelp } from "./assistant/FailureHelp";
+import { terminalAssistantSource } from "./assistant/terminal-source";
 import { TerminalTabs, terminalArea } from "./TerminalTabs";
 import "./ProjectContent.css";
 // Presentation-only cache. Every native show and background open remains host-authorized.
@@ -87,7 +91,11 @@ function Workspace({
   );
   const [enteringEmpty, setEnteringEmpty] = useState(!saved?.state.tabs.length);
   const [validated, setValidated] = useState(false);
-  const [error, setError] = useState("");
+  const [failure, setFailure] = useState<{ message: string; occurrenceId: string; operation?: DesktopDiagnosticOperation }>();
+  const error = failure?.message ?? "";
+  function setError(message: string, operation?: DesktopDiagnosticOperation) {
+    setFailure(message ? { message, operation, occurrenceId: crypto.randomUUID() } : undefined);
+  }
   const [presentationFailed, setPresentationFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [restarting, setRestarting] = useState(false);
@@ -146,18 +154,21 @@ function Workspace({
         do {
           again = false;
           needsRead.current = false;
+          let operation: DesktopDiagnosticOperation = "terminal.catalog.read";
           try {
             let next = await api.request({ kind: "read", scope });
             if (!effectCurrent || !live.current) return;
             const ensure = activeRef.current && ensureOnEntry.current;
             if (ensure) ensureOnEntry.current = false;
             if (ensure && next.tabs.length === 0) {
+              operation = "terminal.tab.save";
               await api.request({
                 kind: "initialize",
                 scope,
                 revision: next.revision,
               });
               if (!effectCurrent || !live.current) return;
+              operation = "terminal.catalog.read";
               next = await api.request({ kind: "read", scope });
             }
             if (!effectCurrent || !live.current) return;
@@ -175,7 +186,7 @@ function Workspace({
             if (activeRef.current) ensureOnEntry.current = false;
             metadataFailed.current = true;
             needsRead.current = true;
-            if (effectCurrent && live.current) setError(errorText(e));
+            if (effectCurrent && live.current) setError(errorText(e), operation);
           }
         } while (again && effectCurrent && live.current && activeRef.current);
         if (again) needsRead.current = true;
@@ -253,7 +264,7 @@ function Workspace({
           if (current && live.current) setSession(value);
         })
         .catch((e) => {
-          if (current && live.current) setError(errorText(e));
+          if (current && live.current) setError(errorText(e), "terminal.start");
         })
         .finally(() => {
           if (current && live.current) setOpening(false);
@@ -275,6 +286,7 @@ function Workspace({
   ]);
   async function action(
     work: () => Promise<void>,
+    operation?: DesktopDiagnosticOperation,
     backgroundSelection = false,
   ) {
     // Persistence is serialized, but it must not disable/fade the visible controls.
@@ -292,7 +304,7 @@ function Workspace({
       await work();
       return true;
     } catch (e) {
-      if (live.current) setError(errorText(e));
+      if (live.current) setError(errorText(e), operation);
       return false;
     } finally {
       flight.current = false;
@@ -346,7 +358,7 @@ function Workspace({
           setState(next);
         }
       }
-    }, true)
+    }, "terminal.tab.select", true)
       .then((ok) => {
         persisted = ok;
         return ok;
@@ -378,7 +390,7 @@ function Workspace({
         if (value.kind === "create-from-preset" && live.current)
           setPresetCreating(false);
       }
-    });
+    }, value.kind === "create-from-preset" ? "terminal.preset.run" : "terminal.tab.save");
   }
   async function complete(preview: PendingConfirmation) {
     const restartingSession = preview.kind === "refresh";
@@ -460,7 +472,7 @@ function Workspace({
       }
       ticket.current = preview;
       setConfirmation(preview);
-    });
+    }, tabId ? "terminal.close" : "terminal.restart");
   }
   const usable = session && selected && session.tabId === selected.id;
   const startupMessage = usable ? session.startupMessage : undefined;
@@ -471,6 +483,9 @@ function Workspace({
     presentationFailed ||
     (!validated && !!error) ||
     obscured;
+  const snapshotKey=JSON.stringify([cacheKey,selected?.id,state?.revision,session?.sessionId,session?.generation]);
+  const currentSnapshot=useRef<string|null>(null);
+  currentSnapshot.current=viewActive&&!hidden&&validated&&!busy&&selectedId===state?.selectedId?snapshotKey:null;
   return (
     <section
       className="terminal-workspace project-content"
@@ -483,32 +498,43 @@ function Workspace({
         busy={busy}
         locked={!!confirmation}
         refreshDisabled={!usable}
+        assistantAction={<AssistantIcon owner={scope} intent="terminal.question" label={t("assistantPlaces.terminal")}
+          className="terminal-icon-button" disabled={!usable||!currentSnapshot.current||session?.screen==="lost"}
+          prepare={async()=>{
+            if(!state||!session||!selected||snapshotKey!==currentSnapshot.current)throw Error(t("assistantPlaces.scopeError"));
+            const raw=await api.request({kind:"excerpt",scope,revision:state.revision,tabId:selected.id,ref:{sessionId:session.sessionId,generation:session.generation}});
+            if(!live.current||snapshotKey!==currentSnapshot.current)throw Error(t("assistantPlaces.scopeError"));
+            const source=terminalAssistantSource(selected.name,raw);
+            if(!source)throw Error(t("assistantPlaces.selectOutput"));
+            return {...source,suggestion:t("assistantPlaces.terminalHint")};
+          }}/>}
         onChange={change}
         onPresetSettings={onPresetSettings}
         onClose={(id) => void prepare(id)}
         onRefresh={() => void prepare()}
-        onError={setError}
+        onError={message => setError(message, "terminal.menu.open")}
       />
       {presetCreating && (
         <p className="terminal-preset-progress" role="status">{t("general.openingATabFromAPreset")}</p>
       )}
       {startupMessage && (
         <p className="terminal-error" role="alert">
-          {startupMessage}
+          {startupMessage}<FailureHelp owner={scope} action={selected?.name??t("general.terminal")} error={startupMessage} diagnosticOperation="terminal.start"
+            occurrenceId={session && `terminal:${session.sessionId}:${session.generation}:startup`}/>
         </p>
       )}
       {!startupMessage && session?.presetStatus === "pending" && (
         <p className="terminal-preset-progress" role="status">{t("general.waitingForTheShellBeforeRunningThePresetCommand")}</p>
       )}
       {!startupMessage && session?.presetStatus === "unconfirmed" && (
-        <p className="terminal-preset-progress" role="alert">{t("general.couldNotConfirmExecutionOfThePresetCommandCheck")}</p>
+        <p className="terminal-preset-progress" role="alert">{t("general.couldNotConfirmExecutionOfThePresetCommandCheck")}<FailureHelp owner={scope} action={selected?.name??t("general.terminal")} error={t("general.couldNotConfirmExecutionOfThePresetCommandCheck")} diagnosticOperation="terminal.preset.run"/></p>
       )}
       {!startupMessage && session?.presetStatus === "cancelled" && (
         <p className="terminal-preset-progress" role="status">{t("general.presetCommandCanceled")}</p>
       )}
       {error && (
         <div role="alert" className="terminal-error">
-          {error}
+          {error}<FailureHelp owner={scope} action={selected?.name??t("general.terminal")} error={error} diagnosticOperation={failure?.operation} occurrenceId={failure?.occurrenceId}/>
           <button
             type="button"
             aria-label={t("general.dismissError")}
@@ -566,7 +592,7 @@ function Workspace({
             session={session}
             onError={(message) => {
               setPresentationFailed(true);
-              setError(message);
+              setError(message, "terminal.screen.present");
             }}
           />
         )}
@@ -607,7 +633,8 @@ function Workspace({
               type="button"
               disabled={busy}
               className="danger"
-              onClick={() => void action(() => complete(confirmation))}
+              onClick={() => void action(() => complete(confirmation),
+                confirmation.kind === "tab" ? "terminal.close" : "terminal.restart")}
             >
               {confirmation.kind === "tab"
                 ? t("general.endAndClose")

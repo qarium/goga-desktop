@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { expect, it, vi } from "vitest";
 import { registerTerminalIPC } from "../src/main/terminal-ipc";
+import type { TerminalExcerpt } from "../src/shared/terminal-screen";
 const revision = "00000000-0000-4000-8000-000000000001";
 const ref = {
   sessionId: "s",
@@ -68,7 +69,7 @@ function fixture(presetStore?: any) {
       remaining: [],
     })),
   };
-  const surface = { show: vi.fn(), preview: vi.fn(), hide: vi.fn() };
+  const surface = { excerpt:vi.fn(async (_ref:typeof ref): Promise<TerminalExcerpt>=>"safe output"), show: vi.fn(), preview: vi.fn(), hide: vi.fn() };
   let time = 0;
   const dispose = registerTerminalIPC(ipc as any, {
     window,
@@ -636,4 +637,22 @@ it("protects private preset editing with the trusted document, not a project or 
   f.navigate();
   await expect(run({ kind: "menu" })).rejects.toThrow();
   expect(f.sessions.open).not.toHaveBeenCalled();
+});
+
+it("reads excerpts only for the presented session, current owner and currently selected catalog tab",async()=>{
+  const f=fixture(), req={kind:"excerpt",scope:"p",revision,tabId:"t",ref};
+  await expect(f.call(req)).rejects.toThrow();
+  await f.call({...req,kind:"show",bounds:{x:0,y:0,width:600,height:200}});
+  expect(await f.call(req)).toBe("safe output");
+  const evidence = { command: "goga schema", output: "invalid manifest", exitCode: 1 };
+  f.surface.excerpt.mockResolvedValueOnce(evidence);
+  expect(await f.call(req)).toEqual(evidence);
+  await expect(f.call({...req,scope:"neighbor"})).rejects.toThrow();
+  await expect(f.call({...req,ref:{...ref,generation:crypto.randomUUID()}})).rejects.toThrow();
+  f.catalog.read.mockResolvedValueOnce({revision,context:session.context,tabs:[tab],selectedId:"other",initialized:true});
+  await expect(f.call(req)).rejects.toThrow();
+  let resume!:(evidence:TerminalExcerpt)=>void; f.surface.excerpt.mockImplementationOnce(()=>new Promise(resolve=>{resume=resolve;}));
+  const wait=f.call(req);await vi.waitFor(()=>expect(resume).toBeTypeOf("function"));
+  await f.call({kind:"hide"});resume(evidence);await expect(wait).rejects.toThrow();
+  expect(f.surface.excerpt).toHaveBeenCalledTimes(3); f.dispose();
 });

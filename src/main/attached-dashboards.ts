@@ -12,19 +12,21 @@ import {
 } from "../shared/dashboard-connection";
 
 const unavailable = () => Error(t("native.attachedUnavailable"));
+/** Expected registration and input rejections, not a failed Dashboard load. */
+export class DashboardAttachValidationError extends Error {}
 const wrongOwner = () =>
-  Error(t("native.attachedElsewhere"));
+  new DashboardAttachValidationError(t("native.attachedElsewhere"));
 const replaced = () =>
   Error(
     t("native.portReassigned"),
   );
 
-function explicitOrigin(input: string): string {
+export function attachedDashboardOrigin(input: string): string {
   if (typeof input !== "string" || input.length > 160)
-    throw Error(t("native.enterLocalURL"));
+    throw new DashboardAttachValidationError(t("native.enterLocalURL"));
   const value = input.trim().replace(/^(?:➜\s*)?dashboard:\s*/i, "");
   if (!allowedDashboardURL(value))
-    throw Error(
+    throw new DashboardAttachValidationError(
       t("native.enterRootURL"),
     );
   return new URL(value).origin;
@@ -67,7 +69,7 @@ export class AttachedDashboards {
   ): Promise<AttachedDashboard> {
     return this.observe(
       dashboardOwnerSchema.parse(owner),
-      explicitOrigin(input),
+      attachedDashboardOrigin(input),
       undefined,
       signal,
     );
@@ -114,7 +116,7 @@ export class AttachedDashboards {
       if (expectedId && current?.id !== expectedId) throw unavailable();
       if (current && current.runId !== metadata.runId) throw replaced();
       if (!expectedId && terminal)
-        throw Error(
+        throw new DashboardAttachValidationError(
           t("native.attachLiveRun"),
         );
       const item = {

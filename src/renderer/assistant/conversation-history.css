@@ -1,0 +1,48 @@
+.assistant-earlier {
+  display: block;
+  margin: 0 auto 6px;
+}
+.assistant-message-heading {
+  display: flex;
+  gap: 6px;
+  align-items: start;
+}
+.assistant-message-heading > small {
+  align-self: start;
+  line-height: 22px;
+}
+.assistant-history-action {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  cursor: pointer;
+  border: 0;
+  border-radius: 4px;
+  color: var(--muted);
+  background: transparent;
+  list-style: none;
+  vertical-align: top;
+}
+.assistant-history-action::-webkit-details-marker {
+  display: none;
+}
+.assistant-history-action:hover,
+.assistant-history-choice[open] > summary {
+  color: var(--teal);
+  background: var(--panel);
+}
+.assistant-history-choice {
+  min-width: 0;
+}
+.assistant-history-choice > div {
+  display: grid;
+  justify-items: start;
+}
+.assistant-history-choice > div > button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}

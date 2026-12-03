@@ -1,3 +1,5 @@
+import { FailureHelp } from "./assistant/FailureHelp";
+import type { FailureSource } from "./assistant/failure-evidence";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { nativeResultSchema } from "./git-native-sequence-result";
@@ -102,6 +104,7 @@ function HandoffConfirmation({
   const [preview, setPreview] = useState<GitUpdateHandoffPreview | null>(null);
   const [error, setError] = useState("");
   const [report, setReport] = useState("");
+  const [failureSource, setFailureSource] = useState<FailureSource>();
   const alive = useRef(true),
     dismissed = useRef(false),
     flight = useRef(false);
@@ -120,6 +123,7 @@ function HandoffConfirmation({
     const timeout = setTimeout(
       () => {
         setPreview(null);
+        setFailureSource(undefined);
         setError(
           msg("git.confirmationExpiredCloseThisDialogAndCheckTheStateAgain"),
         );
@@ -145,12 +149,14 @@ function HandoffConfirmation({
     setPending("prepare");
     const controller = new AbortController();
     read.current = controller;
+    let issued = false;
     try {
       if (
         !candidateSchema.safeParse(candidate).success ||
         candidate.expiresAt <= Date.now()
       )
         throw Error(msg("git.theProposalIsOutOfDateOrContainsUnverifiedFields"));
+      issued = true;
       const raw = await readWithSignal(
         controller.signal,
         "readGitWorkspace",
@@ -201,7 +207,13 @@ function HandoffConfirmation({
         );
       setPreview(checked.data);
     } catch (e) {
-      if (current() && !controller.signal.aborted) setError(topicError(e));
+      if (current() && !controller.signal.aborted) {
+        setError(topicError(e));
+        if (issued) setFailureSource({ owner: candidate.scope,
+          diagnosticOperation: "git.update-handoff.prepare", occurrenceId: crypto.randomUUID(),
+          action: msg("git.switchToManualConflictResolution"),
+        });
+      }
     } finally {
       if (read.current === controller) read.current = null;
       flight.current = false;
@@ -218,6 +230,10 @@ function HandoffConfirmation({
     )
       return;
     const submitted = preview;
+    const source: FailureSource = { owner: submitted.candidate.scope,
+      diagnosticOperation: "git.update-handoff.execute", occurrenceId: crypto.randomUUID(),
+      action: msg("git.switchToManualConflictResolution"),
+    };
     // Consume the single authorization before awaiting. Never cancel or retry writes.
     flight.current = true;
     setPreview(null);
@@ -284,11 +300,14 @@ function HandoffConfirmation({
         ].join("\n\n"),
       );
       if (verified) callbacks.current.onChanged(candidate.scope);
+      else setFailureSource(source);
     } catch (e) {
-      if (current())
+      if (current()) {
+        setFailureSource(source);
         setError(
           msg("git.resultUnconfirmedCheckTheGitStateTheOperationMayHave2", { value1: String(topicError(e)) }),
         );
+      }
     } finally {
       flight.current = false;
       if (current()) setPending(null);
@@ -339,7 +358,8 @@ function HandoffConfirmation({
                 <p role="status">{msg("git.creatingConflictYouCanCloseThisViewWritingContinues")}</p>
               )}
               {error && <pre role="alert">{error}</pre>}
-              {report && <pre role="status">{report}</pre>}
+              {report && <pre role={failureSource ? "alert" : "status"}>{report}</pre>}
+              {failureSource && <FailureHelp {...failureSource} error={error || report}/>}
               {p && (
                 <>
                   <div className="git-merge-operation-details">

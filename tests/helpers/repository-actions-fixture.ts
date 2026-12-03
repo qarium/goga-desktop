@@ -2,6 +2,7 @@ import { tmpdir } from "node:os";
 import { installGitFixtureScope } from "./git-test-scope";
 import * as fs from "node:fs/promises";
 import path from "node:path";
+import type { DesktopDiagnosticsJournal } from "../../src/host/desktop-diagnostics";
 import { HostService } from "../../src/host/service";
 import {
   ByteCommandError,
@@ -16,6 +17,7 @@ import type { Run } from "../../src/shared/types";
 
 export async function repositoryActionsFixture(
   fixtureScope: ReturnType<typeof installGitFixtureScope>,
+  diagnostics?: DesktopDiagnosticsJournal,
 ) {
   const root = await fs.mkdtemp("/private/tmp/goga-repository-actions-");
   fixtureScope().cleanup(() => fs.rm(root, { recursive: true, force: true }));
@@ -122,6 +124,7 @@ export async function repositoryActionsFixture(
       dataDir: path.join(root, "data"),
       goga: "FAKE-GOGA",
       runner,
+      diagnostics,
     }),
   );
   fixtureScope().cleanup(async () => {

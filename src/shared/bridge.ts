@@ -76,6 +76,7 @@ import type {
   GitCommitResult,
 } from "./git-commit";
 import type {
+  GitDiffBatchRequest,
   GitDiffRequest,
   GitWorkspaceDiff,
   GitWorkspaceSnapshot,
@@ -163,7 +164,14 @@ export interface SettingsFile {
   text: string;
   version: string;
 }
+/** Electron strips custom fields from thrown errors. Main explicitly projects only this reference. */
+export type DiagnosticFailureResult = {
+  diagnosticFailure: { message: string; ref: string; scope?: ScopeRef };
+};
+
 export interface DesktopAPI {
+  openCodeEditorPublication?: import("./opencode-editor-publication").OpenCodeEditorPublicationAPI;
+  assistant?: import("./assistant").AssistantAPI;
   readonly initialInterfaceLanguage?: string;
   getInterfaceLanguage?(): Promise<string>;
   setInterfaceLanguage?(tag: string): Promise<string>;
@@ -180,6 +188,7 @@ export interface DesktopAPI {
   markNotificationRead(id: string, expectedSequence?: number): Promise<import("./notifications").NotificationSnapshot>;
   setNotificationView(runId: string | null): Promise<void>;
   markAllNotificationsRead(throughSequence: number): Promise<import("./notifications").NotificationSnapshot>;
+  clearNotifications(throughSequence: number): Promise<import("./notifications").NotificationSnapshot>;
   setSystemNotifications(enabled: boolean): Promise<import("./notifications").NotificationSnapshot>;
   prepareNotificationOpen(id: string): Promise<{ticket:string;run:Run;stageId?:string}>;
   completeNotificationOpen(ticket: string): Promise<import("./notifications").NotificationSnapshot>;
@@ -195,6 +204,9 @@ export interface DesktopAPI {
     path: string,
     query: string,
   ): Promise<OverviewDirectory>;
+  startOverviewNavigation(scope: ScopeRef, lease: string): Promise<import("./overview-navigation").NavActivation>;
+  stopOverviewNavigation(lease: string): Promise<void>;
+  overviewDefinition(scope: ScopeRef, lease: string, docs: import("./overview-navigation").NavDocument[], path: string, point: import("./overview-navigation").NavPoint): Promise<import("./overview-navigation").NavResult>;
   readOverviewFile(scope: ScopeRef, path: string): Promise<OverviewFile>;
   prepareOverviewFileAction(
     scope: ScopeRef,
@@ -277,6 +289,7 @@ export interface DesktopAPI {
   readGitSummary(scope: ScopeRef): Promise<GitWorkspaceSummary>;
   readGitWorkspace(scope: ScopeRef): Promise<GitWorkspaceSnapshot>;
   readGitDiff(request: GitDiffRequest): Promise<GitWorkspaceDiff>;
+  readGitDiffBatch(request: GitDiffBatchRequest): Promise<GitWorkspaceDiff[]>;
   /** Optional for compatibility with older hosts and isolated fixtures. */
   terminal?: TerminalAPI;
   terminalPresets?: import("./terminal-preset-control").TerminalPresetAPI;
@@ -325,6 +338,12 @@ export interface DesktopAPI {
 
   ensureTopicContext(identity: TopicContextIdentity): Promise<WorktreeRecord>;
   resolveTopicContext(ref: TopicContextRef): Promise<WorktreeRecord>;
+  /** Display-only: does not grant normal topic, file, or launch admission. */
+  resolveTopicConflictContext(ref: TopicContextRef): Promise<{
+    record: WorktreeRecord;
+    operation: "merge" | "rebase";
+  }>;
+  copyTopicContextPath(ref: TopicContextRef): Promise<void>;
   checkTopicContextReadiness(
     request: TopicContextIdentity | TopicContextRef,
   ): Promise<WorktreeRecord | null>;
@@ -344,7 +363,7 @@ export interface DesktopAPI {
     directory: string,
   ): Promise<BuildFileList>;
   readBuildPlan(projectId: ScopeRef, path: string): Promise<BuildPlanDocument>;
-  launchBuild(request: BuildRequest): Promise<Run>;
+  launchBuild(request: BuildRequest): Promise<Run | DiagnosticFailureResult>;
   repeatBuild(runId: string, confirmClean: boolean): Promise<Run>;
   prepareHistoryPrune(
     projectId: string,
@@ -437,11 +456,11 @@ export interface DesktopAPI {
     value: ProjectSettings,
     version: string,
   ): Promise<ProjectSettingsSaveResponse>;
-  discover(projectId: ScopeRef, options?: LaunchDiscoveryOptions): Promise<Discovery>;
+  discover(projectId: ScopeRef, options?: LaunchDiscoveryOptions): Promise<Discovery | DiagnosticFailureResult>;
   checkoutBranch(projectId: ScopeRef): Promise<string>;
   readTopicTask(request: TopicTaskRequest): Promise<TopicTaskDocument>;
-  preview(request: PipelinePreviewRequest): Promise<Preview>;
-  launch(request: LaunchRequest): Promise<Run>;
+  preview(request: PipelinePreviewRequest): Promise<Preview | DiagnosticFailureResult>;
+  launch(request: LaunchRequest): Promise<Run | DiagnosticFailureResult>;
   runs(): Promise<Run[]>;
   readRunJournal?(id: string, after?: number): Promise<RunJournalSlice>;
   onRunOutputChanged?(callback: (change: { id: string; sequence: number }) => void): () => void;
@@ -449,14 +468,14 @@ export interface DesktopAPI {
   clearRunHistory(request: ClearRunHistoryRequest): Promise<ClearRunHistoryResult>;
   stopRun(id: string): Promise<void>;
   listAttachedDashboards?():Promise<AttachedDashboard[]>;
-  attachDashboard?(scope:ScopeRef,url:string,requestId:string):Promise<{kind:"managed";id:string}|{kind:"attached";panel:AttachedDashboard}>;
+  attachDashboard?(scope:ScopeRef,url:string,requestId:string):Promise<{kind:"managed";id:string}|{kind:"attached";panel:AttachedDashboard}|DiagnosticFailureResult>;
   cancelDashboardAttach?(requestId:string):Promise<void>;
   detachDashboard?(scope:ScopeRef,id:string):Promise<void>;
   selectAttachedDashboard?(scope:ScopeRef,id:string):Promise<void>;
-  refreshDashboard?(id:string,scope?:ScopeRef,recover?:boolean):Promise<void>;
+  refreshDashboard?(id:string,scope?:ScopeRef,recover?:boolean):Promise<void | DiagnosticFailureResult>;
   onDashboardRefresh?(callback:(id:string)=>void):()=>void;
   onAttachedDashboards?(callback:(rows:AttachedDashboard[])=>void):()=>void;
-  restoreDashboard?(id: string): Promise<void>;
+  restoreDashboard?(id: string): Promise<void | DiagnosticFailureResult>;
   selectRun(id: string | null): Promise<void>;
   setDashboardViewport?(bounds: DashboardViewport): Promise<void>;
   listSettings(): Promise<{ profiles: string[] }>;
@@ -469,8 +488,11 @@ export interface DesktopAPI {
   ): Promise<SettingsFile>;
   onRuns(callback: (runs: Run[]) => void): () => void;
   onFocusRun(callback: (id: string) => void): () => void;
+  onDesktopDiagnosticFailure?(callback: (data:{ref:string;operation:import("./desktop-diagnostics").DesktopDiagnosticOperation;message:string})=>void):()=>void;
+  getStartupDiagnostic?(): Promise<{ref:string;message:string}|undefined>;
+  acknowledgeStartupDiagnostic?(ref:string): Promise<void>;
   onViewError(
-    callback: (data: { id: string; error: string }) => void,
+    callback: (data: { id: string; error: string; diagnosticRef?: string }) => void,
   ): () => void;
 }
 declare global {

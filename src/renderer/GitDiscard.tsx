@@ -1,3 +1,5 @@
+import { useOperationResult } from "./assistant/useOperationResult";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import {
@@ -29,7 +31,7 @@ export function useGitDiscard(
   >(null);
   const [preview, setPreview] = useState<GitDiscardPreview | null>(null);
   const [previewRevision, setPreviewRevision] = useState<string | null>(null);
-  const [result, setResult] = useState("");
+  const [result, setResult, resultSource] = useOperationResult(scope, msg("assistantErrors.gitDiscard"), "git.discard");
   const [uncertain, setUncertain] = useState(false);
   const [recovery, setRecovery] = useState<GitDiscardRecovery | null>(null);
   const [recoveryPreview, setRecoveryPreview] =
@@ -206,7 +208,7 @@ export function useGitDiscard(
     if (submitted.expiresAt <= Date.now()) {
       setPreview(null);
       setResult(
-        msg("git.theConfirmationIsOutOfDateRefreshChangesAndCheck"),
+        msg("git.theConfirmationIsOutOfDateRefreshChangesAndCheck"), false,
       );
       return;
     }
@@ -246,7 +248,7 @@ export function useGitDiscard(
             msg("git.recoveryFiles", { recoveryPath: String(value.recoveryPath) }),
         ]
           .filter(Boolean)
-          .join("\n\n"),
+          .join("\n\n"), !succeeded || !!value.recoveryPath,
       );
     } catch (error) {
       if (current(epoch)) {
@@ -298,7 +300,7 @@ export function useGitDiscard(
         );
       setRecoveryPreview(value);
     } catch (error) {
-      if (current(epoch)) setResult(topicError(error));
+      if (current(epoch)) setResult(topicError(error), true, "git.recovery");
     } finally {
       if (current(epoch)) {
         flight.current = false;
@@ -320,7 +322,7 @@ export function useGitDiscard(
       inspectedRevision.current !== submitted.revision
     ) {
       setRecoveryPreview(null);
-      setResult(msg("git.confirmationIsOutOfDateCheckTheDiscardStateAgain"));
+      setResult(msg("git.confirmationIsOutOfDateCheckTheDiscardStateAgain"), false);
       return;
     }
     const epoch = generation.current;
@@ -339,9 +341,9 @@ export function useGitDiscard(
         throw Error(
           msg("git.keepingTheCurrentStateWasNotConfirmedForThisContext"),
         );
-      setResult(value.message);
+      setResult(value.message, false);
     } catch (error) {
-      if (current(epoch)) setResult(topicError(error));
+      if (current(epoch)) setResult(topicError(error), true, "git.recovery");
     } finally {
       if (current(epoch)) {
         flight.current = false;
@@ -369,7 +371,7 @@ export function useGitDiscard(
     pending,
     preview,
     previewRevision,
-    result,
+    result, resultSource,
     uncertain,
     canDiscard: !recoveryLocked,
     locked:
@@ -625,6 +627,7 @@ export function GitDiscardFooter({
           onClose={discard.closeResult}
         >
           <pre>{discard.result}</pre>
+            {discard.resultSource && <FailureHelp {...discard.resultSource} error={discard.result}/>}
         </TopicModal>
       )}
     </>

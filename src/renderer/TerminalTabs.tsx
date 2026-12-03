@@ -31,6 +31,7 @@ type Props = {
   state?: TerminalCatalogSnapshot;
   busy: boolean;
   locked: boolean;
+  assistantAction?: import("react").ReactNode;
   refreshDisabled: boolean;
   onChange(value: TerminalCatalogChange): Promise<boolean>;
   onClose(tabId: string): void;
@@ -45,7 +46,7 @@ export function TerminalTabs({
   state,
   busy,
   locked,
-  refreshDisabled,
+  refreshDisabled, assistantAction,
   onChange,
   onClose,
   onRefresh,
@@ -450,6 +451,7 @@ export function TerminalTabs({
         </button>
       </div>
       <div className="terminal-tabtools">
+        {assistantAction}
         <TooltipButton
           buttonClassName="terminal-icon-button"
           label={t("general.restartSession")}

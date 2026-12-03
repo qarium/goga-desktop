@@ -1,3 +1,5 @@
+import { useOperationResult } from "./assistant/useOperationResult";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useEffect, useRef, useState } from "react";
@@ -43,7 +45,7 @@ export function useGitMergeOperation(options: Options) {
   const [action, setAction] = useState<Action | null>(null);
   const [preview, setPreview] = useState<GitMergeOperationPreview | null>(null);
   const [pending, setPending] = useState<"prepare" | "execute" | null>(null);
-  const [result, setResult] = useState("");
+  const [result, setResult, resultSource] = useOperationResult(options.scope, msg("assistantErrors.gitMerge"), "git.merge");
   const [rereadAfter, setRereadAfter] = useState<number | null>(null);
   const [expired, setExpired] = useState(false);
   const alive = useRef(true),
@@ -253,7 +255,7 @@ export function useGitMergeOperation(options: Options) {
             .filter(Boolean)
             .join("\n\n"),
         );
-      else if (hasGitDiagnostics(value)) setResult(formatGitDiagnostics(value));
+      else if (hasGitDiagnostics(value)) setResult(formatGitDiagnostics(value), value.status !== "success" || !!value.lockRetained);
     } catch (error) {
       if (alive.current) {
         setRereadAfter(latest.current.getIssuedReadVersion());
@@ -272,7 +274,7 @@ export function useGitMergeOperation(options: Options) {
     preview,
     draft,
     action,
-    result,
+    result, resultSource,
     needsRefresh,
     expired,
     locked: !!pending || !!action,
@@ -492,6 +494,7 @@ export function GitMergeOperationDialogs({ merge }: { merge: MergeState }) {
             onClose={merge.closeResult}
           >
             <pre>{merge.result}</pre>
+            {merge.resultSource && <FailureHelp {...merge.resultSource} error={merge.result}/>}
           </TopicModal>
         </div>
       )}

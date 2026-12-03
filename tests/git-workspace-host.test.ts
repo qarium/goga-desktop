@@ -312,6 +312,15 @@ it(
     expect(snapshot.files.some((x: any) => x.path === "primary.txt")).toBe(
       false,
     );
+    const batch = { scope, revision: snapshot.revision, paths: ["clone.txt"] };
+    await expect(f.host.readGitDiffBatch(batch)).resolves.toEqual([
+      { scope, revision: snapshot.revision, path: "clone.txt",
+        changes: { kind: "text", text: "only clone\n" } },
+    ]);
+    await expect(
+      f.host.readGitDiffBatch({ ...batch, paths: ["clone.txt", "primary.txt"] }),
+    ).rejects.toThrow();
+    await expect(f.host.readGitDiffBatch({ ...batch, scope: f.project.id })).rejects.toThrow();
     await expect(
       (f.host as any).readGitWorkspace({
         ...scope,
@@ -320,6 +329,7 @@ it(
     ).rejects.toThrow();
     await rm(clone.path, { recursive: true, force: true });
     await expect((f.host as any).readGitWorkspace(scope)).rejects.toThrow();
+    await expect(f.host.readGitDiffBatch(batch)).rejects.toThrow();
   }),
   gitIntegrationBudget(15000),
 );

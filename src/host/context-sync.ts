@@ -457,6 +457,8 @@ export class ContextSyncManager {
     allowOriginMigration = true,
     /** Ephemeral host-only diagnostics; never persisted in sync state/journal. */
     onDiagnostic?: (stdout: string, stderr: string) => void,
+    /** Receipt from the receive phase of manual bidirectional sync. */
+    expectedSourceOid?: string,
   ): Promise<ContextSyncState> {
     return this.locked(async () => {
       const owner = await this.owner(project, ref);
@@ -505,6 +507,8 @@ export class ContextSyncManager {
         ]),
       ];
       const sourceOid = await this.head(owner.path);
+      if (expectedSourceOid !== undefined && sourceOid !== expectedSourceOid)
+        throw new Error(tr("host.copyCommitChangedBeforeSyncExport"));
       // Failed validation must have a durable error outcome, not leave an old synced state.
       let localOrigin = false;
       let destinationOid: string | undefined;

@@ -40,6 +40,7 @@ const fileSchema = z
       .nullable(),
   })
   .strict();
+const MAX_SNAPSHOT_PATHS = 4096;
 const stateSchema = z
   .object({
     schemaVersion: z.literal(1),
@@ -76,7 +77,7 @@ const stateSchema = z
     status: hash,
     policyFingerprint: hash,
     controlFingerprint: hash,
-    files: z.array(fileSchema).max(4096),
+    files: z.array(fileSchema).max(MAX_SNAPSHOT_PATHS),
     revision: hash,
   })
   .strict();
@@ -116,8 +117,14 @@ const stale = () =>
     gitMessage("gitHost.gitStateOrOwnershipChangedConfirmTheOperationAgain"),
   );
 function validatePaths(paths: readonly string[]) {
-  if (paths.length > 4096 || new Set(paths).size !== paths.length)
-    throw stale();
+  if (paths.length > MAX_SNAPSHOT_PATHS)
+    throw Error(
+      gitMessage("gitHost.gitSnapshotPathLimitExceeded", {
+        paths: paths.length,
+        limit: MAX_SNAPSHOT_PATHS,
+      }),
+    );
+  if (new Set(paths).size !== paths.length) throw stale();
   if (paths.length) gitLiteralPaths(paths);
   if (
     paths.some(

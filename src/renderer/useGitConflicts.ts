@@ -1,7 +1,11 @@
 import { t as msg } from "../shared/i18n";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChangeSet } from "@codemirror/state";
+import type { DesktopDiagnosticOperation } from "../shared/desktop-diagnostics";
 import type { ScopeRef } from "../shared/context";
+import { projectWorkflowAliasKey } from "../shared/project-documents";
+import type { createOpenCodeEditorLeaseGate } from "./assistant/opencode-editor-leases";
+export type GitConflictEditorLeaseGate = Pick<ReturnType<typeof createOpenCodeEditorLeaseGate>, "isLocked" | "beginEditorMutation">;
 import type { GitWorkspaceSnapshot } from "../shared/git-workspace";
 import type { GitConflictDocument } from "../shared/git-conflicts";
 import type {
@@ -31,6 +35,7 @@ export interface ConflictFileState {
   uncertain: boolean;
   saved: boolean;
   log: string;
+  failureOccurrence?: string;
   memory: Record<"current" | "result" | "incoming", YamlEditorMemory>;
 }
 const textOrAbsent = (kind: string) => kind === "text" || kind === "absent";
@@ -46,6 +51,7 @@ export function useGitConflicts({
   enabled,
   visible,
   onSaved,
+  editorLeases,
 }: {
   scope: ScopeRef;
   snapshot: GitWorkspaceSnapshot | null;
@@ -53,6 +59,7 @@ export function useGitConflicts({
   enabled: boolean;
   visible: boolean;
   onSaved(scope: ScopeRef): void;
+  editorLeases?: GitConflictEditorLeaseGate;
 }) {
   const files = useRef(new Map<string, ConflictFileState>());
   const documentEpoch = useRef(0);
@@ -66,10 +73,22 @@ export function useGitConflicts({
     kind: "prepare" | "execute";
   } | null>(null);
   const [preview, setPreview] = useState<GitConflictSavePreview | null>(null);
-  const [message, setMessage] = useState<{
+  const [message, recordMessage] = useState<{
+    source?: import("./assistant/failure-evidence").FailureSource;
     title: string;
     text: string;
   } | null>(null);
+  function setMessage(
+    value: {title: string; text: string} | null,
+    diagnosticOperation?: DesktopDiagnosticOperation,
+    owner = scope,
+    occurrenceId?: string,
+  ) {
+    recordMessage(value && {...value, source: diagnosticOperation ? {
+      owner, action: value.title, diagnosticOperation,
+      occurrenceId: occurrenceId ?? crypto.randomUUID(),
+    } : undefined});
+  }
   const [confirmation, setConfirmation] = useState<
     "reload" | "reconstruct" | null
   >(null);
@@ -80,6 +99,23 @@ export function useGitConflicts({
   done.current = onSaved;
   const locked = useRef(false);
   locked.current = busy.current || !!preview;
+  // Read live retained state even between a CodeMirror change and React paint.
+  // A clean inspected file alone must not disable the assistant.
+  const blocksAssistantWrite = useCallback((path?: string) => {
+    if (busy.current || locked.current) return true;
+    const blocks = (state: ConflictFileState) => {
+      if (state.uncertain) return true;
+      if (state.saved) return false;
+      return state.ready || state.reconstructed || state.editorChange !== undefined ||
+        (state.draft !== null &&
+          (state.draft.text !== state.document.working.text ||
+            state.draft.blocks.some((block) => block.choice !== null)));
+    };
+    if (path === undefined) return [...files.current.values()].some(blocks);
+    const alias = projectWorkflowAliasKey(path);
+    const matches = [...files.current.entries()].filter(([name]) => projectWorkflowAliasKey(name) === alias);
+    return matches.length > 1 || (matches.length === 1 && blocks(matches[0][1]));
+  }, []);
   const entry = files.current.get(file);
   const scopeId = documentScopeId(scope);
   const revision = snapshot?.revision;
@@ -148,7 +184,7 @@ export function useGitConflicts({
           setMessage({
             title: msg("git.couldNotReadConflict2"),
             text: topicError(error),
-          });
+          }, "git.conflict.read", issuedScope);
         }
       });
     return () => {
@@ -156,8 +192,11 @@ export function useGitConflicts({
       if (documentRead.current === controller) documentRead.current = null;
     };
   }, [enabled, file, scopeId, revision, reload]);
+  const canEdit = () => !!entry && !editorLeases?.isLocked(entry.document.scope, entry.document.path);
+  const reserve = (owner: ScopeRef, path: string) =>
+    editorLeases ? editorLeases.beginEditorMutation(owner, [path]) : () => {};
   const change = (action: (state: ConflictFileState) => void) => {
-    if (!entry || locked.current || entry.saved) return;
+    if (!entry || locked.current || entry.saved || !canEdit()) return;
     try {
       action(entry);
       repaint();
@@ -165,7 +204,7 @@ export function useGitConflicts({
       setMessage({
         title: msg("git.couldNotUpdateBlock"),
         text: topicError(error),
-      });
+      }, "git.conflict.apply-block", entry.document.scope);
     }
   };
   const prepare = async (resolution: GitConflictResolution) => {
@@ -194,6 +233,8 @@ export function useGitConflicts({
     )
       return;
     const doc = entry.document;
+    const release = reserve(doc.scope, doc.path);
+    if (!release) return;
     busy.current = true;
     locked.current = true;
     setPending({ path: doc.path, kind: "prepare" });
@@ -228,11 +269,12 @@ export function useGitConflicts({
         setMessage({
           title: msg("git.couldNotPrepareResolution"),
           text: topicError(error),
-        });
+        }, "git.conflict.prepare", doc.scope);
     } finally {
       busy.current = false;
       preparing.current = null;
       if (alive.current) setPending(null);
+      release();
     }
   };
   const execute = async () => {
@@ -240,6 +282,8 @@ export function useGitConflicts({
     const submitted = preview,
       state = files.current.get(preview.path);
     if (!state) return;
+    const release = reserve(submitted.scope, submitted.path);
+    if (!release) return;
     busy.current = true;
     locked.current = true;
     setPreview(null);
@@ -279,22 +323,28 @@ export function useGitConflicts({
         text:
           state.log ||
           (saved ? msg("git.fileAndIndexSaved") : msg("git.fileNotSaved")),
-      });
+      }, saved ? undefined : "git.conflict.save", submitted.scope,
+      state.failureOccurrence = saved ? undefined : crypto.randomUUID());
       repaint();
     } catch (error) {
       if (alive.current) {
         state.uncertain = true;
         state.log = msg("git.theResponseDoesNotConfirmThatNothingWasWrittenCheck", { value1: String(topicError(error)) });
-        setMessage({ title: msg("git.fileResolutionResult"), text: state.log });
+        state.failureOccurrence = crypto.randomUUID();
+        setMessage({ title: msg("git.fileResolutionResult"), text: state.log },
+          "git.conflict.save", submitted.scope, state.failureOccurrence);
         repaint();
       }
     } finally {
       busy.current = false;
       if (alive.current) setPending(null);
+      release();
     }
   };
   return {
     entry,
+    canEdit,
+    blocksAssistantWrite,
     clearCompletedOperation: () => {
       if (busy.current) return;
       // Invalidate synchronously before React can batch a late document reply
@@ -330,18 +380,19 @@ export function useGitConflicts({
     closeMessage: () => setMessage(null),
     showLog: () =>
       entry?.log &&
-      setMessage({ title: msg("git.fileResolutionResult"), text: entry.log }),
+      setMessage({ title: msg("git.fileResolutionResult"), text: entry.log },
+        entry.saved ? undefined : "git.conflict.save", entry.document.scope, entry.failureOccurrence),
     closePreview: () => setPreview(null),
     cancelPrepare: () => preparing.current?.abort(),
     requestReload: () => {
-      if (!busy.current && !preview) setConfirmation("reload");
+      if (!busy.current && !preview && canEdit()) setConfirmation("reload");
     },
     requestReconstruct: () => {
-      if (!busy.current && !preview) setConfirmation("reconstruct");
+      if (!busy.current && !preview && canEdit()) setConfirmation("reconstruct");
     },
     closeConfirmation: () => setConfirmation(null),
     confirm: () => {
-      if (busy.current || preview) return;
+      if (busy.current || preview || !canEdit()) return;
       if (confirmation === "reload") {
         files.current.delete(file);
         setReadFailed(null);
@@ -389,7 +440,7 @@ export function useGitConflicts({
       }),
     rejectEditorChange: (actual: string) => {
       const before = entry?.editorChange?.original;
-      if (!entry || !before) return;
+      if (!entry || !before || !canEdit()) return;
       // Keep the editor authoritative after a rejected precise edit. Unknown
       // transaction history must not invent verified ranges or enable saving.
       entry.draft =

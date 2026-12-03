@@ -8,6 +8,9 @@ import type {
 } from "../shared/repository-actions";
 
 export interface RepositoryActionFailure {
+  /** Unique even when two independent attempts return identical text. */
+  attemptId: string;
+  target?: RepositoryActionRequest["propagation"];
   label: string;
   scope: ScopeRef;
   result: RepositoryActionResult;
@@ -47,12 +50,15 @@ class RepositoryActionController {
     this.state = next;
     this.listeners.forEach((listener) => listener());
   }
-  close = () =>
-    this.update({ ...this.state, failures: this.state.failures.slice(1) });
+  close = (attemptId: string) => {
+    const failures = this.state.failures.filter(f => f.attemptId !== attemptId);
+    if (failures.length !== this.state.failures.length) this.update({ ...this.state, failures });
+  };
   run = async (input: RepositoryActionRequest, label: string) => {
     const request = structuredClone(input);
     const key = repositoryActionKey(request);
     if (this.state.busy.has(key)) return;
+    const attemptId = crypto.randomUUID();
     this.update({
       ...this.state,
       busy: new Map(this.state.busy).set(key, {
@@ -80,7 +86,7 @@ class RepositoryActionController {
           ...this.state,
           failures: [
             ...this.state.failures,
-            { label, scope: request.context ?? request.projectId, result },
+            { attemptId, label, target: request.propagation, scope: request.context ?? request.projectId, result: structuredClone(result) },
           ],
         });
     } catch (e) {
@@ -94,7 +100,7 @@ class RepositoryActionController {
         failures: [
           ...this.state.failures,
           {
-            label,
+            attemptId, label, target: request.propagation,
             scope: request.context ?? request.projectId,
             result: {
               projectId: request.projectId,

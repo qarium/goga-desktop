@@ -1,3 +1,4 @@
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useEffect, useState } from "react";
@@ -53,7 +54,8 @@ export function TopicRemovalEntry(
         {error ? (
           <>
             <p role="alert" className="error">
-              {error}
+              {error}{owner && <FailureHelp owner={contextRef(owner)} diagnosticOperation="topic.copy.deletion-recovery"
+                action={tr("topics.checkingPreviousConfirmation")} error={error}/>}
             </p>
             <button type="button" onClick={() => setAttempt((n) => n + 1)}>{tr("topics.checkAgain")}</button>
           </>
@@ -180,7 +182,8 @@ export function TopicDeleteDialog({
           {checking && <LoadingState label={tr("topics.checkingWhatWillBeDeleted")} />}
           {error && (
             <p className="error" role="alert">
-              {error}
+              {error}<FailureHelp owner={project.id} diagnosticOperation="topic.delete"
+                action={tr("topics.checkingWhatWillBeDeleted")} error={error}/>
             </p>
           )}
           {operation.plan && (

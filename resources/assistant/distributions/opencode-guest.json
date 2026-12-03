@@ -1,0 +1,19 @@
+{
+  "version": "2.4.1",
+  "platform": "linux/arm64",
+  "image": "sha256:8a7e7cc04fd3e2bd787f7f24e22d5d119aa590d429b50c95dfe12b3abe52f48b",
+  "archive": {
+    "name": "opencode-linux-arm64.tar.gz",
+    "sha256": "cb28cf94541aeb62a4b2ea5997a99b5dd6bae595a772f36fbe279299f2032a4f",
+    "bytes": 128876799
+  },
+  "helpers": {
+    "opencode-guest-bootstrap.py": "9fe673b6261b0acd29b81ddb49d39d8e7d48003aa0ce5d0e89e6c23be604f034",
+    "opencode-projection.py": "ba4b1444dadbba4f3514072fe8705fdd0d40c01d60daf1b97bb1403e0273c9ca",
+    "opencode-responses-guest.py": "9f090c2a2a38ad70bedabf4e5cb5d3c76fb2fc1f306f470fe76bf9bbba203a3b",
+    "opencode-shell-guest.py": "67e53b0cdd60ae27067af57fc0d421e991760a092a6968fce5292896bac001e0",
+    "opencode-snapshot.py": "4ca7fa9afd239059e07e1d93b74a4d91d7c96b6c61b636215df79398567534fc",
+    "exa-guest-relay.py": "3af526133125619e09b4abd93fe95af461339b4a1bcf86e7450f8a351ccb1419"
+  },
+  "license": "625f0f619133f89bbbb2abe37369613dfa1885eba1e50d02170deb62bb42cb6b"
+}

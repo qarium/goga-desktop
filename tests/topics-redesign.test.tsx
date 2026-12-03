@@ -13,6 +13,7 @@ import {
 import { TopicsWorkspace } from "../src/renderer/TopicsWorkspace";
 import { TopicOverview } from "../src/renderer/TopicOverview";
 import { createTopicsStore } from "../src/renderer/topics-model";
+import type { TopicOperationResult } from "../src/shared/topics";
 const project = { id: "p", name: "Project", path: "/fixture" };
 const row = (topic: string) => ({
   topic,
@@ -79,7 +80,8 @@ beforeEach(() => {
       details: [],
       expiresAt: Date.now() + 10000,
     })),
-    executeTopicOperation: vi.fn(async () => ({
+    executeTopicOperation: vi.fn(async (): Promise<TopicOperationResult> => ({
+      projectId: project.id,
       status: "success",
       message: "Готово",
     })),
@@ -256,21 +258,27 @@ it("does not substitute primary catalog while owner inventory is uncertain", asy
   ).toBe(true);
 });
 it("reloads placements after a confirmed update without switching tabs", async () => {
+  const updated = { ...b, statuses: ["updated-placement"] };
+  api.readTopicBoard
+    .mockResolvedValueOnce({ ...board, revision: "before" })
+    .mockResolvedValueOnce({ ...board, revision: "fresh" })
+    .mockResolvedValueOnce({
+      ...board,
+      revision: "after",
+      entries: [a, updated],
+      records: [a, updated],
+    });
   card();
   await screen.findByRole("heading", { name: "My task" });
   fireEvent.click(screen.getByRole("tab", { name: "Размещение по веткам" }));
-  await waitFor(() =>
-    expect(
-      screen.queryByRole("status", { name: "Загружаем размещение…" }),
-    ).toBeNull(),
-  );
+  await within(await screen.findByRole("table")).findByText("planned");
   fireEvent.click(screen.getByRole("combobox", { name: "Из ветки" }));
   fireEvent.click(await screen.findByRole("option", { name: "main" }));
   fireEvent.click(screen.getByRole("button", { name: "Обновить" }));
   fireEvent.click(await screen.findByRole("button", { name: "Подтвердить" }));
   await waitFor(() => expect(api.readTopicBoard).toHaveBeenCalledTimes(3));
   await waitFor(() =>
-    expect(screen.getByRole("table").textContent).toContain("beta"),
+    expect(screen.getByRole("table").textContent).toContain("updated-placement"),
   );
   expect(screen.queryByText("Размещения не найдены")).toBeNull();
 });

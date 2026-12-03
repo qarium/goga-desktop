@@ -40,6 +40,7 @@ afterEach(() => {
   }
 });
 function setup() {
+  const endEditorMutation = vi.fn();
   const api = {
     copyOverviewEntries: vi.fn(async (_s: any, _paths: any) => {}),
     prepareOverviewPaste: vi.fn(async (_s: any, _dest: any) => ({
@@ -71,6 +72,7 @@ function setup() {
         },
       },
     }),
+    beginEditorMutation: vi.fn(() => endEditorMutation),
     applyPaste: vi.fn(async () => {}),
     refreshAll: vi.fn(async () => {}),
   };
@@ -119,7 +121,7 @@ function setup() {
     );
   }
   const view = render(<Wrapper />);
-  return { api, store, props, Wrapper, view };
+  return { api, store, props, Wrapper, view, endEditorMutation };
 }
 it("adds actual Copy/Paste separately from text path copying, without reading clipboard on menu open", async () => {
   const f = setup();
@@ -346,6 +348,8 @@ it("asks before replacement, applies file choices to all and executes the captur
     ),
   );
   expect(f.api.prepareOverviewPaste).toHaveBeenCalledOnce();
+  await waitFor(() => expect(f.endEditorMutation).toHaveBeenCalledOnce());
+  expect(f.store.beginEditorMutation).toHaveBeenCalledExactlyOnceWith("p", [""]);
 });
 it("cancelled replacement performs no mutation and another paste is usable", async () => {
   const f = setup();

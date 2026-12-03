@@ -71,6 +71,7 @@
   "keepRunsAndQuit": "Keep runs active and quit",
   "stopAndQuit": "Stop and quit",
   "quitFailed": "Could not quit",
+  "previousStartupDiagnostic": "Goga Desktop did not finish starting last time.",
   "staysOpen": "The application will stay open.",
   "quitNotConfirmed": "\nNot all components confirmed they were ready to quit. The application stayed open.",
   "close": "Close",

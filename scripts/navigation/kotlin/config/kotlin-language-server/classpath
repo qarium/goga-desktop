@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /bin/cat "$GOGA_KOTLIN_CLASSPATH_FILE"

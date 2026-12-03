@@ -686,14 +686,17 @@ it("failed rename retains the inline draft; F2 and Escape never send a command",
   await screen.findByText("stale name");
   expect((screen.getByRole("textbox") as HTMLInputElement).value).toBe("kept");
 });
-it("uses the topics refresh glyph rather than the synchronization arrows for session refresh", async () => {
+it("uses the shared 16px refresh icon for session refresh", async () => {
   const f = fixture();
   render(<TerminalWorkspace api={f.api} scope="p" />);
   await screen.findByRole("tab", { name: /console — Общий/ });
   const button = screen.getByRole("button", { name: "Обновить сессию" });
-  expect(button.textContent).toBe("↻");
-  expect(button.querySelector("svg")).toBeNull();
-  expect(button.querySelector('[aria-hidden="true"]')?.textContent).toBe("↻");
+  expect(button.textContent).toBe("");
+  expect(
+    button.querySelector(
+      'svg.lucide-refresh-cw[width="16"][height="16"][aria-hidden="true"]',
+    ),
+  ).not.toBeNull();
 });
 
 it("does not erase a failed metadata refresh or mutate stale cached tabs", async () => {

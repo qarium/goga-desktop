@@ -1,4 +1,5 @@
 import { t as tr } from "./i18n";
+import type { DesktopDiagnosticErrorRef } from "./desktop-diagnostics";
 import type { GitUpdateHandoffCandidate } from "./git-update-handoff";
 import { z } from "zod";
 import { topicContextRefSchema } from "./worktrees";
@@ -67,8 +68,17 @@ export type RepositoryAction = z.infer<typeof repositoryActionSchema>;
 export type RepositoryActionRequest = z.infer<
   typeof repositoryActionRequestSchema
 >;
+/** Only emitted when Git was verified to be paused in this exact working copy. */
+export const topicRepositoryConflictSchema = z.object({
+  scope: topicContextRefSchema,
+  operation: z.enum(["merge", "rebase"]),
+  paths: z.array(z.string().min(1)).min(1),
+}).strict();
+export type TopicRepositoryConflict = z.infer<typeof topicRepositoryConflictSchema>;
 export interface RepositoryActionResult {
+  conflict?: TopicRepositoryConflict;
   handoff?: GitUpdateHandoffCandidate;
+  diagnosticRef?: DesktopDiagnosticErrorRef;
   projectId: string;
   contextId?: string;
   action: RepositoryAction;

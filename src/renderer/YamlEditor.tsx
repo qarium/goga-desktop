@@ -276,6 +276,10 @@ const theme = EditorView.theme(
       lineHeight: "1.75",
       overflow: "auto",
       maxHeight: "var(--settings-editor-height, 460px)",
+      // The scroller lives inside CodeMirror's shadow root. Match the
+      // app's scrollbar thumb and let the editor background show through.
+      scrollbarWidth: "thin",
+      scrollbarColor: "#63758e transparent",
     },
     ".cm-content": {
       minHeight: "var(--settings-editor-min-height, 330px)",
@@ -320,6 +324,8 @@ export interface YamlEditorProps {
   value: string;
   onChange: (text: string) => void;
   readOnly?: boolean;
+  /** Synchronous local store admission; controlled value updates still pass. */
+  canEdit?: () => boolean;
   plainText?: boolean;
   language?: "yaml" | "dockerfile";
   label?: string;
@@ -338,6 +344,7 @@ export function YamlEditor({
   value,
   onChange,
   readOnly = false,
+  canEdit,
   plainText = false,
   language = "yaml",
   label = "YAML",
@@ -351,8 +358,8 @@ export function YamlEditor({
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const callback = useRef(onChange);
-  const hooks = useRef({ onUpdate, onView, onExternalChangeRejected });
-  hooks.current = { onUpdate, onView, onExternalChangeRejected };
+  const hooks = useRef({ onUpdate, onView, onExternalChangeRejected, canEdit });
+  hooks.current = { onUpdate, onView, onExternalChangeRejected, canEdit };
   const initial = useRef({ value, readOnly });
   const extra = useRef(new Compartment());
   const editable = useRef(new Compartment());
@@ -406,6 +413,9 @@ export function YamlEditor({
         EditorState.readOnly.of(initial.current.readOnly),
         EditorView.editable.of(!initial.current.readOnly),
       ]),
+      EditorState.changeFilter.of(transaction =>
+        !transaction.docChanged || transaction.annotation(externalValue) === true ||
+        hooks.current.canEdit?.() !== false),
       EditorView.updateListener.of((update) => {
         if (
           update.docChanged &&

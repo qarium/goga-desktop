@@ -22,11 +22,18 @@ const StateSchema = z
     revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
     systemEnabled: z.boolean(),
     records: z.array(NotificationRecordSchema),
+    dismissedThrough: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(Number.MAX_SAFE_INTEGER)
+      .optional(),
   })
   .strict()
   .superRefine((state, ctx) => {
     const ids = new Set<string>(),
       sequences = new Set<number>();
+    let latestSequence = 0;
     for (const record of state.records) {
       if (ids.has(record.id) || sequences.has(record.sequence)) {
         ctx.addIssue({
@@ -37,7 +44,14 @@ const StateSchema = z
       }
       ids.add(record.id);
       sequences.add(record.sequence);
+      latestSequence = Math.max(latestSequence, record.sequence);
     }
+    if ((state.dismissedThrough ?? 0) > latestSequence)
+      ctx.addIssue({
+        code: "custom",
+        path: ["dismissedThrough"],
+        message: "Clear boundary exceeds recorded notification history",
+      });
   });
 type State = z.infer<typeof StateSchema>;
 type Observer = (
@@ -105,9 +119,9 @@ export class NotificationCenter {
       limit: Math.min(limit, 50),
       beforeSequence,
     });
-    const sorted = [...this.state.records].sort(
-      (a, b) => b.sequence - a.sequence,
-    );
+    const sorted = this.state.records
+      .filter((row) => this.visible(row))
+      .sort((a, b) => b.sequence - a.sequence);
     const rows =
       page.beforeSequence === undefined
         ? sorted
@@ -116,7 +130,7 @@ export class NotificationCenter {
     const byRun: Record<string, number> = Object.create(null);
     const unreadRunIds = new Set<string>();
     let unreadCount = 0;
-    for (const record of this.state.records)
+    for (const record of sorted)
       if (record.readAt === null) {
         unreadCount++;
         byProject[record.projectId] = (byProject[record.projectId] ?? 0) + 1;
@@ -138,7 +152,9 @@ export class NotificationCenter {
   }
 
   find(id: string): NotificationRecord | undefined {
-    const record = this.state.records.find((row) => row.id === id);
+    const record = this.state.records.find(
+      (row) => row.id === id && this.visible(row),
+    );
     return record && copy(record);
   }
 
@@ -184,7 +200,9 @@ export class NotificationCenter {
   ): Promise<NotificationSnapshot> {
     return this.serialized(async () => {
       await this.load();
-      const record = this.state.records.find((row) => row.id === id);
+      const record = this.state.records.find(
+        (row) => row.id === id && this.visible(row),
+      );
       if (expectedSequence !== undefined) {
         const expected = NotificationPageRequestSchema.parse({
           beforeSequence: expectedSequence,
@@ -196,7 +214,7 @@ export class NotificationCenter {
       const next = this.changed();
       const now = new Date().toISOString();
       next.records = next.records.map((row) =>
-        row.id === id && row.readAt === null ? { ...row, readAt: now } : row,
+        row === record && row.readAt === null ? { ...row, readAt: now } : row,
       );
       await this.commit(next);
       this.publish();
@@ -211,7 +229,7 @@ export class NotificationCenter {
         beforeSequence: throughSequence,
       }).beforeSequence!;
       const eligible = (row: NotificationRecord) =>
-        row.sequence <= bound && row.readAt === null;
+        this.visible(row) && row.sequence <= bound && row.readAt === null;
       if (!this.state.records.some(eligible) && !this.error)
         return this.snapshot();
       const next = this.changed();
@@ -219,6 +237,28 @@ export class NotificationCenter {
       next.records = next.records.map((row) =>
         eligible(row) ? { ...row, readAt: now } : row,
       );
+      await this.commit(next);
+      this.publish();
+      return this.snapshot();
+    });
+  }
+
+  /** Clear the captured visible history, keeping episode IDs for deduplication.
+   * A later arrival or a terminal upgrade obtains a new sequence and stays visible. */
+  clearAll(throughSequence: number): Promise<NotificationSnapshot> {
+    return this.serialized(async () => {
+      await this.load();
+      const bound = NotificationPageRequestSchema.parse({
+        beforeSequence: throughSequence,
+      }).beforeSequence;
+      if (bound === undefined) throw safeError();
+      if (
+        bound <= (this.state.dismissedThrough ?? 0) ||
+        bound > this.latestSequence()
+      )
+        return this.snapshot();
+      const next = this.changed();
+      next.dismissedThrough = bound;
       await this.commit(next);
       this.publish();
       return this.snapshot();
@@ -241,6 +281,7 @@ export class NotificationCenter {
           .filter(
             (row) =>
               row.sequence <= bound &&
+              this.visible(row) &&
               row.readAt === null &&
               matches(copy(row)),
           )
@@ -279,10 +320,19 @@ export class NotificationCenter {
     };
   }
 
+  private visible(row: NotificationRecord) {
+    return row.sequence > (this.state.dismissedThrough ?? 0);
+  }
+
+  private latestSequence() {
+    return this.state.records.reduce(
+      (max, row) => Math.max(max, row.sequence),
+      0,
+    );
+  }
+
   private nextSequence() {
-    const value =
-      this.state.records.reduce((max, row) => Math.max(max, row.sequence), 0) +
-      1;
+    const value = this.latestSequence() + 1;
     if (!Number.isSafeInteger(value)) throw safeError();
     return value;
   }

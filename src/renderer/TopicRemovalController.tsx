@@ -1,3 +1,5 @@
+import type { FailureSource } from "./assistant/failure-evidence";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { createContext, useContext, useRef, useState } from "react";
@@ -17,10 +19,12 @@ const Context = createContext<TopicRemovalExecutor | null>(null);
 export const TopicRemovalProvider = Context.Provider;
 export const useTopicRemovalExecutor = () => useContext(Context);
 interface Operation {
+  attemptId: string;
   plan: TopicRemovalPreview;
   projectName: string;
   result?: TopicRemovalResult;
   error?: string;
+  copyFailures?: Record<string, FailureSource>;
 }
 export function useTopicRemovalController(
   executor: ContextDeletionExecutor | null,
@@ -36,11 +40,15 @@ export function useTopicRemovalController(
     current.current = value;
     setOperation(value);
   };
-  const copyResult = (copy: TopicCloneCleanupResult) => {
+  const copyResult = (copy: TopicCloneCleanupResult, failure?: FailureSource) => {
     const o = current.current;
     if (!o?.result) return;
+    const copyFailures = { ...o.copyFailures };
+    if (failure) copyFailures[copy.contextId] = failure;
+    else delete copyFailures[copy.contextId];
     publish({
       ...o,
+      copyFailures,
       result: {
         ...o.result,
         copies: [
@@ -54,6 +62,9 @@ export function useTopicRemovalController(
     item: NonNullable<Operation["result"]>["cleanup"][number],
     allowAhead: boolean,
   ) => {
+    const source: FailureSource = { owner: item.owner, diagnosticOperation: "topic.copy.cleanup",
+      occurrenceId: crypto.randomUUID(), action: tr("assistantErrors.removeTopics") };
+    let issued = false;
     try {
       if (
         item.plan.purpose !== "clone-after-topic" ||
@@ -63,6 +74,7 @@ export function useTopicRemovalController(
         throw Error(
           tr("topics.theCopyCleanupControllerIsUnavailableOrThe"),
         );
+      issued = true;
       const r = await latest.current.executor(
         item.owner,
         item.plan,
@@ -79,21 +91,22 @@ export function useTopicRemovalController(
               ? "uncertain"
               : "kept",
         reason: r.message,
-      });
+      }, r.status !== "success" || !r.cloneRemoved ? source : undefined);
     } catch (e) {
       copyResult({
         contextId: item.owner.contextId,
         topic: item.owner.topic,
         status: "kept",
         reason: topicError(e),
-      });
+      }, issued ? source : undefined);
     }
   };
   const execute: TopicRemovalExecutor = async (plan, projectName) => {
     if (flight.current) throw Error(tr("topics.waitForRemovalToFinish"));
     flight.current = true;
     setBusy(true);
-    publish({ plan, projectName });
+    const attemptId = crypto.randomUUID();
+    publish({ attemptId, plan, projectName });
     try {
       const result = await window.goga.executeTopicRemoval({
         projectId: plan.projectId,
@@ -101,7 +114,7 @@ export function useTopicRemovalController(
       });
       if (result.projectId !== plan.projectId)
         throw Error(tr("topics.resultBelongsToAnotherProject"));
-      publish({ plan, projectName, result });
+      publish({ attemptId, plan, projectName, result });
       if (result.topics.status === "success")
         for (const item of result.cleanup) {
           if (
@@ -148,6 +161,7 @@ export function useTopicRemovalController(
       return;
     flight.current = true;
     setBusy(true);
+    let source: FailureSource | undefined;
     try {
       const owners = await window.goga.listTopicContexts(o.plan.projectId),
         row = owners.find((r) => r.contextId === contextId);
@@ -156,8 +170,10 @@ export function useTopicRemovalController(
       )?.owner;
       if (!row && !previous)
         throw Error(tr("topics.theCopyWasNotFoundRefreshTopics"));
-      const owner = row ? worktreeContextRef(row) : previous!,
-        plan = await window.goga.prepareTopicCloneCleanup({ owner });
+      const owner = row ? worktreeContextRef(row) : previous!;
+      source = { owner, diagnosticOperation: "topic.copy.cleanup",
+        occurrenceId: crypto.randomUUID(), action: tr("assistantErrors.removeTopics") };
+      const plan = await window.goga.prepareTopicCloneCleanup({ owner });
       const next = current.current!;
       publish({
         ...next,
@@ -184,7 +200,7 @@ export function useTopicRemovalController(
         topic: previous?.topic ?? tr("topics.copy"),
         status: "kept",
         reason: topicError(e),
-      });
+      }, source);
     } finally {
       flight.current = false;
       setBusy(false);
@@ -236,7 +252,7 @@ export function TopicRemovalPopup({
         )}
         {o.error && (
           <p role="alert" className="error">
-            {o.error}{tr("topics.checkTheResultTheCommandWillNotBe")}</p>
+            {o.error}{tr("topics.checkTheResultTheCommandWillNotBe")}<FailureHelp owner={o.plan.projectId} diagnosticOperation={`topic.${o.plan.action}`} occurrenceId={o.attemptId} action={tr("assistantErrors.removeTopics")} error={o.error}/></p>
         )}
         {o.result && (
           <>
@@ -249,6 +265,7 @@ export function TopicRemovalPopup({
                 role={o.result.topics.status === "success" ? "status" : "alert"}
               >
                 {o.result.topics.message}
+                {o.result.topics.status !== "success" && <FailureHelp owner={o.plan.projectId} diagnosticOperation={`topic.${o.plan.action}`} occurrenceId={o.attemptId} action={tr("assistantErrors.removeTopics")} error={o.result.topics.message}/>}
               </p>
             </section>
             <section
@@ -263,6 +280,7 @@ export function TopicRemovalPopup({
                 const pending = o.result!.cleanup.find(
                   (c) => c.owner.contextId === copy.contextId,
                 );
+                const failure = o.copyFailures?.[copy.contextId];
                 const needsAck = !!pending?.plan.requiresAheadConfirmation;
                 const ackKey = JSON.stringify([
                   o.plan.token,
@@ -283,7 +301,7 @@ export function TopicRemovalPopup({
                           ? tr("topics.workingCopyNeedsVerification")
                           : tr("topics.copyRemainsOnDisk")}
                     </span>
-                    <p className="hint">{copy.reason}</p>
+                    <p className="hint">{copy.reason} {failure && copy.reason && <FailureHelp {...failure} error={copy.reason}/>}</p>
                     {copy.status === "needs-confirmation" && pending && (
                       <>
                         {needsAck && (

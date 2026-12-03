@@ -4,6 +4,8 @@
 # Dependencies, generated output and local work
 node_modules/
 dist*/
+# Checked-in manifests and integrity hashes, not the generated runtime trees.
+!resources/assistant/distributions/
 release*/
 work/
 outputs/

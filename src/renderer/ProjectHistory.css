@@ -12,11 +12,23 @@
 .history-controls .history-entry-picker {
   width: min(380px, 100%);
 }
+.history-toolbar-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+}
 .history-readonly {
   color: var(--muted);
   font-size: 11px;
-  padding-bottom: 10px;
-  margin-left: auto;
+}
+.history-controls .history-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  flex: none;
 }
 .history-root {
   font:
@@ -202,9 +214,6 @@
     border-right: 0;
     border-bottom: 1px solid var(--line);
     padding: 0 0 14px;
-  }
-  .history-readonly {
-    margin-left: 0;
   }
 }
 @media (max-width: 600px) {

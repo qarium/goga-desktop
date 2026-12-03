@@ -1,3 +1,4 @@
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -239,7 +240,8 @@ export function ProjectRemovalDialog({
         )}
         {error && (
           <p className="error" role="alert">
-            {error}
+            {error}<FailureHelp owner={project.id} diagnosticOperation="project.remove"
+              action={msg("shell.removeProjectFromList")} error={error}/>
           </p>
         )}
         {busy && <p role="status">{msg("shell.removingProjectFromList")}</p>}

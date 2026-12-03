@@ -10,6 +10,7 @@ import {
 import type { TerminalLaunch } from "./terminal-environment";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { randomBytes } from "node:crypto";
 
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 /** A private startup shim, never a user rc edit or an output-stream rewrite.
@@ -21,6 +22,7 @@ export async function prepareTopicPrompt(
   env: Record<string, string>,
 ): Promise<{
   directory: string;
+  commandToken: string;
   dispose(): void;
   activity: NonNullable<TerminalLaunch["activity"]>;
   presetShellHooks: NonNullable<TerminalLaunch["presetShellHooks"]>;
@@ -34,6 +36,9 @@ export async function prepareTopicPrompt(
     }
   };
   const stateFile = path.join(directory, "activity");
+  // An explicit terminal capture is private to its PTY generation. The token
+  // is not exported in the shell environment, nor printed as visible output.
+  const commandToken = randomBytes(16).toString("hex");
   let invalidationFailed = false;
   const activity = {
     idle: (pid: number) => {
@@ -90,7 +95,7 @@ _goga_desktop_prompt() {
 typeset -ga precmd_functions
 ${topic === undefined ? "" : "precmd_functions+=(_goga_desktop_prompt)"}
 # Prompt readiness is distinct from the process inventory: exec and builtins can
-# run in the root PID. No output markers or user rc files are modified.
+# run in the root PID. These hooks do not modify any user rc files.
 _goga_desktop_idle() {
   # vared/select/continuation editors also call line-init, but are not a command prompt.
   if [[ $CONTEXT == start ]]; then
@@ -100,8 +105,32 @@ _goga_desktop_idle() {
   fi
 }
 _goga_desktop_busy() { builtin print -r -- "$$:busy" > ${quote(stateFile)} }
+typeset -gi _goga_desktop_command_active=0
+_goga_desktop_command_begin() {
+  emulate -L zsh
+  unsetopt xtrace
+  [[ -t 1 && -o interactive ]] || return 0
+  local LC_ALL=C encoded=''
+  _goga_desktop_command_active=1
+  if (( \${#1} > 0 && \${#1} <= 2048 )); then
+    encoded=$(builtin printf '%s' "$1" | /usr/bin/base64 -b 0 2>/dev/null) || encoded=''
+  fi
+  # Even an oversized or unrepresentable submission invalidates the previous
+  # snapshot. Contents never escape the OSC envelope (base64 or an empty marker).
+  builtin printf '\\033]6973;goga;%s;B;%s\\007' ${quote(commandToken)} "$encoded" || :
+}
+_goga_desktop_command_end() {
+  local -i code=$?
+  emulate -L zsh
+  unsetopt xtrace
+  (( _goga_desktop_command_active )) || return 0
+  _goga_desktop_command_active=0
+  [[ -t 1 ]] || return 0
+  builtin printf '\\033]6973;goga;%s;E;%d\\007' ${quote(commandToken)} "$code" || :
+}
+precmd_functions=(_goga_desktop_command_end "\${precmd_functions[@]}")
 typeset -ga preexec_functions
-preexec_functions+=(_goga_desktop_busy)
+preexec_functions+=(_goga_desktop_busy _goga_desktop_command_begin)
 zmodload zsh/zle
 autoload -Uz add-zle-hook-widget
 add-zle-hook-widget line-init _goga_desktop_idle
@@ -111,6 +140,7 @@ add-zle-hook-widget line-finish _goga_desktop_busy
     await writeFile(path.join(directory, ".zshenv"), script, { mode: 0o600 });
     return {
       directory,
+      commandToken,
       dispose,
       activity,
       presetShellHooks: {

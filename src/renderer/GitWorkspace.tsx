@@ -1,3 +1,9 @@
+import { t as trAssist } from "../shared/i18n";
+import type { EditorView } from "@codemirror/view";
+import { CommitHelp, ConflictHelp } from "./assistant/GitHelp";
+import type { FailureSource } from "./assistant/failure-evidence";
+import { FailureHelp } from "./assistant/FailureHelp";
+import { RefreshCw } from "lucide-react";
 import { HintButton } from "./ActionHint";
 import type { MessageKey } from "../shared/locale-packs.generated";
 import { t as msg } from "../shared/i18n";
@@ -24,15 +30,16 @@ import { GitBranchPicker } from "./GitBranchPicker";
 import { createPortal } from "react-dom";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { scopeProjectId, type ScopeRef } from "../shared/context";
-import { useGitConflicts } from "./useGitConflicts";
+import { useGitConflicts, type GitConflictEditorLeaseGate } from "./useGitConflicts";
 import {
   GitConflictEditor,
   GitConflictFooter,
   GitConflictDialogs,
 } from "./GitConflictEditor";
-import type {
-  GitWorkspaceSnapshot,
-  GitWorkspaceDiff,
+import {
+  GitWorkspaceChangedError,
+  type GitWorkspaceSnapshot,
+  type GitWorkspaceDiff,
 } from "../shared/git-workspace";
 import { documentScopeId } from "./settings-documents";
 import { readWithSignal } from "./read-request";
@@ -65,6 +72,11 @@ export interface GitWorkspaceProps {
   ): void;
   onOverlayChange?(projectId: string, visible: boolean, owner?: string): void;
   onBranchBusyChange?(projectId: string, busy: boolean, owner?: string): void;
+  editorLeases?: GitConflictEditorLeaseGate;
+  onConflictDraftGuard?(
+    scope: ScopeRef,
+    blocks: (path?: string) => boolean,
+  ): () => void;
   revision: number;
   disabled?: boolean;
 }
@@ -108,12 +120,15 @@ function GitWorkspaceOwner({
   onRepositoryStateChange,
   onOverlayChange,
   onBranchBusyChange,
+  onConflictDraftGuard,
+  editorLeases,
   disabled = false,
 }: GitWorkspaceProps) {
   useLocale();
   const active = useViewActive();
   const summarySupported = typeof window.goga.readGitSummary === "function";
   const owner = documentScopeId(scope);
+  const assistantView = useRef<EditorView | undefined>(undefined);
   const [snapshot, setSnapshot] = useState<GitWorkspaceSnapshot | null>(null);
   const [snapshotPending, setSnapshotPending] = useState(true);
   const [snapshotFailed, setSnapshotFailed] = useState(false);
@@ -123,9 +138,16 @@ function GitWorkspaceOwner({
   const [diff, setDiff] = useState<GitWorkspaceDiff | null>(null);
   const [diffPending, setDiffPending] = useState(false);
   const [diffFailed, setDiffFailed] = useState(false);
-  const [failure, setFailure] = useState("");
+  const [failure, setFailure] = useState<{ text: string; source: FailureSource } | null>(null);
   const [showFailure, setShowFailure] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const [readRecovery, setReadRecovery] = useState(0);
+  const [changesStillChanging, setChangesStillChanging] = useState(false);
+  const readIntent = JSON.stringify([owner, active, open, disabled, revision, refresh, file]);
+  const recovery = useRef({ intent: readIntent, tried: false });
+  useLayoutEffect(() => {
+    recovery.current = { intent: readIntent, tried: false };
+  }, [readIntent]);
   const [branchPending, setBranchPending] = useState(false);
   const [branchOverlay, setBranchOverlay] = useState(false);
   // Synchronous start ordering is independent of React's batched renders.
@@ -147,6 +169,7 @@ function GitWorkspaceOwner({
     ) ?? false;
   const conflictState = useGitConflicts({
     scope,
+    editorLeases,
     snapshot,
     file,
     visible: active && open && !disabled,
@@ -162,6 +185,11 @@ function GitWorkspaceOwner({
       onChanged?.(scopeProjectId(issuedScope), issuedScope);
     },
   });
+  const conflictDraftGuard = conflictState.blocksAssistantWrite;
+  useLayoutEffect(
+    () => onConflictDraftGuard?.(scope, conflictDraftGuard),
+    [owner, onConflictDraftGuard, conflictDraftGuard],
+  );
   const merge = useGitMergeOperation({
     scope,
     snapshot,
@@ -344,7 +372,7 @@ function GitWorkspaceOwner({
   }, [currentBranch, scope, onCurrentBranchChanged]);
   const isConflict =
     snapshotConflict || (!!conflictState.entry && !conflictState.entry.saved);
-  const requested = useRef<{ revision: number; refresh: number } | null>(null);
+  const requested = useRef<{ revision: number; refresh: number; recovery: number } | null>(null);
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const closeRef = useRef(onClose);
@@ -352,6 +380,21 @@ function GitWorkspaceOwner({
   const scroll = useRef<Record<string, number>>({});
   const preview = useRef<HTMLDivElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
+  function recoverChangedRead() {
+    setShowFailure(false);
+    setDiff(null);
+    if (recovery.current.tried) {
+      // The last observation must not grant a write while Git is changing.
+      setSnapshotFailed(true);
+      setSnapshotPending(false);
+      setChangesStillChanging(true);
+      return false;
+    }
+    recovery.current.tried = true;
+    setSnapshotPending(true);
+    setReadRecovery((attempt) => attempt + 1);
+    return true;
+  }
   useEffect(() => {
     if (!active || disabled || (summarySupported && !open)) return;
     if (gitMissing) {
@@ -365,16 +408,20 @@ function GitWorkspaceOwner({
     if (
       !open &&
       requested.current?.revision === revision &&
-      requested.current.refresh === refresh
+      requested.current.refresh === refresh &&
+      requested.current.recovery === readRecovery
     )
       return;
-    requested.current = { revision, refresh };
+    requested.current = { revision, refresh, recovery: readRecovery };
     const controller = new AbortController();
     const requestReadVersion = ++issuedReadVersion.current;
     setSnapshotPending(true);
     setSnapshotFailed(false);
+    setChangesStillChanging(false);
     setShowFailure(false);
-    void readWithSignal(controller.signal, "readGitWorkspace", scopeRef.current)
+    let rescheduled = false;
+    const issuedScope = scopeRef.current;
+    void readWithSignal(controller.signal, "readGitWorkspace", issuedScope)
       .then((value) => {
         if (controller.signal.aborted) return;
         if (documentScopeId(value.scope) !== owner)
@@ -398,12 +445,19 @@ function GitWorkspaceOwner({
       })
       .catch((error) => {
         if (controller.signal.aborted) return;
+        if (error instanceof GitWorkspaceChangedError) {
+          rescheduled = recoverChangedRead();
+          return;
+        }
         setSnapshotFailed(true);
-        setFailure(topicError(error));
+        setFailure({ text: topicError(error), source: { owner: issuedScope,
+          diagnosticOperation: "git.workspace.read-changes", action: trAssist("assistantErrors.git"),
+          occurrenceId: crypto.randomUUID(),
+        }});
         setShowFailure(true);
       })
       .finally(() => {
-        if (!controller.signal.aborted) setSnapshotPending(false);
+        if (!controller.signal.aborted && !rescheduled) setSnapshotPending(false);
       });
     return () => controller.abort();
   }, [
@@ -413,6 +467,7 @@ function GitWorkspaceOwner({
     owner,
     revision,
     refresh,
+    readRecovery,
     summarySupported,
     gitMissing,
   ]);
@@ -431,29 +486,39 @@ function GitWorkspaceOwner({
     const controller = new AbortController();
     setDiffPending(true);
     setDiffFailed(false);
+    const issuedScope = scopeRef.current;
+    const current = () => !controller.signal.aborted && recovery.current.intent === readIntent;
     void readWithSignal(controller.signal, "readGitDiff", {
-      scope: scopeRef.current,
+      scope: issuedScope,
       path: file,
       revision: snapshot.revision,
     })
       .then((value) => {
-        if (controller.signal.aborted) return;
+        if (!current()) return;
         if (
           documentScopeId(value.scope) !== owner ||
           value.path !== file ||
           value.revision !== snapshot.revision
         )
           throw Error(msg("git.theGitResponseIsOutOfDateRefreshChanges"));
+        recovery.current.tried = false;
         setDiff(value);
       })
       .catch((error) => {
-        if (controller.signal.aborted) return;
+        if (!current()) return;
+        if (error instanceof GitWorkspaceChangedError) {
+          recoverChangedRead();
+          return;
+        }
         setDiffFailed(true);
-        setFailure(topicError(error));
+        setFailure({ text: topicError(error), source: { owner: issuedScope,
+          diagnosticOperation: "git.workspace.read-changes", action: trAssist("assistantErrors.git"),
+          occurrenceId: crypto.randomUUID(),
+        }});
         setShowFailure(true);
       })
       .finally(() => {
-        if (!controller.signal.aborted) setDiffPending(false);
+        if (current()) setDiffPending(false);
       });
     return () => controller.abort();
   }, [
@@ -512,6 +577,8 @@ function GitWorkspaceOwner({
   const fileStart = visibleFilePage * FILE_PAGE_SIZE;
   const linePageKey = JSON.stringify([file]);
   const body = active && open;
+  const refreshBlocked = snapshotPending || !!discard.pending || !!discard.preview ||
+    !!commit.pending || conflictState.locked || merge.locked || rebase.locked || sequencer.locked;
   const selectedPaths = new Set(commit.paths);
   const selectableFiles = (snapshot?.files ?? []).filter(
     (entry) => !entry.submodule && entry.kind !== "conflict",
@@ -718,21 +785,20 @@ function GitWorkspaceOwner({
                 <p>{msg("git.fromTheLastCommitToTheCurrentWorkingFiles")}</p>
               </div>
               <div className="git-workspace-heading-actions">
+                <span className="git-assistant-slot">
+                  {snapshot && (snapshot.operation !== "none" || conflicts > 0 || isConflict) ? (
+                    <ConflictHelp visible={body} owner={scope} snapshot={snapshot} file={file} conflicts={conflictPresentation}
+                      view={() => assistantView.current} blocked={!body || disabled || snapshotPending || snapshotFailed ||
+                        documentScopeId(snapshot.scope) !== owner || branchPending || !!commit.pending || !!commit.preview} />
+                  ) : <CommitHelp visible={body} owner={scope} snapshot={snapshot} commit={commit}
+                    blocked={selectionBlocked || !commit.supported || !!commit.preview || commit.uncertain || !!commit.pending}/>}
+                </span>
                 <TooltipButton
                   label={msg("git.refreshChanges")}
                   tooltipLabel={msg("git.refreshChanges")}
                   description={msg("git.rereadLocalFileChanges")}
                   busy={snapshotPending}
-                  disabled={
-                    snapshotPending ||
-                    !!discard.pending ||
-                    !!discard.preview ||
-                    !!commit.pending ||
-                    conflictState.locked ||
-                    merge.locked ||
-                    rebase.locked ||
-                    sequencer.locked
-                  }
+                  disabled={refreshBlocked}
                   onClick={() => {
                     commit.manualRefresh();
                     if (discard.uncertain)
@@ -742,7 +808,7 @@ function GitWorkspaceOwner({
                   }}
                   buttonClassName="icon-button"
                 >
-                  ↻
+                  <RefreshCw size={16} aria-hidden="true" />
                 </TooltipButton>
                 <button
                   ref={closeButton}
@@ -773,6 +839,15 @@ function GitWorkspaceOwner({
                 <div className="git-workspace-empty">{msg("git.gitIsNotInitializedFilesAndTheEditorAreAvailable")}</div>
               ) : snapshotPending ? (
                 <LoadingState label={msg("git.loadingChanges")} />
+              ) : changesStillChanging ? (
+                <div className="git-workspace-empty">
+                  <span role="status">{msg("git.workingCopyStillChanging")}</span>
+                  <button
+                    type="button"
+                    disabled={refreshBlocked}
+                    onClick={() => setRefresh((n) => n + 1)}
+                  >{msg("git.retryChangesRead")}</button>
+                </div>
               ) : snapshotFailed ? (
                 <div className="git-workspace-empty">{msg("git.couldNotLoadChangesRefreshTheListOrCloseThis")}</div>
               ) : !files.length ? (
@@ -905,6 +980,7 @@ function GitWorkspaceOwner({
                     <GitConflictEditor
                       key={file}
                       conflicts={conflictPresentation}
+                      onResultView={view => { assistantView.current = view; }}
                     />
                   ) : (
                     <div className="git-workspace-file">
@@ -1048,7 +1124,7 @@ function GitWorkspaceOwner({
                 className="git-workspace-error"
                 onClose={() => setShowFailure(false)}
               >
-                <pre>{failure}</pre>
+                {failure && <><pre>{failure.text}</pre><FailureHelp {...failure.source} error={failure.text}/></>}
               </TopicModal>
             )}
           </section>,

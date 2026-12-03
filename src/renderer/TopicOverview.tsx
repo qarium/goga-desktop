@@ -1,3 +1,5 @@
+import type { OpenTopicConflict } from "./topic-conflict-navigation";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import type { GitUpdateHandoffCandidate } from "../shared/git-update-handoff";
@@ -49,7 +51,7 @@ function TopicOverviewView({
   onClose,
   onChanged,
   onBusy,
-  onHandoff,
+  onHandoff, onConflict,
 }: {
   project: Project;
   year: string;
@@ -66,6 +68,7 @@ function TopicOverviewView({
   onChanged: () => void;
   onBusy?: (v: boolean) => void;
   onHandoff?: (candidate: GitUpdateHandoffCandidate) => void;
+  onConflict?: OpenTopicConflict;
 }) {
   useLocale();
   const target = {
@@ -185,7 +188,7 @@ function TopicOverviewView({
       alive = false;
     };
   }, [read, key, attempt, ownershipError, waitingOwner]);
-  async function loadBoard(force = false) {
+  async function loadBoard(force = false, showPlacementFailure = true) {
     if (!force && board) return board;
     if (boardFlight.current) return boardFlight.current;
     setBoardLoading(true);
@@ -200,7 +203,7 @@ function TopicOverviewView({
     try {
       return await flight;
     } catch (e) {
-      if (mounted.current) setBoardError(topicError(e));
+      if (mounted.current && showPlacementFailure) setBoardError(topicError(e));
       throw e;
     } finally {
       if (boardFlight.current === flight) boardFlight.current = null;
@@ -280,7 +283,7 @@ function TopicOverviewView({
     setPreparing(true);
     setActionError("");
     try {
-      const fresh = await loadBoard(true);
+      const fresh = await loadBoard(true, false);
       if (!mounted.current) return;
       await operation.prepare({
         projectId: project.id,
@@ -409,6 +412,8 @@ function TopicOverviewView({
               pending={taskLoading || waitingOwner}
               label={tr("topics.loadingTask")}
               error={ownershipError || taskError}
+              failureSource={!ownershipError ? { owner: scope, diagnosticOperation: "topic.overview.task",
+                action: tr("topics.loadingTask") } : undefined}
               onRetry={() => {
                 setAttempt((n) => n + 1);
                 if (ownershipError) onChanged();
@@ -425,6 +430,8 @@ function TopicOverviewView({
               pending={boardLoading}
               label={tr("topics.loadingLocations")}
               error={ownershipError || boardError}
+              failureSource={!ownershipError ? { owner: scope, diagnosticOperation: "topic.overview.placements",
+                action: tr("topics.loadingLocations") } : undefined}
               onRetry={() => void loadBoard(true).catch(() => {})}
             >
               <table className="topic-placement-table">
@@ -488,11 +495,12 @@ function TopicOverviewView({
           <TopicFeedback
             operation={operation}
             handoffScope={scope}
-            onHandoff={onHandoff}
+            onHandoff={onHandoff} onConflict={onConflict}
           />
           {actionError && (
             <p className="error" role="alert">
-              {actionError}
+              {actionError}<FailureHelp owner={scope} diagnosticOperation="topic.update"
+                action={tr("topics.checkingTopicContext")} error={actionError}/>
             </p>
           )}
         </div>
@@ -568,7 +576,8 @@ function TopicOverviewView({
           )}
           {branchesError && (
             <p role="alert" className="error topic-overview-reason">
-              {branchesError}
+              {branchesError}<FailureHelp owner={project.id} diagnosticOperation="topic.overview.branches"
+                action={tr("topics.theBranchListBelongsToAnotherProject")} error={branchesError}/>
             </p>
           )}
         </footer>

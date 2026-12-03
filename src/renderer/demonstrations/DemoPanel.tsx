@@ -1,3 +1,5 @@
+import { t as trAssist } from "../../shared/i18n";
+import { FailureHelp } from "../assistant/FailureHelp";
 import { HintButton } from "../ActionHint";
 import { t } from "../../shared/i18n";
 import { useLocale } from "../useLocale";
@@ -14,6 +16,7 @@ import {
   Settings,
   UserRoundPlus,
 } from "lucide-react";
+import type { DesktopDiagnosticOperation } from "../../shared/desktop-diagnostics";
 import type { DemoCommand } from "../../shared/demonstrations";
 import { DemoFrame } from "./DemoFrame";
 import { DemoConfirm } from "./DemoConfirm";
@@ -29,6 +32,20 @@ type Question = {
   submit: string;
   action: "handoff" | "switch-port";
 };
+const demoOperation: Partial<Record<DemoCommand["action"] | "browser", DesktopDiagnosticOperation>> = {
+  browser: "demo.browser.open", navigate: "demo.navigate", reload: "demo.reload",
+  stop: "demo.stop", "tab-create": "demo.tab.create", "tab-select": "demo.tab.select",
+  "tab-close": "demo.tab.close", handoff: "demo.access.change", "switch-port": "demo.access.change",
+};
+// The host still validates every address. Only admissible HTTP(S) input is
+// eligible for a navigation diagnostic; ordinary validation never is.
+function validNavigationInput(raw: string) {
+  if (raw.length > 8192 || /[\x00-\x1f\x7f\\]/.test(raw) || !/^https?:\/\/[^/\\?#\s]/i.test(raw)) return false;
+  try {
+    const url = new URL(raw);
+    return !url.username && !url.password;
+  } catch { return false; }
+}
 function isCurrent(store: DemoDirectory, cmd: Transfer) {
   const s = store.state;
   if (!s || store.error || !s.shows.some((v) => v.showId === cmd.showId))
@@ -237,7 +254,10 @@ export function DemoPanel({
   const [q, setQ] = useState<Question | null>(null),
     [expanded, setExpanded] = useState(false),
     [busy, setBusy] = useState(""),
-    [notice, notify] = useState({ text: "", bad: false });
+    [notice, notify] = useState<{ text: string; bad: boolean; operation?: DesktopDiagnosticOperation; occurrenceId?: string }>({ text: "", bad: false });
+  function notifyFailure(text: string, operation?: DesktopDiagnosticOperation) {
+    notify({ text, bad: true, operation, occurrenceId: operation && crypto.randomUUID() });
+  }
   const alive = useRef(false),
     inFlight = useRef(false),
     expandedId = useId();
@@ -294,7 +314,8 @@ export function DemoPanel({
           bad: false,
         });
     } catch (e) {
-      if (alive.current) notify({ text: demoError(e), bad: true });
+      if (alive.current)
+        notifyFailure(demoError(e), cmd.action === "navigate" && !validNavigationInput(cmd.url) ? undefined : demoOperation[cmd.action]);
     } finally {
       inFlight.current = false;
       if (alive.current) setBusy("");
@@ -375,13 +396,9 @@ export function DemoPanel({
         !!show.activeTabId && typeof store.bridge.demoCopyURL === "function"
       }
       copy={() => store.bridge.demoCopyURL(showId, show.activeTabId!)}
-      onCopyError={(error) =>
-        notify(
-          error === null
-            ? { text: "", bad: false }
-            : { text: demoError(error), bad: true },
-        )
-      }
+      onCopyError={error => error === null
+        ? notify({ text: "", bad: false })
+        : notifyFailure(demoError(error), "demo.url.copy")}
       go={(url) => act({ action: "navigate", showId, url })}
     />
   );
@@ -401,7 +418,7 @@ export function DemoPanel({
       showId={showId}
       tabId={show.activeTabId}
       disabled={disabled}
-      onError={(text) => notify({ text, bad: true })}
+      onError={notifyFailure}
     />
   );
   const toolbar = (
@@ -493,6 +510,10 @@ export function DemoPanel({
             : phase === "waiting"
               ? t("general.theFirstClientOnThisPortWillGainControl")
               : t("general.dragToSelectTextUseCCtrlCTo"))}
+      {notice.operation && !failure && <FailureHelp owner={show.scope} action={trAssist("assistantErrors.demo")}
+        error={notice.text} diagnosticOperation={notice.operation} occurrenceId={notice.occurrenceId}/>}
+      {failure && <FailureHelp owner={null} action={trAssist("assistantErrors.demoCatalog")}
+        error={failure} diagnosticOperation="demo.catalog.read"/>}
     </span>
   );
   const content = (

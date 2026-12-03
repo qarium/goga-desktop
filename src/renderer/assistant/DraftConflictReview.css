@@ -1,0 +1,58 @@
+.assistant-draft-review {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.assistant-draft-review h4,
+.assistant-draft-review h5,
+.assistant-draft-review p {
+  margin: 0;
+}
+.assistant-draft-excerpt {
+  min-width: 0;
+}
+.assistant-draft-excerpt pre {
+  margin: 4px 0;
+  overflow: auto;
+  max-height: 12em;
+  tab-size: 2;
+}
+.assistant-draft-excerpt pre span {
+  display: inline;
+}
+.assistant-draft-excerpt small {
+  display: inline-block;
+  min-width: 3ch;
+  margin-right: 0.75ch;
+  opacity: 0.6;
+  user-select: none;
+}
+.assistant-draft-excerpt [data-active] {
+  font-weight: 600;
+}
+.assistant-draft-review button {
+  justify-self: start;
+}
+.assistant-merge-draft {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  border-top: 1px solid var(--line, #334155);
+  padding-top: 10px;
+}
+.assistant-merge-draft fieldset {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  border: 1px solid var(--line, #334155);
+}
+.assistant-merge-draft pre {
+  white-space: pre-wrap;
+  overflow: auto;
+  max-height: 12em;
+}
+.assistant-merge-draft textarea {
+  width: 100%;
+  max-width: 100%;
+  min-height: 5em;
+}

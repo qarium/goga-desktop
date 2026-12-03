@@ -1,3 +1,5 @@
+import { FailureHelp } from "./assistant/FailureHelp";
+import type { FailureSource } from "./assistant/failure-evidence";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useContextDeletionExecutor } from "./ContextDeletionController";
@@ -30,6 +32,7 @@ export function ContextDeletionAction({
   const [plan, setPlan] = useState<Plan | null>(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
+  const [failureSource, setFailureSource] = useState<FailureSource>();
   const [completed, setCompleted] = useState(false);
   const [confirmationOpen, setConfirmationOpen] = useState(false),
     [retry, setRetry] = useState(false);
@@ -54,6 +57,10 @@ export function ContextDeletionAction({
     let alive = true;
     setRecoveryLoading(true);
     setRecoveryFailed(false);
+    setError("");
+    setFailureSource(undefined);
+    const source: FailureSource = { owner: contextRef(owner), diagnosticOperation: "topic.copy.deletion-recovery",
+      occurrenceId: crypto.randomUUID(), action: msg("workspace.deleteTopicAndWorkingCopy") };
     read("contextDeletionRecovery", contextRef(owner))
       .then((recovered) => {
         if (!alive) return;
@@ -68,6 +75,7 @@ export function ContextDeletionAction({
       .catch((e) => {
         if (alive) {
           setRecoveryFailed(true);
+          setFailureSource(source);
           setError(e instanceof Error ? e.message : String(e));
         }
       })
@@ -92,6 +100,9 @@ export function ContextDeletionAction({
     flight.current = true;
     setBusy(true);
     setError("");
+    setFailureSource(undefined);
+    const source: FailureSource = { owner: contextRef(owner), diagnosticOperation: "topic.copy.delete",
+      occurrenceId: crypto.randomUUID(), action: msg("workspace.deleteTopicAndWorkingCopy") };
     try {
       const next = branch
         ? await read("prepareContextDeletion", contextRef(owner), branch)
@@ -102,7 +113,10 @@ export function ContextDeletionAction({
         setRetry(false);
       }
     } catch (e) {
-      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
+      if (mounted.current) {
+        setFailureSource(source);
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       flight.current = false;
       if (mounted.current) setBusy(false);
@@ -136,6 +150,9 @@ export function ContextDeletionAction({
     flight.current = true;
     setBusy(true);
     setError("");
+    setFailureSource(undefined);
+    const source: FailureSource = { owner: contextRef(owner), diagnosticOperation: "topic.copy.delete",
+      occurrenceId: crypto.randomUUID(), action: msg("workspace.deleteTopicAndWorkingCopy") };
     try {
       if (!executor)
         throw Error(
@@ -144,6 +161,7 @@ export function ContextDeletionAction({
       const result = await executor(owner, plan, allowAhead);
       if (!mounted.current) return;
       if (result.status !== "success") {
+        setFailureSource(source);
         setRetry(true);
         if (result.stage)
           setPlan((previous) =>
@@ -160,6 +178,7 @@ export function ContextDeletionAction({
       onDeleted();
     } catch (e) {
       if (mounted.current) {
+        if (executor) setFailureSource(source);
         setRetry(true);
         setError(e instanceof Error ? e.message : String(e));
       }
@@ -297,7 +316,7 @@ export function ContextDeletionAction({
       )}
       {error && (
         <p role="alert" className="error">
-          {error}
+          {error}{failureSource && <FailureHelp {...failureSource} error={error}/>}
         </p>
       )}
     </section>

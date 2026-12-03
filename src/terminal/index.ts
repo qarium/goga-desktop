@@ -3,8 +3,11 @@ import { terminalConfirmation } from "./confirmation";
 import { TerminalScreens, type TerminalScreenSurface } from "./screens";
 import {
   terminalScreenCommandSchema,
+  TERMINAL_COMMAND_OSC,
   type TerminalScreenBridge,
 } from "../shared/terminal-screen";
+import { terminalExcerpt, type ExcerptTerminal } from "./excerpt";
+import { TerminalCommandCapture, type CommandCaptureTerminal } from "./command-excerpt";
 interface Disposable {
   dispose(): void;
 }
@@ -16,9 +19,14 @@ export interface TerminalLibraries {
     cols: number;
     rows: number;
     options: { disableStdin?: boolean };
-    buffer: { active: { viewportY: number; baseY: number } };
+    buffer: ExcerptTerminal["buffer"] & {
+      onBufferChange?(callback: () => void): Disposable;
+    };
+    registerMarker?: CommandCaptureTerminal["registerMarker"];
+    onScroll?: CommandCaptureTerminal["onScroll"];
+    getSelectionPosition?: ExcerptTerminal["getSelectionPosition"];
     parser: {
-      registerOscHandler(id: number, handler: () => boolean): Disposable;
+      registerOscHandler(id: number, handler: (data: string) => boolean): Disposable;
     };
     open(element: HTMLElement): void;
     loadAddon(addon: any): void;
@@ -47,7 +55,7 @@ export function mountTerminalRenderer(
   updateTitle();
   const screens = new TerminalScreens({
     ...bridge,
-    create: (grant, options): TerminalScreenSurface => {
+    create: (grant, options, commandToken): TerminalScreenSurface => {
       const container = document.createElement("div");
       container.className = "terminal-screen";
       container.style.cssText =
@@ -95,6 +103,11 @@ export function mountTerminalRenderer(
         "display:none;position:absolute;right:8px;top:8px;background:#162136;color:#a9b8ce;padding:4px 8px;font:12px sans-serif;pointer-events:none;z-index:2";
       container.append(inputStatus);
       const clipboard = term.parser.registerOscHandler(52, () => true);
+      const captured = commandToken && new TerminalCommandCapture(term,commandToken);
+      const commandMarkers = captured
+        ? term.parser.registerOscHandler(TERMINAL_COMMAND_OSC, data => captured.marker(data))
+        : undefined;
+      const bufferChanges = captured ? term.buffer.onBufferChange?.(() => captured.invalidate()) : undefined;
       let shown = false,
         enabled = true,
         disposed = false;
@@ -134,7 +147,12 @@ export function mountTerminalRenderer(
         if (!decided) cancelConfirmation = cancel;
       };
       container.addEventListener("paste", paste, true);
+      const canExcerpt = () => shown && !disposed && !cancelConfirmation;
       return {
+        commandExcerpt: (live) => captured && canExcerpt()
+          ? captured.snapshot(live)
+          : undefined,
+        excerpt: (live) => canExcerpt() ? terminalExcerpt(term, live) : "",
         write: (text, done) => term.write(text, done),
         onData: (callback) => term.onData(callback),
         inputEnabled: (value) => {
@@ -169,7 +187,8 @@ export function mountTerminalRenderer(
             const buffer = term.buffer.active,
               offset = buffer.viewportY,
               scrolled = offset < buffer.baseY;
-            term.resize(cols, rows);
+            if (captured) captured.resize(() => term.resize(cols, rows));
+            else term.resize(cols, rows);
             if (scrolled)
               term.scrollToLine(Math.min(offset, term.buffer.active.baseY));
           }
@@ -180,6 +199,9 @@ export function mountTerminalRenderer(
           cancelConfirmation?.();
           languageChanged.delete(updateText);
           clipboard.dispose();
+          commandMarkers?.dispose();
+          bufferChanges?.dispose();
+          if (captured) captured.dispose();
           container.removeEventListener("paste", paste, true);
           term.dispose();
           container.remove();
@@ -202,8 +224,16 @@ export function mountTerminalRenderer(
     }
     try {
       switch (command.kind) {
+        case "excerpt": {
+          const excerpt = screens.excerpt(command.grant);
+          bridge.excerpt?.({
+            ...command.grant, requestId:command.requestId,
+            ...(typeof excerpt === "string" ? {text:excerpt} : {commandExcerpt:excerpt}),
+          });
+          break;
+        }
         case "grant":
-          screens.grant(command.grant);
+          screens.grant(command.grant,command.commandToken);
           break;
         case "select":
           screens.select(command.grant, command.focus, command.interactive);

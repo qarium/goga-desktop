@@ -85,6 +85,7 @@ export class NativeGitConflictActions extends GitConflictActions {
     c: GitConflictActionContext,
     t: GitConflictTicket,
     onVerified: (cleanup: () => Promise<void>) => void,
+    beforePublication?: () => void,
   ): Promise<GitConflictSaveResult> {
     const s = t.state,
       name = t.preview.path,
@@ -288,6 +289,7 @@ export class NativeGitConflictActions extends GitConflictActions {
           r.signal,
         );
     };
+    beforePublication?.();
     const result = await guard.journal.execute({
       token,
       operation: "resolve",
@@ -297,6 +299,7 @@ export class NativeGitConflictActions extends GitConflictActions {
         finish = fn;
       },
       run: async (confirmed) => {
+        beforePublication?.();
         staging = mkdtempSync(
           path.join(c.root, ".git/goga-native-resolution-"),
         );
@@ -359,6 +362,10 @@ export class NativeGitConflictActions extends GitConflictActions {
               assertNativeGitState(confirmed, await guard.capture());
               checkDisk();
               assertActive();
+              // A cancelled assistant turn cannot publish after its generation fence.
+              // Below, first working-file publication is synchronous. Once crossed,
+              // finish the index transaction even if that chat was cleared.
+              beforePublication?.();
               if (stat(original)) throw stale();
               if (expected) {
                 const previous = expected;

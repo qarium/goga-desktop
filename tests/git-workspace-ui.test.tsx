@@ -10,7 +10,11 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { GitWorkspace } from "../src/renderer/GitWorkspace";
-import type { GitWorkspaceSnapshot } from "../src/shared/git-workspace";
+import {
+  GitWorkspaceChangedError,
+  type GitWorkspaceSnapshot,
+} from "../src/shared/git-workspace";
+import { getLocale, setLocale } from "../src/shared/i18n";
 let portal: HTMLDivElement, api: any;
 const snapshot = (scope = "p"): GitWorkspaceSnapshot => ({
   scope,
@@ -52,10 +56,12 @@ function diff(path = "file.txt", scope = "p") {
 }
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((r) => {
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((r, j) => {
     resolve = r;
+    reject = j;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 };
 beforeEach(() => {
   portal = document.createElement("div");
@@ -175,6 +181,149 @@ it("ignores a delayed previous file/context result", async () => {
   await act(async () => first.resolve(diff()));
   expect(portal.textContent).not.toContain("+p file.txt");
 });
+it("retries an expired initial Git workspace read without opening an error dialog", async () => {
+  const next = { ...snapshot(), revision: "c".repeat(64) };
+  api.readGitWorkspace.mockRejectedValueOnce(new GitWorkspaceChangedError()).mockResolvedValueOnce(next);
+  api.readGitDiff.mockResolvedValueOnce({ ...diff(), revision: next.revision });
+  render(view());
+
+  const file = await screen.findByRole("button", { name: "file.txt" });
+  expect(api.readGitWorkspace.mock.calls).toEqual([["p"], ["p"]]);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(file);
+  await waitFor(() => expect(portal.textContent).toContain("+p file.txt"));
+  expect(api.readGitDiff).toHaveBeenCalledExactlyOnceWith({
+    scope: "p",
+    path: "file.txt",
+    revision: next.revision,
+  });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("refreshes an expired Git snapshot once and reads the selected file again", async () => {
+  const before = snapshot();
+  const next = { ...snapshot(), revision: "c".repeat(64) };
+  const refreshed = deferred<GitWorkspaceSnapshot>();
+  api.readGitWorkspace.mockResolvedValueOnce(before).mockReturnValueOnce(refreshed.promise);
+  api.readGitDiff.mockRejectedValueOnce(new GitWorkspaceChangedError())
+    .mockResolvedValueOnce({
+      ...diff(),
+      revision: next.revision,
+      changes: { kind: "patch", text: "@@ -1 +1 @@\n-base\n+fresh content" },
+    });
+  render(view());
+  fireEvent.click(await screen.findByRole("button", { name: "file.txt" }));
+
+  await waitFor(() => expect(api.readGitWorkspace).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(api.readGitDiff).toHaveBeenCalledExactlyOnceWith({
+    scope: "p",
+    path: "file.txt",
+    revision: before.revision,
+  });
+  await act(async () => refreshed.resolve(next));
+
+  await waitFor(() => expect(portal.textContent).toContain("+fresh content"));
+  expect(api.readGitDiff.mock.calls).toEqual([
+    [{ scope: "p", path: "file.txt", revision: before.revision }],
+    [{ scope: "p", path: "file.txt", revision: next.revision }],
+  ]);
+  expect(screen.getByRole("button", { name: "file.txt" }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("clears a selected Git file that disappeared during an expired snapshot refresh", async () => {
+  const before = snapshot();
+  api.readGitWorkspace.mockResolvedValueOnce(before).mockResolvedValueOnce({
+    ...before,
+    revision: "c".repeat(64),
+    files: before.files.filter(file => file.path !== "file.txt"),
+  });
+  api.readGitDiff.mockRejectedValueOnce(new GitWorkspaceChangedError());
+  render(view());
+  fireEvent.click(await screen.findByRole("button", { name: "file.txt" }));
+
+  await waitFor(() => {
+    expect(api.readGitWorkspace).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("button", { name: "file.txt" })).toBeNull();
+    expect(screen.getByRole("button", { name: "other.txt" }).getAttribute("aria-pressed")).toBe("false");
+  });
+  expect(api.readGitDiff).toHaveBeenCalledExactlyOnceWith({
+    scope: "p",
+    path: "file.txt",
+    revision: before.revision,
+  });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("stops after a second expired Git snapshot and lets the user try again inline", async () => {
+  const locale = getLocale();
+  setLocale("en");
+  try {
+    const before = snapshot();
+    const next = { ...snapshot(), revision: "c".repeat(64) };
+    const settled = { ...snapshot(), revision: "d".repeat(64) };
+    api.readGitWorkspace.mockResolvedValueOnce(before).mockResolvedValueOnce(next)
+      .mockResolvedValueOnce(settled);
+    api.readGitDiff.mockRejectedValueOnce(new GitWorkspaceChangedError())
+      .mockRejectedValueOnce(new GitWorkspaceChangedError())
+      .mockResolvedValueOnce({
+        ...diff(),
+        revision: settled.revision,
+        changes: { kind: "patch", text: "@@ -1 +1 @@\n-base\n+settled content" },
+      });
+    render(view());
+    fireEvent.click(await screen.findByRole("button", { name: "file.txt" }));
+
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(api.readGitWorkspace).toHaveBeenCalledTimes(2);
+    expect(api.readGitDiff).toHaveBeenCalledTimes(2);
+    fireEvent.click(retry);
+
+    await waitFor(() => expect(portal.textContent).toContain("+settled content"));
+    expect(api.readGitWorkspace).toHaveBeenCalledTimes(3);
+    expect(api.readGitDiff.mock.calls).toEqual([
+      [{ scope: "p", path: "file.txt", revision: before.revision }],
+      [{ scope: "p", path: "file.txt", revision: next.revision }],
+      [{ scope: "p", path: "file.txt", revision: settled.revision }],
+    ]);
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  } finally {
+    cleanup();
+    setLocale(locale);
+  }
+});
+
+it("does not refresh or show a failure for an expired Git read from a previous owner", async () => {
+  const first = deferred<ReturnType<typeof diff>>();
+  api.readGitDiff.mockReturnValueOnce(first.promise);
+  const rendered = render(view());
+  fireEvent.click(await screen.findByRole("button", { name: "file.txt" }));
+  await waitFor(() => expect(api.readGitDiff).toHaveBeenCalledOnce());
+
+  rendered.rerender(view("q"));
+  fireEvent.click(await screen.findByRole("button", { name: "other.txt" }));
+  await waitFor(() => expect(portal.textContent).toContain("+q other.txt"));
+  await act(async () => first.reject(new GitWorkspaceChangedError()));
+
+  expect(api.readGitWorkspace.mock.calls).toEqual([["p"], ["q"]]);
+  expect(api.readGitDiff).toHaveBeenCalledTimes(2);
+  expect(portal.textContent).toContain("+q other.txt");
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("shows genuine diff errors without retrying the Git snapshot automatically", async () => {
+  api.readGitDiff.mockRejectedValueOnce(Error("fixture diff failed"));
+  render(view());
+  fireEvent.click(await screen.findByRole("button", { name: "file.txt" }));
+
+  expect((await screen.findByRole("dialog")).textContent).toContain("fixture diff failed");
+  expect(api.readGitWorkspace).toHaveBeenCalledOnce();
+  expect(api.readGitDiff).toHaveBeenCalledOnce();
+});
+
 it("stops loader on error and the log popup can be closed without leaving workspace", async () => {
   api.readGitWorkspace.mockRejectedValueOnce(Error("fixture read failed"));
   render(view());
@@ -185,7 +334,14 @@ it("stops loader on error and the log popup can be closed without leaving worksp
   ).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Закрыть ошибку Git" }));
   expect(screen.queryByRole("dialog")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Обновить изменения" }));
+  const refresh = screen.getByRole("button", { name: "Обновить изменения" });
+  expect(refresh.textContent).toBe("");
+  expect(
+    refresh.querySelector(
+      'svg.lucide-refresh-cw[width="16"][height="16"][aria-hidden="true"]',
+    ),
+  ).not.toBeNull();
+  fireEvent.click(refresh);
   expect(await screen.findByRole("button", { name: /file.txt/ })).toBeTruthy();
 });
 it("bounds an unanswered initial read rather than leaving an eternal spinner", async () => {

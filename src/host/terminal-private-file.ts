@@ -23,7 +23,7 @@ export class TerminalPrivateFile {
   >();
   constructor(
     private readonly home: string,
-    basename: "terminals" | "terminal-presets",
+    basename: "terminals" | "terminal-presets" | "assistant-connections" | "assistant-chatgpt" | "assistant-host-id" | "assistant-index" | `assistant-chat-${string}` | `assistant-opencode-vault-${string}`,
     private readonly messages: {
       invalid: string;
       conflict: string;
@@ -31,6 +31,7 @@ export class TerminalPrivateFile {
     },
   ) {
     if (
+      !/^(terminals|terminal-presets|assistant-connections|assistant-chatgpt|assistant-host-id|assistant-index|assistant-chat-[a-f0-9]{64}|assistant-opencode-vault-[a-f0-9]{64})$/.test(basename) ||
       !path.isAbsolute(home) ||
       path.resolve(home) !== home ||
       /[\x00-\x1f\x7f]/.test(home)

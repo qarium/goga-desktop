@@ -1,0 +1,17 @@
+{
+  "id": "claude-0.109.1-sdk-0.3.330-v1",
+  "files": [
+    {
+      "name": "adapter.mjs",
+      "bytes": 2513948,
+      "sha256": "d55563121e0bd763bc985db7dc09c01a6b744617c498db0a200b7217b70b5596",
+      "executable": false
+    },
+    {
+      "name": "claude",
+      "bytes": 363855808,
+      "sha256": "f7c5093b9dd6560d08af28bc27b123fb55091deae3180ac39df199522da86815",
+      "executable": true
+    }
+  ]
+}

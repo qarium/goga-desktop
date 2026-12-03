@@ -1,4 +1,5 @@
 import { t } from "../shared/i18n";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { useLocale } from "./useLocale";
 import { SearchablePicker } from "./SearchablePicker";
 import { DemoOpenShows } from "./demonstrations/DemoOpenShows";
@@ -51,7 +52,8 @@ export function DemoSettings() {
     generation = useRef(0);
   const [state, setState] = useState<Snapshot | null>(null),
     [draft, setDraft] = useState<string | null>(null);
-  const [err, setErr] = useState(""),
+  const [failure, setFailure] = useState<{ message: string; operation: "demo.settings.save" | "demo.catalog.read" }>(),
+    err = failure?.message ?? "",
     [notice, setNotice] = useState(""),
     [saving, setSaving] = useState<"engine" | "port" | null>(null);
   const busy = saving !== null;
@@ -60,7 +62,7 @@ export function DemoSettings() {
     if (!active) return;
     const c = new AbortController();
     life.current = c;
-    setErr("");
+    setFailure(undefined);
     setNotice("");
     setState(null);
     setSaving(null);
@@ -77,7 +79,7 @@ export function DemoSettings() {
         } catch (e) {
           if (!c.signal.aborted && seq === generation.current) {
             setState(null);
-            setErr(problem(e));
+            setFailure({ message: problem(e), operation: "demo.catalog.read" });
           }
         }
       }
@@ -112,12 +114,14 @@ export function DemoSettings() {
     pending.current = true;
     ++generation.current;
     setSaving(engine ? "engine" : "port");
-    setErr("");
+    setFailure(undefined);
     setNotice("");
+    let savingSettings = true;
     try {
       await window.goga.demoExecute(
         engine ? { action: "engine", engine } : { action: "port", port: n },
       );
+      savingSettings = false;
       const updated = await window.goga.demoState();
       if (!signal.aborted) {
         setState(updated);
@@ -128,7 +132,7 @@ export function DemoSettings() {
       }
     } catch (e) {
       if (!signal.aborted) {
-        setErr(problem(e));
+        setFailure({ message: problem(e), operation: savingSettings ? "demo.settings.save" : "demo.catalog.read" });
         try {
           const latest = await window.goga.demoState();
           if (!signal.aborted) setState(latest);
@@ -156,7 +160,8 @@ export function DemoSettings() {
       <p>{t("general.setThePortInAdvanceAllProjectsAndTopics")}</p>
       {state?.settingsError && (
         <p className="error" role="alert">
-          {state.settingsError}
+          {state.settingsError}<FailureHelp owner={null} action={t("assistantErrors.demoCatalog")}
+            error={state.settingsError} diagnosticOperation="demo.catalog.read"/>
         </p>
       )}
       {state && (
@@ -207,7 +212,7 @@ export function DemoSettings() {
                 value={raw}
                 onChange={(e) => {
                   setDraft(e.target.value);
-                  setErr("");
+                  setFailure(undefined);
                   setNotice("");
                 }}
               />
@@ -240,9 +245,14 @@ export function DemoSettings() {
               if (!signal || signal.aborted) throw Error(t("general.settingsClosed"));
               await window.goga.demoExecute({ action: "stop", showId });
               const seq = ++generation.current;
-              const latest = await window.goga.demoState();
-              if (!signal.aborted && seq === generation.current)
-                setState(latest);
+              try {
+                const latest = await window.goga.demoState();
+                if (!signal.aborted && seq === generation.current)
+                  setState(latest);
+              } catch (error) {
+                if (!signal.aborted && seq === generation.current)
+                  setFailure({ message: problem(error), operation: "demo.catalog.read" });
+              }
             }}
           />
           <h4>{t("general.agentConnectionAddresses")}</h4>
@@ -252,7 +262,8 @@ export function DemoSettings() {
       )}
       {err && (
         <p className="error" role="alert">
-          {err}
+          {err}<FailureHelp owner={null} action={t("assistantErrors.demoCatalog")}
+            error={err} diagnosticOperation={failure?.operation}/>
         </p>
       )}
       {!state && !err && <p role="status">{t("general.loadingSetting")}</p>}

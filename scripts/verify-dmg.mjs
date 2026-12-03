@@ -1,5 +1,7 @@
 import { smokeBudget } from "./smoke-budget.mjs";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { isOpenCodeSkillAsset, readOpenCodeSkillTree } from "../src/host/assistant/opencode-bundled-skills.mjs";
 import { runSmokeCommand } from "./smoke-command.mjs";
 import {
   mkdtemp,
@@ -26,6 +28,22 @@ const run = (file, args, options = {}) =>
     maxBuffer: 8 * 1024 * 1024,
     ...options,
   });
+
+export async function verifyInstalledOpenCodeSkills(sdk, expectedSeal) {
+  assert.match(expectedSeal ?? "", /^[a-f0-9]{64}$/);
+  const seal = await readFile(path.join(sdk,"integrity.json"));
+  const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
+  assert.equal(sha256(seal),expectedSeal,"Packaged Main and SDK seal must match");
+  const bundle = await readOpenCodeSkillTree(path.join(sdk,"skills"));
+  assert.ok(bundle,"Missing bundled OpenCode skills");
+  const sealed = JSON.parse(seal.toString("utf8")).files.filter(row => isOpenCodeSkillAsset(row.path));
+  assert.equal(sealed.length,bundle.assets.size);
+  for (const [name,bytes] of bundle.assets) {
+    assert.deepEqual(sealed.filter(row => row.path === name),
+      [{path:name,bytes:bytes.length,sha256:sha256(bytes)}]);
+  }
+  return bundle.skills.map(skill => skill.id);
+}
 
 export function validateMetadata(data, tag, arch) {
   const version = versionFromTag(tag);
@@ -198,7 +216,11 @@ export async function verifyDmg(
   dmg,
   arch,
   tag,
-  { ui = false, reportDirectory = process.env.GOGA_RELEASE_REPORT_DIR } = {},
+  {
+    ui = false,
+    reportDirectory = process.env.GOGA_RELEASE_REPORT_DIR,
+    nativeCandidate = process.env.GOGA_BUILD_NATIVE_OPENCODE === "1",
+  } = {},
 ) {
   const budget = smokeBudget(160000, { run });
   const command = budget.run;
@@ -275,7 +297,7 @@ export async function verifyDmg(
             `Print :${key}`,
             path.join(contents, "Info.plist"),
           ]);
-        const runtimeScript = `const fs=require('node:fs'),p=require('node:path');const root=process.env.GOGA_VERIFY_ASAR;const pkg=require(p.join(root,'package.json'));const pty=require(p.join(root,'node_modules','node-pty'));if(typeof pty.spawn!=='function')throw Error('Packaged terminal addon unavailable');const assets=p.join(root,'dist','assets');const texts=fs.readdirSync(assets).filter(n=>n.endsWith('.js')).map(n=>fs.readFileSync(p.join(assets,n),'utf8'));console.log(JSON.stringify({terminalNativeLoaded:true,arch:process.arch,electron:process.versions.electron,version:pkg.version,rendererVersion:texts.some(t=>t.includes(JSON.stringify(pkg.version)))}));`;
+        const runtimeScript = `const fs=require('node:fs'),p=require('node:path');const root=process.env.GOGA_VERIFY_ASAR;const pkg=require(p.join(root,'package.json'));const pty=require(p.join(root,'node_modules','node-pty'));if(typeof pty.spawn!=='function')throw Error('Packaged terminal addon unavailable');const assets=p.join(root,'dist','assets');const texts=fs.readdirSync(assets).filter(n=>n.endsWith('.js')).map(n=>fs.readFileSync(p.join(assets,n),'utf8'));console.log(JSON.stringify({terminalNativeLoaded:true,arch:process.arch,electron:process.versions.electron,version:pkg.version,rendererVersion:texts.some(t=>t.includes(JSON.stringify(pkg.version))),nativeOpenCodeSeal:fs.readFileSync(p.join(root,'dist-electron','index.cjs'),'utf8').match(/desktopNativeOpenCodeManifestSHA = "([a-f0-9]{64})"/)?.[1]}));`;
         const runtime = await command(executable, ["-e", runtimeScript], {
           env: { ...env, ELECTRON_RUN_AS_NODE: "1", GOGA_VERIFY_ASAR: asar },
           cwd: root,
@@ -290,6 +312,20 @@ export async function verifyDmg(
           signature: signature.stderr + signature.stdout,
         };
         validateMetadata(metadata, tag, arch);
+        if (nativeCandidate) {
+          assert.equal(arch, "arm64");
+          const runtimes = path.join(contents,"Resources/assistant-runtimes");
+          await assert.rejects(lstat(path.join(runtimes,"opencode-guest")), { code:"ENOENT" });
+          const sdk = path.join(runtimes,"opencode-sdk-arm64");
+          await verifyInstalledOpenCodeSkills(sdk,metadata.nativeOpenCodeSeal);
+          const inputs = [path.join(sdk,"worker.mjs"),path.join(sdk,"node_modules")];
+          for (const smoke of ["denial","add","search","question"]) {
+            const script = fileURLToPath(new URL("./assistant-smoke/opencode-sdk-" + smoke + "-smoke.mjs",import.meta.url));
+            await command(process.execPath,[script,...inputs,...(smoke === "search" ? [path.join(sdk,"bin/rg")] : [])],{
+              cwd: root, env, timeout: 45_000,
+            });
+          }
+        }
         if (ui)
           await runPackagedUI(executable, root, version, arch, asar, command);
         budget.check();
@@ -298,6 +334,7 @@ export async function verifyDmg(
           arch,
           adhoc: true,
           nativeRuntime: true,
+          ...(nativeCandidate && { nativeOpenCodeSDK: true }),
           packagedUI: ui,
           uiRuntime: ui
             ? "real packaged executable; production main/preload/renderer, Git, PTY and normal shutdown"

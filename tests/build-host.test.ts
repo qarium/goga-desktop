@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   mkdtemp,
   mkdir,
+  readFile,
   writeFile,
   rm,
   symlink,
@@ -10,6 +11,7 @@ import {
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
+import { DesktopDiagnosticsJournal, desktopDiagnosticOwner } from "../src/host/desktop-diagnostics";
 import { HostService } from "../src/host/service";
 import { ShutdownCoordinator } from "../src/main/shutdown-coordinator";
 import { NodeRunner, type Runner } from "../src/host/process";
@@ -24,7 +26,7 @@ afterEach(async () => {
 });
 const HELP =
   "--session-timeout --idle-timeout --wait --max-iterations --review-patience --base-ref --workflow --profile --env --proxy --add-host --clean --update --skip-review --no-skip-review --skip-manifest-check";
-async function setup(help = HELP) {
+async function setup(help = HELP, diagnostics?: DesktopDiagnosticsJournal) {
   const root = await mkdtemp("/private/tmp/goga-build-");
   roots.push(root);
   const repo = path.join(root, "repo"),
@@ -81,6 +83,7 @@ async function setup(help = HELP) {
     dataDir: path.join(root, "data"),
     goga: "fixture-goga",
     runner,
+    diagnostics,
   });
   services.push(service);
   const p = await service.addProject(repo);
@@ -326,6 +329,33 @@ it("child error and nonzero exit fail without dashboard messages and close remov
   await f.service.closeRun(second.id, async () => true);
   await expect(f.service.repeatBuild(second.id, false)).rejects.toThrow();
 });
+
+it("projects exact build process failure into the live run without journaling output or cancellation", async () => {
+  const journal = new DesktopDiagnosticsJournal();
+  const f = await setup(HELP, journal);
+  const owner = desktopDiagnosticOwner(f.p.id, await f.service.assistantOwner(f.p.id));
+  const stopped = await f.service.launchBuild(await f.request());
+  await f.service.stop(stopped.id);
+  expect(f.service.runCatalog()[0].diagnosticRef).toBeUndefined();
+  const failed = await f.service.launchBuild(await f.request());
+  f.children.at(-1).stderr.write("private-build-stderr");
+  f.children.at(-1).emit("close", 3);
+  await vi.waitFor(() => expect(f.service.runCatalog().find(r => r.id === failed.id)?.status).toBe("failed"));
+  const diagnosticRef = f.service.runCatalog().find(r => r.id === failed.id)?.diagnosticRef;
+  expect(diagnosticRef).toBeDefined();
+  const focused = journal.read(owner, { view: "focused" }, diagnosticRef);
+  expect(focused).toMatchObject({
+    status: "ok",
+    entries: [{ kind: "error", operationKey: "run.build.launch", errorCode: "command-failed" }],
+  });
+  expect(JSON.stringify(focused)).not.toContain("private-build-stderr");
+  await vi.waitFor(async () => {
+    const raw = await readFile(path.join(f.home, ".goga/desktop/context-runs.json"), "utf8");
+    expect(JSON.parse(raw).runs).toContainEqual(expect.objectContaining({ id: failed.id, status: "failed" }));
+    expect(raw).not.toContain(diagnosticRef!);
+  });
+});
+
 it("applies project runtime env verbatim then per-run overrides, using selected executable", async () => {
   const f = await setup();
   const document = await f.service.readProjectSettings(f.p.id);

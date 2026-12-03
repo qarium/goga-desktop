@@ -1,9 +1,21 @@
 import {
+  copyNavigation,
+  verifyNavigationSignatures,
+} from "./navigation/package.mjs";
+import {
   assertPackageTarget,
   terminalPackageFiles,
   verifyNativeFiles,
 } from "./terminal-native-build.mjs";
 import path from "node:path";
+import {
+  copyAssistantModules,
+  preserveVendorCode,
+} from "./assistant-package.mjs";
+import {
+  assertLocalKotlinBuild,
+  copyLocalKotlin,
+} from "./navigation/local-kotlin.mjs";
 import { signAsync } from "@electron/osx-sign";
 
 /** Local-only bundle signing: never search or use a user's signing identity. */
@@ -24,11 +36,20 @@ export default async function signLocal(context) {
     context.appOutDir,
     `${context.packager.appInfo.productFilename}.app`,
   );
+  const localKotlin = process.env.GOGA_LOCAL_KOTLIN_CANDIDATE === "1";
+  if (localKotlin) assertLocalKotlinBuild(context);
   assertPackageTarget(context);
   const binaries = terminalPackageFiles(app);
   await verifyNativeFiles(binaries, process.arch);
+  await copyAssistantModules(app, context.packager.projectDir);
+  const enableNavigation = process.env.GOGA_BUILD_NAVIGATION === "1";
+  const navigation = enableNavigation
+    ? await copyNavigation(app, context.packager.projectDir, process.arch)
+    : [];
+  if (localKotlin) navigation.push(...(await copyLocalKotlin(context, app)));
   await signAsync({
-    binaries,
+    ignore: (file) => preserveVendorCode(app, file),
+    binaries: [...binaries, ...navigation],
     app,
     platform: "darwin",
     identity: "-",
@@ -44,4 +65,5 @@ export default async function signLocal(context) {
       timestamp: "none",
     }),
   });
+  if (enableNavigation) verifyNavigationSignatures(navigation);
 }

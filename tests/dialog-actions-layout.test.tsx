@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ReloadConfirmation } from "../src/renderer/TaskReloadConfirmation";
 import { PopupClose } from "../src/renderer/PopupClose";
+import { DocumentDeleteConfirmation } from "../src/renderer/DocumentDeleteConfirmation";
 import { ProjectSettingsConfirmation } from "../src/renderer/ProjectSettings";
 
 beforeEach(() => {
@@ -74,6 +75,35 @@ it("adapts dialog actions to actual popup width instead of changing normal edito
   expect(css).toMatch(
     /\.form-actions\s*\{\s*display:\s*flex;\s*justify-content:\s*space-between;/,
   );
+});
+
+it.each([false, true])("keeps document removal actions together (draft only: %s)", (memoryOnly) => {
+  const css = readFileSync("src/renderer/style.css", "utf8");
+  const onCancel = vi.fn(), onConfirm = vi.fn();
+  render(
+    <DocumentDeleteConfirmation
+      deletion={{
+        ticket: { token: "fixture", name: "example", relativePath: ".goga/pipelines/example.yml" },
+        memoryOnly,
+      }}
+      dirty={false}
+      busy={false}
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+    />,
+  );
+  const dialog = screen.getByRole("dialog");
+  const cancel = screen.getByRole("button", { name: "Отмена" });
+  const footer = dialog.querySelector(".form-actions")!;
+  const buttons = [...footer.querySelectorAll("button")];
+  expect(dialog.classList.contains("document-delete-dialog")).toBe(true);
+  expect(css).toMatch(
+    /\.document-delete-dialog\s*>\s*\.form-actions\s*\{[^}]*justify-content:\s*flex-end;[^}]*gap:\s*8px;/,
+  );
+  expect(buttons).toHaveLength(2);
+  expect(buttons[0]).toBe(cancel);
+  expect(buttons[1].classList.contains("danger")).toBe(true);
+  expect(document.activeElement).toBe(cancel);
 });
 
 it("uses one surface contract in the Desktop shell, native-layer popup documents and the isolated terminal screen", () => {

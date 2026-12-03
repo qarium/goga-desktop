@@ -1,8 +1,14 @@
+import { AssistantIcon } from "../assistant/AssistantContext";
+import { captureRanges, captureMarkdown } from "../assistant/document-context";
+import { OverviewTreeHelp } from "../assistant/OverviewTreeHelp";
+import type { FailureSource } from "../assistant/failure-evidence";
+import { FailureHelp } from "../assistant/FailureHelp";
 import { t as msg } from "../../shared/i18n";
 import { useLocale } from "../useLocale";
 import type { HomeSessions } from "../home/session-summary";
 import { selectOverviewRows } from "./selection";
 import { createOverviewTransport } from "./transport";
+import { createProjectNavigation } from "./navigation/project";
 import {
   useCallback,
   useEffect,
@@ -41,7 +47,7 @@ import type { ScopeRef } from "../../shared/context";
 import type { DesktopAPI } from "../../shared/bridge";
 import type { OverviewEntry } from "../../shared/project-overview";
 import { buildArchitectureIndex } from "../../shared/project-architecture";
-import { createOverviewStore, type OverviewStore } from "./store";
+import { createOverviewStore, type OverviewStore, type OverviewEditorMutationGate } from "./store";
 import { HistoryMarkdown } from "../HistoryMarkdown";
 import {
   HistoryScrollPane,
@@ -78,6 +84,7 @@ function LiveEditor({
       {...props}
       value={text}
       onChange={(value) => store.edit(props.path, value)}
+      canEdit={() => !store.isPublicationLocked(props.path)}
       onSave={() => void store.save(props.path)}
     />
   );
@@ -150,8 +157,11 @@ export function ProjectOverview({
   onMutation,
   onCloseState,
   sessions, retainedViewKey,
+  fileCreation, editorLeases,
 }: {
   sessions?: HomeSessions;
+  editorLeases?: OverviewEditorMutationGate;
+  fileCreation?: { revision: number; path: string };
   retainedViewKey?: string;
   scope: ScopeRef;
   workspacePath?: string;
@@ -164,7 +174,7 @@ export function ProjectOverview({
   callback.current = onMutation;
   const [transport] = useState(() => createOverviewTransport(api));
   const [store] = useState(() =>
-    createOverviewStore(transport.api, scope, () => callback.current?.()),
+    createOverviewStore(transport.api, scope, () => callback.current?.(), editorLeases),
   );
   const state = useSyncExternalStore(store.subscribe, store.getPresentation);
   const active = useViewActive();
@@ -174,6 +184,8 @@ export function ProjectOverview({
     searchAnchor.current = null;
   }, [JSON.stringify(scope)]);
   const editorCommands = useRef<OverviewEditorCommands>(null);
+  const graphSnapshot = useRef<(()=>{cells:string[];edges:{from:string;to:string}[];partial:boolean})|null>(null);
+  const assistantReady=active&&JSON.stringify(scope)===JSON.stringify(store.sessionScope());
   const [graphScope, setGraphScope] = useState(projectScope),
     [treeScope, setTreeScope] = useState(""),
     [selection, setSelection] = useState<string | null>(null),
@@ -216,9 +228,14 @@ export function ProjectOverview({
       parent?: string;
     } | null>(null),
     [newName, setNewName] = useState(""),
-    [modalError, setModalError] = useState(""),
+    [modalError, setModalError] = useState<{ text: string; source?: FailureSource }>(),
+    [suspended, setSuspended] = useState<"create" | "close" | null>(null),
     [closing, setClosing] = useState<string[] | null>(null),
     [reload, setReload] = useState<string | null>(null);
+  const [closingFailure, setClosingFailure] = useState<{ path: string; text: string; source?: FailureSource }>();
+  const closingWrite = useRef(false);
+  const [savingToClose, setSavingToClose] = useState(false);
+  useEffect(() => { setClosingFailure(undefined); }, [closing]);
   const contractScroll = useRef<Record<string, number>>({});
   const previewScroll = useRef<HistoryScrollPositions>(new Map());
   const host = useRef<HTMLElement>(null);
@@ -283,6 +300,41 @@ export function ProjectOverview({
       transport.dispose();
     };
   }, [store, transport, active, JSON.stringify(scope)]);
+  const projectNavigation = useMemo(() =>
+    typeof api.startOverviewNavigation === "function" && typeof api.overviewDefinition === "function"
+      ? createProjectNavigation(api, store, path => {
+          setPreviews(previous => {
+            if (!previous.has(path)) return previous;
+            const next = new Set(previous); next.delete(path); return next;
+          });
+          setSelection(path);
+          setSelectedPaths([path]);
+        })
+      : undefined, [api, store]);
+  const navigationMessage = [
+    navigationSupported && !projectNavigation ? msg("overview.navigationFallback") : "",
+    navigation?.message,
+  ].filter(Boolean).join(" ");
+  const visibleWorkspace = active && full !== "graph";
+  const ownsCode = visibleWorkspace && navigationSupported;
+  const ownerKey = JSON.stringify(scope);
+  useEffect(() => {
+    if (visibleWorkspace && projectNavigation) return projectNavigation.activate(scope);
+  }, [visibleWorkspace, ownerKey, projectNavigation]);
+  useEffect(() => {
+    if (!ownsCode) projectNavigation?.leaveCode();
+    else if (file?.exists) projectNavigation?.warm();
+  }, [ownsCode, ownerKey, file?.exists, projectNavigation]);
+  const observedCreation = useRef(fileCreation?.revision ?? 0);
+  useEffect(() => {
+    const previous = observedCreation.current;
+    observedCreation.current = fileCreation?.revision ?? 0;
+    if (fileCreation && previous !== fileCreation.revision && active) {
+      // Several receipts can land in a single React render. In that case refresh
+      // loaded directory listings, never the whole tree or an open editor.
+      void store.refreshCreatedFileDirectories(scope, fileCreation.revision === previous + 1 ? fileCreation.path : undefined);
+    }
+  }, [store, active, fileCreation, JSON.stringify(scope)]);
   useEffect(
     () => () => {
       transport.dispose();
@@ -383,7 +435,7 @@ export function ProjectOverview({
       clearTimeout(timer);
       transport.cancel("search");
     };
-  }, [api, JSON.stringify(scope), search, treeScope, state.refreshing, active]);
+  }, [api, JSON.stringify(scope), search, treeScope, state.refreshing, active, fileCreation]);
   const select = useCallback(
     (p: string) => {
       setSelection(p);
@@ -447,7 +499,8 @@ export function ProjectOverview({
     parent = treeScope,
   ) => {
     setNewName(copy ? basename(copy) + ".copy" : "");
-    setModalError("");
+    setModalError(undefined);
+    setSuspended(null);
     setCreation({ kind, copy, parent });
   };
   const create = async () => {
@@ -458,20 +511,53 @@ export function ProjectOverview({
       newName.includes("\\") ||
       [".", ".."].includes(newName)
     ) {
-      setModalError(msg("overview.enterANameWithoutAPath2"));
+      setModalError({ text: msg("overview.enterANameWithoutAPath2") });
       return;
     }
     const base = creation.parent ? creation.parent + "/" : "";
     const p = base + newName;
+    const before = store.getSnapshot().creationFailure;
+    const issuedOwner = store.sessionScope();
     const ok = creation.copy
       ? await store.saveCopy(creation.copy, p)
       : await store.create(p, creation.kind, "");
+    if (store.sessionScope() !== issuedOwner) return;
     if (ok) setCreation(null);
-    else
-      setModalError(
-        store.getSnapshot().creationError ||
-          msg("overview.couldNotCreateTheFileCheckThePathAndMake"),
-      );
+    else {
+      const next = store.getSnapshot();
+      const source = next.creationFailure !== before ? next.creationFailure : undefined;
+      setModalError({ source, text: source && next.creationError ||
+        msg("overview.couldNotCreateTheFileCheckThePathAndMake") });
+    }
+  };
+  const saveAndClose = async () => {
+    if (!closing || closingWrite.current) return;
+    closingWrite.current = true;
+    setSavingToClose(true);
+    setClosingFailure(undefined);
+    const issuedOwner = store.sessionScope();
+    const confirmed = store.getSnapshot().files;
+    try {
+      for (const path of closing) {
+        const selected = confirmed[path];
+        if (!selected || selected.text === selected.document.text) continue;
+        const before = store.getSnapshot().files[path]?.failureSource;
+        const saved = await store.save(path, selected.text);
+        if (store.sessionScope() !== issuedOwner) return;
+        if (saved) continue;
+        const file = store.getSnapshot().files[path];
+        setClosingFailure({
+          path,
+          text: file?.error || msg("overview.theFileIsUnavailableReloadItOrSaveACopy"),
+          source: file?.failureSource !== before ? file?.failureSource : undefined,
+        });
+        return;
+      }
+      if (store.close(closing)) setClosing(null);
+    } finally {
+      closingWrite.current = false;
+      setSavingToClose(false);
+    }
   };
   const expandAll = async () => {
     const queue = [treeScope];
@@ -509,6 +595,7 @@ export function ProjectOverview({
   );
   const contractPane = contract && (
     <ContractPane
+      failureSource={state.contractFailure}
       inline={compact}
       positions={contractScroll.current}
       cell={contract}
@@ -582,6 +669,23 @@ export function ProjectOverview({
             <header className="ov-heading">
               <strong>{msg("overview.files")}</strong>
               <div className="ov-tree-tools">
+                <OverviewTreeHelp owner={scope} directory={treeScope} store={store} api={api}
+                  selected={selectedPaths} enabled={assistantReady&&!fileActionBusy}
+                  entries={()=>{
+                    const dirs=store.getSnapshot().directories;
+                    const displayed=[treeScope,...expanded.filter(p=>p!==treeScope&&(!treeScope||p.startsWith(treeScope+"/")))];
+                    const data=displayed.flatMap(p=>dirs[p]?.entries??[]);
+                    return {rows:search.trim()?results??[]:data,partial:true};
+                  }}
+                  openFile={p=>{
+                    changeFileFilter("",[p]);select(p);
+                    const parents=p.split("/").slice(0,-1).map((_,i)=>p.split("/").slice(0,i+1).join("/"));
+                    setExpanded(prev=>[...new Set([...prev,...parents])]);for(const parent of parents)void store.loadDirectory(parent);
+                    void store.open(p);
+                  }}
+                  changed={ops=>{const next=(p:string)=>{const op=ops.find(o=>o.path===p);return op?op.destination??"":p;};
+                    setSelectedPaths(old=>old.map(next).filter(Boolean));setSelection(old=>old?next(old)||null:null);}}
+                />
                 <IconButton
                   label={msg("overview.createFile")}
                   onClick={() => startCreate("file")}
@@ -702,7 +806,8 @@ export function ProjectOverview({
                   state.directoryErrors[p] ? (
                     <p key={p} className="ov-notice" role="alert">
                       <strong>{p || msg("overview.project")}:</strong>{" "}
-                      <span>{state.directoryErrors[p]}</span>
+                      <span>{state.directoryErrors[p]}</span>{state.directoryFailures[p] &&
+                        <FailureHelp {...state.directoryFailures[p]} error={state.directoryErrors[p]}/> }
                       <button
                         aria-label={msg("overview.retryLoading") + (p || msg("overview.projects"))}
                         onClick={() => void store.loadDirectory(p)}
@@ -850,6 +955,16 @@ export function ProjectOverview({
               </div>
             )}
             <div className="ov-map-actions">
+              <AssistantIcon owner={scope} intent="overview.architecture" label={msg("assistantPlaces.map")}
+                disabled={!assistantReady||!state.schema?.length||graphCollapsed||mapHidden} prepare={()=>{
+                  if(JSON.stringify(scope)!==JSON.stringify(store.sessionScope())||graphCollapsed||mapHidden)throw Error(msg("assistantPlaces.scopeError"));
+                  const graph=graphSnapshot.current?.();
+                  if(!graph||!graph.cells.length)throw Error(msg("assistantPlaces.scopeError"));
+                  const cells=graph.cells.map(id=>({id,description:index.cells[id]?.description?.slice(0,140)??""}));
+                  const text=JSON.stringify({...graph,cells,scope:graphScope,selected:graph.cells.includes(selection??"")?selection:null,stale:!!(state.stale||state.schemaError||state.refreshing)});
+                  if(text.length>16_000)throw Error(msg("assistantPlaces.tooMany"));
+                  return {title:msg("assistantPlaces.map"),text,suggestion:msg("assistantPlaces.mapHint")};
+                }}/>
               <IconButton
                 label={msg("overview.showContractForCurrentFolder")}
                 disabled={!Object.hasOwn(index.cells, graphScope)}
@@ -928,7 +1043,7 @@ export function ProjectOverview({
             </nav>
             {state.schemaError && (
               <p className="ov-notice" role="alert">
-                {state.schemaError}
+                {state.schemaError}{state.schemaFailure && <FailureHelp {...state.schemaFailure} error={state.schemaError}/> }
                 <button onClick={() => void store.refreshAll()}>{msg("overview.retry")}</button>
               </p>
             )}
@@ -936,7 +1051,7 @@ export function ProjectOverview({
               <p className="ov-hint ov-stale" role="status">{msg("overview.theGraphAndContractsMayHaveChangedRefreshOverview")}</p>
             )}
             {state.schema?.length ? (
-              <SchemaGraph
+              <SchemaGraph assistantProjection={graphSnapshot}
                 schema={state.schema}
                 scope={graphScope}
                 selection={selection}
@@ -1080,7 +1195,29 @@ export function ProjectOverview({
                   <span>{state.active}</span>
                 </button>
                 <div className="ov-file-actions">
-                  {navigationSupported && (
+                  {state.active && <AssistantIcon owner={scope} intent="editor.fragments" label={msg("assistantPlaces.file")}
+                    disabled={!assistantReady||!!file.busy||!file.exists} prepare={({stockContext})=>{
+                      const snap=store.getSnapshot(),path=state.active!;
+                      if(JSON.stringify(scope)!==JSON.stringify(store.sessionScope())||snap.active!==path||!snap.files[path])throw Error(msg("assistantPlaces.scopeError"));
+                      let fragments, selected = false;
+                      if(preview){
+                        const selection=window.getSelection(),root=host.current?.querySelector(".ov-markdown-preview");
+                        if(!root)throw Error(msg("assistantPlaces.scopeError"));
+                        const quote=selection?.toString()??"";
+                        if(quote&&(!root.contains(selection?.anchorNode??null)||!root.contains(selection?.focusNode??null)))throw Error(msg("assistantPlaces.ambiguous"));
+                        selected=!!quote.trim();
+                        if(selected||(!stockContext&&snap.files[path].text.length>0&&snap.files[path].text.length<=16_000))
+                          fragments=captureMarkdown(path,snap.files[path].text,quote);
+                      }else {
+                        const editor=editorCommands.current?.readAssistantState();
+                        selected=!!editor?.selection.ranges.some(range=>!range.empty);
+                        if(selected||(!stockContext&&editor&&editor.doc.length>0&&editor.doc.length<=16_000))
+                          fragments=captureRanges(path,editor);
+                      }
+                      return {title:path,text:"",fragments,nativeSource:{kind:"workspace-file",path},
+                        ...(selected&&{shareFragments:true as const}),suggestion:msg("assistantPlaces.fileHint")};
+                    }}/>}
+                  {(navigationSupported || navigation?.canBack) && (
                     <>
                       <IconButton
                         label={msg("overview.backToPreviousLocation")}
@@ -1090,14 +1227,14 @@ export function ProjectOverview({
                       >
                         <ArrowLeft size={15} />
                       </IconButton>
-                      <IconButton
+                      {navigationSupported && <IconButton
                         label={msg("overview.goToDefinition")}
                         hint={msg("overview.goToDefinitionF12ClickCtrlClick")}
                         disabled={!active || !navigation?.ready}
                         onClick={() => editorCommands.current?.goToDefinition()}
                       >
                         <CornerDownRight size={15} />
-                      </IconButton>
+                      </IconButton>}
                     </>
                   )}
                   <IconButton
@@ -1149,7 +1286,8 @@ export function ProjectOverview({
               </div>
               {file.error && (
                 <div className="ov-notice" role="alert">
-                  {file.error}
+                  {file.error}{file.failureSource && closingFailure?.source?.occurrenceId !== file.failureSource.occurrenceId &&
+                    <FailureHelp {...file.failureSource} error={file.error}/>}
                 </div>
               )}
               {(file.changedExternally ||
@@ -1184,6 +1322,7 @@ export function ProjectOverview({
                   memory={file.memory}
                   commands={editorCommands}
                   active={active}
+                  projectNavigation={projectNavigation}
                   onNavigationChange={reportNavigation}
                 />
               )}
@@ -1192,13 +1331,13 @@ export function ProjectOverview({
                   {dirty.includes(state.active!) ? msg("overview.notSaved") : msg("overview.saved")}{" "}
                   · {state.active?.split(".").at(-1)}
                 </span>
-                {navigation?.message && (
+                {navigationMessage && (
                   <span
                     className="ov-navigation-message"
                     role="status"
-                    title={navigation.message}
+                    title={navigationMessage}
                   >
-                    {navigation.message}
+                    {navigationMessage}
                   </span>
                 )}
                 <span>{msg("overview.savingDoesNotCreateACommit")}</span>
@@ -1237,6 +1376,7 @@ export function ProjectOverview({
         onBusy={setFileActionBusy}
         onPasteActivity={setPasteActivity}
         onApplied={(kind, paths, destination) => {
+          projectNavigation?.fileAction(kind, paths, destination);
           const affected = (p: string) =>
             paths.some((root) => p === root || p.startsWith(root + "/"));
           const next = (p: string) =>
@@ -1263,7 +1403,7 @@ export function ProjectOverview({
         }}
       />
       {creation && (
-        <div className="ov-modal-backdrop">
+        <div className="ov-modal-backdrop" style={suspended === "create" ? { display: "none" } : undefined}>
           <section
             role="dialog"
             aria-modal="true"
@@ -1305,7 +1445,8 @@ export function ProjectOverview({
             </label>
             {modalError && (
               <p className="ov-notice" role="alert">
-                {modalError}
+                {modalError.text}{modalError.source && <FailureHelp {...modalError.source} error={modalError.text}
+                  suspend={() => setSuspended("create")} resume={() => setSuspended(null)}/>}
               </p>
             )}
             <footer>
@@ -1318,7 +1459,7 @@ export function ProjectOverview({
         </div>
       )}
       {(closing || reload) && (
-        <div className="ov-modal-backdrop">
+        <div className="ov-modal-backdrop" style={suspended === "close" ? { display: "none" } : undefined}>
           <section
             role="dialog"
             aria-modal="true"
@@ -1329,6 +1470,7 @@ export function ProjectOverview({
               <h2>{reload ? msg("overview.reloadFileFromDisk2") : msg("overview.closeFiles")}</h2>
               <IconButton
                 label={msg("overview.cancelClosing")}
+                disabled={savingToClose}
                 onClick={() => {
                   setClosing(null);
                   setReload(null);
@@ -1345,8 +1487,16 @@ export function ProjectOverview({
                   <li key={p}>{p}</li>
                 ))}
             </ul>
+            {closing && closingFailure && (
+              <p className="ov-notice" role="alert">
+                <code>{closingFailure.path}</code> · {closingFailure.text}
+                {closingFailure.source && <FailureHelp {...closingFailure.source} error={closingFailure.text}
+                  suspend={() => setSuspended("close")} resume={() => setSuspended(null)}/>}
+              </p>
+            )}
             <footer>
               <button
+                disabled={savingToClose}
                 onClick={() => {
                   setClosing(null);
                   setReload(null);
@@ -1354,18 +1504,13 @@ export function ProjectOverview({
               >{msg("overview.cancel")}</button>
               {closing && (
                 <button
-                  onClick={() =>
-                    void (async () => {
-                      for (const p of closing)
-                        if (dirty.includes(p) && !(await store.save(p))) return;
-                      store.close(closing);
-                      setClosing(null);
-                    })()
-                  }
+                  disabled={savingToClose}
+                  onClick={() => void saveAndClose()}
                 >{msg("overview.saveAndClose")}</button>
               )}
               <button
                 className="danger"
+                disabled={savingToClose}
                 onClick={() => {
                   if (reload) void store.refreshFile(reload, true);
                   else store.close(closing!, true);

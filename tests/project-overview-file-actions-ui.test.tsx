@@ -7,11 +7,26 @@ import {
   fireEvent,
   cleanup,
   waitFor,
+  act,
 } from "@testing-library/react";
 import { OverviewFileActions } from "../src/renderer/overview/OverviewFileActions";
+import type { OverviewFileActionResult } from "../src/shared/project-overview";
+import type { CaptureOptions } from "../src/renderer/assistant/compose";
+
+const capture = vi.hoisted(() => vi.fn());
+vi.mock("../src/renderer/assistant/AssistantContext", () => ({
+  useAssistant: () => ({ isOpen: false }),
+  AssistantIcon: (props: CaptureOptions) => (
+    <button aria-label={props.label} onClick={async () => {
+      const source = await props.prepare({ hasFragments: false });
+      if (source) capture(source);
+    }}>ask</button>
+  ),
+}));
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  capture.mockClear();
 });
 function setup(paths = ["src/a.ts", "src/b.ts"]) {
   const api = {
@@ -21,7 +36,7 @@ function setup(paths = ["src/a.ts", "src/b.ts"]) {
       paths: r.paths ?? [r.path],
       destination: r.destination,
     })),
-    executeOverviewFileAction: vi.fn(async () => ({
+    executeOverviewFileAction: vi.fn(async (): Promise<OverviewFileActionResult> => ({
       status: "done",
       completedPaths: paths,
       message: "Готово",
@@ -32,6 +47,7 @@ function setup(paths = ["src/a.ts", "src/b.ts"]) {
     revealOverviewEntry: vi.fn(async () => {}),
   };
   const store = {
+    beginEditorMutation: vi.fn(() => () => {}),
     getSnapshot: () => ({
       files: { "src/a.ts": { text: "draft", document: { text: "disk" } } },
       order: ["src/a.ts"],
@@ -83,6 +99,69 @@ it("confirms multiple trash paths with dirty notice before executing, retaining 
     ["src/a.ts", "src/b.ts"],
     undefined,
   );
+});
+const partialTrashReference = "1fe3bc16-b54d-4b93-a1e2-fc2112acf711";
+async function showPartialTrash(f: ReturnType<typeof setup>) {
+  f.api.executeOverviewFileAction.mockResolvedValueOnce({
+    status: "partial", completedPaths: ["src/a.ts"], message: "Only one file moved",
+    diagnosticRef: partialTrashReference,
+  });
+  fireEvent.click(screen.getByRole("menuitem", { name: /Корзину/ }));
+  await screen.findByRole("dialog", { name: "Переместить в Корзину?" });
+  fireEvent.click(screen.getByRole("button", { name: "Переместить в Корзину" }));
+  await screen.findByText("Only one file moved");
+}
+it("verifies and re-verifies the same host failure reference for a partial move to Trash", async () => {
+  let admit!: (current: boolean) => void;
+  const opening = new Promise<boolean>(resolve => { admit = resolve; });
+  const verifyDiagnosticFailure = vi.fn().mockReturnValueOnce(opening).mockResolvedValue(true);
+  vi.stubGlobal("goga", { assistant: { verifyDiagnosticFailure } });
+  const f = setup();
+  await showPartialTrash(f);
+  const expected = { scope: "p", ref: partialTrashReference };
+  expect(verifyDiagnosticFailure).toHaveBeenCalledExactlyOnceWith(expected);
+  expect(screen.queryByRole("button", { name: "Разобрать ошибку" })).toBeNull();
+  await act(async () => admit(true));
+
+  fireEvent.click(await screen.findByRole("button", { name: "Разобрать ошибку" }));
+  await waitFor(() => expect(capture).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    text: "",
+    diagnosis: expect.objectContaining({ ref: partialTrashReference }),
+  })));
+  expect(verifyDiagnosticFailure.mock.calls).toEqual([[expected], [expected]]);
+  expect(f.api.executeOverviewFileAction).toHaveBeenCalledOnce();
+  expect(f.store.applyFileAction).toHaveBeenCalledExactlyOnceWith("trash", ["src/a.ts"], undefined);
+});
+it("does not send when the generation revokes a previously verified Trash failure before click", async () => {
+  const verifyDiagnosticFailure = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+  vi.stubGlobal("goga", { assistant: { verifyDiagnosticFailure } });
+  const f = setup();
+  await showPartialTrash(f);
+
+  fireEvent.click(await screen.findByRole("button", { name: "Разобрать ошибку" }));
+  await screen.findByRole("status");
+  expect(verifyDiagnosticFailure.mock.calls).toEqual(Array.from({ length: 2 }, () => [{
+    scope: "p", ref: partialTrashReference,
+  }]));
+  expect(screen.queryByRole("button", { name: "Разобрать ошибку" })).toBeNull();
+  expect(capture).not.toHaveBeenCalled();
+  expect(f.api.executeOverviewFileAction).toHaveBeenCalledOnce();
+});
+it("discards delayed verification for a Trash failure from a retired owner", async () => {
+  let admit!: (current: boolean) => void;
+  const verifyDiagnosticFailure = vi.fn(() => new Promise<boolean>(resolve => { admit = resolve; }));
+  vi.stubGlobal("goga", { assistant: { verifyDiagnosticFailure } });
+  const f = setup();
+  await showPartialTrash(f);
+  f.view.rerender(<OverviewFileActions {...f.props} scope="other-project" />);
+  await act(async () => admit(true));
+
+  expect(verifyDiagnosticFailure).toHaveBeenCalledExactlyOnceWith({
+    scope: "p", ref: partialTrashReference,
+  });
+  expect(screen.queryByRole("button", { name: "Разобрать ошибку" })).toBeNull();
+  expect(screen.queryByText("Only one file moved")).toBeNull();
+  expect(capture).not.toHaveBeenCalled();
 });
 it("opens folder creation and graph navigation at the right-clicked folder, not the current slice", () => {
   const f = setup(["src"]);

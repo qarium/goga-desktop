@@ -424,6 +424,8 @@
   "viewCommitsFilesAndDiffsWithoutSwitchingTheWorkingBranch": "View commits, files and diffs without switching the working branch.",
   "gitChanges": "Git changes",
   "fromTheLastCommitToTheCurrentWorkingFiles": "From the last commit to the current working files",
+  "workingCopyStillChanging": "The working copy is still changing.",
+  "retryChangesRead": "Try again",
   "refreshChanges": "Refresh changes",
   "rereadLocalFileChanges": "Reread local file changes",
   "closeChanges": "Close changes",

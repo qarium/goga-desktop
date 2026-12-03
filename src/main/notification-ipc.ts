@@ -286,6 +286,9 @@ export function registerNotificationIPC(
   handle("mark-all-notifications-read", (value) =>
     updatedSnapshot(d.center.markAllRead(sequence.parse(value))),
   );
+  handle("clear-notifications", (value) =>
+    updatedSnapshot(d.center.clearAll(sequence.parse(value))),
+  );
   handle("set-system-notifications", (value) =>
     updatedSnapshot(d.center.setSystemEnabled(z.boolean().parse(value))),
   );

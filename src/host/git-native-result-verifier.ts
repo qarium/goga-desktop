@@ -8,6 +8,7 @@ import {
   type NativeGitState,
 } from "./git-native-state";
 import { ByteCommandError, type ByteCommandResult } from "./process";
+import { nativeMergeTreeResult } from "./git-merge-safety";
 import type { NativeSequenceStart } from "./git-native-sequence";
 import { gitFilePathSchema } from "../shared/git-workspace";
 
@@ -30,6 +31,100 @@ function settled(result: ByteCommandResult) {
     );
   if (result.exitCode !== 0) throw invalid();
   return text(result.stdout);
+}
+async function writeWitnessAttributes(
+  root: string,
+  files: NativeGitState["files"],
+) {
+  // Untracked/ignored attributes are admitted and guarded too. Reuse their
+  // sealed bytes, not mutable live files, so native replay sees the same policy.
+  for (const file of files) {
+    if (
+      path.posix.basename(file.path) !== ".gitattributes" ||
+      file.data === null
+    )
+      continue;
+    const filename = path.join(root, gitFilePathSchema.parse(file.path));
+    await fs.mkdir(path.dirname(filename), { recursive: true });
+    await noSymlinks(path.dirname(filename));
+    await fs.writeFile(filename, Buffer.from(file.data, "base64"), {
+      flag: "wx",
+      mode: 0o600,
+    });
+  }
+}
+
+export const mergeDeltaArgs = (head: string, tree: string) => [
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-renames",
+  "--name-only",
+  "-z",
+  head,
+  tree,
+  "--",
+];
+
+/** Plan the recovery payload from committed objects, not from a walk of the
+ * user's working directory. The fast-forward result is already immutable.
+ * For diverged histories, ORT can synthesize paths absent from BOTH inputs.
+ * Its dry computation writes objects only to the disposable witness. */
+export async function nativeMergeFootprint(
+  client: Client,
+  head: string,
+  source: string,
+  attributes: NativeGitState["files"],
+) {
+  const changedPaths = async (git: Client, tree: string) =>
+    settled(
+      await git.run({
+        policy: "local-read",
+        command: "diff",
+        args: mergeDeltaArgs(head, tree),
+      }),
+    )
+      .split("\0")
+      .filter(Boolean)
+      .map((p) => gitFilePathSchema.parse(p));
+  const ancestry = await client.run({
+    policy: "local-read",
+    command: "merge-base",
+    args: ["--is-ancestor", head, source],
+  });
+  if (ancestry.exitCode === 0) {
+    settled(ancestry);
+    return {
+      fastForward: true,
+      destinations: await changedPaths(client, source),
+      conflicts: [],
+    };
+  }
+  if (
+    !ancestry.processSettled ||
+    ancestry.signal !== null ||
+    ancestry.exitCode !== 1
+  )
+    settled(ancestry);
+  return client.inTemporaryRepository(async (isolated, root) => {
+    await writeWitnessAttributes(root, attributes);
+    // ORT's conflict filenames use operand labels. Match the actual HEAD
+    // operand without checking out any working files in the witness.
+    settled(
+      await isolated.run({
+        policy: "local-write",
+        command: "update-ref",
+        args: ["--no-deref", "HEAD", head],
+      }),
+    );
+    const { tree, conflicts } = await nativeMergeTreeResult(isolated, source);
+    return {
+      fastForward: false,
+      destinations: [
+        ...new Set([...(await changedPaths(isolated, tree)), ...conflicts]),
+      ],
+      conflicts: [...conflicts].sort(),
+    };
+  });
 }
 /** Only the documented interactive editor interface, never private todo parsing.
  * Subjects are inert descriptions; commands and source object identities matter. */
@@ -193,6 +288,46 @@ function indexRows(raw: string) {
     paths: [...paths].sort(),
   };
 }
+
+/** The full native replay, not a final-tree comparison: a later pick can
+ * conflict even when earlier picks apply cleanly. Never publish its state. */
+export async function nativeRebaseConflicts(
+  client: Client,
+  original: string,
+  args: readonly string[],
+  attributes: NativeGitState["files"],
+) {
+  return client.inTemporaryRepository(async (isolated, root) => {
+    await writeWitnessAttributes(root, attributes);
+    settled(await isolated.run({
+      policy: "local-write",
+      command: "switch",
+      args: ["--detach", objectId(original)],
+    }));
+    const result = await isolated.run({
+      policy: "local-write",
+      command: "rebase",
+      args,
+    });
+    if (!result.processSettled || result.signal !== null || result.exitCode !== 1)
+      settled(result);
+    const { paths } = indexRows(settled(await isolated.run({
+      policy: "local-read",
+      command: "ls-files",
+      args: ["--unmerged", "-z"],
+    })));
+    if ((result.exitCode === 1) !== (paths.length > 0)) throw invalid();
+    if (paths.length) {
+      objectId(settled(await isolated.run({
+        policy: "local-read",
+        command: "rev-parse",
+        args: ["--verify", "REBASE_HEAD^{commit}"],
+      })).trim());
+    }
+    return paths;
+  });
+}
+
 /** Compare all documented ls-files --stage -z records, including stage 0.
  * Neither the source conflict list nor its AUTO_MERGE is an independent witness. */
 export function verifyNativeConflictIndex(
@@ -256,22 +391,7 @@ export async function verifyNativeConflictStages(
     parent = parents[1];
   }
   return client.inTemporaryRepository(async (isolated, root) => {
-    // Untracked/ignored attributes are admitted and guarded too. Reuse their
-    // sealed bytes, not mutable live files, so native replay sees the same policy.
-    for (const file of after.files) {
-      if (
-        path.posix.basename(file.path) !== ".gitattributes" ||
-        file.data === null
-      )
-        continue;
-      const filename = path.join(root, gitFilePathSchema.parse(file.path));
-      await fs.mkdir(path.dirname(filename), { recursive: true });
-      await noSymlinks(path.dirname(filename));
-      await fs.writeFile(filename, Buffer.from(file.data, "base64"), {
-        flag: "wx",
-        mode: 0o600,
-      });
-    }
+    await writeWitnessAttributes(root, after.files);
     settled(
       await isolated.run({
         policy: "local-write",

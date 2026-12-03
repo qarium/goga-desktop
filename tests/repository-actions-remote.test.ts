@@ -11,6 +11,122 @@ import type { Run } from "../src/shared/types";
 
 import { repositoryActionsFixture } from "./helpers/repository-actions-fixture";
 const fixture = () => repositoryActionsFixture(fixtureScope);
+const isTopicRefFetch = (call: { args: string[] }) =>
+  call.args.includes("fetch") && call.args.some((arg) =>
+    arg.startsWith("refs/heads/alpha:refs/desktop/"),
+  );
+
+it.each(["update-remote", "publish"] as const)(
+  "%s leaves a diverged remote topic conflict in the initiating copy and requires a manual retry",
+  fixtureScope.run(async (action) => {
+    const f = await fixture();
+    await f.git(["push", f.repo, "alpha:alpha"], f.owner.path);
+    await f.git(["push", "origin", "alpha"]);
+    const originalTopic = await f.git(["rev-parse", "alpha"]);
+    const originalHead = await f.git(["rev-parse", "HEAD"]);
+
+    await fs.writeFile(path.join(f.owner.path, "base"), "remote side\n");
+    await f.git(["commit", "-am", "change remote topic"], f.owner.path);
+    const remoteTopic = await f.git(["rev-parse", "HEAD"], f.owner.path);
+    await f.git(["push", f.remote, "alpha:alpha"], f.owner.path);
+    await f.git(["reset", "--hard", originalTopic], f.owner.path);
+    await fs.writeFile(path.join(f.owner.path, "base"), "local side\n");
+    await f.git(["commit", "-am", "change local topic"], f.owner.path);
+    const localTopic = await f.git(["rev-parse", "HEAD"], f.owner.path);
+    f.calls.length = 0;
+
+    const result = await f.action(action);
+    expect(result, result.log).toMatchObject({
+      status: "error",
+      conflict: { scope: f.ref, operation: "merge", paths: ["base"] },
+    });
+    expect(await f.git(["rev-parse", "HEAD"], f.owner.path)).toBe(localTopic);
+    expect(await f.git(["rev-parse", "MERGE_HEAD"], f.owner.path)).toBe(remoteTopic);
+    expect(
+      await f.git(["diff", "--name-only", "--diff-filter=U"], f.owner.path),
+    ).toBe("base");
+    expect(await f.git(["rev-parse", "alpha"])).toBe(originalTopic);
+    expect(await f.git(["rev-parse", "HEAD"])).toBe(originalHead);
+    expect(await f.git(["status", "--porcelain"])).toBe("");
+    expect(await f.git(["rev-parse", "refs/heads/alpha"], f.remote)).toBe(remoteTopic);
+    expect(
+      f.calls.some(({ exe, args }) => exe === "FAKE-GOGA" || args.includes("push")),
+    ).toBe(false);
+
+    if (action === "publish") {
+      const stillPaused = await f.action(action);
+      expect(stillPaused, stillPaused.log).toMatchObject({
+        status: "error",
+        conflict: { scope: f.ref, operation: "merge", paths: ["base"] },
+      });
+      expect(await f.git(["rev-parse", "MERGE_HEAD"], f.owner.path)).toBe(remoteTopic);
+      expect(await f.git(["rev-parse", "alpha"])).toBe(originalTopic);
+      expect(await f.git(["rev-parse", "refs/heads/alpha"], f.remote)).toBe(remoteTopic);
+      expect(f.calls.some(({ args }) => args.includes("push"))).toBe(false);
+    }
+
+    await fs.writeFile(path.join(f.owner.path, "base"), "resolved\n");
+    await f.git(["add", "base"], f.owner.path);
+    const paused = await f.service.readGitWorkspace(f.ref);
+    const continuation = await f.service.prepareGitMergeOperation({
+      scope: f.ref,
+      revision: paused.revision,
+      action: "continue",
+    });
+    expect(
+      await f.service.executeGitMergeOperation(continuation.token),
+    ).toMatchObject({ status: "success" });
+    const merged = await f.git(["rev-parse", "HEAD"], f.owner.path);
+    expect(await f.git(["rev-parse", "refs/heads/alpha"], f.remote)).toBe(remoteTopic);
+    const retried = await f.action(action);
+    expect(retried.status, retried.log).toBe("success");
+    expect(await f.git(["rev-parse", "HEAD"], f.owner.path)).toBe(merged);
+    expect(await f.git(["rev-parse", "refs/heads/alpha"], f.remote)).toBe(
+      action === "publish" ? merged : remoteTopic,
+    );
+  }),
+  gitIntegrationBudget(45000),
+);
+
+it(
+  "Publish stops before exporting a topic when the remote has different commits without a file conflict",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    await f.git(["push", f.repo, "alpha:alpha"], f.owner.path);
+    await f.git(["push", "origin", "alpha"]);
+    const originalTopic = await f.git(["rev-parse", "alpha"]);
+    const originalHead = await f.git(["rev-parse", "HEAD"]);
+
+    await fs.writeFile(path.join(f.owner.path, "remote-only"), "server\n");
+    await f.git(["add", "remote-only"], f.owner.path);
+    await f.git(["commit", "-m", "remote topic progress"], f.owner.path);
+    const upstream = await f.git(["rev-parse", "HEAD"], f.owner.path);
+    await f.git(["push", f.remote, "alpha:alpha"], f.owner.path);
+    await f.git(["reset", "--hard", originalTopic], f.owner.path);
+    await fs.writeFile(path.join(f.owner.path, "local-only"), "topic\n");
+    await f.git(["add", "local-only"], f.owner.path);
+    await f.git(["commit", "-m", "local topic progress"], f.owner.path);
+    const topic = await f.git(["rev-parse", "HEAD"], f.owner.path);
+    expect(await f.git(["merge-base", topic, upstream], f.owner.path)).toBe(
+      originalTopic,
+    );
+    await expect(
+      f.git(["merge-tree", "--write-tree", topic, upstream], f.owner.path),
+    ).resolves.toMatch(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+    f.calls.length = 0;
+
+    const result = await f.action("publish");
+    expect(result.status, result.log).toBe("error");
+    expect(result).not.toHaveProperty("conflict");
+    expect(await f.git(["rev-parse", "HEAD"], f.owner.path)).toBe(topic);
+    expect((await f.service.readGitWorkspace(f.ref)).operation).toBe("none");
+    expect(await f.git(["rev-parse", "alpha"])).toBe(originalTopic);
+    expect(await f.git(["rev-parse", "HEAD"])).toBe(originalHead);
+    expect(await f.git(["rev-parse", "refs/heads/alpha"], f.remote)).toBe(upstream);
+    expect(f.calls.some(({ args }) => args.includes("push"))).toBe(false);
+  }),
+  gitIntegrationBudget(20000),
+);
 
 it.each([false, true])(
   "updates exact remote topic through original then clone (current original: %s)",
@@ -42,13 +158,11 @@ it.each([false, true])(
     expect(
       await fs.readFile(path.join(f.owner.path, "unrelated-dirty"), "utf8"),
     ).toBe("keep");
-    const fetches = f.calls.filter((c) => c.args.includes("fetch"));
+    const fetches = f.calls.filter(isTopicRefFetch);
     expect(fetches.map((c) => c.cwd)).toEqual([f.repo, f.owner.path]);
     expect(
       fetches.every(
-        (c) =>
-          c.args.includes("origin") &&
-          c.args.some((a) => a.startsWith("refs/heads/alpha:refs/desktop/")),
+        (c) => c.args.includes("origin"),
       ),
     ).toBe(true);
     expect(
@@ -114,6 +228,7 @@ it.each([
     if (mode === "bad-origin")
       await f.git(["remote", "set-url", "origin", f.remote], f.owner.path);
     const before = await f.git(["rev-parse", "HEAD"], f.owner.path);
+    const originalBefore = await f.git(["rev-parse", "alpha"]);
     f.calls.length = 0;
     const result = await f.action("update-remote");
     if (mode === "missing-branch") {
@@ -126,6 +241,7 @@ it.each([
       return;
     }
     expect(result.status, result.log).toBe("error");
+    expect(result).not.toHaveProperty("conflict");
     expect(await f.git(["rev-parse", "HEAD"], f.owner.path)).toBe(before);
     expect(
       f.calls.some(
@@ -135,7 +251,11 @@ it.each([
           c.args.includes("reset"),
       ),
     ).toBe(false);
-    if (["original-diverged", "wrong-head", "bad-origin"].includes(mode))
+    if (mode === "original-diverged") {
+      expect(await f.git(["rev-parse", "alpha"])).toBe(originalBefore);
+      expect(await f.git(["status", "--porcelain"])).toBe("");
+      expect(await f.git(["status", "--porcelain"], f.owner.path)).toBe("");
+    } else if (["wrong-head", "bad-origin"].includes(mode))
       expect(
         f.calls.filter(
           (c) => c.cwd === f.owner.path && c.args.includes("fetch"),
@@ -199,8 +319,10 @@ it.each([false, true])(
     );
     if (overlap)
       expect(
-        f.calls.some((c) => c.cwd === f.owner.path && c.args.includes("fetch")),
+        f.calls.some((c) => c.cwd === f.owner.path && isTopicRefFetch(c)),
       ).toBe(false);
+    if (overlap)
+      expect(await f.git(["rev-parse", "HEAD"], f.owner.path)).toBe(old);
   }),
   gitIntegrationBudget(15000),
 );
@@ -222,6 +344,8 @@ it(
 );
 
 describe("explicit card propagation", () => {
+  const isPropagationCommand = ({ exe, args }: { exe: string; args: string[] }) =>
+    exe === "FAKE-GOGA" && args[0] === "topics" && args.includes("propagate");
   const request = (
     f: Awaited<ReturnType<typeof fixture>>,
     context = true,
@@ -244,7 +368,7 @@ describe("explicit card propagation", () => {
   const mutations = (f: Awaited<ReturnType<typeof fixture>>) =>
     f.calls.filter(
       (c) =>
-        c.exe === "FAKE-GOGA" ||
+        isPropagationCommand(c) ||
         c.args.includes("push") ||
         c.args.includes("checkout"),
     );
@@ -266,8 +390,8 @@ describe("explicit card propagation", () => {
         path.join(f.repo, ".git/config"),
         "utf8",
       );
-      f.intercept(async (exe) => {
-        if (exe === "FAKE-GOGA")
+      f.intercept(async (exe, args) => {
+        if (isPropagationCommand({ exe, args }))
           expect(await f.git(["symbolic-ref", "--short", "HEAD"])).toBe(
             "alpha",
           );
@@ -321,8 +445,8 @@ describe("explicit card propagation", () => {
       await f.git(["branch", "feature/Beta"]);
       const before = await f.service.listTopicContexts(f.project.id);
       f.calls.length = 0;
-      f.intercept(async (exe) => {
-        if (exe === "FAKE-GOGA")
+      f.intercept(async (exe, args) => {
+        if (isPropagationCommand({ exe, args }))
           expect(await f.git(["symbolic-ref", "--short", "HEAD"])).toBe(
             "feature/Beta",
           );
@@ -371,7 +495,7 @@ describe("explicit card propagation", () => {
       expect(
         f.calls.filter((c) => c.cwd === f.repo && c.args.includes("switch")),
       ).toHaveLength(0);
-      expect(f.calls.filter((c) => c.exe === "FAKE-GOGA")).toHaveLength(1);
+      expect(f.calls.filter(isPropagationCommand)).toHaveLength(1);
       expect(await fs.readFile(path.join(f.repo, "base"), "utf8")).toBe(
         "keep existing topic edit\n",
       );
@@ -545,7 +669,7 @@ describe("explicit card propagation", () => {
       expect(changed).toBe(true);
       expect(result.status, result.log).toBe("error");
       expect(result.log).toContain("Синхронизация топика завершена");
-      expect(f.calls.filter((c) => c.exe === "FAKE-GOGA")).toEqual([]);
+      expect(f.calls.filter(isPropagationCommand)).toEqual([]);
       expect(f.calls.filter((c) => c.args.includes("push"))).toHaveLength(1);
     }),
     gitIntegrationBudget(15000),
@@ -557,7 +681,7 @@ describe("explicit card propagation", () => {
       f.intercept(async (exe, args) => {
         if (
           (phase === "sync" && args.includes("push")) ||
-          (phase === "native" && exe === "FAKE-GOGA")
+          (phase === "native" && isPropagationCommand({ exe, args }))
         )
           throw new CommandExitError(
             "fixture failure",
@@ -570,7 +694,7 @@ describe("explicit card propagation", () => {
       expect(result.status).toBe("error");
       expect(result.log).toContain("partial");
       expect(result.log).not.toMatch(/credential|token=secret/);
-      expect(f.calls.filter((c) => c.exe === "FAKE-GOGA")).toHaveLength(
+      expect(f.calls.filter(isPropagationCommand)).toHaveLength(
         phase === "sync" ? 0 : 1,
       );
       expect(f.calls.filter((c) => c.args.includes("push"))).toHaveLength(1);

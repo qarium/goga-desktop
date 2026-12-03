@@ -21,7 +21,8 @@ import {
   nativeIntent,
   type NativeGitCapability,
 } from "./git-native-context";
-import { CommandExitError } from "./process";
+import { ByteCommandError, CommandExitError } from "./process";
+import type { NativeGitClient } from "./git-native-client";
 import { noSymlinks } from "./settings";
 export interface GitMergeContext {
   scope: ScopeRef;
@@ -52,6 +53,41 @@ export interface State {
   anchor: string;
   workspace: string;
   content: Row[];
+}
+/** Read the native ORT result from this client (live after journal admission,
+ * disposable during planning). Exit 1 is a conflict, not a failed probe. */
+export async function nativeMergeTreeResult(
+  client: NativeGitClient,
+  source: string,
+) {
+  const result = await client.run({
+    policy: "local-write",
+    command: "merge-tree",
+    args: ["--write-tree", "--no-messages", "-z", "HEAD", source],
+  });
+  if (!result.processSettled || result.signal !== null)
+    throw new ByteCommandError(
+      "process-unsettled", result.processSettled, result.stdout,
+      result.stderr, result.exitCode, result.signal,
+    );
+  const output = new TextDecoder("utf-8", { fatal: true }).decode(result.stdout);
+  if (result.exitCode !== 0 && result.exitCode !== 1)
+    throw new CommandExitError(
+      gitMessage("gitHost.gitMergeTreeRejectedThePreparation"),
+      result.exitCode ?? -1, output, result.stderr.toString("utf8"),
+    );
+  const tree = oid(output.split("\0")[0]);
+  const conflicts = new Set<string>();
+  for (const row of output.split("\0").slice(1).filter(Boolean)) {
+    const match = /^(\d{6}) ([a-f0-9]+) [123]\t(.+)$/s.exec(row);
+    if (!match)
+      throw Error(gitMessage("gitHost.unsupportedMergeTreeOutputOperationStopped"));
+    oid(match[2]);
+    conflicts.add(gitFilePathSchema.parse(match[3]));
+  }
+  if ((result.exitCode === 1) !== (conflicts.size > 0))
+    throw Error(gitMessage("gitHost.unsupportedMergeTreeOutputOperationStopped"));
+  return { tree, conflicts };
 }
 export interface MergeDestinations {
   current: Set<string>;
@@ -610,6 +646,19 @@ export class GitMergeSafety {
       .filter(Boolean)
       .map((name) => gitFilePathSchema.parse(name));
   }
+  protected treeAttributePaths(paths: Iterable<string>) {
+    const names = new Set([".gitattributes"]);
+    for (const file of paths) {
+      let parent = path.posix.dirname(file);
+      while (parent !== ".") {
+        const name = path.posix.join(parent, ".gitattributes");
+        if (names.has(name)) break; // Its ancestors were already visited.
+        names.add(name);
+        parent = path.posix.dirname(parent);
+      }
+    }
+    return names;
+  }
   /** Bind actual attributes, not guessed HOME paths: Git resolves configured,
    * XDG/global and system sources. The dependency contents also cover policies
    * for synthetic ORT paths that were not known during preview. */
@@ -651,17 +700,9 @@ export class GitMergeSafety {
             .map((f) => f.path),
         )
       : new Set<string>();
-    const files = new Set([
-      path.join(ctx.root, ".git/info/attributes"),
-      path.join(ctx.root, ".gitattributes"),
-    ]);
-    for (const name of [...paths, ...extraPaths]) {
-      let parent = path.posix.dirname(name);
-      while (parent !== ".") {
-        files.add(path.join(ctx.root, parent, ".gitattributes"));
-        parent = path.posix.dirname(parent);
-      }
-    }
+    const files = new Set([path.join(ctx.root, ".git/info/attributes")]);
+    for (const name of this.treeAttributePaths([...paths, ...extraPaths]))
+      files.add(path.join(ctx.root, name));
     const externalFiles = new Set([
       path.join(ctx.root, ".git/info/attributes"),
     ]);
@@ -728,35 +769,9 @@ export class GitMergeSafety {
     ctx: GitMergeContext,
     state: State,
     source: string,
-    options: string[],
+    client: NativeGitClient,
   ) {
-    let output: string;
-    try {
-      output = (
-        await this.git(ctx, [
-          ...options,
-          "merge-tree",
-          "--write-tree",
-          "--no-messages",
-          "-z",
-          "HEAD",
-          source,
-        ])
-      ).stdout;
-    } catch (error) {
-      if (!(error instanceof CommandExitError) || error.exitCode !== 1)
-        throw error;
-      output = error.stdout;
-    }
-    const tree = oid(output.split("\0")[0]);
-    const conflicts = new Set<string>();
-    for (const row of output.split("\0").slice(1).filter(Boolean)) {
-      const match = /^(\d{6}) ([a-f0-9]+) [123]\t(.+)$/s.exec(row);
-      if (!match)
-        throw Error(gitMessage("gitHost.unsupportedMergeTreeOutputOperationStopped"));
-      oid(match[2]);
-      conflicts.add(gitFilePathSchema.parse(match[3]));
-    }
+    const { tree, conflicts } = await nativeMergeTreeResult(client, source);
     return {
       tree,
       conflicts,

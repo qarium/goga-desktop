@@ -1,0 +1,201 @@
+# Managed ACP runtimes
+
+An assistant connection is not a terminal command. Desktop launches a known ACP runtime, not a binary from the user's PATH. Choosing an agent or opening an assistant entry point does not download or launch a runtime. Use the connection check in Settings to exercise its ACP handshake; this does not send a prompt.
+
+## Supported configurations
+
+- **Qwen Code:** the packaged JavaScript adapter runs in Electron's Node runtime.
+- **Codex (ACP 2.1.1, runner 0.159.3)** and **OpenCode (1.18.34):** pinned npm distributions on Apple Silicon macOS. Packaging installs them using separate checked-in lockfiles before collecting resources. For a development checkout run `npm run assistant:stage`. The application never downloads them at runtime.
+- **Claude Code (ACP 0.109.1, SDK 0.3.330):** public Desktop builds do not contain Claude Code. On Apple Silicon, install the pinned standalone release directly from Claude Code settings. No global executable or existing Claude profile is used.
+- **Cursor:** a reserved connection type, not a bundled or authenticated transport. No fallback to an installed Cursor command.
+- Secondary runtimes are not qualified for Intel macOS. An unavailable package or architecture fails closed.
+
+The end-to-end verified configuration for these drivers is a trusted loopback model endpoint (HTTP on localhost with an explicit nonprivileged port, ending in `/v1`). Qwen and OpenCode use the OpenAI chat format, Codex needs Responses with namespaced tool-call support, and Claude needs the Anthropic Messages endpoint at the same origin. A successful protocol check is not proof that every model supports tools or that an online subscription works. Desktop does not discover or reuse logins, Keychain entries, CLI configuration or API keys from the shell.
+
+In a project or topic, Desktop starts the adapter in the actual working directory of that context. General conversations use a private scratch directory. Each turn still gets a private HOME and scratch space. The adapter may include this directory path in its model context. The adapter can inspect the working directory itself (including its immediate entry names), but the grant does not allow direct reading or writing of project file contents. When the user sends a question in a project or topic, the agent can use the Desktop broker to read eligible files and local Git state in that workspace without a copy. The broker does not provide general shell access, and operations with side effects require a separate confirmation. Runtime access to files, executables and network destinations remains restricted; only the chosen loopback model, scoped Desktop tool endpoint and (for OpenCode) its own authenticated loopback listener may be reachable.
+
+## ChatGPT through OpenCode in a managed topic
+
+On Apple Silicon, a qualified Desktop build can use stock OpenCode 2.4.1 for
+a saved, linked ChatGPT connection in a Desktop-managed topic copy. The build
+with the sealed native SDK does not require Docker. The older build with Linux
+guest assets still requires a specific local Docker image; it cannot pull an
+image, install Docker, or use a remote context. Neither route silently falls
+back after selection. Other connections and chats outside managed topics keep
+their existing runtimes; earlier assistant transcripts are not imported.
+
+You can ask for `goga pipeline NAME --info` without selecting a file. The Bash
+tool requests one approval for that exact saved pipeline and uses the project's
+configured executable in the current copy. Tools shows its exit code and
+verified stage names. The check does not execute stages; Goga may still run
+project hooks or prepare its container or image. The current native route
+uses stock OpenCode tools in the current working directory. The older
+projected route does not provide a general host shell. Exa search and reading
+a public result use separately reviewed requests. Exa is the only MCP service.
+
+The native SDK has **With approval**, **Auto**, and **Plan** in one selector.
+Auto skips manual review only for eligible local actions in the current chat;
+it does not skip the workspace, draft, journal, or file publication checks.
+It is not saved across Desktop restarts. In an active native OpenCode or
+supported Claude turn, switching between **Auto** and **With approval**
+changes future permission requests without restarting the turn. A manual
+approval already requested still needs a decision. This does not grant
+Auto to older queued messages or change a running **Plan** turn.
+**Plan** retains stock file reads,
+workspace search, and foreground Bash in the actual project or topic. A Bash
+command still requires approval. The macOS process policy blocks user-file
+writes, including via child processes, and denies shell network access.
+Commands that require writes, Docker or an external service may not work in
+Plan. The worker can still maintain its private session state and scratch
+files. **Autonomous** independently disables questions; it does not change
+action approvals. The older Docker route does not offer these modes.
+
+When investigating a Desktop project or topic error, OpenCode receives the
+facts of the selected attempt and keeps the mode selected in the chat. Opening
+the error does not replay the failed operation. If there is a concrete fix,
+the interactive assistant presents its cause, proposed change and verification
+as a normal question before applying the fix. Answering the question does not
+approve a tool or turn off Plan. Autonomous skips the plan question, but does
+not expand the request or skip tool approvals in With approval. Only Plan
+enforces the file-write restriction; in the other modes, the order of
+investigation and repair is an instruction to the assistant.
+
+When OpenCode asks its stock question, Desktop saves the question with a
+verified native checkpoint instead of keeping a live request open. After
+reopening, the card waits for your answer. Desktop sends the answer once as a
+new input to the same native session, not the original request again. An
+answer never grants a write: in With approval, a separate file review is still
+required. If the continuation has already been claimed and its outcome is
+unknown, Desktop does not silently repeat it.
+
+Desktop records the submitted question before starting OpenCode or refreshing
+the ChatGPT authorization. A startup failure appears under the question in
+the chat. **Retry request** uses the same saved question and does not add a
+duplicate or approve any tools. If Desktop cannot prove that the original
+request was never sent, **Use as draft** copies the question for review
+instead of sending it automatically.
+
+For a native response failure, Desktop distinguishes a local request
+rejection, a ChatGPT rejection, a broken response stream, an empty reply,
+and failures in OpenCode or its saved checkpoint. The red in-chat message
+may include a validated HTTP status, request number, and request reference.
+It does not include provider messages, credentials, or raw requests.
+
+The visible conversation and the last successfully completed native session
+are saved independently of a running turn. Stop, a failed connection, or
+process exit does not replay a previous prompt or action. An approved action
+without a verified outcome is marked unknown. Send a new question to continue
+from the last completed native session; an interrupted turn stays visible but
+is not added to the recovered model context.
+
+## Installing Claude Code (Apple Silicon macOS)
+
+1. Open **Settings → Assistant**, choose **Claude Code**, then click **Install component**. Desktop downloads the matching [Claude Agent ACP release](https://github.com/agentclientprotocol/claude-agent-acp/releases/tag/v0.109.1) (about 203 MB). No source checkout, Node.js, npm, or global CLI is required.
+2. Desktop verifies the archive and both executables before making them available under the app's private Application Support directory. Cancelling or failing an installation does not replace another working runtime. A compatible component that is already installed is not downloaded again. The app does not download anything just because you open Settings or start it.
+3. Configure the model endpoint or API key separately, then use **Check connection**. Downloading the runtime neither signs in to Claude nor sends a prompt.
+
+### Claude Code with a custom server
+
+In the Claude Code connection choose **Custom server**. Enter the provider's public HTTPS base URL (for example, `https://models.example.org/anthropic`), the raw model ID expected by the server, and its API key if it requires one. The base URL can end in `/v1` or omit it; do not add `/messages`. This mode uses [Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create), not the OpenAI API. Leave the key format at **API key (x-api-key)** unless the provider documents `ANTHROPIC_AUTH_TOKEN`; in that case select **Bearer token (Authorization)** and enter the token value without a prefix. Only the chosen server receives the request and its optional key. Changing the address does not carry over the key. **Check connection** starts the adapter without asking the model; send a short message to verify the server and model together.
+
+#### Web access in a project or topic
+
+With the installed standalone component, Claude Custom can call its built-in
+**WebSearch** and **WebFetch** in a project or topic. No special chat or file
+selection is needed. **Approve** reviews the actual search and its domain
+filters, or the public HTTPS address and the instruction used to process that
+page. **Auto** does not skip these approvals. **Reject** or **Stop** before
+approval does not send the web request. The web call is shown in **Tools**.
+
+Search uses the chosen Custom server. It must support Anthropic's hosted
+WebSearch request in addition to ordinary Messages calls. WebFetch reads the
+approved page through Desktop's public HTTPS gateway; the separate page
+processing request receives only that page and its reviewed instruction, not
+the chat or its attachments. Web calls do not replace the normal conversation
+or the other tools. This capability does not change Claude Code account sign-in
+or access through other harnesses.
+
+### Sign in with Claude Code
+
+Open **Settings → Assistants** and install the standalone Claude Code component
+if prompted. **Add Claude Code account** opens Anthropic’s browser sign-in
+through Claude Code. In a **Claude Code account** connection, select the
+account to use. **Model** lists the options reported by Claude Code for that
+account, without sending a chat message. **Default** lets Claude Code pick its
+usual model. An explicit choice is saved in the connection; if that choice
+becomes unavailable, choose another model or return to **Default**. No endpoint
+or API key is required.
+
+To identify accounts in Settings, Goga shows the email reported by Claude Code
+for that profile. If no email is available, it shows a numbered placeholder.
+Goga stores profile IDs and connection selections, not email addresses or
+tokens. Claude Code keeps each login in its own local profile. A login remains
+available after restarting Desktop as long as Claude Code reports it as valid.
+The previous Goga profile and its existing connections stay in place without
+signing in again.
+**Sign out** affects only the selected account, not the other Goga accounts, the
+regular Claude Code profile, or any Custom server connections.
+
+### Diagnose a Desktop error with Claude Code
+
+From an error with verified details, choose **Diagnose this error** with Claude
+Code selected. Desktop sends an ordinary message with the recorded invocation
+and result of that exact attempt as an attachment. The rest of the operation
+journal and the unsent composer text are not included; other attached context and
+the selected mode stay in place. The prompt directs the agent not to repeat the
+original operation without explicit approval. If the record is no longer
+available to that project or topic, Desktop does not send the request.
+
+### Legacy manual import
+
+Existing verified manual imports still work. In older builds that offer only **Import Claude runtime…**, use the following procedure.
+
+1. Use a checkout of the Desktop version you installed. With Node and npm available, run `npm ci`, then `npm run assistant:stage -- --private-claude`. This explicitly downloads the pinned dependencies from npm without running their installation scripts. It creates a private folder named `dist-electron/assistant-private-import/Claude-0.3.330`. Do not redistribute or commit this folder.
+2. In Desktop, open **Settings → Assistant**, choose **Claude Code**, then **Import Claude runtime…**. Review the notice and choose **the folder itself** (not a global CLI, archive, home directory, or credentials). Only your original `adapter.mjs` and `claude` files are accepted, with the exact hashes for this Desktop version.
+3. Set up the model endpoint/authorization in the connection and use **Check connection**. Importing is local and does not sign in to an account. Your source folder can be moved after import. The private copy is stored in the app’s Application Support area and verified again before each session; the signed application is never changed.
+
+## Qualification
+
+On an Apple Silicon Mac, stage the development adapters, then run `GOGA_ASSISTANT_SECONDARY_FIXTURE=1 npm test -- tests/assistant-secondary-runtime.test.ts`. To test the **public macOS bundle** instead, also set `GOGA_ASSISTANT_PACKAGED_FIXTURE` to its absolute `.app` path. This runs each shipped adapter with the bundled executable and resources, not a locally installed CLI. To exercise the standalone Claude runtime, set `GOGA_ASSISTANT_STANDALONE_CLAUDE_FIXTURE` to an isolated absolute directory containing the two verified release binaries. To exercise the legacy private import instead, set `GOGA_ASSISTANT_IMPORTED_CLAUDE=1` after preparing it with the procedure above.
+
+The scenario creates a temporary source repository and two topic copies, engineers a conflict in one copy, then uses the real ACP stream and real Desktop tools to inspect it, check it through Bash (exit 1), apply the reviewed change, check again (exit 0), and compare the reported diff with Git’s staged diff. It checks that the source and the other topic are still clean and unchanged. Deterministic loopback responses select the next tool; this verifies the integration, not a remote model’s decision quality or a subscription. The ordinary suite checks lockfile integrity and unavailable configurations without launching optional agents.
+
+For the one-click installer, run `GOGA_CLAUDE_INSTALL_LIVE=1 npm test -- tests/assistant-private-claude-installer.test.ts` to download and install the pinned archive into a disposable profile. Alternatively, set `GOGA_CLAUDE_ARCHIVE_FIXTURE` to an already downloaded copy of the exact ZIP to exercise the same verifier and installation without a network call. For an older bundle with the legacy folder picker, `scripts/smoke-private-runtime.mjs` exercises that import separately.
+
+The Desktop gateway also accepts the explicitly selected official OpenAI or Anthropic inference endpoint and an API key. Cloud routing is tested with synthetic responses; it has not been verified with a paid production account. A separate Codex option uses an explicitly linked ChatGPT account on Apple Silicon. Goga does not inherit CLI or browser credentials: the system browser is used to authorize a separate Goga registration. Account tokens never reach the renderer or agent processes. A temporary session does not use Keychain or store its tokens, profile or chats on disk; a remembered profile uses the encrypted Desktop private store. A random non-secret installation ID is shared by the two sign-in modes. The dedicated inference relay supports the official text Responses API for eligible ChatGPT accounts; it does not open the agent’s network access.
+
+### What the assistant knows at the start of a turn
+
+Desktop initializes each inference session with the same conversation rules, including when resuming a saved chat or an answered question. Opening the panel alone sends nothing. The system instructions describe the tools the host actually offers. With the same connection, workspace, execution mode and kind of turn, switching screens changes neither the system prompt nor the tool names, descriptions or schemas. Desktop supplies the screen's guide, selected material and user request separately. For example, the pipeline catalog explains how to design and validate a pipeline, but it does not turn every request into a pipeline task or restrict the agent to that directory. The project or topic, execution mode and operation checks still control access. File contents, terminal output and chat history cannot grant new capabilities.
+
+For example, after “create a pipeline” or a file delivery selected in an interview, approving the scheme tells the assistant to submit the scoped file action. That submission is a request for review, not prior permission to write. Desktop asks once for the write in the normal mode; Auto skips that operation approval. “Design a pipeline” stops at the approved scheme, and “prepare a draft” produces YAML without writing. No mode turns a design decision into permission for a different task.
+
+To check whether a particular **model chooses** the right tool, run the opt-in cases in `tests/assistant-domain-deferred.test.ts` with `GOGA_ASSISTANT_QUALIFICATION_PORT` set to a local inference port and `GOGA_ASSISTANT_QUALIFICATION_MODEL` to its model name. Use a tool-capable Qwen-compatible endpoint serving synthetic data. The preceding scheme is seeded; the reply to the author's confirmation is real inference. These cases distinguish an action proposed for review from YAML printed in chat and from a verified file write. A protocol handshake or deterministic adapter test alone does not establish model behavior. With the same two variables pointing to an isolated local model, run `npm test -- tests/assistant-workspace-qualification.test.ts` to exercise a new workflow requested from Overview, Terminal and the Pipelines catalog. Each case uses a fresh disposable topic copy; it checks the model’s actual tool choice, exact output after approval, idempotence of a repeated approval and isolation from the primary project and sibling topic. The cases skip when no qualification port is supplied.
+
+In an earlier isolated Qwen ACP / gpt-oss:20b qualification of the design-review dialogue, three of five cases passed. Direct file creation and a scheme that explicitly named the next file action each produced one reviewed write; a design-only request produced none. Two older-style schemes did not lead to the expected file proposal: one left delivery implicit, and one followed an earlier file selection but the model returned YAML as text. In the latter case the selected answer reached the model without truncation. Do not assume that transferring the transcript guarantees tool selection.
+
+### Long responses and approvals
+
+Desktop does not impose an overall or inactivity deadline on model responses. **Stop** still cancels a turn, and Desktop reports an actual disconnect or provider failure. Connection checks, individual tools, protocol size limits and adapter/provider-level safeguards still apply. Where a bundled adapter or SDK requires a finite number, its compatibility ceiling is about 25 days; this is not a normal Desktop response deadline.
+
+Desktop does not keep an adapter or MCP call open while it waits for a person. The agent's short `ask_desktop_user` or `propose_action` tool call returns a waiting ID. Desktop owns the question or action and resumes the conversation with the answer or verified result. Saved chats restore pending decisions after restart; temporary chats remain in memory. Closing the panel, changing the active project, sleep, and adapter disconnects do not dismiss a request. Explicit dismiss or clear cancels the pending interaction.
+
+To create a file, the agent submits `propose_action` with `kind: "file.create"`, a workspace-relative `path`, and the complete `text`. The same operation can create a pipeline, a workflow (including a Jinja template), or another eligible text file, irrespective of the open screen. The destination determines the format checks. Ordinary files require an existing parent directory. Desktop does not overwrite existing files, traverse symlinks or publish over an unsaved draft; secret and protected paths remain excluded. Edits and Git conflict resolution use their own operations through the same review mechanism. Plan does not allow workspace writes. Agents cannot approve or reject their own proposals.
+
+Before an approved write, Desktop checks the original workspace and the current file or Git state. It records that the action started before publishing changes and retains the verified result. A duplicate decision does not execute it again. If a crash prevents Desktop from verifying the outcome, it shows it as unknown and never retries the write. An ordinary action continues in text only. A continuation after a question can propose a new action subject to the normal checks.
+
+For supported repair tasks the assistant uses a diagnose → edit → verify loop. It first calls the relevant check, reads the actual finding, and proposes a targeted edit only if repair was requested. The file review also describes the follow-up check. After the edit is saved, the assistant calls the same check against the exact saved revision, without another confirmation. The check is not a hidden part of saving, and Tools records its outcome separately. A new pipeline saved by the assistant for verification starts the same loop with the approved creation; its first Bash result can lead to a targeted repair. Reopening the chat does not restore Auto or replay a claimed check; a fresh edit must follow the current mode and workflow.
+
+This applies to `bash` running `goga pipeline <name> --info` (the configured Goga executable in the current workspace, no stage execution) and `bash_check` parsing an ordinary shell file without executing it. It does not expose arbitrary shell execution. Desktop rejects a changed target or launch configuration and does not reuse the approval on a different revision or command. The assistant should stop on refusal, an infrastructure blocker or no progress, and distinguish a saved file from a successful check.
+
+### Interrupted Codex turns with ChatGPT
+
+Desktop may retry a temporary connection or service failure **before the model has produced output**. It resends only the affected model request, never the question to the agent or an already executed tool call. Other failures show a reason when the provider supplies a recognized one. ChatGPT plan usage errors can arrive inside an HTTP 200 stream after tool calls; the relay distinguishes temporary account/usage availability from plan limits and permission errors. For support, it shows a request reference and bounded protocol metadata, never raw provider text, prompts, files, or credentials. See [ChatGPT plan errors and recovery](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery).
+
+A temporary session renewal failure does not disconnect an otherwise valid ChatGPT account. Desktop may still use the same unexpired token; an expired token, revoked grant or unverifiable identity cannot be used. If preparation fails before the request is sent to the assistant, **Retry request** sends the same question and attachments in the same chat without duplicating its original message. It never carries forward an Auto grant. For older turns without proof that the request was not sent, **Use as draft** restores the last user message for review instead of sending it automatically.
+
+When Desktop has verified tool results, choose **Finish from collected results** on the interrupted answer to request a text-only summary from the same account and model. This is also available after a reviewed write succeeds but the assistant's reply is interrupted; queued messages pause so the recovery is not lost. It cannot call tools, edit files, or create another draft. It may report that the available evidence is insufficient. If the provider is still unavailable, the evidence remains available for another attempt. Desktop does not offer this action for user cancellation, policy refusals, or failures that also block inference on the same account, such as plan limits or denied access.
+
+Recovery evidence is bounded and held only in memory. Starting a new turn, clearing the chat, changing the connection, or quitting Desktop invalidates it. It is not shared between projects or topics.
+
+An Intel build running under Rosetta on Apple Silicon can use Qwen. Desktop verifies Apple’s signature on the one translation library the isolated process must map. A translated Electron build was tested with a Qwen handshake, a local model response and a Desktop tool call; this is not a qualification on native Intel hardware. Use the native Apple Silicon build for Codex, OpenCode and a privately imported Claude runtime.

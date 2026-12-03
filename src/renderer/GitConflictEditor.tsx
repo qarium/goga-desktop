@@ -1,3 +1,4 @@
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useRef } from "react";
@@ -12,9 +13,10 @@ import { TopicModal } from "./TopicsCommon";
 import "./GitConflictEditor.css";
 
 export function GitConflictEditor({
-  conflicts,
+  conflicts, onResultView,
 }: {
   conflicts: GitConflictsState;
+  onResultView?: (view: EditorView | undefined) => void;
 }) {
   useLocale();
   const views = useRef<
@@ -196,7 +198,9 @@ export function GitConflictEditor({
                     onExternalChangeRejected={conflicts.rejectEditorChange}
                     anchors={anchors(side)}
                     onEdit={side === "result" ? conflicts.edit : undefined}
+                    canEdit={side === "result" ? conflicts.canEdit : undefined}
                     onView={(view) => {
+                      if (side === "result") onResultView?.(view ?? undefined);
                       if (view) views.current[side] = view;
                       else delete views.current[side];
                     }}
@@ -379,6 +383,7 @@ export function GitConflictDialogs({
           onClose={conflicts.closeMessage}
         >
           <pre>{conflicts.message.text}</pre>
+          {conflicts.message.source && <FailureHelp {...conflicts.message.source} error={conflicts.message.text}/>}
         </TopicModal>
       )}
     </>

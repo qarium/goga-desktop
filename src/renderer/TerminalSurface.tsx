@@ -4,6 +4,27 @@ import { useLayoutEffect, useRef } from "react";
 import type { ScopeRef } from "../shared/context";
 import type { TerminalAPI } from "../shared/terminal-control";
 import type { TerminalSessionRef } from "../shared/terminal";
+
+const ariaModal =
+  ':is([role="dialog"], [role="alertdialog"])[aria-modal="true"]';
+function hasShellModal(document: Document): boolean {
+  for (const dialog of document.querySelectorAll<HTMLElement>(
+    `dialog[open], ${ariaModal}`,
+  )) {
+    if (dialog instanceof HTMLDialogElement) {
+      if (!dialog.open) continue;
+      if (dialog.matches(":modal")) return true;
+    }
+    if (
+      dialog.matches(ariaModal) &&
+      !dialog.closest('[hidden], [inert], [aria-hidden="true"]') &&
+      (dialog.checkVisibility?.({ visibilityProperty: true }) ?? true)
+    )
+      return true;
+  }
+  return false;
+}
+
 /** Placeholder geometry only. The live xterm belongs to a separate native renderer. */
 export function TerminalSurface(props: {
   api: TerminalAPI;
@@ -31,13 +52,15 @@ export function TerminalSurface(props: {
     };
   }, [props.api, props.visible, scopeKey]);
   useLayoutEffect(() => {
-    if (props.visible === false) return;
+    const document = root.current?.ownerDocument;
+    if (props.visible === false || !document) return;
     let live = true,
+      modalOpen = false,
       previous = "",
       measurement = 0;
     const hide = () => props.api.request({ kind: "hide" }).catch(() => {});
     const measure = () => {
-      if (!live || !root.current) return;
+      if (!live || modalOpen || !root.current) return;
       const box = root.current.getBoundingClientRect();
       const x = Math.max(0, Math.ceil(box.x)),
         y = Math.max(0, Math.ceil(box.y));
@@ -84,6 +107,38 @@ export function TerminalSurface(props: {
           }
         });
     };
+    const syncModal = () => {
+      const blocked = hasShellModal(document);
+      if (blocked === modalOpen) return;
+      modalOpen = blocked;
+      if (blocked) {
+        ++measurement;
+        previous = "";
+        void hide();
+      } else {
+        measure();
+      }
+    };
+    // The terminal is a sibling WebContentsView, above even HTML's top layer.
+    // Preserve the live session, but release its presentation while any shell
+    // modal is open (including dialogs outside the terminal workspace).
+    const modalObserver = new MutationObserver(syncModal);
+    modalObserver.observe(document.body, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: [
+        "open",
+        "role",
+        "aria-modal",
+        "aria-hidden",
+        "hidden",
+        "inert",
+        "class",
+        "style",
+      ],
+    });
+    syncModal();
     const observer =
       typeof ResizeObserver === "undefined"
         ? undefined
@@ -101,6 +156,7 @@ export function TerminalSurface(props: {
     measure();
     return () => {
       live = false;
+      modalObserver.disconnect();
       observer?.disconnect();
       window.removeEventListener("resize", measure);
       window.removeEventListener("scroll", measure, true);

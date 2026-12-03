@@ -33,6 +33,22 @@ const editor = () =>
       .querySelector(".yaml-code-editor")!
       .shadowRoot!.querySelector(".cm-content") as HTMLElement,
   )!;
+it("styles the native scrollbar inside the shared editor's shadow root", () => {
+  render(<YamlEditor value={"key: value\n".repeat(200)} onChange={vi.fn()} />);
+  const scroller = editor().scrollDOM;
+  const root = scroller.getRootNode() as ShadowRoot;
+  expect(root.host.classList.contains("yaml-code-editor")).toBe(true);
+  const styles = [
+    ...Array.from(root.querySelectorAll("style"), (node) => node.textContent),
+    ...(root.adoptedStyleSheets ?? []).flatMap((sheet) =>
+      Array.from(sheet.cssRules, (rule) => rule.cssText),
+    ),
+  ].join("\n");
+  const rules = Array.from(styles.matchAll(/\.cm-scroller\s*\{([^}]+)\}/g), ([, rule]) => rule);
+  expect(rules.join("\n")).toMatch(/scrollbar-width:\s*thin;/);
+  expect(rules.join("\n")).toMatch(/scrollbar-color:\s*#63758e transparent;/);
+});
+
 it.each([
   '# комментарий\nunknown: "🙂"\nbody: |\n  literal\nunfinished: [',
   "a: 1\r\nb: true\r\n",

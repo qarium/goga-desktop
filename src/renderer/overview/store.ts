@@ -1,6 +1,9 @@
 import { t as msg } from "../../shared/i18n";
 import { preparationErrorMessage, documentSaveErrorMessage } from "../preparation-error";
 import type { DesktopAPI } from "../../shared/bridge";
+import type { DesktopDiagnosticOperation } from "../../shared/desktop-diagnostics";
+import { DesktopOperationError } from "../../shared/desktop-operation-failure";
+import type { FailureSource } from "../assistant/failure-evidence";
 import type { ScopeRef } from "../../shared/context";
 import type {
   CellContract,
@@ -11,6 +14,13 @@ import type {
   OverviewFile,
 } from "../../shared/project-overview";
 import type { YamlEditorMemory } from "../YamlEditor";
+import type { createOpenCodeEditorLeaseGate } from "../assistant/opencode-editor-leases";
+
+function sameOverviewOwner(current: ScopeRef, expected: ScopeRef): boolean {
+  if (typeof current === "string" || typeof expected === "string") return current === expected;
+  return (["projectId", "year", "topic", "branch", "contextId", "revision"] as const)
+    .every(key => current[key] === expected[key]);
+}
 
 export type OverviewAPI = Pick<
   DesktopAPI,
@@ -27,6 +37,7 @@ export interface OverviewFileState {
   document: OverviewFile;
   text: string;
   error?: string;
+  failureSource?: FailureSource;
   busy?: boolean;
   changedExternally?: boolean;
   memory: YamlEditorMemory;
@@ -36,25 +47,29 @@ export interface OverviewFileState {
 export interface OverviewState {
   directories: Record<string, OverviewDirectory>;
   directoryErrors: Record<string, string>;
+  directoryFailures: Record<string, FailureSource>;
   directoryBusy: Record<string, boolean>;
   files: Record<string, OverviewFileState>;
   order: string[];
   active: string | null;
   schema: SchemaCell[] | null;
   schemaError: string;
+  schemaFailure?: FailureSource;
   contractCell: string | null;
   contract: CellContract | null;
   contractError: string;
+  contractFailure?: FailureSource;
   contractBusy: boolean;
   refreshing: boolean;
   stale: boolean;
   creationError: string;
+  creationFailure?: FailureSource;
 }
 // Text is consumed by the document surface only. The tree, tabs and close guard
 // observe these flags; they should not retain another copy of a stale draft.
 type FilePresentation = Pick<
   OverviewFileState,
-  "busy" | "error" | "changedExternally" | "memory" | "dirtyOrigin"
+  "busy" | "error" | "failureSource" | "changedExternally" | "memory" | "dirtyOrigin"
 > & { dirty: boolean; exists: boolean };
 type OverviewPresentation = Omit<OverviewState, "files"> & {
   files: Record<string, FilePresentation>;
@@ -62,6 +77,7 @@ type OverviewPresentation = Omit<OverviewState, "files"> & {
 export type OverviewFileRefreshResult =
   "refreshed" | "needs-confirmation" | "failed";
 interface FileRuntime {
+  navigationVersion: number;
   edits: number;
   pending: number;
   available: boolean;
@@ -70,6 +86,14 @@ interface FileRuntime {
 }
 const message = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
+function fileFailure(owner: ScopeRef, diagnosticOperation: DesktopDiagnosticOperation, action: string, error?: unknown): FailureSource {
+  const scope = error instanceof DesktopOperationError ? error.scope : undefined;
+  const matches = scope === owner || (scope != null && typeof scope === "object" && typeof owner === "object" &&
+    scope.projectId === owner.projectId && scope.contextId === owner.contextId && scope.revision === owner.revision &&
+    scope.year === owner.year && scope.topic === owner.topic && scope.branch === owner.branch);
+  return { owner, diagnosticOperation, action, occurrenceId: crypto.randomUUID(),
+    ...(matches && error instanceof DesktopOperationError && { diagnosticRef: error.diagnosticRef }) };
+}
 const dirty = (file: OverviewFileState) => file.text !== file.document.text;
 const parentPath = (path: string) =>
   path.slice(0, Math.max(0, path.lastIndexOf("/")));
@@ -93,18 +117,29 @@ function sameRead(a: unknown, b: unknown): boolean {
   return keys.every((key, i) => key === other[i] && sameRead(left[key], right[key]));
 }
 
+export type OverviewEditorMutationGate = Pick<ReturnType<typeof createOpenCodeEditorLeaseGate>,
+  "beginEditorMutation" | "isLocked">;
+const noReservation = () => {};
+
 /** A small owner-scoped store; disposing an owner makes all late replies inert. */
 export function createOverviewStore(
   api: OverviewAPI,
   scope: ScopeRef,
   onMutation?: () => void,
+  editorLeases?: OverviewEditorMutationGate,
 ) {
   let owner = typeof scope === "string" ? scope : { ...scope };
+  const isPublicationLocked = (path: string) =>
+    editorLeases?.isLocked(owner, path) ?? false;
+  const beginEditorMutation = (scope: ScopeRef, paths: readonly string[]) =>
+    editorLeases ? editorLeases.beginEditorMutation(scope, paths) : noReservation;
+  let navigationVersion = 0;
   let epoch = 0;
   let readEpoch = 0;
   let state: OverviewState = {
     directories: {},
     directoryErrors: {},
+    directoryFailures: {},
     directoryBusy: {},
     files: {},
     order: [],
@@ -133,13 +168,13 @@ export function createOverviewStore(
   const current = (path: string, runtime: FileRuntime) =>
     !disposed && files.get(path) === runtime;
   function presentFile(file: OverviewFileState, previous?: FilePresentation): FilePresentation {
-    const { busy, error, changedExternally, memory, dirtyOrigin } = file;
+    const { busy, error, failureSource, changedExternally, memory, dirtyOrigin } = file;
     const exists = file.document.exists, isDirty = dirty(file);
-    if (previous && previous.busy === busy && previous.error === error &&
+    if (previous && previous.busy === busy && previous.error === error && previous.failureSource === failureSource &&
       previous.changedExternally === changedExternally && previous.memory === memory &&
       previous.dirtyOrigin === dirtyOrigin && previous.exists === exists && previous.dirty === isDirty)
       return previous;
-    return { busy, error, changedExternally, memory, dirtyOrigin, exists, dirty: isDirty };
+    return { busy, error, failureSource, changedExternally, memory, dirtyOrigin, exists, dirty: isDirty };
   }
   const notify = () => { for (const listener of listeners) listener(); };
   const publish = (patch: Partial<OverviewState>) => {
@@ -159,8 +194,10 @@ export function createOverviewStore(
     patch: Partial<OverviewFileState>,
   ) => {
     if (!current(path, runtime)) return;
-    const next = { ...state.files[path], ...patch };
+    const previousText = state.files[path].text;
+    const next = { ...state.files[path], ...("error" in patch ? { failureSource: undefined } : {}), ...patch };
     state = { ...state, files: { ...state.files, [path]: next } };
+    if (patch.text !== undefined && patch.text !== previousText) runtime.navigationVersion = ++navigationVersion;
     const previous = presentation.files[path];
     const view = presentFile(next, previous);
     if (view !== previous)
@@ -189,6 +226,7 @@ export function createOverviewStore(
       return existing;
     }
     const runtime: FileRuntime = {
+      navigationVersion: ++navigationVersion,
       edits: 0,
       pending: 0,
       available: document.exists,
@@ -228,19 +266,22 @@ export function createOverviewStore(
     const existing = directories.get(path);
     if (existing) return existing;
     const requestEpoch = epoch;
-    const requestReadEpoch = readEpoch;
+    const requestReadEpoch = readEpoch, issuedOwner = owner;
     publish({ directoryBusy: { ...state.directoryBusy, [path]: true } });
     const request = (async () => {
       try {
-        const directory = await api.listOverviewDirectory(owner, path);
+        const directory = await api.listOverviewDirectory(issuedOwner, path);
         if (!inReadScope(requestEpoch, requestReadEpoch)) return false;
         const errors = { ...state.directoryErrors };
+        const failures = { ...state.directoryFailures };
         delete errors[path];
+        delete failures[path];
         publish({
           directories: sameRead(state.directories[path], directory)
             ? state.directories
             : { ...state.directories, [path]: directory },
           directoryErrors: errors,
+          directoryFailures: failures,
         });
         return true;
       } catch (error) {
@@ -250,6 +291,7 @@ export function createOverviewStore(
               ...state.directoryErrors,
               [path]: message(error),
             },
+            directoryFailures: { ...state.directoryFailures, [path]: fileFailure(issuedOwner, "file.read", path || ".", error) },
           });
         return false;
       } finally {
@@ -278,8 +320,9 @@ export function createOverviewStore(
         const before = state.files[path];
         if (!all && !discard && dirty(before)) return "needs-confirmation";
         const edits = discard ? requestedEdits : runtime.edits;
+        const issuedOwner = owner;
         try {
-          const document = await api.readOverviewFile(owner, path);
+          const document = await api.readOverviewFile(issuedOwner, path);
           if (
             !inReadScope(requestEpoch, requestReadEpoch) ||
             !current(path, runtime)
@@ -317,6 +360,7 @@ export function createOverviewStore(
             runtime.available = false;
             updateFile(path, runtime, {
               error: message(error),
+              failureSource: fileFailure(issuedOwner, "file.read", path, error),
               changedExternally: true,
             });
           }
@@ -327,24 +371,25 @@ export function createOverviewStore(
   }
   async function loadSchema(): Promise<boolean> {
     const requestEpoch = epoch;
-    const requestReadEpoch = readEpoch;
+    const requestReadEpoch = readEpoch, issuedOwner = owner;
     try {
-      const schema = await api.readOverviewSchema(owner);
+      const schema = await api.readOverviewSchema(issuedOwner);
       if (!inReadScope(requestEpoch, requestReadEpoch)) return false;
-      if (!sameRead(state.schema, schema)) publish({ schema, schemaError: "" });
-      else if (state.schemaError) publish({ schemaError: "" });
+      if (!sameRead(state.schema, schema)) publish({ schema, schemaError: "", schemaFailure: undefined });
+      else if (state.schemaError) publish({ schemaError: "", schemaFailure: undefined });
       return true;
     } catch (error) {
       if (inReadScope(requestEpoch, requestReadEpoch))
-        publish({ schemaError: preparationErrorMessage(error) });
+        publish({ schemaError: preparationErrorMessage(error),
+          schemaFailure: fileFailure(issuedOwner, "overview.read", msg("overview.refreshOverview"), error) });
       return false;
     }
   }
   async function loadContract(cell: string): Promise<boolean> {
-    const request = ++contractRequest;
-    publish({ contractBusy: true, contractError: "" });
+    const request = ++contractRequest, issuedOwner = owner;
+    publish({ contractBusy: true, contractError: "", contractFailure: undefined });
     try {
-      const contract = await api.readOverviewContract(owner, cell);
+      const contract = await api.readOverviewContract(issuedOwner, cell);
       if (
         disposed ||
         request !== contractRequest ||
@@ -359,7 +404,8 @@ export function createOverviewStore(
         request === contractRequest &&
         state.contractCell === cell
       )
-        publish({ contractError: preparationErrorMessage(error) });
+        publish({ contractError: preparationErrorMessage(error),
+          contractFailure: fileFailure(issuedOwner, "overview.read", cell, error) });
       return false;
     } finally {
       if (!disposed && request === contractRequest)
@@ -441,12 +487,15 @@ export function createOverviewStore(
     path: string,
     kind: "file" | "directory",
     text?: string,
+    operation: "file.create" | "file.copy" = "file.create",
   ): Promise<boolean> {
     if (disposed) return false;
-    const requestEpoch = epoch;
-    publish({ creationError: "" });
+    const release = beginEditorMutation(owner, [path]);
+    if (!release) return false;
+    const requestEpoch = epoch, issuedOwner = owner;
     try {
-      const document = await api.createOverviewEntry(owner, path, kind, text);
+      publish({ creationError: "", creationFailure: undefined });
+      const document = await api.createOverviewEntry(issuedOwner, path, kind, text);
       if (!inScope(requestEpoch)) return false;
       if (kind === "file") {
         if (!document?.exists) throw new Error(msg("overview.couldNotCreateFile"));
@@ -455,11 +504,16 @@ export function createOverviewStore(
       await changed(path);
       return !disposed;
     } catch (error) {
-      if (inScope(requestEpoch)) publish({ creationError: message(error) });
+      if (inScope(requestEpoch)) publish({ creationError: message(error),
+        creationFailure: fileFailure(issuedOwner, operation, path) });
       return false;
+    } finally {
+      release();
     }
   }
   return {
+    beginEditorMutation,
+    isPublicationLocked,
     getSnapshot: () => state,
     getPresentation: () => presentation,
     sessionScope: () => owner,
@@ -514,6 +568,42 @@ export function createOverviewStore(
       };
     },
     loadDirectory,
+    /** Complete replacement set for this owner at query time, including hidden drafts. */
+    navigationDocuments(languageForPath: (path: string) => string | null) {
+      return state.order.flatMap(path => {
+        const runtime = files.get(path), file = state.files[path], languageId = languageForPath(path);
+        if (!runtime?.available || !file.document.exists || !languageId ||
+          (dirty(file) && file.dirtyOrigin && !sameOverviewOwner(owner, file.dirtyOrigin))) return [];
+        return [{ path, languageId, version: runtime.navigationVersion, text: file.text }];
+      });
+    },
+    /** Unlike opening a tree item, do not activate a placeholder tab: a refused
+     * read or superseded definition must leave both selection and history alone. */
+    async revealNavigationFile(
+      path: string,
+      valid: () => boolean,
+      beforeReveal: (text: string, diskVersion: string) => boolean,
+    ) {
+      const requestEpoch = epoch, requestReadEpoch = readEpoch;
+      const admissible = () => inReadScope(requestEpoch, requestReadEpoch) && valid();
+      if (!admissible()) return false;
+      const runtime = files.get(path);
+      if (runtime) {
+        const file = state.files[path];
+        if (!runtime.available || runtime.pending || !file.document.exists ||
+          (dirty(file) && file.dirtyOrigin && !sameOverviewOwner(owner, file.dirtyOrigin)) ||
+          !beforeReveal(file.text, file.document.version)) return false;
+        if (state.active !== path) publish({ active: path });
+      } else {
+        try {
+          const document = await api.readOverviewFile(owner, path);
+          if (!admissible() || files.has(path) || !document.exists || document.relativePath !== path ||
+            !beforeReveal(document.text, document.version)) return false;
+          addFile(path, document);
+        } catch { return false; }
+      }
+      return true;
+    },
     async open(path: string) {
       if (disposed) return;
       if (files.has(path)) {
@@ -533,6 +623,7 @@ export function createOverviewStore(
         publish({ active: path });
     },
     edit(path: string, text: string) {
+      if (isPublicationLocked(path)) return;
       const runtime = files.get(path);
       if (!disposed && runtime) {
         runtime.edits++;
@@ -586,47 +677,55 @@ export function createOverviewStore(
         );
       return result;
     },
-    save(path: string, confirmedText?: string): Promise<boolean> {
-      return withFile(path, false, async (runtime) => {
-        const requestEpoch = epoch;
-        const file = state.files[path];
-        if (confirmedText !== undefined && file.text !== confirmedText) {
-          updateFile(path, runtime, {
-            error: msg("overview.thereAreNewEditsReviewThemBeforeSaving"),
-          });
-          return false;
-        }
-        if (!runtime.available || !file.document.exists) {
-          updateFile(path, runtime, {
-            error:
-              file.error ||
-              msg("overview.theFileIsUnavailableReloadItOrSaveACopy"),
-          });
-          return false;
-        }
-        try {
-          const document = await api.saveOverviewFile(
-            owner,
-            path,
-            file.text,
-            file.document.version,
-          );
-          if (!inScope(requestEpoch)) return false;
-          if (current(path, runtime)) {
-            runtime.available = document.exists;
+    async save(path: string, confirmedText?: string): Promise<boolean> {
+      const release = beginEditorMutation(owner, [path]);
+      if (!release) return false;
+      try {
+        return await withFile(path, false, async (runtime) => {
+          const requestEpoch = epoch;
+          const file = state.files[path];
+          if (confirmedText !== undefined && file.text !== confirmedText) {
             updateFile(path, runtime, {
-              document,
-              error: undefined,
-              changedExternally: false,
+              error: msg("overview.thereAreNewEditsReviewThemBeforeSaving"),
             });
+            return false;
           }
-          await changed(path);
-          return !disposed;
-        } catch (error) {
-          updateFile(path, runtime, { error: documentSaveErrorMessage(error) });
-          return false;
-        }
-      });
+          if (!runtime.available || !file.document.exists) {
+            updateFile(path, runtime, {
+              error:
+                file.error ||
+                msg("overview.theFileIsUnavailableReloadItOrSaveACopy"),
+            });
+            return false;
+          }
+          const issuedOwner = owner;
+          try {
+            const document = await api.saveOverviewFile(
+              issuedOwner,
+              path,
+              file.text,
+              file.document.version,
+            );
+            if (!inScope(requestEpoch)) return false;
+            if (current(path, runtime)) {
+              runtime.available = document.exists;
+              updateFile(path, runtime, {
+                document,
+                error: undefined,
+                changedExternally: false,
+              });
+            }
+            await changed(path);
+            return !disposed;
+          } catch (error) {
+            updateFile(path, runtime, { error: documentSaveErrorMessage(error),
+              failureSource: fileFailure(issuedOwner, "file.save", path) });
+            return false;
+          }
+        });
+      } finally {
+        release();
+      }
     },
     refreshFile(
       path: string,
@@ -660,6 +759,7 @@ export function createOverviewStore(
         contractCell: cell,
         contract: state.contractCell === cell ? state.contract : null,
         contractError: "",
+        contractFailure: undefined,
       });
       return loadContract(cell);
     },
@@ -669,6 +769,7 @@ export function createOverviewStore(
         contractCell: null,
         contract: null,
         contractError: "",
+        contractFailure: undefined,
         contractBusy: false,
       });
     },
@@ -696,13 +797,20 @@ export function createOverviewStore(
       });
       return true;
     },
+    async refreshCreatedFileDirectories(expectedOwner: ScopeRef, file?: string) {
+      if (disposed || !sameOverviewOwner(owner, expectedOwner)) return;
+      const requestEpoch = epoch, requestReadEpoch = readEpoch;
+      const loaded = new Set([...Object.keys(state.directories), ...directories.keys()]);
+      const paths = [...loaded].filter(path => file === undefined || path === "" || file.startsWith(path + "/"));
+      await Promise.all(paths.map(async (path) => {
+        // A list already in flight might describe the pre-creation disk.
+        await directories.get(path);
+        if (inReadScope(requestEpoch, requestReadEpoch)) await loadDirectory(path);
+      }));
+    },
     /** Paste adds disk entries; open source drafts and editor history keep their ownership. */
     async applyPaste(paths: string[], expectedOwner: ScopeRef) {
-      const currentOwner = owner;
-      const sameOwner = typeof currentOwner === "string" || typeof expectedOwner === "string"
-        ? currentOwner === expectedOwner
-        : (["projectId", "year", "topic", "branch", "contextId", "revision"] as const).every(key => currentOwner[key] === expectedOwner[key]);
-      if (disposed || !sameOwner) return;
+      if (disposed || !sameOverviewOwner(owner, expectedOwner)) return;
       const requestEpoch = epoch;
       readEpoch++;
       contractRequest++;
@@ -713,6 +821,7 @@ export function createOverviewStore(
         stale: true, refreshing: false, contractBusy: false,
         directoryBusy: Object.fromEntries(Object.keys(state.directoryBusy).map(p => [p, false])),
         directoryErrors: {},
+        directoryFailures: {},
       });
       if (paths.length) onMutation?.();
       for (const p of new Set(paths.map(parentPath))) {
@@ -785,7 +894,7 @@ export function createOverviewStore(
           };
           files.delete(p);
           files.set(target, {
-            ...runtime,
+            ...runtime, navigationVersion: ++navigationVersion,
             available: document.exists,
             trashed: false,
             pending: 0,
@@ -844,6 +953,7 @@ export function createOverviewStore(
                   : null,
               contract: null,
               contractError: "",
+              contractFailure: undefined,
             }
           : {}),
         files: next,
@@ -863,6 +973,7 @@ export function createOverviewStore(
             .map((p) => [p, false]),
         ),
         directoryErrors: {},
+        directoryFailures: {},
       });
       onMutation?.();
       for (const p of new Set([
@@ -877,14 +988,20 @@ export function createOverviewStore(
         );
     },
     create,
-    saveCopy(path: string, destination: string): Promise<boolean> {
-      return withFile(path, false, async (runtime) => {
-        const text = state.files[path].text;
-        const created = await create(destination, "file", text);
-        if (!created && current(path, runtime))
-          updateFile(path, runtime, { error: state.creationError });
-        return created;
-      });
+    async saveCopy(path: string, destination: string): Promise<boolean> {
+      const release = beginEditorMutation(owner, [destination]);
+      if (!release) return false;
+      try {
+        return await withFile(path, false, async (runtime) => {
+          const text = state.files[path].text;
+          const created = await create(destination, "file", text, "file.copy");
+          if (!created && current(path, runtime))
+            updateFile(path, runtime, { error: state.creationError, failureSource: state.creationFailure });
+          return created;
+        });
+      } finally {
+        release();
+      }
     },
     dispose() {
       disposed = true;

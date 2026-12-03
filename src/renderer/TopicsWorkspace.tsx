@@ -1,3 +1,5 @@
+import { t as trAssist } from "../shared/i18n";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { HintButton } from "./ActionHint";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
@@ -561,7 +563,7 @@ export function TopicsWorkspace({
       </div>
       {boardUI.error && (
         <p role="alert" className="error">
-          {boardUI.error}
+          {boardUI.error}<FailureHelp owner={project.id} diagnosticOperation="topic.board.read" action={trAssist("assistantErrors.board")} error={boardUI.error}/>
         </p>
       )}
       {boardUI.selected.size > 0 && (
@@ -591,7 +593,7 @@ export function TopicsWorkspace({
       <LoadingBoundary
         pending={cold}
         background={!!board && !!error}
-        label={tr("topics.loadingTopics")}
+        failureSource={{owner: project.id, action: trAssist("assistantErrors.board"), kind: "errors.visible"}} label={tr("topics.loadingTopics")}
         error={
           board && error
             ? tr("topics.showingTheLastLoadedListCouldNotRefresh", { error: error })
@@ -886,7 +888,7 @@ function TopicCreateLoader(props: {
     <TopicModal title={tr("topics.createTopic")} onClose={props.onClose}>
       <LoadingBoundary
         pending={!error}
-        label={tr("topics.checkingCreationSettings")}
+        failureSource={{owner: props.project.id, diagnosticOperation: "topic.create", action: trAssist("assistantErrors.createTopic"), kind: "errors.visible"}} label={tr("topics.checkingCreationSettings")}
         error={error}
       >
         {null}

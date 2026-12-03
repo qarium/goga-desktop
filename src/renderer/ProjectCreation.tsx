@@ -1,3 +1,6 @@
+import { t as trAssist } from "../shared/i18n";
+import type { FailureSource } from "./assistant/failure-evidence";
+import { FailureHelp } from "./assistant/FailureHelp";
 import type { MessageKey } from "../shared/locale-packs.generated";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
@@ -75,6 +78,8 @@ export function ProjectCreationDialog({
   const [message, setMessage] = useState(""),
     [notice, setNotice] = useState(""),
     [retained, setRetained] = useState("");
+  const [failure, setFailure] = useState<FailureSource>();
+  const creationSource = useRef<FailureSource | undefined>(undefined);
   const [choosing, setChoosing] = useState(false);
   const active = useRef<string | null>(null),
     alive = useRef(true),
@@ -152,7 +157,10 @@ export function ProjectCreationDialog({
         edit("parent", parent);
       }
     } catch (error) {
-      if (alive.current) setMessage(preparationErrorMessage(error));
+      if (alive.current) {
+        setFailure(undefined);
+        setMessage(preparationErrorMessage(error));
+      }
     } finally {
       if (alive.current) setChoosing(false);
     }
@@ -185,6 +193,13 @@ export function ProjectCreationDialog({
       return;
     }
     active.current = id;
+    const source: FailureSource = {
+      owner: null, occurrenceId: id,
+      action: trAssist("assistantErrors.projectCreate"),
+      diagnosticOperation: parsed.data.mode === "clone" ? "project.clone" : "project.create",
+    };
+    creationSource.current = source;
+    setFailure(undefined);
     setErrors({});
     setMessage("");
     setNotice("");
@@ -197,6 +212,7 @@ export function ProjectCreationDialog({
       if (!alive.current || active.current !== id) return;
       // Transport failure is not evidence of cancellation. The host still owns
       // the attempt; keep cancel available instead of silently starting a second.
+      setFailure(source);
       setMessage(
         msg("shell.projectCreationIsUnconfirmedCancelTheOperationOrCheckIts", { value1: String(preparationErrorMessage(error)) }),
       );
@@ -205,6 +221,8 @@ export function ProjectCreationDialog({
   function finish(id: string, result: ProjectCreationResult) {
     if (!alive.current || active.current !== id) return;
     active.current = null;
+    const source = creationSource.current;
+    creationSource.current = undefined;
     setOperation(null);
     setMessage("");
     if (result.status === "success") {
@@ -214,7 +232,10 @@ export function ProjectCreationDialog({
       setRetained(result.retainedPath ?? "");
       if (result.status === "error") {
         if (result.field) setErrors({ [result.field]: result.message });
-        else setMessage(result.message);
+        else {
+          setFailure(source);
+          setMessage(result.message);
+        }
       } else
         setNotice(
           result.retainedPath
@@ -239,6 +260,7 @@ export function ProjectCreationDialog({
       finish(id, await window.goga.cancelProjectCreation(id));
     } catch (error) {
       if (alive.current && active.current === id) {
+        setFailure(creationSource.current);
         setMessage(preparationErrorMessage(error));
         setOperation((current) =>
           current ? { ...current, canCancel: true } : current,
@@ -501,7 +523,8 @@ export function ProjectCreationDialog({
               <AlertCircle size={18} aria-hidden="true" />
               <div>
                 <strong>{msg("shell.creationIncomplete")}</strong>
-                <p>{message}</p>
+                <p>{message}<FailureHelp owner={null} action={trAssist("assistantErrors.projectCreate")}
+                  {...failure} error={message}/></p>
                 {!busy && (
                   <button
                     className="creation-inline-link"

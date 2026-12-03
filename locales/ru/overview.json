@@ -170,5 +170,16 @@
   "showPathOnGraph": "Показать на схеме: {path}",
   "showCellContract": "Показать контракт {path}",
   "showFolderOnGraph": "Показать папку {path} на схеме",
-  "pasteConflictsRemaining": "Осталось совпадений: {count}. Папки объединяются, остальные файлы сохраняются."
+  "pasteConflictsRemaining": "Осталось совпадений: {count}. Папки объединяются, остальные файлы сохраняются.",
+  "navigationFallback": "Навигация по проекту недоступна. Поиск только в этом файле.",
+  "definitionLookupPending": "Ищу определение…",
+  "navigationJavaHomeFallback": "Для Kotlin нужен JDK 17 или новее. Укажите установленный JDK проекта в JAVA_HOME. Поиск только в этом файле.",
+  "navigationGradleHomeFallback": "Gradle этого проекта не найден. Подготовьте его wrapper заранее или укажите установленный Gradle в GRADLE_HOME. Поиск только в этом файле.",
+  "navigationGradleFallback": "Не удалось определить исходные файлы этого модуля Gradle без сети. Поиск только в этом файле.",
+  "navigationToolchainFallback": "Инструменты языка недоступны. Поиск только в этом файле.",
+  "navigationIndexFallback": "Индекс проекта недоступен. Поиск только в этом файле.",
+  "navigationLanguageFallback": "Навигация по проекту не поддерживает этот язык. Поиск только в этом файле.",
+  "navigationCandidates": "Определения в рабочей копии",
+  "navigationMissing": "Определение в этой рабочей копии не найдено.",
+  "navigationCannotOpen": "Не удалось открыть указанное место."
 }

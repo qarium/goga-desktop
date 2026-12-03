@@ -50,3 +50,5 @@ Desktop checks the dashboard response and run ID. If it can verify that the dash
 Use **Reload dashboard**, F5, or ⌘R/Ctrl+R to reload a run's web panel without rebuilding or restarting its process. A build without a web panel still has its output log.
 
 [Back to Goga Desktop](../README.md)
+
+See [Go to definition in Overview](code-navigation.md) for navigation shortcuts and project prerequisites.

@@ -1,7 +1,10 @@
+import { t as trAssist } from "../shared/i18n";
+import { contextRef } from "./topic-context";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useEffect, useRef, useState } from "react";
-import type { WorktreeRecord } from "../shared/worktrees";
+import type { TopicContextRef, WorktreeRecord } from "../shared/worktrees";
 import { TopicModal } from "./TopicsCommon";
 /** Migration is an explicit new owned clone, never conversion or removal. */
 export function ContextMigration({
@@ -14,7 +17,7 @@ export function ContextMigration({
   useLocale();
   const [confirm, setConfirm] = useState(false),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
+    [failure, setFailure] = useState<{ owner: TopicContextRef; message: string; occurrenceId: string }>();
   const flight = useRef(false),
     mounted = useRef(false);
   useEffect(() => {
@@ -27,7 +30,8 @@ export function ContextMigration({
     if (flight.current || !confirm) return;
     flight.current = true;
     setBusy(true);
-    setError("");
+    setFailure(undefined);
+    const owner = contextRef(record);
     try {
       const next = await window.goga.migrateTopicContext({
         projectId: record.projectId,
@@ -43,7 +47,8 @@ export function ContextMigration({
       setConfirm(false);
       onMigrated(next);
     } catch (e) {
-      if (mounted.current) setError(e instanceof Error ? e.message : String(e));
+      if (mounted.current) setFailure({ owner, message: e instanceof Error ? e.message : String(e),
+        occurrenceId: crypto.randomUUID() });
     } finally {
       flight.current = false;
       if (mounted.current) setBusy(false);
@@ -68,9 +73,10 @@ export function ContextMigration({
         >
           <p>{msg("workspace.aSeparateStandaloneCloneWillBeCreatedForTopic")}{record.topic}{msg("workspace.theOldLinkedWorktreeWillNotBeConvertedOrDeleted")}</p>
           <p className="hint">{msg("workspace.thePreviousContextAndDraftsWillBeKeptIfAn")}</p>
-          {error && (
+          {failure && (
             <p className="error" role="alert">
-              {error}
+              {failure.message}<FailureHelp owner={failure.owner} occurrenceId={failure.occurrenceId}
+                diagnosticOperation="topic.copy.migrate" action={trAssist("assistantErrors.migrateTopic")} error={failure.message}/>
             </p>
           )}
           <div className="form-actions">

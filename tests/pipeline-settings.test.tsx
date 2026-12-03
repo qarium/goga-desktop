@@ -5,6 +5,7 @@ import {
   openPrototypeLaunch,
   openPrototypeDocuments,
   executionButton,
+  selectPrototypeOwner,
 } from "./helpers/prototype-context-fixture";
 import { retainedButton } from "./loading-test-helpers";
 // @vitest-environment jsdom
@@ -27,6 +28,10 @@ import {
   createSettingsDocuments,
   documentKey,
 } from "../src/renderer/settings-documents";
+import type { AssistantChat } from "../src/shared/assistant";
+import { t } from "../src/shared/i18n";
+import type { OpenCodeEditorTicket } from "../src/shared/opencode-editor-publication";
+import { topicContextRefSchema } from "../src/shared/worktrees";
 const project = { id: "p", name: "Alpha", path: "/synthetic/alpha" };
 const other = { id: "q", name: "Beta", path: "/synthetic/beta" };
 const raw =
@@ -200,6 +205,72 @@ beforeEach(() => {
   window.goga = api;
 });
 afterEach(cleanup);
+it("lists the file as soon as native publication is confirmed, while the model reply is still pending", async () => {
+  const entry = pipeline("approved-native");
+  const chat: AssistantChat = {
+    backend: "opencode-native-exa", nativeModes: true,
+    handle: "fixture-chat", generation: 0, messages: [],
+  };
+  let reply!: (result: AssistantChat) => void;
+  const answering = new Promise<AssistantChat>(resolve => { reply = resolve; });
+  let accept: ((ticket: OpenCodeEditorTicket) => Promise<unknown>) | undefined;
+  let written: OpenCodeEditorTicket | undefined;
+  api.listProjectPipelines.mockImplementation(async (requested: unknown) => [
+    pipeline("existing"),
+    ...(written && JSON.stringify(requested) === JSON.stringify(written.scope) ? [entry] : []),
+  ]);
+  api.openCodeEditorPublication = {
+    enroll: vi.fn(async () => true),
+    onApprovedTicket(callback: NonNullable<typeof accept>) {
+      accept = callback;
+      return () => { if (accept === callback) accept = undefined; };
+    },
+    submit: vi.fn(async (ticket: OpenCodeEditorTicket) => {
+      written = ticket;
+      return { path: ticket.path, created: true };
+    }),
+  };
+  api.assistant = {
+    listConnections: vi.fn(async () => [{
+      id: "fixture-codex", name: "Fixture", agent: "codex", auth: "chatgpt",
+      endpoint: "", model: "fixture", envKeys: [],
+    }]),
+    open: vi.fn(async () => chat),
+    saveComposer: vi.fn(async () => {}),
+    cancel: vi.fn(async () => {}),
+    permissions: vi.fn(async () => []),
+    send: vi.fn(() => answering),
+  };
+  try {
+    render(<App />);
+    await openFirstProject();
+    await selectPrototypeOwner();
+    await openSettings();
+    await screen.findByRole("button", { name: "Файл .goga/pipelines/existing.yml" });
+    const scope = topicContextRefSchema.parse(api.listProjectPipelines.mock.lastCall[0]);
+    click(t("assistant.name"));
+    const input = await screen.findByRole("textbox", { name: t("assistant.question") });
+    await waitFor(() => expect(api.assistant.open).toHaveBeenCalledWith(scope, "fixture-codex"));
+    const question = "Create an approved pipeline";
+    fireEvent.change(input, { target: { value: question } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(api.assistant.send).toHaveBeenCalledOnce());
+    const label = "Файл " + entry.path;
+    expect(screen.queryByRole("button", { name: label })).toBeNull();
+    const ticket = { id: "4878adb0-4b3a-4dfa-bde1-c5e34e5906a6", scope, path: entry.path };
+    await act(async () => expect(await accept!(ticket)).toEqual({ path: entry.path, created: true }));
+    expect(api.openCodeEditorPublication.submit).toHaveBeenCalledExactlyOnceWith(ticket);
+    await screen.findByRole("button", { name: label });
+    expect(api.assistant.send).toHaveBeenCalledOnce();
+    expect(screen.queryByText("Model reply arrived")).toBeNull();
+  } finally {
+    await act(async () => reply({ ...chat, messages: [
+      { role: "user", text: "Create an approved pipeline" },
+      { role: "assistant", text: "Model reply arrived" },
+    ] }));
+  }
+});
+
 it("lists real pipeline files, protects unsupported files and automatically opens selected exact raw source", async () => {
   await setup();
   expect(api.readProjectDocument).not.toHaveBeenCalled();

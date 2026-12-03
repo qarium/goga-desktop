@@ -1,3 +1,5 @@
+import { FailureHelp } from "../assistant/FailureHelp";
+import type { FailureSource } from "../assistant/failure-evidence";
 import { t as msg } from "../../shared/i18n";
 import { useLocale } from "../useLocale";
 import { useRef, useLayoutEffect } from "react";
@@ -36,6 +38,7 @@ function Pair({ pair }: { pair: ContractPair }) {
   );
 }
 export function ContractPane({
+  failureSource,
   cell,
   data,
   busy,
@@ -52,6 +55,7 @@ export function ContractPane({
   inline = false,
   positions,
 }: {
+  failureSource?: FailureSource;
   cell: SchemaCell;
   data: CellContract | null;
   busy: boolean;
@@ -118,7 +122,7 @@ export function ContractPane({
       )}
       {error && (
         <div className="ov-notice" role="alert">
-          {error}
+          {error}{failureSource && <FailureHelp {...failureSource} error={error}/> }
           <button onClick={onRetry}>{msg("overview.retry")}</button>
         </div>
       )}

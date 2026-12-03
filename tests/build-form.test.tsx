@@ -563,7 +563,10 @@ it("late rejection for the missing old plan cannot replace the selected valid pl
   expect(screen.queryByText(/ещё не создан/)).toBeNull();
   expect(screen.getByText("План доступен")).toBeTruthy();
 });
-it("does not display Electron transport details on context CLI failure", async () => {
+it("hides Electron transport details and does not invent diagnostic refs on context CLI failure", async () => {
+  const reportDiagnosticFailure = vi.fn();
+  const verifyDiagnosticFailure = vi.fn(async () => true);
+  api.assistant = { reportDiagnosticFailure, verifyDiagnosticFailure };
   api.buildContext.mockRejectedValue(
     Error(
       "Error invoking remote method 'goga:build-context': Error: Не удалось выполнить команду Goga. Проверьте исполняемый файл.",
@@ -574,8 +577,13 @@ it("does not display Electron transport details on context CLI failure", async (
     "Не удалось выполнить команду Goga. Проверьте исполняемый файл.",
   );
   expect(document.body.textContent).not.toContain("Error invoking");
+  expect(reportDiagnosticFailure).not.toHaveBeenCalled();
+  expect(verifyDiagnosticFailure).not.toHaveBeenCalled();
 });
-it("file chooser does not leak path markers or IPC wrappers on denied directory", async () => {
+it("file chooser keeps a legacy denied directory readable without inventing diagnostic refs", async () => {
+  const reportDiagnosticFailure = vi.fn();
+  const verifyDiagnosticFailure = vi.fn(async () => true);
+  api.assistant = { reportDiagnosticFailure, verifyDiagnosticFailure };
   api.listBuildFiles.mockRejectedValue(
     Error(
       "Error invoking remote method 'goga:list-build-files': Error: [build-plan:denied]",
@@ -586,6 +594,8 @@ it("file chooser does not leak path markers or IPC wrappers on denied directory"
   fireEvent.click(screen.getByRole("button", { name: "Выбрать файл…" }));
   await screen.findByText(/Нет доступа/);
   expect(document.body.textContent).not.toMatch(/Error invoking|build-plan:/);
+  expect(reportDiagnosticFailure).not.toHaveBeenCalled();
+  expect(verifyDiagnosticFailure).not.toHaveBeenCalled();
 });
 it("Назад means parent directory, not browsing history; chooser still starts at root", async () => {
   mount();

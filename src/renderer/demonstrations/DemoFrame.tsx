@@ -33,7 +33,7 @@ type FrameProps = {
   showId: string;
   tabId?: string | null;
   disabled: boolean;
-  onError: (m: string) => void;
+  onError: (m: string, operation?: "demo.input" | "demo.selection.copy") => void;
 };
 export function DemoFrame(props: FrameProps) {
   return (
@@ -183,7 +183,7 @@ function Surface({ showId, tabId, disabled, onError }: FrameProps) {
             }
           } catch (error) {
             if (ready() && task.owner === painted.current)
-              latest.current.onError(demoError(error));
+              latest.current.onError(demoError(error), "copy" in task ? "demo.selection.copy" : "demo.input");
             queue.current.length = 0;
             cancelDrags();
             cancelCopy();

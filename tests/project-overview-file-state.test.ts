@@ -210,3 +210,26 @@ it("does not start later paste refresh reads in a new revision if scope changes 
   expect(api.listOverviewDirectory).not.toHaveBeenCalled();
   expect(api.readOverviewSchema).not.toHaveBeenCalled();
 });
+
+it("flushes current-text versions on edit, reload, rename, trash and close, never saving for a query", async () => {
+  const { store, api } = setup();
+  const docs = () => store.navigationDocuments(path => path.endsWith(".ts") ? "typescript" : null);
+  await store.open("src/a.ts"); await store.open("readme.md");
+  const first = docs()[0];
+  store.edit("src/a.ts", "// hidden draft\n");
+  const edited = docs()[0];
+  expect(edited).toMatchObject({ path: first.path, languageId: "typescript", text: "// hidden draft\n" });
+  expect(edited.version).toBeGreaterThan(first.version);
+  await store.applyFileAction("rename", ["src"], "next");
+  expect(docs()).toHaveLength(1);
+  expect(docs()[0]).toMatchObject({ path: "next/a.ts", text: edited.text });
+  await store.refreshFile("next/a.ts", true);
+  expect(docs()[0].version).toBeGreaterThan(edited.version);
+  expect(docs()[0].text).toBe("disk");
+  await store.open("b.ts"); store.edit("b.ts", "retained after trash");
+  await store.applyFileAction("trash", ["b.ts"]);
+  expect(docs().map(d => d.path)).toEqual(["next/a.ts"]);
+  store.close(["next/a.ts"]);
+  expect(docs()).toEqual([]);
+  expect(api.saveOverviewFile).not.toHaveBeenCalled();
+});

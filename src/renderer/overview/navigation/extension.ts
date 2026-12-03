@@ -1,3 +1,4 @@
+import type { ProjectNavigation } from "./project";
 import { t as msg } from "../../../shared/i18n";
 import {
   StateEffect,
@@ -40,12 +41,15 @@ import { navigationTheme } from "./theme";
 export interface NavigationOptions extends NavigationConfiguration {
   languageId: NavigationLanguage | null;
   resolve?: LocalResolver;
+  project?: () => ProjectNavigation | undefined;
+  path?: string;
   onReport?: (presentation: NavigationPresentation) => void;
   modifier?: "meta" | "ctrl" | null;
 }
 interface Popup {
-  result: NavigationResult;
-  origin: NavigationOrigin;
+  targets: Pick<NavigationTarget, "name" | "signature" | "line" | "owner">[];
+  choose: (index: number) => void;
+  project: boolean;
   doc: Text;
   revision: number;
   tooltip: Tooltip;
@@ -89,6 +93,7 @@ export function createNavigation(
     timer: ReturnType<typeof setTimeout> | null = null;
     lastPoint: { x: number; y: number } | null = null;
     message = "";
+    lookup = 0;
     lastReport: NavigationPresentation | null = null;
     readonly modifier: "meta" | "ctrl";
     constructor(readonly view: EditorView) {
@@ -123,7 +128,9 @@ export function createNavigation(
     }
     get ready() {
       return (
-        this.active && configuration.ready && configuration.languageId !== null
+        this.active &&
+        (configuration.ready || !!options.project?.()) &&
+        configuration.languageId !== null
       );
     }
     isModified(event: MouseEvent | KeyboardEvent) {
@@ -142,7 +149,9 @@ export function createNavigation(
         supported: configuration.languageId !== null,
         ready: this.ready,
         canBack:
-          this.active && this.view.state.field(navigationHistory).length > 0,
+          this.active &&
+          (options.project?.()?.canBack() ??
+            this.view.state.field(navigationHistory).length > 0),
         message: this.message,
       };
       const previous = this.lastReport;
@@ -158,7 +167,11 @@ export function createNavigation(
       }
     }
     update(update: ViewUpdate) {
+      if (update.docChanged || update.selectionSet)
+        options.project?.()?.cancel();
       if (update.docChanged) {
+        if (options.path)
+          options.project?.()?.map(options.path, update.changes);
         this.revision++;
         this.resetTransient();
         this.message = "";
@@ -293,18 +306,64 @@ export function createNavigation(
       if (!this.ready) return false;
       this.close();
       this.message = "";
+      const project = options.project?.();
+      if (project) {
+        const tell = (message: string) => {
+          this.message = message;
+          this.report();
+        };
+        const visit = ++this.lookup;
+        const initial = this.view.state;
+        const progress = msg("overview.definitionLookupPending");
+        const waiting = setTimeout(() => {
+          if (visit === this.lookup && this.active && this.view.state.doc === initial.doc &&
+              this.view.state.selection.eq(initial.selection)) tell(progress);
+        }, 300);
+        void project.go(this.view, position, origin, {
+          fallback: (notice) => this.goLocal(position, origin, notice),
+          message: tell,
+          choose: (targets, select) => {
+            this.showPopup(
+              targets.map((t) => ({
+                name: t.path,
+                signature: t.path,
+                line: t.start.line + 1,
+              })),
+              position,
+              (i) => {
+                this.close();
+                select(targets[i]);
+              },
+              true,
+            );
+          },
+        }).finally(() => {
+          clearTimeout(waiting);
+          if (this.alive && visit === this.lookup && this.message === progress) tell("");
+        });
+        return true;
+      }
+      this.goLocal(position, origin, "");
+      return true;
+    }
+    goLocal(position: number, origin: NavigationOrigin, notice: string) {
+      this.message = notice;
       const result = this.resolve(position);
       if (result.kind === "resolved" && result.targets.length === 1)
-        this.jump(result.targets[0], origin);
+        this.jump(result.targets[0], origin, notice);
       else if (result.kind === "candidates" && result.targets.length)
-        this.open(result, position, origin);
+        this.showPopup(result.targets, position, (i) =>
+          this.jump(result.targets[i], origin, notice),
+        );
       else {
-        this.message = unavailableMessage(result.reason);
+        this.message = [notice, unavailableMessage(result.reason)]
+          .filter(Boolean)
+          .join(" ");
         this.report();
       }
       return true;
     }
-    jump(target: NavigationTarget, origin: NavigationOrigin) {
+    jump(target: NavigationTarget, origin: NavigationOrigin, notice: string) {
       const state = this.view.state;
       if (
         !this.ready ||
@@ -320,15 +379,21 @@ export function createNavigation(
         Math.min(origin.anchor, origin.head) !== target.from ||
         Math.max(origin.anchor, origin.head) !== target.to
       ) {
-        effects.push(
-          pushNavigationOrigin.of({ anchor: origin.anchor, head: origin.head }),
-        );
+        const project = options.project?.();
+        if (project && options.path) project.remember(options.path, origin);
+        else
+          effects.push(
+            pushNavigationOrigin.of({
+              anchor: origin.anchor,
+              head: origin.head,
+            }),
+          );
       }
       foldedRanges(state).between(target.from, target.to, (from, to) => {
         effects.push(unfoldEffect.of({ from, to }));
       });
       this.resetTransient();
-      this.message = "";
+      this.message = notice;
       effects.push(refresh.of(null));
       this.view.dispatch({
         selection: { anchor: target.from, head: target.to },
@@ -338,6 +403,16 @@ export function createNavigation(
     }
     back(): boolean {
       if (!this.active) return false;
+      const project = options.project?.();
+      if (project) {
+        this.close();
+        this.message = "";
+        void project.back(this.view, (message) => {
+          this.message = message;
+          this.report();
+        });
+        return true;
+      }
       const origin = this.view.state.field(navigationHistory).at(-1);
       if (!origin) return false;
       this.resetTransient();
@@ -358,10 +433,16 @@ export function createNavigation(
       this.view.focus();
       return true;
     }
-    open(result: NavigationResult, position: number, origin: NavigationOrigin) {
+    showPopup(
+      targets: Popup["targets"],
+      position: number,
+      choose: (index: number) => void,
+      project = false,
+    ) {
       this.popup = {
-        result,
-        origin: { anchor: origin.anchor, head: origin.head },
+        targets,
+        choose,
+        project,
         doc: this.view.state.doc,
         revision: this.revision,
         tooltip: { pos: position, create: createTooltip, clip: false },
@@ -379,10 +460,11 @@ export function createNavigation(
         popup.doc === this.view.state.doc;
       const tooltip = createCandidateTooltip(
         this.view,
-        popup.result.targets,
+        popup.targets,
         valid,
-        (target) => this.jump(target, popup.origin),
+        (target) => popup.choose(popup.targets.indexOf(target)),
         () => this.close(),
+        popup.project,
       );
       popup.dom = tooltip.dom;
       return tooltip;
@@ -430,12 +512,22 @@ export function createNavigation(
     close: (view) => view.plugin(plugin)?.close(),
     canBack: (view) =>
       !!view.plugin(plugin)?.active &&
-      (view.state.field(navigationHistory, false)?.length ?? 0) > 0,
+      (options.project?.()?.canBack() ??
+        (view.state.field(navigationHistory, false)?.length ?? 0) > 0),
     configure(view, next) {
       const instance = view.plugin(plugin);
       if (!instance?.alive) return;
+      const previous = configuration;
       configuration = { ...configuration, ...next };
-      instance.configure();
+      // Grammar loads asynchronously. The project result/chooser does not depend
+      // on that parser and must survive its installation.
+      if (
+        options.project?.() &&
+        previous.active === configuration.active &&
+        previous.languageId === configuration.languageId
+      )
+        instance.report();
+      else instance.configure();
     },
   };
 }
@@ -450,20 +542,28 @@ function unavailableMessage(reason?: string): string {
     case "candidate-limit":
     case "index-budget-exceeded":
     case "parse-budget-exceeded":
-      return msg("workspace.navigationUnavailableTheLocalAnalysisLimitWasExceeded");
+      return msg(
+        "workspace.navigationUnavailableTheLocalAnalysisLimitWasExceeded",
+      );
     case "unsupported-language":
       return msg("workspace.navigationIsUnavailableForThisLanguage");
     case "unsupported-syntax-region":
     case "opaque-raw-string":
     case "untrustworthy-scope":
     case "incomplete-call":
-      return msg("workspace.navigationUnavailableThisFragmentCouldNotBeReliablyParsed");
+      return msg(
+        "workspace.navigationUnavailableThisFragmentCouldNotBeReliablyParsed",
+      );
     case "shadowed-or-dynamic-binding":
     case "dynamic-with-scope":
     case "wildcard-import":
-      return msg("workspace.navigationUnavailableTheLocalDefinitionIsShadowedOrAmbiguous");
+      return msg(
+        "workspace.navigationUnavailableTheLocalDefinitionIsShadowedOrAmbiguous",
+      );
     case "unknown-receiver-no-local-candidates":
-      return msg("workspace.navigationUnavailableTheObjectTypeIsUnknownAndThereAre");
+      return msg(
+        "workspace.navigationUnavailableTheObjectTypeIsUnknownAndThereAre",
+      );
     case "not-a-supported-identifier":
     case "not-an-expression-reference":
     case "non-expression-position":
@@ -474,6 +574,8 @@ function unavailableMessage(reason?: string): string {
     case "string-content":
       return msg("workspace.placeTheCursorOnANameWhereItIsUsed");
     default:
-      return msg("workspace.navigationUnavailableNoDefinitionWasFoundInThisFile");
+      return msg(
+        "workspace.navigationUnavailableNoDefinitionWasFoundInThisFile",
+      );
   }
 }

@@ -185,6 +185,9 @@ small {
   background: #0d1323;
   -webkit-app-region: drag;
 }
+.titlebar :is(.notification-bell, .assistant-header) {
+  background: var(--surface);
+}
 .wordmark {
   font-size: 21px;
   font-weight: 650;
@@ -862,7 +865,8 @@ code {
   flex-wrap: wrap;
   align-items: stretch;
 }
-:is(.task-reload-dialog, .topic-dialog) .form-actions:has(> button:nth-of-type(3)) {
+:is(.task-reload-dialog, .topic-dialog) .form-actions:has(> button:nth-of-type(3)),
+.document-delete-dialog > .form-actions {
   justify-content: flex-end;
   gap: 8px;
 }
@@ -1704,10 +1708,22 @@ code {
 
 /* Keep the selected workspace visible without moving the native dashboard. */
 .run-context > .workspace-path {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 4px;
+  flex: 0 1 auto;
+}
+.run-context > .workspace-path-copyable {
+  min-width: 32px;
+}
+.workspace-path-text {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  flex: 0 1 auto;
+}
+.run-context .workspace-path-copied {
+  color: var(--feedback-ok-fg);
 }
 .run-context > .workspace-path:not(:last-child) {
   max-width: 40%;

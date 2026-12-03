@@ -1,3 +1,4 @@
+import { FailureHelp } from "./assistant/FailureHelp";
 import { HintButton } from "./ActionHint";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
@@ -366,7 +367,7 @@ export function ProjectDocuments({
       {error && (
         <>
           <p className="error" role="alert">
-            {error}
+            {error}<FailureHelp owner={scope} diagnosticOperation="file.read" action=".goga/tools/" error={error}/>
           </p>
           <button onClick={() => setAttempt((value) => value + 1)}>{msg("project.retryLoading")}</button>
         </>

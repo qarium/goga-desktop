@@ -1,13 +1,35 @@
-import { it, expect, vi, beforeEach } from "vitest";
+import { it, expect, vi, beforeEach, afterEach } from "vitest";
 import { readFileSync } from "node:fs";
-const { signAsync, verifyNativeFiles } = vi.hoisted(() => ({
-  signAsync: vi.fn<(options: any) => Promise<void>>(async () => {}),
-  verifyNativeFiles: vi.fn(async (..._args: any[]) => {}),
-}));
+const { signAsync, verifyNativeFiles, copyAssistantModules } = vi.hoisted(
+  () => ({
+    signAsync: vi.fn<(options: any) => Promise<void>>(async () => {}),
+    verifyNativeFiles: vi.fn(async (..._args: any[]) => {}),
+    copyAssistantModules: vi.fn(async (_app: string, _project: string) => {}),
+  }),
+);
 vi.mock("@electron/osx-sign", () => ({ signAsync }));
+// The packaging contract exercises the real copy and its pinned hashes on disk.
+vi.mock("../scripts/assistant-package.mjs", async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  copyAssistantModules,
+}));
 vi.mock("../scripts/terminal-native-build.mjs", async (original) => ({
   ...(await original<Record<string, unknown>>()),
   verifyNativeFiles,
+}));
+const navigationNative = ["/fixture/navigation/gopls"];
+const { copyNavigation, verifyNavigationSignatures } = vi.hoisted(() => ({
+  copyNavigation: vi.fn(),
+  verifyNavigationSignatures: vi.fn(),
+}));
+vi.mock("../scripts/navigation/package.mjs", () => ({
+  copyNavigation,
+  verifyNavigationSignatures,
+}));
+const { copyLocalKotlin } = vi.hoisted(() => ({ copyLocalKotlin: vi.fn() }));
+vi.mock("../scripts/navigation/local-kotlin.mjs", async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  copyLocalKotlin,
 }));
 const hookPath = "../scripts/sign-local.mjs";
 const pkg = JSON.parse(
@@ -18,13 +40,21 @@ const context = () => ({
   arch: process.arch === "arm64" ? 3 : 1,
   appOutDir: "/fixture/output",
   packager: {
+    projectDir: "/fixture/project",
     appInfo: { productFilename: "Goga Desktop" },
     config: { mac: { identity: null, notarize: false } },
   },
 });
+afterEach(() => vi.unstubAllEnvs());
 beforeEach(() => {
+  vi.stubEnv("GOGA_BUILD_NAVIGATION", "1");
+  vi.stubEnv("GOGA_LOCAL_KOTLIN_CANDIDATE", undefined);
+  copyLocalKotlin.mockReset();
   signAsync.mockReset().mockResolvedValue(undefined);
+  copyNavigation.mockReset().mockResolvedValue([...navigationNative]);
+  verifyNavigationSignatures.mockReset();
   verifyNativeFiles.mockReset().mockResolvedValue(undefined);
+  copyAssistantModules.mockReset().mockResolvedValue(undefined);
 });
 it("requires explicit certificate-free signing in packaged builds", () => {
   expect(pkg.build.afterPack).toBe("scripts/sign-local.mjs");
@@ -50,12 +80,26 @@ it("signs nested bundle without certificate lookup, profiles, timestamp, or new 
     "/fixture/output/Goga Desktop.app/Contents/Resources/terminal/terminal-inspect",
     "/fixture/output/Goga Desktop.app/Contents/Resources/app.asar.unpacked/node_modules/node-pty/build/Release/pty.node",
     "/fixture/output/Goga Desktop.app/Contents/Resources/app.asar.unpacked/node_modules/node-pty/build/Release/spawn-helper",
+    ...navigationNative,
   ]);
   expect(verifyNativeFiles).toHaveBeenCalledWith(
-    options.binaries,
+    options.binaries.slice(0, 3),
     process.arch,
   );
+  expect(copyNavigation).toHaveBeenCalledWith(
+    options.app,
+    "/fixture/project",
+    process.arch,
+  );
+  expect(verifyNavigationSignatures).toHaveBeenCalledWith(navigationNative);
+  expect(copyAssistantModules).toHaveBeenCalledWith(
+    options.app,
+    "/fixture/project",
+  );
   expect(verifyNativeFiles.mock.invocationCallOrder[0]).toBeLessThan(
+    copyAssistantModules.mock.invocationCallOrder[0],
+  );
+  expect(copyAssistantModules.mock.invocationCallOrder[0]).toBeLessThan(
     signAsync.mock.invocationCallOrder[0],
   );
   expect(options.keychain).toBeUndefined();
@@ -95,4 +139,68 @@ it("refuses missing or foreign native binaries before signing", async () => {
   verifyNativeFiles.mockRejectedValueOnce(Error("native mismatch"));
   await expect(signLocal(context())).rejects.toThrow("native mismatch");
   expect(signAsync).not.toHaveBeenCalled();
+});
+
+it("does not start signing while assistant resources are being prepared", async () => {
+  const { default: signLocal } = await import(hookPath);
+  let prepared!: () => void;
+  let started!: () => void;
+  const preparing = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  copyAssistantModules.mockImplementationOnce(() => {
+    started();
+    return new Promise<void>((resolve) => {
+      prepared = resolve;
+    });
+  });
+  const packaged = signLocal(context());
+  await preparing;
+  expect(signAsync).not.toHaveBeenCalled();
+  prepared();
+  await packaged;
+  expect(signAsync).toHaveBeenCalledTimes(1);
+});
+
+it("refuses to sign when assistant resources fail the integrity check", async () => {
+  const { default: signLocal } = await import(hookPath);
+  copyAssistantModules.mockRejectedValueOnce(
+    Error("adapter integrity mismatch"),
+  );
+  await expect(signLocal(context())).rejects.toThrow(
+    "adapter integrity mismatch",
+  );
+  expect(signAsync).not.toHaveBeenCalled();
+});
+
+it("does not copy unqualified navigation runtimes into a normal build", async () => {
+  vi.stubEnv("GOGA_BUILD_NAVIGATION", undefined);
+  const { default: signLocal } = await import(hookPath);
+  await signLocal(context());
+  expect(copyNavigation).not.toHaveBeenCalled();
+  expect(verifyNavigationSignatures).not.toHaveBeenCalled();
+  expect(signAsync.mock.calls[0][0].binaries).not.toContain(
+    navigationNative[0],
+  );
+});
+
+it("signs and verifies extracted JNI libraries only for the local directory candidate", async () => {
+  vi.stubEnv("GOGA_LOCAL_KOTLIN_CANDIDATE", "1");
+  vi.stubEnv("CI", undefined);
+  vi.stubEnv("GITHUB_ACTIONS", undefined);
+  const files = [
+    "libjnidispatch.dylib",
+    "libsqlitejdbc.dylib",
+    "libjansi.dylib",
+  ].map((n) => "/fixture/kotlin/native/" + n);
+  copyLocalKotlin.mockResolvedValue(files);
+  const { default: signLocal } = await import(hookPath);
+  await signLocal({ ...context(), targets: [] });
+  expect(copyLocalKotlin).toHaveBeenCalledTimes(1);
+  expect(signAsync.mock.calls[0][0].binaries).toEqual(
+    expect.arrayContaining(files),
+  );
+  expect(verifyNavigationSignatures).toHaveBeenCalledWith(
+    expect.arrayContaining(files),
+  );
 });

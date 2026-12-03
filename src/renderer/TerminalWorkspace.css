@@ -217,12 +217,6 @@
   margin: 4px;
 }
 
-/* Same glyph and scale as the topics list refresh action. */
-.terminal-refresh-icon {
-  font-size: 20px;
-  line-height: 1;
-}
-
 .terminal-session-loading {
   flex: 1;
   min-height: 180px;

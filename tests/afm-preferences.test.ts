@@ -92,23 +92,29 @@ it("teardown stops delayed theme mutations", async () => {
   await Promise.resolve();
   expect(document.documentElement.dataset.theme).toBe("light");
 });
-it("hides embedded theme, branding and duplicate notification bell, keeping other header controls", () => {
-  document.body.innerHTML = `<style>${AFM_EMBEDDED_STYLE}</style><header id="header" class="global-header"><div class="gh-left"><div class="gh-mark">Logo</div><div class="gh-wordmark">Wordmark</div><div class="gh-flow">Flow</div></div><div class="gh-right header-actions"><div class="gh-theme-seg" role="group" aria-label="Theme mode"><button>Light</button></div><button id="bell">Bell</button><button id="files">Files</button><button id="agent">Agent</button><span id="status">Online</span><div id="metrics">Metrics</div></div></header>`;
-  expect(
-    getComputedStyle(document.querySelector(".gh-theme-seg")!).display,
-  ).toBe("none");
-  expect(getComputedStyle(document.querySelector("#bell")!).display).toBe("none");
-  for (const selector of [
-    ".gh-flow",
-    ".gh-right",
-    "#files",
-    "#agent",
-    "#status",
-    "#metrics",
-  ])
-    expect(
-      getComputedStyle(document.querySelector(selector)!).display,
-    ).not.toBe("none");
+it("hides only the embedded header's Files action, branding, theme and bell", () => {
+  document.body.innerHTML = `
+    <header id="header" class="global-header">
+      <div class="gh-left"><div class="gh-mark">Logo</div><div class="gh-wordmark">Wordmark</div><div class="gh-flow">Flow</div></div>
+      <div class="gh-right header-actions">
+        <div class="gh-theme-seg" role="group" aria-label="Theme mode"><button>Light</button></div>
+        <button id="bell">Bell</button>
+        <button class="icon-btn gh-files-btn" aria-label="Open project files">Files</button>
+        <button id="agent">Agent</button><span id="status">Online</span><div id="metrics">Metrics</div>
+      </div>
+    </header>
+    <section class="feed-composer"><button aria-label="Attach">Attach</button></section>
+    <section role="menu"><button role="menuitem">Reference project file</button></section>`;
+  const display = (selector: string) => getComputedStyle(document.querySelector(selector)!).display;
+  // Standalone AFM does not receive Desktop's stylesheet.
+  expect(display("button.gh-files-btn")).not.toBe("none");
+  const style = document.createElement("style");
+  style.textContent = AFM_EMBEDDED_STYLE;
+  document.body.appendChild(style);
+  for (const selector of [".gh-mark", ".gh-wordmark", ".gh-theme-seg", "#bell", "button.gh-files-btn"])
+    expect(display(selector)).toBe("none");
+  for (const selector of [".gh-flow", ".gh-right", "#agent", "#status", "#metrics", "[aria-label=Attach]", "[role=menuitem]"])
+    expect(display(selector)).not.toBe("none");
 });
 
 it("pagehide disconnects initialization observers when view is closed", async () => {

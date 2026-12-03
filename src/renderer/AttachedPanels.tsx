@@ -1,3 +1,5 @@
+import { t as trAssist } from "../shared/i18n";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { HintButton } from "./ActionHint";
 import { PopupClose } from "./PopupClose";
 import { t as msg, getLocale } from "../shared/i18n";
@@ -53,7 +55,7 @@ export function AttachPanelDialog({
     pending = useRef<string | null>(null);
   const [url, setURL] = useState(""),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
+    [failure, setFailure] = useState<{ message: string; ref?: string }>();
   useLayoutEffect(() => {
     const d = dialog.current!;
     d.showModal();
@@ -70,16 +72,22 @@ export function AttachPanelDialog({
     const key = crypto.randomUUID();
     pending.current = key;
     setBusy(true);
-    setError("");
+    setFailure(undefined);
     try {
       const r = await window.goga.attachDashboard(scope, url, key);
       if (pending.current !== key) return;
       pending.current = null;
-      onOpen(r);
+      if ("diagnosticFailure" in r) {
+        setBusy(false);
+        setFailure(r.diagnosticFailure);
+        requestAnimationFrame(() => field.current?.focus());
+      } else {
+        onOpen(r);
+      }
     } catch (e) {
       if (pending.current === key) {
         setBusy(false);
-        setError(preparationErrorMessage(e));
+        setFailure({ message: preparationErrorMessage(e) });
         pending.current = null;
         requestAnimationFrame(() => field.current?.focus());
       }
@@ -119,9 +127,9 @@ export function AttachPanelDialog({
           />
         </label>
         <p className="hint">{msg("workspace.thePanelWillAppearHere")}{ownerLabel}{msg("workspace.attachingDoesNotGrantControlOverTheProcessClosingThe")}</p>
-        {error && (
+        {failure && (
           <p className="error" role="alert">
-            {error}
+            {failure.message}<FailureHelp owner={scope} action={trAssist("assistantErrors.dashboard")} error={failure.message} kind="runs.failure" diagnosticRef={failure.ref}/>
           </p>
         )}
         <footer>

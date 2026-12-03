@@ -144,16 +144,24 @@ it.each([null, "", "zsh", "/bin/fish", "/missing/zsh"])(
     ).rejects.toThrow(/оболочк/i);
   },
 );
-it("supports bash with the same login interactive policy", async () => {
+it("uses a unique zsh marker per launch without exporting it into the shell environment", async () => {
   const f = await fixture();
-  expect(
-    (
-      await prepareTerminalEnvironment(primary, f.resolve, {
-        ...system,
-        accountShell: () => "/bin/bash",
-      })
-    ).args,
-  ).toEqual(["-l", "-i"]);
+  const first = await prepareTerminalEnvironment(primary, f.resolve, system);
+  const second = await prepareTerminalEnvironment(primary, f.resolve, system);
+  expect(first.commandToken).toMatch(/^[a-f0-9]{32}$/);
+  expect(second.commandToken).toMatch(/^[a-f0-9]{32}$/);
+  expect(second.commandToken).not.toBe(first.commandToken);
+  expect(Object.values(first.env)).not.toContain(first.commandToken);
+  expect(Object.values(second.env)).not.toContain(second.commandToken);
+});
+it("supports bash with the same login interactive policy and no unverified command markers", async () => {
+  const f = await fixture();
+  const launch = await prepareTerminalEnvironment(primary, f.resolve, {
+    ...system,
+    accountShell: () => "/bin/bash",
+  });
+  expect(launch.args).toEqual(["-l", "-i"]);
+  expect(launch.commandToken).toBeUndefined();
 });
 it("rejects foreign owner, missing directory and symlink instead of falling back", async () => {
   const f = await fixture(topic);

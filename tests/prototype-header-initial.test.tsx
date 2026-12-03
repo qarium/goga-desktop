@@ -1501,6 +1501,161 @@ it("restores the exact saved topic after remount only after host verification", 
     ),
   );
 });
+it("opens the detached topic from a header operation only when its verified Changes link is clicked", async () => {
+  const { writeWorkspaceSelection } =
+    await import("../src/renderer/topic-display-cache");
+  const { contextRef } = await import("../src/renderer/topic-context");
+  const ref = contextRef(owner);
+  writeWorkspaceSelection(
+    { id: "p", name: "Fixture", path: owner.projectPath },
+    owner as any,
+  );
+  api.readGitWorkspace = vi.fn(async (scope: unknown) => ({
+    scope,
+    root: owner.path,
+    revision: "a".repeat(64),
+    head: "b".repeat(40),
+    branch: null,
+    operation: "rebase",
+    files: [],
+    upstream: null,
+    ahead: 0,
+    behind: 0,
+  }));
+  api.runRepositoryAction = vi.fn(async () => {
+    api.resolveTopicContext.mockRejectedValue(Error("detached"));
+    return {
+      projectId: "p",
+      contextId: owner.contextId,
+      action: "update-base",
+      status: "error",
+      log: "Paused",
+      error: "Paused",
+      conflict: { scope: ref, operation: "rebase", paths: ["file"] },
+    };
+  });
+  api.resolveTopicConflictContext = vi.fn(async () => ({
+    record: { ...owner, state: "conflict", reason: "branch" },
+    operation: "rebase",
+  }));
+  render(<App />);
+  await openFirstProject();
+  const update = await screen.findByRole("button", {
+    name: "Обновить из base",
+  });
+  await waitFor(() => expect(update).toHaveProperty("disabled", false));
+  fireEvent.click(update);
+  const link = await screen.findByRole("button", { name: "Открыть изменения" });
+  expect(api.resolveTopicConflictContext).not.toHaveBeenCalled();
+  expect(screen.queryByRole("heading", { name: "Изменения" })).toBeNull();
+  fireEvent.click(link);
+  expect(
+    await screen.findByRole("heading", { name: "Изменения" }),
+  ).toBeTruthy();
+  expect(api.resolveTopicConflictContext).toHaveBeenCalledWith(ref);
+  await waitFor(() => expect(api.readGitWorkspace).toHaveBeenCalledWith(ref));
+});
+it("restores Changes for an owned interrupted rebase without granting normal working-copy access", async () => {
+  const { writeWorkspaceSelection } =
+    await import("../src/renderer/topic-display-cache");
+  const { contextRef } = await import("../src/renderer/topic-context");
+  writeWorkspaceSelection(
+    { id: "p", name: "Fixture", path: owner.projectPath },
+    owner as any,
+  );
+  const ref = contextRef(owner);
+  let rebasing = true;
+  api.resolveTopicContext.mockImplementation(async () => {
+    if (rebasing) throw Error("strict writes unavailable in a detached rebase");
+    return owner; // Continue/Abort does not allocate a new registry revision.
+  });
+  api.resolveTopicConflictContext = vi.fn(async () => ({
+    record: { ...owner, state: "conflict", reason: "branch" },
+    operation: "rebase",
+  }));
+  api.readGitWorkspace = vi.fn(async (scope: unknown) => ({
+    scope,
+    root: owner.path,
+    revision: "a".repeat(64),
+    head: "b".repeat(40),
+    branch: rebasing ? null : owner.branch,
+    operation: rebasing ? "rebase" : "none",
+    files: [],
+    conflicts: 0,
+    upstream: null,
+    ahead: 0,
+    behind: 0,
+  }));
+  api.readGitSummary = vi.fn(async (scope: unknown) => ({
+    scope,
+    branch: null,
+    changedFiles: 0,
+    conflicts: 0,
+  }));
+  api.prepareGitRebaseOperation = vi.fn(async ({ scope, action }) => ({
+    scope,
+    action,
+    root: owner.path,
+    branch: owner.branch,
+    operation: "rebase",
+    backend: "merge",
+    token: "d".repeat(64),
+    head: "b".repeat(40),
+    original: "c".repeat(40),
+    paths: [],
+    discardedResolutionPaths: [],
+    effects: "Fixture",
+    hooks: "disabled",
+    expiresAt: Date.now() + 60000,
+  }));
+  api.executeGitRebaseOperation = vi.fn(async () => {
+    rebasing = false;
+    return {
+      scope: ref,
+      operation: "rebase",
+      action: "abort",
+      status: "success",
+      changed: true,
+      mutationStarted: true,
+      worktreeRestored: true,
+      indexPublished: true,
+      headPublished: true,
+      metadataCleared: true,
+      recoveryStatus: "retained",
+      recoveryPath: "/fixture/recovery",
+      lockRetained: false,
+      retainedLocks: [],
+      uncheckedLocks: [],
+      log: "Aborted",
+      message: "Done",
+    };
+  });
+  render(<App />);
+  await openFirstProject();
+  await waitFor(() =>
+    expect(api.resolveTopicConflictContext).toHaveBeenCalledWith(ref),
+  );
+  expect(
+    await screen.findByRole("heading", { name: "Изменения" }),
+  ).toBeTruthy();
+  await waitFor(() => expect(api.readGitWorkspace).toHaveBeenCalledWith(ref));
+  expect(api.selectTopicContext).not.toHaveBeenCalledWith(ref);
+  const abort = await screen.findByRole("button", { name: "Отменить rebase…" });
+  await waitFor(() => expect(abort).toHaveProperty("disabled", false));
+  fireEvent.click(abort);
+  const confirmation = await screen.findByRole("dialog", {
+    name: "Отменить rebase?",
+  });
+  const confirm = await within(confirmation).findByRole("button", {
+    name: "Отменить rebase",
+  });
+  await waitFor(() => expect(confirm).toHaveProperty("disabled", false));
+  fireEvent.click(confirm);
+  await waitFor(() =>
+    expect(api.executeGitRebaseOperation).toHaveBeenCalledOnce(),
+  );
+  await waitFor(() => expect(api.selectTopicContext).toHaveBeenCalledWith(ref));
+});
 it("does not replace an unavailable saved copy with the primary folder", async () => {
   const { writeWorkspaceSelection } =
     await import("../src/renderer/topic-display-cache");

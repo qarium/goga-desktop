@@ -16,9 +16,10 @@ import {
 } from "./git-commit-proof";
 
 import { CommandExitError } from "./process";
+import { GitWorkspaceChangedError } from "../shared/git-workspace";
 
 const LIMIT = 32 * 1024 * 1024;
-const stale = () => Error(gitMessage("gitHost.theGitSnapshotExpiredRefreshChanges"));
+const stale = () => new GitWorkspaceChangedError();
 const stamp = (s: BigIntStats) =>
   [s.dev, s.ino, s.mode, s.size, s.mtimeNs, s.ctimeNs].join(":");
 async function regular(filename: string) {
@@ -145,18 +146,22 @@ export async function withPrivateGitRead<T>(
   sourceGit: (args: string[]) => Promise<string>,
   execute: (args: string[]) => Promise<string>,
   read: (context: PrivateGitRead) => Promise<T>,
-  options?: { commitSourcePaths: readonly string[] },
+  options?: { commitSourcePaths?: readonly string[]; restrictConfig?: boolean },
 ): Promise<T> {
   const captureGit = (args: string[]) =>
     withGitPolicyCaptureScope(() => sourceGit(args));
-  const configArgs = ["config", "--null", "--list", "--includes"];
+  const configArgs = [
+    "config", "--null", "--list", options?.restrictConfig ? "--no-includes" : "--includes",
+  ];
   const raw = await captureGit(configArgs),
     sources: { filename: string; identity: string }[] = [],
     attributes: Buffer[] = [];
   let nativeAttributes = false;
   // Preserve native system/global text/eol rules without letting an inherited
   // attributes redirect or default HOME re-enter the private process policy.
-  for (const variable of ["GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"]) {
+  for (const variable of options?.restrictConfig
+    ? []
+    : ["GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"]) {
     let name: string;
     try {
       name = (await captureGit(["var", variable])).replace(/\n$/, "");
@@ -183,10 +188,11 @@ export async function withPrivateGitRead<T>(
   // remain live, like worktree .gitattributes. Filter definitions still cannot
   // enter the immutable private config. A display revision is not permission to
   // write; the independent prepare/execute policy checks are unchanged.
-  const sourceWitnesses = options
+  const commitSourcePaths = options?.commitSourcePaths;
+  const sourceWitnesses = commitSourcePaths
     ? await readCommitSources(
         root,
-        options.commitSourcePaths,
+        commitSourcePaths,
         sources.map((source) => source.filename),
       )
     : undefined;
@@ -272,7 +278,7 @@ export async function withPrivateGitRead<T>(
                 sourceWitnesses,
                 await readCommitSources(
                   root,
-                  options!.commitSourcePaths,
+                  commitSourcePaths!,
                   sources.map((source) => source.filename),
                 ),
               ),

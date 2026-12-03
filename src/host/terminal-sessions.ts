@@ -666,7 +666,9 @@ export class TerminalSessions {
         phase = "native-ready";
         entry.pty.assertReady();
         phase = "screen-bind";
+        const commandToken = (entry.preset?.launch ?? entry.lease.launch).commandToken;
         entry.screen.bind({
+          ...(commandToken && {commandToken}),
           pause: () => entry.pty!.pause(),
           resume: () => entry.pty!.resume(),
           input: (text) => this.write(this.ref(entry), text),

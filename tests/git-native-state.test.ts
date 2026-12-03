@@ -281,7 +281,7 @@ it("bounds aggregate recovery including ignored and untracked bytes, per-file da
       ...f.options,
       paths: Array.from({ length: 4097 }, (_, i) => `p${i}`),
     }),
-  ).rejects.toThrow();
+  ).rejects.toThrow(/4097.*4096/);
   // A sparse fixture exercises the actual bounded per-file read, not an invented private-publisher limit.
   const big = await fs.open(path.join(f.root, "a"), "r+");
   try {

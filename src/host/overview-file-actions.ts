@@ -107,6 +107,7 @@ export async function checkedOverviewEntry(
   root: string,
   relative: string,
   descendants = false,
+  fileOnly = false,
 ) {
   valid(relative);
   const parents = await sourceDirectories(
@@ -117,6 +118,7 @@ export async function checkedOverviewEntry(
   await spelling(root, relative);
   const info = await lstat(path.join(root, relative));
   if (
+    (fileOnly && !info.isFile()) ||
     info.isSymbolicLink() ||
     (!info.isFile() && !info.isDirectory()) ||
     (info.isFile() && info.nlink !== 1)
@@ -174,12 +176,20 @@ export async function prepareOverviewAction(
         )
       : [request.path];
   const entries = await Promise.all(
-    paths.map((p) => checkedOverviewEntry(root, p, true)),
+    paths.map((p) => checkedOverviewEntry(root, p, true, request.fileOnly)),
   );
+  let checkDestination=async()=>{};
   if (request.kind === "rename") {
     valid(request.destination);
+    if(request.fileOnly){
+      const parent=path.dirname(request.destination);
+      if(parent!==".")await spelling(root,parent);
+      const dirs=await sourceDirectories(root,parent==="."?"":parent);
+      checkDestination=()=>verifySourceDirectories(dirs.identities);
+      await checkDestination();
+    }
     if (
-      path.dirname(request.path) !== path.dirname(request.destination) ||
+      (!request.fileOnly && path.dirname(request.path) !== path.dirname(request.destination)) ||
       request.path === request.destination
     )
       throw changed();
@@ -196,6 +206,7 @@ export async function prepareOverviewAction(
         try {
           await guard();
           await entry.verify();
+          await checkDestination();
           await guard();
         } catch {
           return result(completed.length ? "partial" : "not-done", completed);
@@ -253,17 +264,21 @@ export async function prepareOverviewAction(
               await rename(source, destination);
             } else {
               // link is atomically no-clobber (including dangling symlinks).
+              await checkDestination();
               await link(source, destination);
               linked = true;
               const target = await lstat(destination);
               if (!same(entry.info, target)) throw changed();
               await guard();
               await verifySourceDirectories(entry.parents);
+              await checkDestination();
+              if(!same(entry.info,await lstat(destination)))throw changed();
               if (!same(entry.info, await lstat(source))) throw changed();
               attempted = true;
               await unlink(source);
             }
             await verifySourceDirectories(entry.parents);
+            await checkDestination();
             if (
               !(await missing(source)) ||
               !same(entry.info, await lstat(destination))

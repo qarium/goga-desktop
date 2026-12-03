@@ -1,5 +1,9 @@
 import { t } from "../shared/i18n";
-import { AttachedDashboards } from "./attached-dashboards";
+import {
+  AttachedDashboards,
+  attachedDashboardOrigin,
+  DashboardAttachValidationError,
+} from "./attached-dashboards";
 import {
   sameDashboardOwner,
   type AttachedDashboard,
@@ -7,6 +11,8 @@ import {
 } from "../shared/attached-dashboard";
 import type { ScopeRef } from "../shared/context";
 import type { HostService } from "../host/service";
+import type { DesktopDiagnosticAttempt } from "../host/desktop-diagnostics";
+import type { DiagnosticFailureResult } from "../shared/bridge";
 import type { DashboardViews } from "./views";
 import {
   allowedDashboardURL,
@@ -36,6 +42,7 @@ export class WindowDashboards {
   // The native view returns a boolean. Retain only the registry's bounded,
   // user-facing pin diagnosis, scoped to this exact local registration.
   private pinErrors = new Map<string, Error>();
+  private refreshFlights = new Map<string, Promise<void | DiagnosticFailureResult>>();
   private disposed = false;
   constructor(
     private host: HostService,
@@ -87,14 +94,19 @@ export class WindowDashboards {
     scope: ScopeRef,
     url: string,
     key: string,
-  ): Promise<ConnectedPanel> {
+  ): Promise<ConnectedPanel | DiagnosticFailureResult> {
     if (this.flight || this.disposed)
       throw Error(t("native.attachPending"));
+    const origin = attachedDashboardOrigin(url);
     const owner = ownerOf(scope);
     const controller = new AbortController(),
       flight: AttachFlight = { key, owner, controller };
     this.flight = flight;
     let result: ConnectedPanel | undefined;
+    let diagnostic: DesktopDiagnosticAttempt | undefined;
+    // Resolving a status or reusing an already observed page is not a native load.
+    let nativeLoadStarted = false;
+    const invocation = { kind: "operation", operation: "run.dashboard.attach" } as const;
     const check = () => {
       if (controller.signal.aborted || this.disposed)
         throw Error(t("native.attachCancelled"));
@@ -102,7 +114,9 @@ export class WindowDashboards {
     try {
       await this.host.withDemonstrationOwner(scope, async () => {
         check();
-        const row = await this.registry.attach(owner, url, controller.signal);
+        diagnostic = await this.host.beginDashboardDiagnostic(scope, "run.dashboard.attach");
+        check();
+        const row = await this.registry.attach(owner, origin, controller.signal);
         const existing = this.published.has(row.id);
         if (!existing) flight.tentative = row;
         this.pinErrors.delete(row.id);
@@ -134,7 +148,7 @@ export class WindowDashboards {
               context: managed.context,
             })
           )
-            throw Error(
+            throw new DashboardAttachValidationError(
               t("native.managedElsewhere"),
             );
           this.registry.detach(owner, row.id);
@@ -143,6 +157,7 @@ export class WindowDashboards {
           return;
         }
         this.reconcile();
+        nativeLoadStarted = true;
         if (!(await this.views.restore(row.id, row.url)))
           throw (
             this.pinErrors.get(row.id) ??
@@ -159,10 +174,18 @@ export class WindowDashboards {
         result = { kind: "attached", panel: loaded };
       });
       if (!result) throw Error(t("native.attachUnconfirmed"));
+      this.host.finishDashboardDiagnostic(diagnostic, "succeeded", nativeLoadStarted ? invocation : undefined);
       return result;
     } catch (e) {
       this.releaseTentative(flight);
+      const rejected = controller.signal.aborted || this.disposed || e instanceof DashboardAttachValidationError;
+      const ref = this.host.finishDashboardDiagnostic(diagnostic, rejected ? "unconfirmed" : "failed",
+        !rejected && nativeLoadStarted ? invocation : undefined);
       check();
+      if (ref) return { diagnosticFailure: {
+        message: e instanceof Error ? e.message : t("native.openVerifiedDashboard"),
+        ref: ref.errorRef,
+      } };
       throw e;
     } finally {
       if (this.flight?.controller === controller) this.flight = null;
@@ -199,9 +222,48 @@ export class WindowDashboards {
       if (row.owner.projectId === id)
         this.detach(row.owner.context ?? id, row.id);
   }
+  async dashboardFailed(id: string) {
+    const row = this.published.get(id);
+    // Attach and refresh report their own errors. A tentative view has no published owner.
+    if (!row || this.disposed || this.refreshFlights.has(id)) return;
+    const attempt = await this.host.beginDashboardDiagnostic(
+      row.owner.context ?? row.owner.projectId, "run.dashboard.load", "background",
+    );
+    const stillAttached = !this.disposed && this.published.get(id) === row;
+    return this.host.finishDashboardDiagnostic(attempt, stillAttached ? "failed" : "unconfirmed",
+      stillAttached ? { kind: "operation", operation: "run.dashboard.load" } : undefined);
+  }
   async refresh(scope: ScopeRef, id: string, recover: boolean) {
     const row = this.require(scope, id);
     if (!this.views.isTarget(id)) throw Error(t("native.dashboardUnselected"));
+    const previous = this.refreshFlights.get(id);
+    if (previous) return previous;
+    const flight = this.refreshPanel(row, recover).finally(() => this.refreshFlights.delete(id));
+    this.refreshFlights.set(id, flight);
+    return flight;
+  }
+  private async refreshPanel(row: AttachedDashboard, recover: boolean): Promise<void | DiagnosticFailureResult> {
+    const { id, owner } = row;
+    const diagnostic = await this.host.beginDashboardDiagnostic(owner.context ?? owner.projectId, "run.dashboard.refresh");
+    try {
+      await this.refreshView(row, recover);
+      this.host.finishDashboardDiagnostic(diagnostic, "succeeded",
+        { kind: "operation", operation: "run.dashboard.refresh" });
+    } catch (error) {
+      // A false reload result may come from a stale selection or pin check
+      // before Chromium received any navigation. Do not attest to an invocation.
+      const live = !this.disposed && this.published.has(id) && this.views.isTarget(id);
+      const ref = this.host.finishDashboardDiagnostic(diagnostic, live ? "failed" : "unconfirmed");
+      if (ref) return { diagnosticFailure: {
+        message: error instanceof Error ? error.message : t("native.refreshAttachedFailed"),
+        ref: ref.errorRef,
+      } };
+      throw error;
+    }
+  }
+  private async refreshView(row: AttachedDashboard, recover: boolean) {
+    const { id } = row;
+    if (!this.published.has(id) || !this.views.isTarget(id)) throw Error(t("native.dashboardUnselected"));
     this.pinErrors.delete(id);
     const check = async () => {
       await this.verify(row);

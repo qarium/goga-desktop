@@ -13,6 +13,7 @@ import type {
   OverviewFile,
 } from "../src/shared/project-overview";
 import { ProjectOverview } from "../src/renderer/overview/ProjectOverview";
+import { createOverviewTransport } from "../src/renderer/overview/transport";
 import { RetainedViews } from "../src/renderer/RetainedViews";
 import "./helpers/overview-browser-fixture";
 import type { DesktopAPI } from "../src/shared/bridge";
@@ -173,6 +174,47 @@ describe("overview file and refresh state", () => {
     expect(api.readOverviewContract).toHaveBeenCalledTimes(2);
     expect(store.getSnapshot().refreshing).toBe(false);
     expect(store.getSnapshot().stale).toBe(false);
+  });
+
+  it("refreshes the same topic regardless of reference field order, but not another revision", async () => {
+    const { api } = fixture();
+    const owner = { projectId: "p", year: "2026", topic: "topic", branch: "branch", contextId: "id", revision: "v1" };
+    const store = createOverviewStore(api, owner, vi.fn());
+    await store.loadDirectory("");
+    api.listOverviewDirectory.mockClear();
+    await store.refreshCreatedFileDirectories({ ...owner, revision: "v2" }, "new.md");
+    expect(api.listOverviewDirectory).not.toHaveBeenCalled();
+    const { revision, ...identity } = owner;
+    await store.refreshCreatedFileDirectories({ revision, ...identity }, "new.md");
+    expect(api.listOverviewDirectory).toHaveBeenCalledOnce();
+  });
+
+  it.each([".goga/pipelines", ".goga/workflows", "docs/guides"])("refreshes only loaded ancestors for a new file in %s and drains an older list", async (folder) => {
+    const { api, store } = fixture();
+    await store.open("a.ts");
+    store.edit("a.ts", "local draft");
+    await store.loadDirectory("");
+    await store.loadDirectory("src");
+    const old = deferred<OverviewDirectory>();
+    api.listOverviewDirectory.mockImplementationOnce(() => old.promise);
+    const pending = store.loadDirectory(folder);
+    await store.refreshCreatedFileDirectories("another-project", folder + "/debug.yml");
+    expect(api.listOverviewDirectory.mock.calls).toEqual([
+      ["project", ""], ["project", "src"], ["project", folder],
+    ]);
+    api.listOverviewDirectory.mockImplementation(async (_scope, path) =>
+      directory(path, path === folder ? ["debug.yml"] : []));
+    const refresh = store.refreshCreatedFileDirectories("project", folder + "/debug.yml");
+    old.resolve(directory(folder));
+    await Promise.all([pending, refresh]);
+    expect(api.listOverviewDirectory.mock.calls).toEqual([
+      ["project", ""], ["project", "src"], ["project", folder],
+      ["project", ""], ["project", folder],
+    ]);
+    expect(store.getSnapshot().directories[folder].entries[0]?.name).toBe("debug.yml");
+    expect(store.getSnapshot().files["a.ts"].text).toBe("local draft");
+    expect(api.readOverviewSchema).not.toHaveBeenCalled();
+    expect(api.readOverviewContract).not.toHaveBeenCalled();
   });
 
   it("preserves dirty text, baseline version and undo while indicating external disk changes", async () => {
@@ -928,4 +970,41 @@ it("revalidates unchanged resources but preserves their render identities; chang
   expect(Object.keys(store.getSnapshot().contract!)).toEqual(["Worker", "__proto__"]);
   expect(store.getSnapshot().schema).not.toBe(before.schema);
   expect(store.getSnapshot().contract).not.toBe(before.contract);
+});
+
+
+it("keeps per-request diagnostic refs for Overview file, contract and map failures", async () => {
+  const { api } = fixture();
+  const refs = {
+    readOverviewFile: "ee89a66b-dd1d-4aca-b62b-c6b12f7848ca",
+    readOverviewContract: "70f35b93-4cd5-4c46-bc3c-58c6bb80e53c",
+    readOverviewSchema: "1fca14fc-5b06-43a5-85a7-f81a11f7461d",
+  } as const;
+  const previous = window.goga;
+  window.goga = {
+    ...api,
+    readRequest: vi.fn(async (_id, method) => method in refs ? {
+      desktopOperationFailure: 1,
+      message: "Same physical failure",
+      diagnosticRef: refs[method as keyof typeof refs],
+      scope: "project",
+    } : directory("")),
+  } as unknown as DesktopAPI;
+  const transport = createOverviewTransport(window.goga);
+  const store = createOverviewStore(transport.api, "project");
+  try {
+    await store.open("a.ts");
+    await store.showContract("src");
+    await store.refreshAll();
+    const snapshot = store.getSnapshot();
+    expect(snapshot.files["a.ts"]?.failureSource?.diagnosticRef).toBe(refs.readOverviewFile);
+    expect(snapshot.contractFailure?.diagnosticRef).toBe(refs.readOverviewContract);
+    expect(snapshot.schemaFailure?.diagnosticRef).toBe(refs.readOverviewSchema);
+    expect([snapshot.files["a.ts"]?.error,snapshot.contractError,snapshot.schemaError])
+      .toEqual(["Same physical failure","Same physical failure","Same physical failure"]);
+  } finally {
+    store.dispose();
+    transport.dispose();
+    window.goga = previous;
+  }
 });

@@ -11,6 +11,7 @@ import {
 } from "@testing-library/react";
 import { NotificationBell } from "../src/renderer/notifications/Notifications";
 import { useNotifications } from "../src/renderer/notifications/useNotifications";
+import type { NotificationRecord } from "../src/shared/notifications";
 import { openFirstProject } from "./helpers/open-first-project";
 import { App } from "../src/renderer/App";
 vi.mock("../src/renderer/overview/ProjectOverview", () => ({
@@ -44,7 +45,7 @@ vi.mock("../src/renderer/TopicContextPicker", () => ({
   ),
 }));
 afterEach(cleanup);
-const event = (id = "n1", sequence = 1) => ({
+const event = (id = "n1", sequence = 1): NotificationRecord => ({
   id,
   sequence,
   runId: "r",
@@ -73,16 +74,22 @@ const snapshot = (records = [event()]) => ({
 function setup() {
   let changed: (v: any) => void = () => {};
   const api = {
-    notifications: vi.fn(async () => snapshot()),
+    notifications: vi.fn(async (_page?: { beforeSequence?: number }) =>
+      snapshot(),
+    ),
     onNotifications: vi.fn((cb) => {
       changed = cb;
       return () => {};
     }),
     markNotificationRead: vi.fn(async () => ({
-      ...snapshot([{ ...event(), readAt: "2026-11-01T13:00:00.000Z" } as any]),
+      ...snapshot([{ ...event(), readAt: "2026-11-01T13:00:00.000Z" }]),
       revision: 2,
     })),
     markAllNotificationsRead: vi.fn(async () => ({
+      ...snapshot([]),
+      revision: 2,
+    })),
+    clearNotifications: vi.fn(async (_throughSequence: number) => ({
       ...snapshot([]),
       revision: 2,
     })),
@@ -107,7 +114,7 @@ function setup() {
   render(<Harness />);
   return { api, open, publish: (v: any) => act(() => changed(v)) };
 }
-it("uses one compact header action, no project filter and no implicit read", async () => {
+it("uses compact header actions with no project filter or implicit read or clear", async () => {
   const { api } = setup();
   await waitFor(() =>
     expect(screen.getByRole("button", { name: /Уведомления: 1/ })).toBeTruthy(),
@@ -116,12 +123,103 @@ it("uses one compact header action, no project filter and no implicit read", asy
   const all = screen.getByRole("button", { name: "Отметить все прочитанными" });
   expect(all.closest("header")).toBeTruthy();
   expect(all.textContent).toBe("");
+  const clear = screen.getByRole("button", {
+    name: "Очистить историю уведомлений",
+  });
+  expect(clear.closest("header")).toBe(all.closest("header"));
+  expect(clear.textContent).toBe("");
   expect(screen.queryByRole("combobox")).toBeNull();
   expect(screen.queryByText("Все проекты")).toBeNull();
   expect(api.markNotificationRead).not.toHaveBeenCalled();
   expect(api.markAllNotificationsRead).not.toHaveBeenCalled();
+  expect(api.clearNotifications).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Закрыть уведомления" }));
   expect(api.markNotificationRead).not.toHaveBeenCalled();
+});
+it("clears read history without confirmation and leaves the popover open", async () => {
+  const { api, publish } = setup();
+  await screen.findByRole("button", { name: /Уведомления: 1/ });
+  publish(snapshot([{ ...event(), readAt: "2026-11-01T13:00:00.000Z" }]));
+  fireEvent.click(screen.getByRole("button", { name: /Уведомления: 0/ }));
+  expect(
+    (screen.getByRole("button", {
+      name: "Отметить все прочитанными",
+    }) as HTMLButtonElement).disabled,
+  ).toBe(true);
+  const clear = screen.getByRole<HTMLButtonElement>("button", {
+    name: "Очистить историю уведомлений",
+  });
+  expect(clear.disabled).toBe(false);
+  fireEvent.click(clear);
+  expect(api.clearNotifications).toHaveBeenCalledExactlyOnceWith(1);
+  await screen.findByText("Уведомлений пока нет");
+  expect(clear.disabled).toBe(true);
+  expect(
+    screen
+      .getByRole("button", { name: /Уведомления: 0/ })
+      .getAttribute("aria-expanded"),
+  ).toBe("true");
+});
+it("clears all pages up to the visible bound and keeps a newer arrival", async () => {
+  const { api, publish } = setup();
+  await screen.findByRole("button", { name: /Уведомления: 1/ });
+  const early = { ...event("early", 1), pipeline: "early" };
+  const recent = { ...event("recent", 2), pipeline: "recent" };
+  const incoming = { ...event("incoming", 3), pipeline: "incoming" };
+  const first = { ...snapshot([recent, early]), records: [recent], hasMore: true };
+  api.notifications.mockResolvedValueOnce({
+    ...first,
+    records: [early],
+    hasMore: false,
+  });
+  publish(first);
+  fireEvent.click(screen.getByRole("button", { name: /Уведомления: 2/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Более ранние" }));
+  await screen.findByText("early · worker");
+  let finish!: (
+    value: Awaited<ReturnType<typeof api.clearNotifications>>,
+  ) => void;
+  let rejectStalePage!: (error: Error) => void;
+  api.clearNotifications.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Очистить историю уведомлений" }),
+  );
+  expect(api.clearNotifications).toHaveBeenCalledExactlyOnceWith(2);
+  const latest = { ...snapshot([incoming]), revision: 3 };
+  api.notifications.mockImplementation(async (page) =>
+    page?.beforeSequence === undefined
+      ? latest
+      : new Promise((_, reject) => {
+          rejectStalePage = reject;
+        }),
+  );
+  publish(latest);
+  await act(async () => finish({ ...snapshot([]), revision: 2 }));
+  await screen.findByText("incoming · worker");
+  await act(async () => rejectStalePage(Error("Stale page request failed")));
+  expect(screen.getByRole("button", { name: /Уведомления: 1/ })).toBeTruthy();
+  expect(screen.queryByText("early · worker")).toBeNull();
+  expect(screen.queryByText("recent · worker")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "К новым" })).toBeNull();
+});
+it("keeps notification history and the unread count if clearing fails", async () => {
+  const { api } = setup();
+  api.clearNotifications.mockRejectedValueOnce(Error("Cannot clear history"));
+  fireEvent.click(await screen.findByRole("button", { name: /Уведомления: 1/ }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Очистить историю уведомлений" }),
+  );
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Cannot clear history",
+  );
+  expect(screen.getByText("editor · worker")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Уведомления: 1/ })).toBeTruthy();
 });
 it("marks exactly the received sequence, retains newer arrivals and offers explicit system opt-in", async () => {
   const { api, publish } = setup();

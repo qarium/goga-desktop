@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { registerIPC } from "../src/main/ipc";
+import { PipelineLaunchDiagnosticError } from "../src/host/service";
 it("all build IPC endpoints require trusted shell and reject hostile strict requests", async () => {
   const handlers = new Map<string, Function>();
   const service = {
@@ -47,6 +48,20 @@ it("all build IPC endpoints require trusted shell and reject hostile strict requ
   };
   await handlers.get("goga:launch-build")!(event, request);
   expect(service.launchBuild).toHaveBeenCalledWith(request);
+  const ref = "5dcc041f-9c1a-4aad-83ce-26051d12fc1d";
+  service.launchBuild.mockRejectedValueOnce(new PipelineLaunchDiagnosticError(
+    "Build could not start",
+    {
+      owner: { kind: "project", projectIdentity: "a".repeat(64), workspaceIdentity: "b".repeat(64) },
+      errorRef: ref,
+      attemptId: "477c5f53-74b9-431e-ae49-3961645ecad1",
+      operationKey: "run.build.launch", promptPresetId: "run.build.launch", phase: "spawn",
+    },
+    "p",
+  ));
+  await expect(handlers.get("goga:launch-build")!(event, request)).resolves.toEqual({
+    diagnosticFailure: { message: "Build could not start", ref },
+  });
   for (const bad of [
     { ...request, dryRun: true },
     { ...request, options: { dryRun: true } },

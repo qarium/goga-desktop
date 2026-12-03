@@ -1,3 +1,4 @@
+import { navDocumentSchema, navPointSchema, navLeaseSchema } from "../shared/overview-navigation";
 import { ProjectSettingsVersionConflict } from "../host/desktop-state";
 import { t } from "../shared/i18n";
 import { projectRemovalRequestSchema } from "../shared/project-registration";
@@ -57,7 +58,7 @@ import {
   gitBranchRequestSchema,
   gitBranchTokenSchema,
 } from "../shared/git-branches";
-import { gitDiffRequestSchema } from "../shared/git-workspace";
+import { GitWorkspaceChangedError, gitDiffBatchRequestSchema, gitDiffRequestSchema, gitWorkspaceReadChanged } from "../shared/git-workspace";
 import {
   gitCommitRequestSchema,
   gitCommitTokenSchema,
@@ -75,7 +76,8 @@ import {
 import { IPC_SCOPES } from "../shared/operation-scopes";
 import { repositoryActionRequestSchema } from "../shared/repository-actions";
 import type {WindowDashboards} from "./dashboard-window";
-import { scopeRefSchema } from "../shared/context";
+import { scopeRefSchema, type ScopeRef } from "../shared/context";
+import { desktopOperationFailure } from "../shared/desktop-operation-failure";
 import {
   topicContextIdentitySchema,
   topicContextReadinessSchema,
@@ -88,7 +90,8 @@ import {
   readCancelledMessage,
   type ReadMethod,
 } from "../shared/read-deadlines";
-import { withReadScope } from "../host/read-scope";
+import { readSignal, withReadScope } from "../host/read-scope";
+import { RunnerShutdownError } from "../host/process";
 import { buildRequestSchema, buildSelectionSchema } from "../shared/build";
 import {
   topicYearSchema,
@@ -115,7 +118,7 @@ import {
 import type { Run } from "../shared/types";
 import type { IpcMain, BrowserWindow, IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
-import type { HostService } from "../host/service";
+import { PipelineLaunchDiagnosticError, type HostService } from "../host/service";
 import type { SettingsStore } from "../host/settings";
 import { validShellSender } from "./security";
 const id = z.string().min(1).max(256);
@@ -224,6 +227,12 @@ const launch = pipeline
     { error: () => t("native.noTopicInvalid") },
   );
 interface Dependencies {
+  importPrivateClaude?:()=>Promise<"installed"|"cancelled">;
+  privateClaudeRuntime?: Pick<ReturnType<typeof import("../host/assistant/private-claude").createPrivateClaudeInstaller>, "status" | "install" | "cancel">;
+  nativeClaudeAccount?: Pick<ReturnType<typeof import("../host/assistant/claude-native-accounts").createClaudeNativeAccounts>, "list" | "status" | "signIn" | "cancel" | "signOut">;
+  assistant?: import("../shared/assistant").AssistantAPI;
+  getStartupDiagnostic?: ()=>Promise<{ref:string;message:string}|undefined>;
+  acknowledgeStartupDiagnostic?: (ref:string)=>void;
   interfaceLanguage?: { get(): string; set(tag: unknown): string };
   overviewCloseState?: (paths: string[], busy: boolean) => void;
   topicPopup?: {
@@ -237,19 +246,36 @@ interface Dependencies {
   choose: () => Promise<string | null>;
   chooseProjectLocation?: () => Promise<string | null>;
   panels?:WindowDashboards;
-  refreshDashboard?:(id:string)=>Promise<void>;
-  restoreDashboard?: (id:string)=>Promise<void>;
+  refreshDashboard?:(id:string)=>Promise<void | import("../shared/bridge").DiagnosticFailureResult>;
+  restoreDashboard?: (id:string)=>Promise<void | import("../shared/bridge").DiagnosticFailureResult>;
   select: (id: string | null) => void;
   viewport?: (bounds: DashboardViewport) => void;
   confirmClose: (run: Run) => Promise<boolean>;
   stop: (id: string) => Promise<void>;
 }
+type ValidatedRead = {
+  scope: ScopeRef | null | undefined;
+  run: () => unknown;
+  target?: string;
+};
+
+function readCall(scope: ValidatedRead["scope"], run: () => unknown, target?: string): ValidatedRead {
+  // Main supplies only bounded, schema-valid relative selectors; Host applies
+  // its stricter allowlist before anything can enter the journal.
+  return { scope, run, target: target !== undefined && overviewPathSchema.safeParse(target).success ? target : undefined };
+}
+
+function requestOwner({context, projectId}: { context?: Exclude<ScopeRef, string>; projectId: string }) {
+  return context && context.projectId !== projectId ? undefined : context ?? projectId;
+}
+
 export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
-  const readHandlers = new Map<string, (...args: any[]) => unknown>();
+  const readHandlers = new Map<ReadMethod, (...args: any[]) => unknown>();
+  const diagnostics: Partial<Pick<HostService, "recordDesktopFailure" | "desktopDiagnosticGeneration" | "assistantOwner">> = d.service;
+  let ownerChecks = 0;
   function handle(name: string, fn: (...args: any[]) => unknown) {
     if (!Object.hasOwn(IPC_SCOPES, name))
       throw Error("IPC operation has no explicit scope classification");
-    readHandlers.set(name, fn);
     ipc.handle(
       `goga:${name}`,
       (event: IpcMainInvokeEvent, ...args: unknown[]) => {
@@ -267,6 +293,277 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
       },
     );
   }
+  function handleRead(method: ReadMethod, parse: (...args: any[]) => ValidatedRead) {
+    if (readHandlers.has(method)) throw Error(`Duplicate read method: ${method}`);
+    // The old direct API keeps its value/rejection contract. All production
+    // callers needing an exact diagnostics reference use the bounded transport.
+    handle(readChannel(method), (...args) => parse(...args).run());
+    readHandlers.set(method, (...args) => {
+      const {scope, run, target} = parse(...args); // validation errors are not observed
+      const signal = readSignal();
+      const runBounded = method === "readGitWorkspace" || method === "readGitDiff" ? () => {
+        const changed = (error: unknown) => {
+          if (error instanceof GitWorkspaceChangedError && !signal?.aborted) return gitWorkspaceReadChanged;
+          throw error;
+        };
+        // An expected repository race is a passive refresh signal, not an
+        // operation failure. Keep its typed result even without diagnostics.
+        try { return Promise.resolve(run()).catch(changed); }
+        catch (error) { return changed(error); }
+      } : run;
+      const record = diagnostics.recordDesktopFailure;
+      if (scope === undefined || !record) return runBounded();
+      const generation = diagnostics.desktopDiagnosticGeneration?.();
+      if (diagnostics.desktopDiagnosticGeneration && generation === undefined) return runBounded();
+      // Verification is best effort and independent from a successful read.
+      // A slow filesystem must not accumulate unbounded orphan lookups.
+      if (ownerChecks >= 64) return runBounded();
+      let owner: Promise<string | undefined> | undefined;
+      if (generation !== undefined && diagnostics.assistantOwner) {
+        ownerChecks++;
+        owner = (async () => diagnostics.assistantOwner?.(scope))()
+          .catch(() => undefined).finally(() => { ownerChecks--; });
+      }
+      const failure = async (error: unknown) => {
+        if (!(error instanceof Error) || error instanceof RunnerShutdownError || signal?.aborted) throw error;
+        if (error instanceof PipelineLaunchDiagnosticError) return pipelineDiagnostic(error);
+        const expected = await owner;
+        if (signal?.aborted || (owner && !expected)) throw error;
+        let ref: string | undefined;
+        try {
+          ref = await record.call(d.service, scope, method, error, target, undefined, generation, expected);
+        } catch { /* Never replace the operation's own visible failure. */ }
+        if (!ref || signal?.aborted) throw error;
+        return desktopOperationFailure(error.message, ref, scope);
+      };
+      try { return Promise.resolve(runBounded()).catch(failure); }
+      catch (error) { return failure(error); }
+    });
+  }
+  function assistant(){if(!d.assistant)throw Error(t("assistantHost.unavailable"));return d.assistant;}
+  handle("assistant-import-private-claude",(...args:unknown[])=>{
+    if(args.length||!d.importPrivateClaude)throw Error(t("assistantRuntime.invalid"));
+    return d.importPrivateClaude();
+  });
+  for (const [channel, method] of [
+    ["assistant-private-claude-status", "status"],
+    ["assistant-private-claude-install", "install"],
+    ["assistant-private-claude-cancel", "cancel"],
+  ] as const) {
+    handle(channel, (...args: unknown[]) => {
+      if (args.length || !d.privateClaudeRuntime) throw Error(t("assistantRuntime.invalid"));
+      return d.privateClaudeRuntime[method]();
+    });
+  }
+  const noArgs = z.tuple([]);
+  const claudeId = z.string().uuid();
+  const claudeAccountArgs = z.union([noArgs, z.tuple([claudeId])]);
+  const claudeSignInArgs = z.union([
+    noArgs,
+    z.tuple([z.union([
+      z.strictObject({ accountId: claudeId }),
+      z.strictObject({ add: z.literal(true) }),
+    ])]),
+  ]);
+  const claudeUnsupported = { state: "unsupported" as const };
+  handle("assistant-native-claude-status", (...args: unknown[]) => {
+    noArgs.parse(args);
+    return d.nativeClaudeAccount?.status() ?? claudeUnsupported;
+  });
+  handle("assistant-native-claude-accounts", (...args: unknown[]) => {
+    noArgs.parse(args);
+    return d.nativeClaudeAccount?.list() ?? [];
+  });
+  const claudeModelArgs = z.tuple([claudeId]);
+  handle("assistant-native-claude-models", (...args: unknown[]) => {
+    const [accountId] = claudeModelArgs.parse(args);
+    const api = assistant();
+    if (!api.listClaudeNativeModels) throw Error(t("assistantHost.unsupported"));
+    return api.listClaudeNativeModels(accountId);
+  });
+  handle("assistant-native-claude-sign-in", (...args: unknown[]) => {
+    const parsed = claudeSignInArgs.parse(args);
+    return d.nativeClaudeAccount?.signIn(...parsed) ?? claudeUnsupported;
+  });
+  handle("assistant-native-claude-cancel", (...args: unknown[]) => {
+    const parsed = claudeAccountArgs.parse(args);
+    return d.nativeClaudeAccount?.cancel(...parsed) ?? claudeUnsupported;
+  });
+  handle("assistant-native-claude-sign-out", (...args: unknown[]) => {
+    const parsed = claudeAccountArgs.parse(args);
+    return d.nativeClaudeAccount?.signOut(...parsed) ?? claudeUnsupported;
+  });
+  handle("assistant-list-connections",()=>assistant().listConnections());
+  handle("assistant-saved-connections-locked",()=>assistant().savedConnectionsLocked?.()??false);
+  handle("assistant-unlock-saved-connections",()=>assistant().unlockSavedConnections?.()??[]);
+  const noChatGPTArgs = z.tuple([]);
+  const chatGPTAccountId = z.tuple([z.string().uuid()]);
+  const optionalChatGPTAccountId = z.union([noChatGPTArgs, chatGPTAccountId]);
+  const unsupportedChatGPT = () => {
+    throw Error(t("assistantHost.unsupported"));
+  };
+  handle("assistant-chatgpt-accounts", (...args: unknown[]) => {
+    noChatGPTArgs.parse(args);
+    return assistant().listChatGPTAccounts?.() ?? unsupportedChatGPT();
+  });
+  handle("assistant-chatgpt-account-sign-in", (...args: unknown[]) =>
+    assistant().signInChatGPTAccount?.(...optionalChatGPTAccountId.parse(args)) ??
+    unsupportedChatGPT(),
+  );
+  handle("assistant-chatgpt-account-cancel", (...args: unknown[]) => {
+    noChatGPTArgs.parse(args);
+    return assistant().cancelChatGPTAccountSignIn?.() ?? unsupportedChatGPT();
+  });
+  handle("assistant-chatgpt-account-sign-out", (...args: unknown[]) =>
+    assistant().signOutChatGPTAccount?.(...chatGPTAccountId.parse(args)) ??
+    unsupportedChatGPT(),
+  );
+  handle("assistant-chatgpt-models", (...args: unknown[]) =>
+    assistant().listChatGPTModels?.(...chatGPTAccountId.parse(args)) ??
+    unsupportedChatGPT(),
+  );
+  handle("assistant-save-connection",input=>assistant().saveConnection(input));
+  handle("assistant-remove-connection",id=>assistant().removeConnection(id));
+  handle("assistant-check-connection",id=>assistant().checkConnection(id));
+  handle("assistant-saved-archives",()=>assistant().listSavedArchives());
+  handle("assistant-read-saved-archive",(id)=>assistant().readSavedArchive(id));
+  handle("assistant-clear-saved-archive",(id,g)=>assistant().clearSavedArchive(id,g));
+  handle("assistant-archives",(scope)=>assistant().archives(scope));
+  handle("assistant-read-archive",(scope,id)=>assistant().readArchive(scope,id));
+  handle("assistant-clear-archive",(scope,id,g)=>assistant().clearArchive(scope,id,g));
+  handle("assistant-open",(scope,id,purpose)=>purpose === undefined ? assistant().open(scope,id)
+    : assistant().open(z.null().parse(scope),id,z.literal("app-diagnostics").parse(purpose)));
+  handle("assistant-verify-diagnostic",(input)=>{
+    const {scope,ref}=z.strictObject({scope:scopeRefSchema.nullable(),ref:z.uuidv4()}).parse(input);
+    return d.service.verifyDesktopFailure(scope,ref);
+  });
+  handle("assistant-startup-diagnostic", () => d.getStartupDiagnostic?.());
+  handle("assistant-ack-startup-diagnostic", (ref) => d.acknowledgeStartupDiagnostic?.(z.uuidv4().parse(ref)));
+  handle("assistant-clear",(h,g)=>assistant().clear(h,g));
+  handle("assistant-send", (h, g, p, token) =>
+    token === undefined
+      ? assistant().send(h, g, p)
+      : assistant().send(h, g, p, z.string().uuid().parse(token)),
+  );
+  handle("assistant-composer",(h,g,p)=>assistant().saveComposer(h,g,p));
+  const questionId = z.string().uuid();
+  const questionGeneration = z.number().int().nonnegative();
+  const dismissCatalogArgs = z.tuple([
+    questionId, questionGeneration, z.number().int().nonnegative(), z.string().regex(/^[0-9a-f]{64}$/),
+  ]);
+  handle("assistant-dismiss-catalog-proposal", (...raw: unknown[]) =>
+    assistant().dismissCatalogProposal(...dismissCatalogArgs.parse(raw)),
+  );
+  const beginResetArgs = z.tuple([questionId, questionGeneration, z.literal(true).optional()]);
+  const undoResetArgs = z.tuple([questionId, questionGeneration, questionId]);
+  handle("assistant-begin-reset", (...raw: unknown[]) =>
+    assistant().beginReset(...beginResetArgs.parse(raw)),
+  );
+  handle("assistant-undo-reset", (...raw: unknown[]) =>
+    assistant().undoReset(...undoResetArgs.parse(raw)),
+  );
+  const finishEvidenceArgs = z.tuple([
+    questionId, questionGeneration, questionId, questionId.optional(),
+  ]);
+  handle("assistant-finish-from-evidence", (...raw: unknown[]) => {
+    const [handle, generation, recovery, token] = finishEvidenceArgs.parse(raw);
+    const service = assistant();
+    if (!service.finishFromEvidence) throw Error(t("assistantHost.unavailable"));
+    return token === undefined
+      ? service.finishFromEvidence(handle, generation, recovery)
+      : service.finishFromEvidence(handle, generation, recovery, token);
+  });
+  handle("assistant-retry", (...raw: unknown[]) => {
+    const [handle, generation, id, token] = finishEvidenceArgs.parse(raw);
+    const service = assistant();
+    if (!service.retry) throw Error(t("assistantHost.unavailable"));
+    return token === undefined
+      ? service.retry(handle, generation, id)
+      : service.retry(handle, generation, id, token);
+  });
+  const cancelArgs = z.tuple([questionId, questionGeneration, questionId.optional()]);
+  handle("assistant-cancel", (...raw: unknown[]) => {
+    const [handle, generation, token] = cancelArgs.parse(raw);
+    return token === undefined
+      ? assistant().cancel(handle, generation)
+      : assistant().cancel(handle, generation, token);
+  });
+  const pendingQuestionArgs = z.tuple([questionId, questionGeneration]);
+  const progressArgs = z.tuple([
+    questionId, questionGeneration, questionId, z.number().int().nonnegative().optional(),
+  ]);
+  handle("assistant-progress", (...raw: unknown[]) => {
+    const [handle, generation, token, revision] = progressArgs.parse(raw);
+    return assistant().progress?.(handle, generation, token, revision) ?? null;
+  });
+  const answerQuestionArgs = z.tuple([
+    questionId,
+    questionGeneration,
+    questionId,
+    z.unknown(),
+  ]);
+  handle("assistant-pending-question", (...raw: unknown[]) => {
+    const [h, g] = pendingQuestionArgs.parse(raw);
+    return assistant().pendingQuestion?.(h, g) ?? null;
+  });
+  handle("assistant-answer-question", (...raw: unknown[]) => {
+    const [h, g, id, answer] = answerQuestionArgs.parse(raw);
+    const service = assistant();
+    if (!service.answerQuestion) throw Error(t("assistantHost.changed"));
+    // The host checks the answer against the currently outstanding question.
+    return service.answerQuestion(
+      h, g, id,
+      answer as Parameters<NonNullable<typeof service.answerQuestion>>[3],
+    );
+  });
+  const interactionDecision = z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("action"), allow: z.boolean() }),
+    z.strictObject({
+      kind: z.literal("question"),
+      answer: z.discriminatedUnion("action", [
+        z.strictObject({ action: z.literal("decline") }),
+        z.strictObject({
+          action: z.literal("accept"),
+          optionIds: z.array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/)).min(1).max(5).optional(),
+          text: z.string().min(1).max(600).optional(),
+        }).refine(({ optionIds, text }) => !!optionIds?.length || !!text?.trim()),
+      ]),
+    }),
+    z.strictObject({ kind: z.literal("cancel") }),
+  ]);
+  const resolveInteractionArgs = z.tuple([
+    questionId, questionGeneration, questionId, interactionDecision,
+  ]);
+  handle("assistant-resolve-interaction", (...raw: unknown[]) => {
+    const [h, g, id, decision] = resolveInteractionArgs.parse(raw);
+    const service = assistant();
+    if (!service.resolveInteraction) throw Error(t("assistantHost.changed"));
+    return service.resolveInteraction(h, g, id, decision);
+  });
+  const continuationModes = z.strictObject({
+    operationMode: z.enum(["review","auto","plan"]).optional(),
+    autonomous: z.boolean().optional(),
+  });
+  const continueWithModes = z.tuple([questionId,questionGeneration,questionId,questionId.nullable(),continuationModes]);
+  handle("assistant-continue-interaction", (...raw: unknown[]) => {
+    const service = assistant();
+    if (!service.continueInteraction) throw Error(t("assistantHost.changed"));
+    if (raw.length === 5) {
+      const [h,g,id,token,modes] = continueWithModes.parse(raw);
+      return service.continueInteraction(h,g,id,token ?? undefined,modes);
+    }
+    const [h,g,id,token] = finishEvidenceArgs.parse(raw);
+    return token === undefined
+      ? service.continueInteraction(h, g, id)
+      : service.continueInteraction(h, g, id, token);
+  });
+  const liveAutoArgs = z.tuple([questionId, questionGeneration, questionId, z.boolean()]);
+  handle("assistant-set-live-auto", (...raw: unknown[]) => {
+    const [h, g, token, enabled] = liveAutoArgs.parse(raw);
+    return assistant().setLiveAuto?.(h, g, token, enabled) ?? false;
+  });
+  handle("assistant-permissions",(h,g)=>assistant().permissions(h,g));
+  handle("assistant-decide",(h,g,id,allow)=>assistant().decide(h,g,id,allow));
   handle("get-interface-language", () => d.interfaceLanguage?.get() ?? "en");
   handle("set-interface-language", (tag: unknown) => {
     if (!d.interfaceLanguage) throw Error(t("native.missingPreference"));
@@ -316,7 +613,7 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
       .refine((v) => Object.hasOwn(READ_BUDGETS, v))
       .parse(rawMethod) as ReadMethod;
     const args = z.array(z.unknown()).max(8).parse(rawArgs);
-    const handler = readHandlers.get(readChannel(method));
+    const handler = readHandlers.get(method);
     if (!handler || reads.has(id) || reads.size >= 64)
       throw Error(
         t("native.readBusy"),
@@ -357,17 +654,25 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
   handle("ensure-topic-context", (identity) =>
     d.service.ensureTopicContext(topicContextIdentitySchema.parse(identity)),
   );
-  handle("resolve-topic-context", (ref) =>
-    d.service.resolveTopicContext(topicContextRefSchema.parse(ref)),
+  handleRead("resolveTopicContext", (ref) => {
+    const input = topicContextRefSchema.parse(ref);
+    return readCall(input, () => d.service.resolveTopicContext(input));
+  });
+  handleRead("resolveTopicConflictContext", (ref) => {
+    const input = topicContextRefSchema.parse(ref);
+    return readCall(input, () => d.service.resolveTopicConflictContext(input));
+  });
+  handle("copy-topic-context-path", (ref) =>
+    d.service.copyTopicContextPath(topicContextRefSchema.parse(ref)),
   );
-  handle("check-topic-context-readiness", (ref) =>
-    d.service.checkTopicContextReadiness(
-      topicContextReadinessSchema.parse(ref),
-    ),
-  );
-  handle("list-topic-contexts", (projectId) =>
-    d.service.listTopicContexts(id.parse(projectId)),
-  );
+  handleRead("checkTopicContextReadiness", (ref) => {
+    const input = topicContextReadinessSchema.parse(ref);
+    return readCall("contextId" in input ? input : input.projectId, () => d.service.checkTopicContextReadiness(input));
+  });
+  handleRead("listTopicContexts", (projectId) => {
+    const input = id.parse(projectId);
+    return readCall(input, () => d.service.listTopicContexts(input));
+  });
   handle("create-topic-context", (input) =>
     d.service.createTopicContext(
       z
@@ -387,105 +692,116 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
   handle("select-topic-context", (ref) =>
     d.service.selectTopicContext(topicContextRefSchema.nullable().parse(ref)),
   );
-  handle("read-git-branches", (projectId) =>
-    d.service.readGitBranches(gitBranchProjectSchema.parse(projectId)),
-  );
-  handle("prepare-git-branch", (request) =>
-    d.service.prepareGitBranch(gitBranchRequestSchema.parse(request)),
-  );
+  handleRead("readGitBranches", (projectId) => {
+    const input = gitBranchProjectSchema.parse(projectId);
+    return readCall(input, () => d.service.readGitBranches(input));
+  });
+  handleRead("prepareGitBranch", (request) => {
+    const input = gitBranchRequestSchema.parse(request);
+    return readCall(input.projectId, () => d.service.prepareGitBranch(input));
+  });
   handle("execute-git-branch", (token) =>
     d.service.executeGitBranch(gitBranchTokenSchema.parse(token)),
   );
-  handle("read-git-history-refs", (scope) =>
-    d.service.readGitHistoryRefs(scopeRefSchema.parse(scope)),
-  );
-  handle("read-git-history", (request) =>
-    d.service.readGitHistory(gitHistoryRequestSchema.parse(request)),
-  );
-  handle("read-git-commit", (request) =>
-    d.service.readGitCommit(gitCommitReadRequestSchema.parse(request)),
-  );
-  handle("read-git-commit-diff", (request) =>
-    d.service.readGitCommitDiff(gitCommitDiffRequestSchema.parse(request)),
-  );
-  handle("read-git-summary", (scope) =>
-    d.service.readGitSummary(scopeRefSchema.parse(scope)),
-  );
-  handle("read-git-workspace", (scope) =>
-    d.service.readGitWorkspace(scopeRefSchema.parse(scope)),
-  );
-  handle("read-git-conflict", (request: unknown) =>
-    d.service.readGitConflict(gitConflictReadRequestSchema.parse(request)),
-  );
-  handle("read-git-diff", (request) =>
-    d.service.readGitDiff(gitDiffRequestSchema.parse(request)),
-  );
-  handle("prepare-git-conflict-save", (request) =>
-    d.service.prepareGitConflictSave(
-      gitConflictSaveRequestSchema.parse(request),
-    ),
-  );
+  handleRead("readGitHistoryRefs", (scope) => {
+    const input = scopeRefSchema.parse(scope);
+    return readCall(input, () => d.service.readGitHistoryRefs(input));
+  });
+  handleRead("readGitHistory", (request) => {
+    const input = gitHistoryRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.readGitHistory(input));
+  });
+  handleRead("readGitCommit", (request) => {
+    const input = gitCommitReadRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.readGitCommit(input));
+  });
+  handleRead("readGitCommitDiff", (request) => {
+    const input = gitCommitDiffRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.readGitCommitDiff(input));
+  });
+  handleRead("readGitSummary", (scope) => {
+    const input = scopeRefSchema.parse(scope);
+    return readCall(input, () => d.service.readGitSummary(input));
+  });
+  handleRead("readGitWorkspace", (scope) => {
+    const input = scopeRefSchema.parse(scope);
+    return readCall(input, () => d.service.readGitWorkspace(input));
+  });
+  handleRead("readGitConflict", (request: unknown) => {
+    const input = gitConflictReadRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.readGitConflict(input));
+  });
+  handleRead("readGitDiff", (request) => {
+    const input = gitDiffRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.readGitDiff(input));
+  });
+  handleRead("readGitDiffBatch", (request) => {
+    const input = gitDiffBatchRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.readGitDiffBatch(input));
+  });
+  handleRead("prepareGitConflictSave", (request) => {
+    const input = gitConflictSaveRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.prepareGitConflictSave(input));
+  });
   handle("execute-git-conflict-save", (token) =>
     d.service.executeGitConflictSave(gitConflictSaveTokenSchema.parse(token)),
   );
-  handle("prepare-git-rebase-operation", (request) =>
-    d.service.prepareGitRebaseOperation(
-      gitRebaseOperationRequestSchema.parse(request),
-    ),
-  );
+  handleRead("prepareGitRebaseOperation", (request) => {
+    const input = gitRebaseOperationRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.prepareGitRebaseOperation(input));
+  });
   handle("execute-git-rebase-operation", (token) =>
     d.service.executeGitRebaseOperation(
       gitRebaseOperationTokenSchema.parse(token),
     ),
   );
-  handle("prepare-git-update-handoff", (request) =>
-    d.service.prepareGitUpdateHandoff(
-      gitUpdateHandoffRequestSchema.parse(request),
-    ),
-  );
+  handleRead("prepareGitUpdateHandoff", (request) => {
+    const input = gitUpdateHandoffRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.prepareGitUpdateHandoff(input));
+  });
   handle("execute-git-update-handoff", (token) =>
     d.service.executeGitUpdateHandoff(gitUpdateHandoffTokenSchema.parse(token)),
   );
-  handle("prepare-git-sequencer-operation", (request) =>
-    d.service.prepareGitSequencerOperation(
-      gitSequencerOperationRequestSchema.parse(request),
-    ),
-  );
+  handleRead("prepareGitSequencerOperation", (request) => {
+    const input = gitSequencerOperationRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.prepareGitSequencerOperation(input));
+  });
   handle("execute-git-sequencer-operation", (token) =>
     d.service.executeGitSequencerOperation(
       gitSequencerOperationTokenSchema.parse(token),
     ),
   );
-  handle("prepare-git-merge-operation", (request) =>
-    d.service.prepareGitMergeOperation(
-      gitMergeOperationRequestSchema.parse(request),
-    ),
-  );
+  handleRead("prepareGitMergeOperation", (request) => {
+    const input = gitMergeOperationRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.prepareGitMergeOperation(input));
+  });
   handle("execute-git-merge-operation", (token) =>
     d.service.executeGitMergeOperation(
       gitMergeOperationTokenSchema.parse(token),
     ),
   );
-  handle("inspect-git-discard-recovery", (scope) =>
-    d.service.inspectGitDiscardRecovery(scopeRefSchema.parse(scope)),
-  );
-  handle("prepare-git-discard-recovery", (request) =>
-    d.service.prepareGitDiscardRecovery(
-      gitDiscardRecoveryRequestSchema.parse(request),
-    ),
-  );
+  handleRead("inspectGitDiscardRecovery", (scope) => {
+    const input = scopeRefSchema.parse(scope);
+    return readCall(input, () => d.service.inspectGitDiscardRecovery(input));
+  });
+  handleRead("prepareGitDiscardRecovery", (request) => {
+    const input = gitDiscardRecoveryRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.prepareGitDiscardRecovery(input));
+  });
   handle("execute-git-discard-recovery", (token) =>
     d.service.executeGitDiscardRecovery(gitDiscardTokenSchema.parse(token)),
   );
-  handle("prepare-git-discard", (request) =>
-    d.service.prepareGitDiscard(gitDiscardRequestSchema.parse(request)),
-  );
+  handleRead("prepareGitDiscard", (request) => {
+    const input = gitDiscardRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.prepareGitDiscard(input));
+  });
   handle("execute-git-discard", (token) =>
     d.service.executeGitDiscard(gitDiscardTokenSchema.parse(token)),
   );
-  handle("prepare-git-commit", (request) =>
-    d.service.prepareGitCommit(gitCommitRequestSchema.parse(request)),
-  );
+  handleRead("prepareGitCommit", (request) => {
+    const input = gitCommitRequestSchema.parse(request);
+    return readCall(input.scope, () => d.service.prepareGitCommit(input));
+  });
   handle("execute-git-commit", (token) =>
     d.service.executeGitCommit(gitCommitTokenSchema.parse(token)),
   );
@@ -495,9 +811,10 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
   handle("sync-topic-context", (ref) =>
     d.service.syncTopicContext(topicContextRefSchema.parse(ref)),
   );
-  handle("topic-sync-status", (ref) =>
-    d.service.topicSyncStatus(topicContextRefSchema.parse(ref)),
-  );
+  handleRead("topicSyncStatus", (ref) => {
+    const input = topicContextRefSchema.parse(ref);
+    return readCall(input, () => d.service.topicSyncStatus(input));
+  });
   handle("retry-context-sync", (ref) =>
     d.service.retryContextSync(topicContextRefSchema.parse(ref)),
   );
@@ -516,15 +833,16 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
         .parse(input),
     ),
   );
-  handle("context-deletion-recovery", (ref) =>
-    d.service.contextDeletionRecovery(topicContextRefSchema.parse(ref)),
-  );
-  handle("prepare-context-deletion", (ref, branch) => {
+  handleRead("contextDeletionRecovery", (ref) => {
+    const input = topicContextRefSchema.parse(ref);
+    return readCall(input, () => d.service.contextDeletionRecovery(input));
+  });
+  handleRead("prepareContextDeletion", (ref, branch) => {
     const owner = topicContextRefSchema.parse(ref);
     const selected = z.string().min(1).max(1024).optional().parse(branch);
-    return selected === undefined
+    return readCall(owner, () => selected === undefined
       ? d.service.prepareContextDeletion(owner)
-      : d.service.prepareContextDeletion(owner, selected);
+      : d.service.prepareContextDeletion(owner, selected));
   });
   handle("delete-context", (input) =>
     d.service.deleteContext(
@@ -550,142 +868,175 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
     .string()
     .max(4096)
     .refine((v) => !/[\x00-\x1f\x7f]/.test(v));
-  handle("build-context", (projectId, selection) => {
+  handleRead("buildContext", (projectId, selection) => {
     const result = buildSelectionSchema.optional().safeParse(selection);
     if (!result.success) throw new Error(t("native.invalidBuildSelection"));
-    return d.service.buildContext(scopeRefSchema.parse(projectId), result.data);
+    const scope = scopeRefSchema.parse(projectId);
+    return readCall(scope, () => d.service.buildContext(scope, result.data));
   });
-  handle("list-build-files", (projectId, directory) =>
-    d.service.listBuildFiles(
-      scopeRefSchema.parse(projectId),
-      buildPath.parse(directory),
-    ),
-  );
-  handle("read-build-plan", (projectId, path) =>
-    d.service.readBuildPlan(
-      scopeRefSchema.parse(projectId),
-      buildPath.min(1).parse(path),
-    ),
-  );
+  handleRead("listBuildFiles", (projectId, directory) => {
+    const input = scopeRefSchema.parse(projectId);
+    const directoryPath = buildPath.parse(directory);
+    return readCall(input, () => d.service.listBuildFiles(input, directoryPath));
+  });
+  handleRead("readBuildPlan", (projectId, path) => {
+    const input = scopeRefSchema.parse(projectId);
+    const planPath = buildPath.min(1).parse(path);
+    return readCall(input, () => d.service.readBuildPlan(input, planPath));
+  });
   handle("launch-build", (request) => {
     const result = buildRequestSchema.safeParse(request);
     if (!result.success) throw new Error(t("native.invalidBuildRequest"));
-    return d.service.launchBuild(result.data);
+    return Promise.resolve(d.service.launchBuild(result.data)).catch(error => {
+      if (!(error instanceof PipelineLaunchDiagnosticError)) throw error;
+      return { diagnosticFailure: { message: error.message, ref: error.diagnosticRef.errorRef } };
+    });
   });
   handle("repeat-build", (runId, confirmClean) =>
     d.service.repeatBuild(id.parse(runId), z.boolean().parse(confirmClean)),
   );
-  handle("prepare-history-prune", (projectId, year) =>
-    d.service.prepareHistoryPrune(
-      id.parse(projectId),
-      historyYearSchema.parse(year),
-    ),
-  );
+  handleRead("prepareHistoryPrune", (projectId, year) => {
+    const input = id.parse(projectId);
+    const selectedYear = historyYearSchema.parse(year);
+    return readCall(input, () => d.service.prepareHistoryPrune(input, selectedYear));
+  });
   handle("prune-history", (projectId, token) =>
     d.service.pruneHistory(id.parse(projectId), z.uuid().parse(token)),
   );
-  handle("list-project-specifications", scope =>
-    d.service.listProjectSpecifications(scopeRefSchema.parse(scope)));
-  handle("read-project-specification", (scope, p) =>
-    d.service.readProjectSpecification(scopeRefSchema.parse(scope), specificationPathSchema.parse(p)));
-  handle("list-history-years", (scope) =>
-    d.service.listHistoryYears(scopeRefSchema.parse(scope)),
-  );
-  handle("list-history-entries", (scope, year) =>
-    d.service.listHistoryEntries(
-      scopeRefSchema.parse(scope),
-      historyYearSchema.parse(year),
-    ),
-  );
-  handle("list-history-artifacts", (scope, year, entry, target) =>
-    d.service.listHistoryArtifacts(
-      scopeRefSchema.parse(scope),
-      historyYearSchema.parse(year),
-      historyEntrySchema.parse(entry),
-      topicTargetSchema.optional().parse(target),
-    ),
-  );
-  handle("read-history-artifact", (scope, year, entry, path, target) =>
-    d.service.readHistoryArtifact(
-      scopeRefSchema.parse(scope),
-      historyYearSchema.parse(year),
-      historyEntrySchema.parse(entry),
-      historyPathSchema.parse(path),
-      topicTargetSchema.optional().parse(target),
-    ),
-  );
-  handle("read-topic-catalog", (projectId, year) =>
-    d.service.readTopicCatalog(
-      id.parse(projectId),
-      topicYearSchema.parse(year),
-    ),
-  );
-  handle("read-topic-table", (projectId, year) =>
-    d.service.readTopicTable(id.parse(projectId), topicYearSchema.parse(year)),
-  );
-  handle("read-topic-overview", (scope, year, target) =>
-    d.service.readTopicOverview(
-      scopeRefSchema.parse(scope),
-      topicYearSchema.parse(year),
-      topicTargetSchema.parse(target),
-    ),
-  );
-  handle("read-project-branches", (projectId) =>
-    d.service.readProjectBranches(id.parse(projectId)),
-  );
-  handle("read-topic-board", (projectId, year) =>
-    d.service.readTopicBoard(
-      scopeRefSchema.parse(projectId),
-      topicYearSchema.parse(year),
-    ),
-  );
-  handle("read-topic-details", (projectId, year, target) =>
-    d.service.readTopicDetails(
-      scopeRefSchema.parse(projectId),
-      topicYearSchema.parse(year),
-      topicTargetSchema.parse(target),
-    ),
-  );
-  handle("prepare-topic-removal", (request) => d.service.prepareTopicRemoval(topicRemovalRequestSchema.parse(request)));
+  handleRead("listProjectSpecifications", scope => {
+    const input = scopeRefSchema.parse(scope);
+    return readCall(input, () => d.service.listProjectSpecifications(input));
+  });
+  handleRead("readProjectSpecification", (scope, p) => {
+    const input = scopeRefSchema.parse(scope);
+    const relativePath = specificationPathSchema.parse(p);
+    return readCall(input, () => d.service.readProjectSpecification(input, relativePath), relativePath);
+  });
+  handleRead("listHistoryYears", (scope) => {
+    const input = scopeRefSchema.parse(scope);
+    return readCall(input, () => d.service.listHistoryYears(input));
+  });
+  handleRead("listHistoryEntries", (scope, year) => {
+    const input = scopeRefSchema.parse(scope);
+    const selectedYear = historyYearSchema.parse(year);
+    return readCall(input, () => d.service.listHistoryEntries(input, selectedYear));
+  });
+  handleRead("listHistoryArtifacts", (scope, year, entry, target) => {
+    const input = scopeRefSchema.parse(scope);
+    const selectedYear = historyYearSchema.parse(year);
+    const entryName = historyEntrySchema.parse(entry);
+    const topic = topicTargetSchema.optional().parse(target);
+    return readCall(input, () => d.service.listHistoryArtifacts(input, selectedYear, entryName, topic));
+  });
+  handleRead("readHistoryArtifact", (scope, year, entry, path, target) => {
+    const input = scopeRefSchema.parse(scope);
+    const selectedYear = historyYearSchema.parse(year);
+    const entryName = historyEntrySchema.parse(entry);
+    const artifactPath = historyPathSchema.parse(path);
+    const topic = topicTargetSchema.optional().parse(target);
+    return readCall(input, () => d.service.readHistoryArtifact(input, selectedYear, entryName, artifactPath, topic), artifactPath);
+  });
+  handleRead("readTopicCatalog", (projectId, year) => {
+    const input = id.parse(projectId);
+    const selectedYear = topicYearSchema.parse(year);
+    return readCall(input, () => d.service.readTopicCatalog(input, selectedYear));
+  });
+  handleRead("readTopicTable", (projectId, year) => {
+    const input = id.parse(projectId);
+    const selectedYear = topicYearSchema.parse(year);
+    return readCall(input, () => d.service.readTopicTable(input, selectedYear));
+  });
+  handleRead("readTopicOverview", (scope, year, target) => {
+    const input = scopeRefSchema.parse(scope);
+    const selectedYear = topicYearSchema.parse(year);
+    const selection = topicTargetSchema.parse(target);
+    return readCall(input, () => d.service.readTopicOverview(input, selectedYear, selection));
+  });
+  handleRead("readProjectBranches", (projectId) => {
+    const input = id.parse(projectId);
+    return readCall(input, () => d.service.readProjectBranches(input));
+  });
+  handleRead("readTopicBoard", (projectId, year) => {
+    const input = scopeRefSchema.parse(projectId);
+    const selectedYear = topicYearSchema.parse(year);
+    return readCall(input, () => d.service.readTopicBoard(input, selectedYear));
+  });
+  handleRead("readTopicDetails", (projectId, year, target) => {
+    const input = scopeRefSchema.parse(projectId);
+    const selectedYear = topicYearSchema.parse(year);
+    const selection = topicTargetSchema.parse(target);
+    return readCall(input, () => d.service.readTopicDetails(input, selectedYear, selection));
+  });
+  handleRead("prepareTopicRemoval", (request) => {
+    const input = topicRemovalRequestSchema.parse(request);
+    return readCall(input.projectId, () => d.service.prepareTopicRemoval(input));
+  });
   handle("execute-topic-removal", (input) => d.service.executeTopicRemoval(topicRemovalTokenSchema.parse(input)));
-  handle("prepare-topic-clone-cleanup", (input) => d.service.prepareTopicCloneCleanup(topicCloneCleanupRequestSchema.parse(input)));
-  handle("prepare-topic-operation", (request) =>
-    d.service.prepareTopicOperation(topicOperationSchema.parse(request)),
-  );
+  handleRead("prepareTopicCloneCleanup", (request) => {
+    const input = topicCloneCleanupRequestSchema.parse(request);
+    return readCall(input.owner, () => d.service.prepareTopicCloneCleanup(input));
+  });
+  handleRead("prepareTopicOperation", (request) => {
+    const input = topicOperationSchema.parse(request);
+    return readCall(requestOwner(input), () => d.service.prepareTopicOperation(input));
+  });
   handle("execute-topic-operation", (token) =>
     d.service.executeTopicOperation(topicTokenSchema.parse(token)),
   );
-  handle("prepare-document-deletion", (source, version) =>
-    d.service.prepareDocumentDeletion(
-      z.custom<DeletableDocument>(isDeletableDocument).parse(source),
-      z.string().refine(isDeletionVersion).optional().parse(version),
-    ),
-  );
+  handleRead("prepareDocumentDeletion", (source, version) => {
+    const input = z.custom<DeletableDocument>(isDeletableDocument).parse(source);
+    const expectedVersion = z.string().refine(isDeletionVersion).optional().parse(version);
+    return readCall(input.scope === "home" ? null : requestOwner(input), () => d.service.prepareDocumentDeletion(input, expectedVersion));
+  });
   handle("delete-document", (token) =>
     d.service.deleteDocument(z.string().refine(isDeletionToken).parse(token)),
   );
-  handle("list-projects", () => d.service.listProjects());
+  handleRead("listProjects", () => readCall(null, () => d.service.listProjects()));
   handle("remove-project", project=>{
     const target=projectRemovalRequestSchema.parse(project);
     return d.service.removeProject(target).then(remaining=>{d.panels?.forgetProject(target.id);return remaining});
   });
-  handle("list-project-profiles", (projectId) =>
-    d.service.listProjectProfiles(scopeRefSchema.parse(projectId)),
+  handleRead("listProjectProfiles", (projectId) => {
+    const input = scopeRefSchema.parse(projectId);
+    return readCall(input, () => d.service.listProjectProfiles(input));
+  });
+  handleRead("listProjectTools", (projectId) => {
+    const input = scopeRefSchema.parse(projectId);
+    return readCall(input, () => d.service.listProjectTools(input));
+  });
+  handleRead("resolveProjectDockerfile", (projectId) => {
+    const input = scopeRefSchema.parse(projectId);
+    return readCall(input, () => d.service.resolveProjectDockerfile(input));
+  });
+  handleRead("listProjectPipelines", (projectId) => {
+    const input = scopeRefSchema.parse(projectId);
+    return readCall(input, () => d.service.listProjectPipelines(input));
+  });
+  handleRead("listProjectWorkflows", (projectId) => {
+    const input = scopeRefSchema.parse(projectId);
+    return readCall(input, () => d.service.listProjectWorkflows(input));
+  });
+  handleRead("listWorkflowSuggestions", (projectId) => {
+    const input = scopeRefSchema.parse(projectId);
+    return readCall(input, () => d.service.listWorkflowSuggestions(input));
+  });
+  handle("start-overview-navigation", (scope, lease) =>
+    d.service.startOverviewNavigation(
+      scopeRefSchema.parse(scope),
+      navLeaseSchema.parse(lease),
+    ),
   );
-  handle("list-project-tools", (projectId) =>
-    d.service.listProjectTools(scopeRefSchema.parse(projectId)),
+  handle("stop-overview-navigation", (lease) =>
+    d.service.stopOverviewNavigation(navLeaseSchema.parse(lease)),
   );
-  handle("resolve-project-dockerfile", (projectId) =>
-    d.service.resolveProjectDockerfile(scopeRefSchema.parse(projectId)),
-  );
-  handle("list-project-pipelines", (projectId) =>
-    d.service.listProjectPipelines(scopeRefSchema.parse(projectId)),
-  );
-  handle("list-project-workflows", (projectId) =>
-    d.service.listProjectWorkflows(scopeRefSchema.parse(projectId)),
-  );
-  handle("list-workflow-suggestions", (projectId) =>
-    d.service.listWorkflowSuggestions(scopeRefSchema.parse(projectId)),
+  handle("overview-definition", (scope, lease, docs, file, point) =>
+    d.service.overviewDefinition(
+      scopeRefSchema.parse(scope),
+      navLeaseSchema.parse(lease),
+      z.array(navDocumentSchema).parse(docs),
+      overviewPathSchema.parse(file),
+      navPointSchema.parse(point),
+    ),
   );
   handle("overview-close-state", (paths, busy) =>
     d.overviewCloseState?.(
@@ -693,25 +1044,22 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
       z.boolean().parse(busy),
     ),
   );
-  handle("list-overview-directory", (scope, p) =>
-    d.service.listOverviewDirectory(
-      scopeRefSchema.parse(scope),
-      overviewDirectorySchema.parse(p),
-    ),
-  );
-  handle("search-overview-files", (scope, p, query) =>
-    d.service.searchOverviewFiles(
-      scopeRefSchema.parse(scope),
-      overviewDirectorySchema.parse(p),
-      z.string().min(1).max(256).parse(query),
-    ),
-  );
-  handle("read-overview-file", (scope, p) =>
-    d.service.readOverviewFile(
-      scopeRefSchema.parse(scope),
-      overviewPathSchema.parse(p),
-    ),
-  );
+  handleRead("listOverviewDirectory", (scope, p) => {
+    const input = scopeRefSchema.parse(scope);
+    const directoryPath = overviewDirectorySchema.parse(p);
+    return readCall(input, () => d.service.listOverviewDirectory(input, directoryPath), directoryPath);
+  });
+  handleRead("searchOverviewFiles", (scope, p, query) => {
+    const input = scopeRefSchema.parse(scope);
+    const directoryPath = overviewDirectorySchema.parse(p);
+    const searchQuery = z.string().min(1).max(256).parse(query);
+    return readCall(input, () => d.service.searchOverviewFiles(input, directoryPath, searchQuery), directoryPath);
+  });
+  handleRead("readOverviewFile", (scope, p) => {
+    const input = scopeRefSchema.parse(scope);
+    const relativePath = overviewPathSchema.parse(p);
+    return readCall(input, () => d.service.readOverviewFile(input, relativePath), relativePath);
+  });
   handle("save-overview-file", (scope, p, text, version) =>
     d.service.saveOverviewFile(
       scopeRefSchema.parse(scope),
@@ -728,12 +1076,11 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
       text === undefined ? "" : overviewTextSchema.parse(text),
     ),
   );
-  handle("prepare-overview-file-action", (scope, request) =>
-    d.service.prepareOverviewFileAction(
-      scopeRefSchema.parse(scope),
-      overviewFileActionRequestSchema.parse(request),
-    ),
-  );
+  handleRead("prepareOverviewFileAction", (scope, request) => {
+    const input = scopeRefSchema.parse(scope);
+    const selection = overviewFileActionRequestSchema.parse(request);
+    return readCall(input, () => d.service.prepareOverviewFileAction(input, selection));
+  });
   handle("execute-overview-file-action", (token) =>
     d.service.executeOverviewFileAction(
       overviewFileActionTokenSchema.parse(token),
@@ -770,21 +1117,20 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
   handle("paste-overview-entries", (scope, directory) =>
     d.service.pasteOverviewEntries(scopeRefSchema.parse(scope), overviewDirectorySchema.parse(directory)),
   );
-  handle("read-overview-schema", (scope) =>
-    d.service.readOverviewSchema(scopeRefSchema.parse(scope)),
-  );
-  handle("read-overview-contract", (scope, cell) =>
-    d.service.readOverviewContract(
-      scopeRefSchema.parse(scope),
-      z.string().min(1).max(4096).parse(cell),
-    ),
-  );
-  handle("read-project-document", (projectId, target) =>
-    d.service.readProjectDocument(
-      scopeRefSchema.parse(projectId),
-      documentTarget.parse(target),
-    ),
-  );
+  handleRead("readOverviewSchema", (scope) => {
+    const input = scopeRefSchema.parse(scope);
+    return readCall(input, () => d.service.readOverviewSchema(input));
+  });
+  handleRead("readOverviewContract", (scope, cell) => {
+    const input = scopeRefSchema.parse(scope);
+    const cellPath = z.string().min(1).max(4096).parse(cell);
+    return readCall(input, () => d.service.readOverviewContract(input, cellPath), cellPath);
+  });
+  handleRead("readProjectDocument", (projectId, target) => {
+    const input = scopeRefSchema.parse(projectId);
+    const document = documentTarget.parse(target);
+    return readCall(input, () => d.service.readProjectDocument(input, document));
+  });
   handle("save-project-document", (projectId, target, text, version) =>
     d.service.saveProjectDocument(
       scopeRefSchema.parse(projectId),
@@ -817,12 +1163,14 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
   });
   handle("create-project", (request) => d.service.createProject(projectCreationRequestSchema.parse(request)));
   handle("cancel-project-creation", (id) => d.service.cancelProjectCreation(projectCreationIdSchema.parse(id)));
-  handle("checkout-branch", (value) =>
-    d.service.checkoutBranch(scopeRefSchema.parse(value)),
-  );
-  handle("read-project-settings", (value) =>
-    d.service.readProjectSettings(scopeRefSchema.parse(value)),
-  );
+  handleRead("checkoutBranch", (value) => {
+    const input = scopeRefSchema.parse(value);
+    return readCall(input, () => d.service.checkoutBranch(input));
+  });
+  handleRead("readProjectSettings", (value) => {
+    const input = scopeRefSchema.parse(value);
+    return readCall(input, () => d.service.readProjectSettings(input));
+  });
   handle("save-project-settings", (projectId, value, version) => {
     const schema = z
       .object({
@@ -859,18 +1207,31 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
       throw error;
     });
   });
-  handle("discover", (value, options) => {
+  const pipelineDiagnostic = (error: unknown) => {
+    if (!(error instanceof PipelineLaunchDiagnosticError)) throw error;
+    return { diagnosticFailure: { message: error.message, ref: error.diagnosticRef.errorRef,
+      ...(error.scope !== undefined && {scope: error.scope}) } };
+  };
+  handleRead("discover", (value, options) => {
     const scope = scopeRefSchema.parse(value);
-    return options === undefined
+    const parsed = launchFormOptions.optional().parse(options);
+    return readCall(scope, () => parsed === undefined
       ? d.service.discover(scope)
-      : d.service.discover(scope, launchFormOptions.parse(options));
+      : Promise.resolve(d.service.discover(scope, parsed)).catch(pipelineDiagnostic));
   });
-  handle("read-topic-task", (value) =>
-    d.service.readTopicTask(taskReader.parse(value)),
-  );
-  handle("preview", (value) => d.service.preview(displayPreview.parse(value)));
-  handle("launch", (value) => d.service.launch(launch.parse(value)));
-  handle("runs", () => d.service.runCatalog());
+  handleRead("readTopicTask", (value) => {
+    const input = taskReader.parse(value);
+    return readCall(requestOwner(input), () => d.service.readTopicTask(input));
+  });
+  handleRead("preview", value => {
+    const input = displayPreview.parse(value);
+    return readCall(requestOwner(input), () => Promise.resolve(d.service.preview(input)).catch(pipelineDiagnostic));
+  });
+  handle("launch", (value) => {
+    const input = launch.parse(value);
+    return Promise.resolve(d.service.launch(input)).catch(pipelineDiagnostic);
+  });
+  handleRead("runs", () => readCall(null, () => d.service.runCatalog()));
   handle("run-journal", (value, after) =>
     d.service.readRunJournal(id.parse(value), z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional().parse(after)),
   );
@@ -890,13 +1251,12 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
     d.service.clearRunHistory(clearRunHistoryRequestSchema.parse(value)),
   );
   handle("stop-run", (value) => d.stop(id.parse(value)));
-  handle("list-settings", () => d.settings.listSettings());
-  handle("read-settings", (kind, name) =>
-    d.settings.readSettings(
-      z.enum(["config", "profile"]).parse(kind),
-      id.optional().parse(name),
-    ),
-  );
+  handleRead("listSettings", () => readCall(null, () => d.settings.listSettings()));
+  handleRead("readSettings", (kind, name) => {
+    const input = z.enum(["config", "profile"]).parse(kind);
+    const profileName = id.optional().parse(name);
+    return readCall(null, () => d.settings.readSettings(input, profileName));
+  });
   handle("save-settings", (kind, name, text, version) =>
     d.settings.saveSettings(
       z.enum(["config", "profile"]).parse(kind),
@@ -908,4 +1268,6 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
       id.parse(version),
     ),
   );
+  if (readHandlers.size !== Object.keys(READ_BUDGETS).length)
+    throw Error("A bounded read has no validated handler");
 }

@@ -310,7 +310,7 @@ export abstract class GitConflictActions {
       return preview;
     });
   }
-  async execute(input: string): Promise<GitConflictSaveResult> {
+  async execute(input: string, beforePublication?: () => void): Promise<GitConflictSaveResult> {
     const token = gitConflictSaveTokenSchema.parse(input),
       ticket = this.tickets.get(token);
     this.tickets.delete(token);
@@ -322,6 +322,7 @@ export abstract class GitConflictActions {
       const contextual = await this.options.context(
         ticket.preview.scope,
         async (c) => {
+          beforePublication?.();
           const current = await this.capture(
             c,
             ticket.preview.path,
@@ -332,12 +333,14 @@ export abstract class GitConflictActions {
             stateKey(current) !== stateKey(ticket.state)
           )
             throw stale();
+          beforePublication?.();
           result = await this.transact(
             c,
             { ...ticket, state: current },
             (cleanup) => {
               finalize = cleanup;
             },
+            beforePublication,
           );
           return result;
         },
@@ -370,5 +373,6 @@ export abstract class GitConflictActions {
     c: GitConflictActionContext,
     t: GitConflictTicket,
     onVerified: (cleanup: () => Promise<void>) => void,
+    beforePublication?: () => void,
   ): Promise<GitConflictSaveResult>;
 }

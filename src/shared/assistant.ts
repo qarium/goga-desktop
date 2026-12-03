@@ -1,0 +1,448 @@
+import type { AssistantGitContextItem } from "./assistant-git-context";
+import type { ScopeRef } from "./context";
+import { isProjectWorkflowName } from "./project-documents";
+import { isOverviewPath } from "./project-overview";
+
+export const ASSISTANT_AGENTS = [
+  "codex",
+  "claude",
+  "cursor",
+  "opencode",
+  "qwen",
+] as const;
+export type AssistantAgent = (typeof ASSISTANT_AGENTS)[number];
+export const ASSISTANT_CODEX_REASONING_EFFORTS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
+export type AssistantCodexReasoningEffort =
+  (typeof ASSISTANT_CODEX_REASONING_EFFORTS)[number];
+export type AssistantConnectionAuth = "chatgpt" | "codex-custom" | "claude-custom" | "claude-account";
+export const LEGACY_CLAUDE_ACCOUNT_ID = "00000000-0000-4000-8000-000000000001";
+export interface AssistantConnection {
+  auth?: AssistantConnectionAuth;
+  /** Claude Custom server only. Omit to use the Anthropic x-api-key header. */
+  claudeCustomAuth?: "bearer";
+  claudeNativeAccountId?: string;
+  chatGPTAccountId?: string;
+  reasoningEffort?: AssistantCodexReasoningEffort;
+  lifetime?: "session";
+  chatGPTLinked?: boolean;
+  id: string;
+  name: string;
+  agent: AssistantAgent;
+  endpoint: string;
+  model: string;
+  envKeys: string[];
+  /** Stored names marked Secret. Legacy connections without metadata protect every entry. */
+  secretEnvKeys?: string[];
+}
+export interface AssistantConnectionInput {
+  auth?: AssistantConnectionAuth;
+  claudeCustomAuth?: "bearer";
+  claudeNativeAccountId?: string;
+  chatGPTAccountId?: string;
+  reasoningEffort?: AssistantCodexReasoningEffort;
+  lifetime?: "session";
+  id?: string;
+  name: string;
+  agent: AssistantAgent;
+  endpoint: string;
+  model: string;
+  /** Omitting preserves existing entries. Supplying an object replaces them. */
+  env?: Record<string, string>;
+  /** Edit individual saved values without reading any of them into the UI. */
+  envPatch?: Record<string, string | null>;
+  /** Complete set of Secret marks for the resulting env. Omit to preserve existing marks. */
+  secretEnvKeys?: string[];
+}
+export interface AssistantAttachment {
+  kind: string;
+  title: string;
+  text: string;
+}
+export interface AssistantDraftRef {
+  mode?: "profile-add";
+  kind: "pipeline" | "workflow" | "config" | "dockerfile" | "profile" | "tool";
+  path: string;
+  version: string;
+  digest: string;
+}
+export function assistantCatalogDocumentKind(intent: string) {
+  if (intent === "project.document.catalog.pipeline") return "pipeline";
+  if (intent === "project.document.catalog.workflow") return "workflow";
+}
+export function isAssistantCatalogDocumentName(value: unknown): value is string {
+  return isProjectWorkflowName(value) && !/\.ya?ml$/i.test(value);
+}
+export type AssistantOperationMode = "plan" | "auto";
+/** Live chat settings for a resumed stock question. Not tool permission. */
+export type AssistantContinuationModes = {
+  operationMode?: "review" | AssistantOperationMode;
+  autonomous?: boolean;
+};
+/** An explicitly opened screen locator for a stock OpenCode send, never a grant. */
+export type AssistantNativeSource =
+  | { kind: "pipeline-catalog" }
+  | { kind: "pipeline-file"; path: string };
+/** Explicit data for this stock OpenCode send. Never a tool grant. */
+export type AssistantTerminalOutput = {
+  kind: "terminal-output";
+  title: string;
+  output: string;
+  truncated?: true;
+} & (
+  // The command was still running at the time of capture; this is not live status.
+  | { command: string; running: true; exitCode?: never }
+  // Both boundaries were observed in the selected tab.
+  | { command: string; exitCode: number; running?: never }
+  // Explicit selection only; neither the command nor its outcome was observed.
+  | { command?: never; exitCode?: never; running?: never }
+);
+export type AssistantNativeContextItem = AssistantNativeSource
+  | { kind: "workspace-file"; path: string }
+  | { kind: "fragment"; title: string; text: string }
+  | AssistantTerminalOutput
+  | AssistantGitContextItem;
+export interface AssistantPrompt {
+  draftRef?: AssistantDraftRef;
+  nativeSource?: AssistantNativeSource;
+  nativeContext?: readonly AssistantNativeContextItem[];
+  /** One-shot reference to the exact Desktop error attachment. It is not persisted in the composer. */
+  diagnosticRef?: string;
+  /** A policy for this submitted turn, not a durable grant. */
+  operationMode?: AssistantOperationMode;
+  /** Disable interactive questions, independently of operation review. */
+  autonomous?: boolean;
+  question: string;
+  intent: string;
+  attachments: AssistantAttachment[];
+  locale?: "en" | "ru";
+}
+export const ASSISTANT_PIPELINE_CREATE_FAILURES = [
+  "invalid_input",
+  "invalid_yaml",
+  "denied",
+  "cancelled",
+  "already_exists",
+  "unavailable",
+] as const;
+export type AssistantPipelineCreateFailure =
+  (typeof ASSISTANT_PIPELINE_CREATE_FAILURES)[number];
+export function isAssistantPipelineCreateFailure(
+  value: unknown,
+): value is AssistantPipelineCreateFailure {
+  return (
+    typeof value === "string" &&
+    (ASSISTANT_PIPELINE_CREATE_FAILURES as readonly string[]).includes(value)
+  );
+}
+export type AssistantToolState = "running" | "completed" | "failed" | "cancelled" | "unknown";
+/** The public name of an installed OpenCode skill, not its result or filename. */
+export function isAssistantSkillId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 64 && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(value);
+}
+export const ASSISTANT_WORKSPACE_TOOL_NAMES = ["read", "glob", "grep"] as const;
+export type AssistantWorkspaceToolName = (typeof ASSISTANT_WORKSPACE_TOOL_NAMES)[number];
+export function isAssistantWorkspaceToolName(value: unknown): value is AssistantWorkspaceToolName {
+  return value === "read" || value === "glob" || value === "grep";
+}
+/** Display metadata only: one workspace-relative path or one search pattern. */
+export function isAssistantWorkspaceToolArgument(name: AssistantWorkspaceToolName, value: unknown): value is string {
+  return typeof value === "string" && value.length <= 512 && !!value.trim() &&
+    !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\uFFFD]/u.test(value) &&
+    (name !== "read" || value === "." || (isOverviewPath(value) && isOverviewPath(value.normalize("NFKC"))));
+}
+export const NATIVE_ASSISTANT_INTERRUPTION = ["stopped", "disconnected", "interrupted"] as const;
+export type NativeAssistantInterruption = (typeof NATIVE_ASSISTANT_INTERRUPTION)[number];
+export const NATIVE_ASSISTANT_FAILURE = ["refresh", "account", "startup", "notSent"] as const;
+export type NativeAssistantFailure = (typeof NATIVE_ASSISTANT_FAILURE)[number];
+export const NATIVE_ASSISTANT_ISSUE_KINDS = [
+  "requestRejected", "workspace", "authorization", "permission", "quota", "unsupported",
+  "busy", "provider", "network", "stream",
+  "streamIncomplete", "streamConnectionLost", "streamInvalid", "streamLimit",
+  "worker", "empty", "checkpoint",
+  "turnLimit", "replyLimit", "refused", "approvalDeclined", "agentCancelled", "toolUnconfirmed",
+  "journal", "relay", "acpTransport", "acpProtocol", "acpRequest",
+] as const;
+export const NATIVE_ASSISTANT_MODEL_PHASES = ["notSeen", "gateway", "forwarded", "completed"] as const;
+export interface NativeAssistantIssue {
+  kind: (typeof NATIVE_ASSISTANT_ISSUE_KINDS)[number];
+  status?: number;
+  round?: number;
+  requestId?: string;
+  modelPhase?: (typeof NATIVE_ASSISTANT_MODEL_PHASES)[number];
+}
+export const ASSISTANT_WORKSPACE_READ_FAILURES = ["invalid_input", "not_found", "protected_content", "unavailable"] as const;
+export type AssistantWorkspaceReadFailure = (typeof ASSISTANT_WORKSPACE_READ_FAILURES)[number];
+export function isAssistantWorkspaceReadFailure(value: unknown): value is AssistantWorkspaceReadFailure {
+  return typeof value === "string" && (ASSISTANT_WORKSPACE_READ_FAILURES as readonly string[]).includes(value);
+}
+export interface AssistantToolActivity {
+  id: number;
+  name: string;
+  state: AssistantToolState;
+  /** Bounded, verified tool argument, for live progress. */
+  argument?: string;
+  /** Bounded verified Desktop metadata, never the tool's raw result. */
+  receipt?: string;
+  /** Fixed failure code from the Desktop pipeline broker, never provider text. */
+  pipelineCreateFailure?: AssistantPipelineCreateFailure;
+  /** Stable Desktop diagnostic, not a raw tool exception. */
+  readFailure?: AssistantWorkspaceReadFailure;
+}
+export interface AssistantTurnProgress {
+  revision: number;
+  text: string;
+  /** Host-verified, redacted attachment for this exact diagnostic turn. */
+  errorDetails?: string;
+  /** Presentation only: a proposal is streaming, not validated or actionable yet. */
+  phase?: "preparing-draft";
+  /** Live OpenCode reads/searches only. No arguments, results, or execution authority. */
+  workspaceReads?: number;
+  tools: AssistantToolActivity[];
+}
+export interface AssistantMessage {
+  /** Main-recorded interruption. This is evidence, never a retry grant. */
+  nativeInterruption?: NativeAssistantInterruption;
+  /** Main-classified failure only. Never provider text, request payloads, or a retry grant. */
+  nativeIssue?: NativeAssistantIssue;
+  /** Fixed Main-owned reason for a failure before any prompt was sent. */
+  nativeFailure?: NativeAssistantFailure;
+  profilePatch?: import("./assistant-profile-patch").AssistantProfilePatch;
+  draftRef?: AssistantDraftRef;
+  intent?: string;
+  /** Provenance only: this answer may contain material read by workspace tools. */
+  workspaceRead?: true;
+  attachments?: AssistantAttachment[];
+  /** OpenCode badge snapshot accepted with this user row; never delivery evidence or a replay source. */
+  sentContext?: readonly AssistantNativeContextItem[];
+  role: "assistant" | "user";
+  text: string;
+  /** Catalog authoring may suggest a validated basename, never a destination path. */
+  proposal?: { text: string; name?: string };
+  /** View-local identity for dismissing this exact named catalog draft. */
+  catalogProposalId?: string;
+  /** Basename of a dismissed catalog draft; no source or file action remains. */
+  dismissedCatalogProposal?: string;
+  sources?: string[];
+  operations?: unknown[];
+  receipts?: string[];
+  toolActivity?: AssistantToolActivity[];
+  /** Resolved questions and visible context, never another actionable card. */
+  questionExchanges?: { context: string; prompt: string; answer?: string }[];
+}
+export interface AssistantChat {
+  /** Host-selected experimental backend. Not a renderer preference or an authorization. */
+  backend?: "opencode-native-exa";
+  /** The current saved file may be included as a path hint, not an authorization. */
+  nativeSelectedFile?: true;
+  /** Display-only notification that tools are scoped to the eligible workspace. */
+  nativeWorkspaceTools?: true;
+  /** Host-selected native SDK supports the shared action modes and question cards. */
+  nativeModes?: true;
+  /** Host-selected Claude account with live action approvals. */
+  claudeLiveActions?: true;
+  /** Host-qualified Claude Custom workspace tools and live action modes. */
+  claudeLiveDiagnostics?: true;
+  /** The host qualified a review from stock OpenCode rather than a projected write. */
+  nativeStockExecution?: true;
+  /** An outstanding native question was produced in explicitly selected Plan. */
+  nativeQuestionPlan?: true;
+  /** The native route accepts a host-resolved Desktop error attachment. */
+  nativeDiagnostics?: true;
+  /** The host can attach one recorded Desktop error to a regular send. */
+  desktopDiagnostics?: true;
+  /** Display-only history during the undo window. Never part of the new model context. */
+  resetUndo?: { token: string; expiresAt: number; previousMessages: AssistantMessage[] };
+  /** Retryable only when Desktop proved that no request reached the agent. */
+  retry?: { id: string; messageIndex: number; reason?: string };
+  /** Only while this Desktop session holds evidence for this exact failed turn. */
+  recovery?: { id: string; messageIndex: number; reason?: string };
+  /** A Desktop-owned interaction, independent of the agent's live request. */
+  interaction?: AssistantDeferredInteraction;
+  handle: string;
+  generation: number;
+  messages: AssistantMessage[];
+  composer?: AssistantPrompt;
+}
+export interface AssistantPermission {
+  id: string;
+  label: string;
+  detail: string;
+  /** Presentation only: identifies a qualified native shell detail. */
+  bashPreview?: "command" | "pipeline-info";
+  path?: string;
+  /** Host-prepared follow-up included in the same write approval. */
+  check?: "pipeline-info";
+  /** An exact check of the same saved revision, called by the model after approval. */
+  followUpCheck?: "pipeline-info" | "shell-syntax";
+  mutates: boolean;
+  /** The trusted renderer checks the current draft without asking for a click. */
+  automatic?: true;
+}
+export interface AssistantQuestionSpec {
+  prompt: string;
+  /** Bounded Markdown the user needs to answer the question. */
+  context?: string;
+  mode: "text" | "single" | "multiple" | "binary";
+  options: { id: string; label: string; description?: string }[];
+  allowCustom: boolean;
+}
+export interface AssistantUserQuestion extends AssistantQuestionSpec {
+  id: string;
+}
+export type AssistantQuestionAnswer =
+  | { action: "accept"; optionIds?: string[]; text?: string }
+  | { action: "decline" };
+export type AssistantQuestionResolution =
+  | AssistantQuestionAnswer
+  | { action: "cancel" };
+export type AssistantInteractionDecision =
+  | { kind: "action"; allow: boolean }
+  | { kind: "question"; answer: AssistantQuestionAnswer }
+  | { kind: "cancel" };
+
+export type AssistantDeferredInteraction = {
+  id: string;
+  status: "waiting" | "executing" | "ready" | "unknown";
+  /** Existing assistant message to update on continuation, not a new turn. */
+  messageIndex?: number;
+} & (
+  | { kind: "action"; permission: AssistantPermission }
+  | { kind: "question"; question: AssistantUserQuestion; focusedDiagnostic?: true }
+);
+
+export type AssistantAccountStatus = { linked: boolean; label?: string };
+export type AssistantChatGPTAccount = AssistantAccountStatus & { id: string };
+export type AssistantChatGPTModel = {
+  id: string;
+  name: string;
+  /** Default usable context reported by the provider; excludes experimental maxima. */
+  contextWindowTokens?: number;
+  reasoningEfforts?: readonly AssistantCodexReasoningEffort[];
+};
+export type PrivateClaudeRuntimeStatus =
+  | { state: "unsupported" | "missing" | "checking" | "verifying" | "installing" | "installed" | "failed" | "cancelled" }
+  | { state: "downloading"; downloadedBytes?: number; totalBytes?: number };
+/** Native Claude Code owns the login and its storage, not the Desktop bridge. */
+export type ClaudeNativeAccountStatus = {
+  state: "unsupported" | "runtime-required" | "signed-out" | "signing-in" | "connected" | "failed";
+  /** Optional display metadata reported by the matching signed-in profile. */
+  email?: string;
+};
+export type AssistantClaudeNativeAccount = ClaudeNativeAccountStatus & {
+  id: string;
+};
+export type AssistantClaudeNativeModel = { id: string; name: string };
+export function isClaudeNativeModelId(value: unknown): value is string {
+  return typeof value === "string" && value !== "default" && value.length <= 128 &&
+    /^[\w][\w.:/-]*(?:\[1m\])?$/.test(value);
+}
+export type ClaudeNativeSignInRequest =
+  | { accountId: string; add?: never }
+  | { add: true; accountId?: never };
+export interface AssistantAPI {
+  verifyDiagnosticFailure?(value: {scope:ScopeRef|null; ref:string}): Promise<boolean>;
+  savedConnectionsLocked?(): Promise<boolean>;
+  unlockSavedConnections?(): Promise<AssistantConnection[]>;
+  listChatGPTAccounts?(): Promise<AssistantChatGPTAccount[]>;
+  signInChatGPTAccount?(id?: string): Promise<AssistantChatGPTAccount>;
+  cancelChatGPTAccountSignIn?(): Promise<void>;
+  signOutChatGPTAccount?(id: string): Promise<{ remoteRevoked: boolean }>;
+  listChatGPTModels?(id: string): Promise<AssistantChatGPTModel[]>;
+  importPrivateClaude?:()=>Promise<"installed"|"cancelled">;
+  privateClaudeRuntimeStatus?(): Promise<PrivateClaudeRuntimeStatus>;
+  installPrivateClaude?(): Promise<"installed"|"cancelled">;
+  cancelPrivateClaudeInstall?(): Promise<void>;
+  claudeNativeAccountStatus?(): Promise<ClaudeNativeAccountStatus>;
+  listClaudeNativeAccounts?(): Promise<AssistantClaudeNativeAccount[]>;
+  listClaudeNativeModels?(accountId: string): Promise<AssistantClaudeNativeModel[]>;
+  signInClaudeNativeAccount?(request?: ClaudeNativeSignInRequest): Promise<ClaudeNativeAccountStatus>;
+  cancelClaudeNativeAccountSignIn?(accountId?: string): Promise<ClaudeNativeAccountStatus>;
+  signOutClaudeNativeAccount?(accountId?: string): Promise<ClaudeNativeAccountStatus>;
+  listSavedArchives(): Promise<
+    { id: string; ownerLabel: string; label: string; generation: number }[]
+  >;
+  readSavedArchive(id: string): Promise<AssistantChat>;
+  clearSavedArchive(id: string, generation: number): Promise<void>;
+  archives(
+    scope: ScopeRef | null,
+  ): Promise<{ id: string; label: string; generation: number }[]>;
+  readArchive(scope: ScopeRef | null, id: string): Promise<AssistantChat>;
+  clearArchive(
+    scope: ScopeRef | null,
+    id: string,
+    generation: number,
+  ): Promise<void>;
+  pendingQuestion?(
+    handle: string,
+    generation: number,
+  ): Promise<AssistantUserQuestion | null>;
+  answerQuestion?(
+    handle: string,
+    generation: number,
+    id: string,
+    answer: AssistantQuestionAnswer,
+  ): Promise<void>;
+  /** Applies to future permissions in the exact active turn; no stored approval is changed. */
+  setLiveAuto?(handle: string, generation: number, turnToken: string, enabled: boolean): Promise<boolean>;
+  permissions(
+    handle: string,
+    generation: number,
+  ): Promise<AssistantPermission[]>;
+  decide(
+    handle: string,
+    generation: number,
+    id: string,
+    allow: boolean,
+  ): Promise<void>;
+  listConnections(): Promise<AssistantConnection[]>;
+  saveConnection(input: AssistantConnectionInput): Promise<AssistantConnection>;
+  removeConnection(id: string): Promise<void>;
+  checkConnection(id: string): Promise<{ available: boolean; message: string }>;
+  /** The retired app-diagnostics argument is a compatibility alias for the normal general chat. */
+  open(scope: ScopeRef | null, connectionId: string, purpose?: "app-diagnostics"): Promise<AssistantChat>;
+  dismissCatalogProposal(handle: string, generation: number, messageIndex: number, proposalId: string): Promise<void>;
+  clear(handle: string, generation: number): Promise<AssistantChat>;
+  beginReset(handle: string, generation: number, immediate?: true): Promise<AssistantChat>;
+  undoReset(handle: string, generation: number, token: string): Promise<AssistantChat>;
+  cancel(handle: string, generation: number, turnToken?: string): Promise<void>;
+  send(
+    handle: string,
+    generation: number,
+    input: AssistantPrompt,
+    turnToken?: string,
+  ): Promise<AssistantChat>;
+  finishFromEvidence?(handle: string, generation: number, recoveryId: string, turnToken?: string): Promise<AssistantChat>;
+  retry?(handle: string, generation: number, retryId: string, turnToken?: string): Promise<AssistantChat>;
+  resolveInteraction?(
+    handle: string,
+    generation: number,
+    interactionId: string,
+    decision: AssistantInteractionDecision,
+  ): Promise<AssistantChat>;
+  continueInteraction?(
+    handle: string,
+    generation: number,
+    interactionId: string,
+    turnToken?: string,
+    modes?: AssistantContinuationModes,
+  ): Promise<AssistantChat>;
+  progress?(
+    handle: string,
+    generation: number,
+    turnToken: string,
+    lastRevision?: number,
+  ): Promise<AssistantTurnProgress | null>;
+  saveComposer(
+    handle: string,
+    generation: number,
+    input: AssistantPrompt,
+  ): Promise<void>;
+}

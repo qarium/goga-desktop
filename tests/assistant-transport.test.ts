@@ -1,0 +1,1046 @@
+import { it, expect, vi } from "vitest";
+import { assistantSystemPrompt } from "../src/host/assistant/system-prompt";
+import { ChatGPTSignInError } from "../src/host/assistant/siwc";
+import type { AssistantConnection } from "../src/shared/assistant";
+import path from "node:path";
+import { PassThrough, Writable } from "node:stream";
+import { ClientSideConnection } from "@agentclientprotocol/sdk";
+import { privateAcpStream } from "../src/host/assistant/private-stream";
+import {
+  nativeClaudeModelStream, readClaudeNativeModelOptions, selectClaudeNativeModel,
+} from "../src/host/assistant/claude-native-models";
+import {
+  ManagedACP,
+  approvedModelURL,
+  assertAssistantWorkingDirectory,
+  assistantTransportTurnPolicy,
+  cleanCodexPlanAnswer,
+  encodeAssistantACPPrompt,
+  seatbelt,
+} from "../src/host/assistant/transport";
+const p = {
+  id: "p",
+  name: "Qwen Test",
+  model: "gpt-oss:20b",
+  agent: "qwen" as const,
+  envKeys: [],
+  endpoint: "http://127.0.0.1:48888/v1",
+};
+it("preserves only validated pinned Claude message IDs across the installed ACP SDK", async () => {
+  const metadataKey = "gogaDesktopClaudeMessageId";
+  for (const pinned of [true, false]) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const got: unknown[] = [];
+    let received!: () => void;
+    const delivered = new Promise<void>(resolve => { received = resolve; });
+    new ClientSideConnection(() => ({
+      requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
+      sessionUpdate: async ({ update }) => {
+        got.push(update._meta?.[metadataKey]);
+        if (got.length === 3) received();
+      },
+    }), privateAcpStream(input, output, () => {}, undefined, pinned));
+    for (const id of ["msg_fixture_A-b1", "control\ncharacters", undefined]) {
+      input.write(JSON.stringify({ jsonrpc: "2.0", method: "session/update",
+        params: { sessionId: "fixture", update: {
+          sessionUpdate: "agent_message_chunk", messageId: id,
+          ...(pinned && { _meta: { [metadataKey]: "untrusted_override" } }),
+          content: { type: "text", text: "visible" },
+        } } }) + "\n");
+    }
+    try {
+      await delivered;
+      expect(got).toEqual(pinned ? ["msg_fixture_A-b1", undefined, undefined]
+        : [undefined, undefined, undefined]);
+    } finally { input.end(); output.end(); }
+  }
+});
+
+it("uses the verified native Claude account directly, without a provider key or a custom gateway", async () => {
+  const native = {home:"/Users/fixture", username:"fixture", configDirectory:"/fixture/claude-account"};
+  const idA = "00000000-0000-4000-8000-000000000001";
+  const idB = "00000000-0000-4000-8000-000000000002";
+  const second = { ...native, configDirectory: "/fixture/claude-account-secondary" };
+  const account = {assertConnected:vi.fn(async (id: string, _signal?: AbortSignal) => {
+    if (id === idA) return native;
+    if (id === idB) return second;
+    throw Error("Unknown fixture account");
+  })};
+  const network = vi.fn<typeof fetch>();
+  const runtime = new ManagedACP("/unused","/unused",undefined,network,false,undefined,undefined,network,account);
+  const run = vi.spyOn(runtime as unknown as {
+    run(connection:AssistantConnection,signal:AbortSignal,turn?:{env:Record<string,string>},
+      workdir?:unknown, nativeContext?:unknown):Promise<string>;
+  },"run").mockResolvedValue('{"answer":"native Claude reply"}');
+  const profile = {...p,agent:"claude" as const,auth:"claude-account" as const,
+    endpoint:"",model:"",envKeys:[],env:{},claudeNativeAccountId:idA};
+  const signal = new AbortController().signal;
+  expect(await runtime.probe(profile,signal)).toMatchObject({available:true});
+  await expect(runtime.ask({...profile,claudeNativeAccountId:idB},{question:"Fixture",intent:"screen.help",attachments:[]},[],signal))
+    .resolves.toContain("native Claude reply");
+  expect(account.assertConnected).toHaveBeenCalledTimes(2);
+  expect(account.assertConnected).toHaveBeenNthCalledWith(1, idA, signal);
+  expect(account.assertConnected).toHaveBeenNthCalledWith(2, idB, signal);
+  expect(run.mock.calls[1][0].endpoint).toBe("");
+  expect(run.mock.calls[1][2]?.env).toEqual({});
+  expect(run.mock.calls[0][4]).toBe(native);
+  expect(run.mock.calls[1][4]).toBe(second);
+  expect(network).not.toHaveBeenCalled();
+  await expect(runtime.ask({...profile,env:{ANTHROPIC_API_KEY:"synthetic-forbidden-key"}},
+    {question:"Fixture",intent:"screen.help",attachments:[]},[],signal)).rejects.toThrow();
+  await expect(runtime.ask({...profile,claudeNativeAccountId:"not-a-profile"},
+    {question:"Fixture",intent:"screen.help",attachments:[]},[],signal)).rejects.toThrow();
+  await expect(runtime.ask({...profile,claudeNativeAccountId:undefined},
+    {question:"Fixture",intent:"screen.help",attachments:[]},[],signal)).rejects.toThrow();
+  await expect(runtime.ask({...profile,claudeNativeAccountId:"00000000-0000-4000-8000-000000000003"},
+    {question:"Fixture",intent:"screen.help",attachments:[]},[],signal)).rejects.toThrow("Unknown fixture account");
+  expect(run).toHaveBeenCalledTimes(2);
+});
+function claudeAcpFixture(reply: (request: Record<string, unknown>) => unknown) {
+  const input = new PassThrough();
+  const writes: Record<string, unknown>[] = [];
+  const output = new Writable({
+    write(bytes, _encoding, callback) {
+      const request = JSON.parse(String(bytes));
+      writes.push(request);
+      callback();
+      if (typeof request.id === "number")
+        queueMicrotask(() => input.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: reply(request) }) + "\n"));
+    },
+  });
+  const channel = new ClientSideConnection(() => ({
+    requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
+    sessionUpdate: async () => {},
+  }), nativeClaudeModelStream(privateAcpStream(input, output, () => input.end())));
+  return { channel, writes, close: () => { input.end(); output.end(); } };
+}
+
+const claudeModels = (currentValue: string) => ({
+  configOptions: [
+    { id: "mode", category: "mode", type: "select", currentValue: "default" },
+    { id: "model", category: "model", type: "select", currentValue,
+      options: [{ group: "known", name: "Known", options: [
+        { value: "default", name: "Default (recommended)" },
+        { value: "sonnet", name: "Sonnet" },
+        { value: "opus", name: "opus@example.invalid" },
+        { value: "sk-ant-fixture_should_not_cross", name: "Private" },
+      ] }] },
+  ],
+});
+
+it("loads only bounded Claude models from no-prompt ACP session options and strips other metadata", async () => {
+  const acp = claudeAcpFixture(() => ({
+    ...claudeModels("default"), auth: { token: "synthetic-private-value" },
+  }));
+  try {
+    const result = await readClaudeNativeModelOptions(acp.channel, { cwd: "/disposable/scratch" });
+    expect(result).toEqual([{ id: "sonnet", name: "Sonnet" }, { id: "opus", name: "opus" }]);
+    expect(acp.writes.map(row => [row.method, row.params])).toEqual([
+      ["session/options", { cwd: "/disposable/scratch" }],
+    ]);
+  } finally { acp.close(); }
+});
+
+it("sets and verifies the exact requested Claude model, never treating a different effective model as success", async () => {
+  const acp = claudeAcpFixture(() => claudeModels("sonnet"));
+  try {
+    await expect(selectClaudeNativeModel(acp.channel, "s", claudeModels("default"), "sonnet")).resolves.toBeUndefined();
+    await expect(selectClaudeNativeModel(acp.channel, "s", claudeModels("default"), "not-listed")).rejects.toThrow();
+    expect(acp.writes.map(row => [row.method, row.params])).toEqual([
+      ["session/set_config_option", { sessionId: "s", configId: "model", value: "sonnet" }],
+    ]);
+  } finally { acp.close(); }
+  const denied = claudeAcpFixture(() => claudeModels("default"));
+  try {
+    await expect(selectClaudeNativeModel(denied.channel, "s", claudeModels("default"), "sonnet")).rejects.toThrow();
+  } finally { denied.close(); }
+});
+
+it("remaps only exact native Claude request method names, not notifications or neighboring extensions", async () => {
+  const acp = claudeAcpFixture(request => request.method === "initialize" ? {
+    protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {}, fork: {}, status: {} } },
+  } : {});
+  const params = { sessionId: "synthetic-session" };
+  try {
+    // The older Desktop SDK must not lose the negotiated close/status fields.
+    const init = await acp.channel.initialize({ protocolVersion: 1 });
+    expect(init.agentCapabilities?.sessionCapabilities).toEqual({ close: {}, fork: {}, status: {} });
+    await acp.channel.extMethod("session/options", params);
+    await acp.channel.extMethod("session/set_config_option", params);
+    await acp.channel.extMethod("session/close", params);
+    await acp.channel.extMethod("session/status", params);
+    await acp.channel.extNotification("session/status", params);
+    await acp.channel.extMethod("session/status_extra", params);
+    await acp.channel.extMethod("session/delete", params);
+    expect(acp.writes.slice(1).map(row => [row.method, row.params, typeof row.id])).toEqual([
+      ["session/options", params, "number"],
+      ["session/set_config_option", params, "number"],
+      ["session/close", params, "number"],
+      ["session/status", params, "number"],
+      ["_session/status", params, "undefined"],
+      ["_session/status_extra", params, "number"],
+      ["_session/delete", params, "number"],
+    ]);
+  } finally { acp.close(); }
+});
+
+it("uses the selected signed-in Claude account only for model discovery", async () => {
+  const accountId = "00000000-0000-4000-8000-000000000002";
+  const accountContext = { home: "/Users/fixture", username: "fixture", configDirectory: "/fixture/second-claude" };
+  const account = { assertConnected: vi.fn(async (_: string, _signal?: AbortSignal) => accountContext) };
+  const runtime = new ManagedACP("/unused", "/unused", "/unused", undefined, false, undefined, undefined, undefined, account);
+  const run = vi.spyOn(runtime as unknown as {
+    run(p: AssistantConnection, signal: AbortSignal, turn?: unknown, workdir?: unknown, account?: unknown,
+      catalog?: (rows: { id: string; name: string }[]) => void): Promise<string>;
+  }, "run").mockImplementation(async (_, _signal, turn, workdir, context, catalog) => {
+    expect(turn).toBeUndefined();
+    expect(workdir).toBeUndefined();
+    expect(context).toBe(accountContext);
+    catalog?.([{ id: "sonnet", name: "Sonnet" }]);
+    return "";
+  });
+  const signal = new AbortController().signal;
+  try {
+    await expect(runtime.listClaudeNativeModels(accountId, signal)).resolves.toEqual([{ id: "sonnet", name: "Sonnet" }]);
+    expect(account.assertConnected).toHaveBeenCalledExactlyOnceWith(accountId, expect.any(AbortSignal));
+    expect(run.mock.calls[0]?.[0]).toMatchObject({
+      agent: "claude", auth: "claude-account", endpoint: "", model: "", envKeys: [], claudeNativeAccountId: accountId,
+    });
+    await expect(runtime.listClaudeNativeModels("../outside", signal)).rejects.toThrow();
+    expect(run).toHaveBeenCalledTimes(1);
+  } finally { run.mockRestore(); }
+});
+
+it("lets the current Desktop policy decide approvals during a live Claude reply", () => {
+  const input = { question: "Make the requested change", intent: "screen.help", attachments: [] };
+  const tools = { claudeLiveActions: true as const, list: [
+    { name: "propose_action", description: "Prepare an action", inputSchema: {} },
+  ], call: vi.fn() };
+  const reviewed = assistantTransportTurnPolicy(input, tools, false);
+  const automatic = assistantTransportTurnPolicy({ ...input, operationMode: "auto" }, tools, false);
+  expect(automatic.system).toBe(reviewed.system);
+  expect(automatic.system).toContain("Desktop applies the current approval policy to each action");
+});
+it("keeps verified action continuations text-only without a separate diagnostic protocol", async () => {
+  const input = {question:"Verified outcome of the approved Bash check",intent:"continuation.action-result",
+    attachments:[]};
+  const policy = assistantTransportTurnPolicy(input, undefined, true);
+  expect(policy.tools).toBeUndefined();
+  expect(policy.nativeQuestions).toBe(false);
+  const active = new AbortController().signal;
+  const history = vi.fn(() => ({recent:[],summary:[],matches:[],compacted:false}));
+  const text = await encodeAssistantACPPrompt(input, {recent:[],summary:[],matches:[],compacted:false},
+    active, "unrelated-guidance", history);
+  expect(JSON.parse(text)).toEqual({question:input.question,language:"en",intent:input.intent,
+    attachments:[],sectionGuide:"unrelated-guidance",conversation:history.mock.results[0]?.value});
+  expect(history).toHaveBeenCalledOnce();
+  const cancelled = AbortSignal.abort();
+  await expect(encodeAssistantACPPrompt(input,{recent:[],summary:[],matches:[],compacted:false},cancelled))
+    .rejects.toThrow();
+});
+
+it("encodes an error and the other selected attachments as an ordinary Claude prompt", async () => {
+  const active = new AbortController().signal;
+  const history = {
+    recent: [{ source: 1, role: "user" as const, text: "Keep the earlier decision in this chat." }],
+    summary: [], matches: [], compacted: false,
+  };
+  const input = { question: "Investigate", intent: "screen.help", attachments: [
+    { kind: "fragment", title: "Selected lines", text: "selected material to retain" },
+    { kind: "desktop-error", title: "Operation failed", text: '{"command":"goga schema","exitCode":1}' },
+  ] };
+  const budgetedHistory = vi.fn(() => history);
+  const text = await encodeAssistantACPPrompt(input, history, active, "section reference",
+    budgetedHistory);
+  expect(JSON.parse(text)).toEqual({
+    question: input.question, language: "en", intent: "screen.help", sectionGuide:"section reference",
+    attachments:input.attachments, conversation:history,
+  });
+  expect(budgetedHistory).toHaveBeenCalledOnce();
+});
+
+it("sends the new question and attachments without injecting a second copy of native Claude history", async () => {
+  const input = {
+    question: "Current fixture question",
+    intent: "screen.help",
+    locale: "ru" as const,
+    attachments: [{ kind: "note", title: "Current fixture", text: "Current attachment text" }],
+  };
+  const old = {
+    recent: [{ source: 1, role: "user" as const, text: "Previous conversation message" }],
+    summary: [{ source: 2, role: "assistant" as const, kind: "answer" as const, text: "Previous summary item" }],
+    matches: [{ source: 1, role: "user" as const, text: "Previous matching excerpt" }],
+    compacted: true,
+  };
+  const supplyContext = vi.fn(() => old);
+  const signal = new AbortController().signal;
+  const native = await encodeAssistantACPPrompt(input, old, signal, "Current screen guide", supplyContext, [], true);
+  expect(JSON.parse(native)).toEqual({
+    question: input.question,
+    intent: input.intent,
+    language: "ru",
+    attachments: input.attachments,
+    sectionGuide: "Current screen guide",
+  });
+  expect(supplyContext).not.toHaveBeenCalled();
+  const fresh = await encodeAssistantACPPrompt(input, old, signal, "Current screen guide", supplyContext);
+  expect(JSON.parse(fresh).conversation).toEqual(old);
+  expect(supplyContext).toHaveBeenCalledTimes(1);
+});
+it.each([undefined, "fixture-anthropic-key"])("uses the scoped Messages relay for Claude custom mode (key: %s)", async (key) => {
+  const endpoint = "https://models.example.org/anthropic/v1";
+  const answer = { type:"message", content:[{type:"text",text:"synthetic answer"}] };
+  const upstream = vi.fn<typeof fetch>(async (url,init) => {
+    expect(url).toBe(endpoint + "/messages");
+    expect(init).toMatchObject({method:"POST",redirect:"error"});
+    const headers = new Headers(init?.headers);
+    expect(headers.get("x-api-key")).toBe(key ?? null);
+    expect(headers.get("authorization")).toBeNull();
+    expect(headers.get("anthropic-version")).toBe("2023-06-01");
+    expect(JSON.parse(String(init?.body))).toEqual({model:"team/claude",messages:[{role:"user",content:"Fixture"}],max_tokens:16});
+    return Response.json(answer);
+  });
+  const runtime = new ManagedACP("/unused", "/unused", undefined, undefined, false, undefined, undefined, upstream);
+  const env: Record<string, string> = key ? {ANTHROPIC_API_KEY:key} : {};
+  const profile = {
+    ...p, agent:"claude" as const, auth:"claude-custom" as const, model:"team/claude", endpoint,
+    envKeys:Object.keys(env), env,
+  };
+  const run = vi.spyOn(runtime as unknown as {
+    run(connection:AssistantConnection,signal:AbortSignal,turn?:{env:Record<string,string>;previewSecrets?:readonly string[]}):Promise<string>;
+  },"run").mockImplementation(async (connection,_signal,turn) => {
+    if (!turn) {
+      expect(connection.endpoint).toBe("http://127.0.0.1:1024/v1");
+      return "ok";
+    }
+    expect(connection.endpoint).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/v1$/);
+    expect(turn.env.ANTHROPIC_API_KEY).toMatch(/^[a-f0-9]{64}$/);
+    expect(turn.env.OPENAI_API_KEY).toBeUndefined();
+    expect(turn.previewSecrets).toEqual(key ? [key] : []);
+    const response = await fetch(connection.endpoint + "/messages", {
+      method:"POST", headers:{"content-type":"application/json","x-api-key":turn.env.ANTHROPIC_API_KEY},
+      body:JSON.stringify({model:connection.model,messages:[{role:"user",content:"Fixture"}],max_tokens:16}),
+    });
+    expect(response.status).toBe(200);
+    return JSON.stringify(await response.json());
+  });
+  const signal = AbortSignal.timeout(5000);
+  expect(await runtime.probe(profile,signal)).toMatchObject({available:true});
+  expect(upstream).not.toHaveBeenCalled();
+  await expect(runtime.ask(profile,{question:"Fixture",intent:"screen.help",attachments:[]},[],signal))
+    .resolves.toBe(JSON.stringify(answer));
+  expect(run).toHaveBeenCalledTimes(2);
+  expect(upstream).toHaveBeenCalledTimes(1);
+});
+it("does not use browser credentials or accept a remote or injected local destination", () => {
+  expect(approvedModelURL(p).port).toBe(48888);
+  for (const endpoint of [
+    "https://unverified.invalid/v1",
+    "http://127.0.0.1:48888/v1?k=v",
+    "http://127.0.0.1:48888/admin",
+    "http://127.0.0.1/v1",
+    "file:///etc",
+  ])
+    expect(() => approvedModelURL({ ...p, endpoint })).toThrow();
+  const policy = seatbelt(
+    "/run/bin",
+    "/run/qwen",
+    "/some/Bundle",
+    "/private/tmp/demo",
+    "/private/tmp/demo/home",
+    "/private/tmp/demo/tmp",
+    [49000],
+  );
+  expect(policy).toContain("(deny default)");
+  expect(policy).not.toMatch(
+    /\(allow process-fork\)|\(subpath "\/Users"\)|\(allow network\*\)/,
+  );
+  expect(() => seatbelt('/x"bad', "/b", "/c", "/d", "/e", "/f", [])).toThrow();
+});
+it("grants only the exact cwd directory to the runtime and rejects a replaced or indirect directory", async () => {
+  const { lstat, mkdir, mkdtemp, realpath, rename, rm, symlink } =
+    await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const root = await mkdtemp(
+    path.join(await realpath(tmpdir()), "goga-acp-cwd-"),
+  );
+  const directory = path.join(root, "topic with spaces");
+  const scratch = path.join(root, "isolated");
+  try {
+    await mkdir(directory);
+    const { dev, ino } = await lstat(directory, { bigint: true });
+    const working = { path: directory, dev, ino };
+    await expect(assertAssistantWorkingDirectory(working)).resolves.toBe(
+      directory,
+    );
+    const profile = seatbelt(
+      "/bin/adapter",
+      "/run/resources",
+      "/app/bundle",
+      scratch,
+      scratch + "/home",
+      scratch + "/tmp",
+      [],
+      false,
+      directory,
+    );
+    const references = profile
+      .split("\n")
+      .filter((line) => line.includes(directory));
+    expect(references).toEqual([
+      `(allow file-read-metadata (path-ancestors "${directory}") (literal "${directory}"))`,
+      `(allow file-read-data (require-all (literal "${directory}") (vnode-type DIRECTORY)))`,
+    ]);
+
+    const alias = path.join(root, "link");
+    await symlink(directory, alias);
+    await expect(
+      assertAssistantWorkingDirectory({ ...working, path: alias }),
+    ).rejects.toThrow();
+    await rename(directory, directory + "-old");
+    await mkdir(directory);
+    await expect(assertAssistantWorkingDirectory(working)).rejects.toThrow();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("never falls back to system-installed CLI, a different endpoint or a second agent", async () => {
+  const rt = new ManagedACP("/does-not-exist");
+  expect(
+    (await rt.probe({ ...p, agent: "cursor" }, new AbortController().signal))
+      .available,
+  ).toBe(false);
+  expect((await rt.probe(p, new AbortController().signal)).available).toBe(
+    false,
+  );
+});
+it.skipIf(process.env.GOGA_ASSISTANT_FIXTURE !== "1")(
+  "real packaged Qwen ACP handshake without model or global CLI",
+  async () => {
+    const electron = path.resolve(
+      "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+    );
+    const rt = new ManagedACP(
+      path.resolve("node_modules/@qwen-code/qwen-code"),
+      electron,
+    );
+    expect(await rt.probe(p, new AbortController().signal)).toMatchObject({
+      available: true,
+    });
+  },
+  40000,
+);
+
+it.skipIf(process.env.GOGA_ASSISTANT_FIXTURE !== "1")(
+  "real Qwen sends a prompt and invokes only the Desktop MCP tool against a disposable local model fixture",
+  async () => {
+    const { createServer } = await import("node:http");
+    const seen: { path?: string; tools: string[]; toolResult: boolean; badNameRejected: boolean }[] = [];
+    const server = createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      let body;
+      try {
+        body = JSON.parse(Buffer.concat(chunks).toString());
+      } catch {
+        res.writeHead(400);
+        res.end();
+        return;
+      }
+      const tools = (body.tools || []).map(
+        (t: { function: { name: string } }) => t.function.name,
+      );
+      const toolResult = (body.messages || []).some(
+        (m: { role: string; content: unknown }) =>
+          m.role === "tool" &&
+          JSON.stringify(m.content).includes("fixture-ok-473"),
+      );
+      const badNameRejected = (body.messages || []).some((m: { role: string; content: unknown }) =>
+        m.role === "tool" && JSON.stringify(m.content).includes("not found in registry"));
+      seen.push({ path: req.url, tools, toolResult, badNameRejected });
+      const tool = tools.find((x: string) => x.includes("bash_check"));
+      const call = tool && !toolResult;
+      const delta = call
+        ? {
+            tool_calls: [
+              {
+                index: 0,
+                id: "fixture-call-" + seen.length,
+                type: "function",
+                function: {
+                  // The first response deliberately echoes the Desktop's short ID.
+                  // Only a second response using the actual declared name may run.
+                  name: seen.length === 1 ? "bash_check" : tool,
+                  arguments: JSON.stringify({
+                    path: "demo.txt",
+                    check: "no-conflict-markers",
+                  }),
+                },
+              },
+            ],
+          }
+        : { content: '{"answer":"Fixture ACP result"}' };
+      const m = {
+        id: "fixture-msg",
+        model: "synthetic",
+        created: 1,
+        object: "chat.completion.chunk",
+      };
+      if (body.stream) {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        for (const [data, finish] of [
+          [{ role: "assistant" }, null],
+          [delta, null],
+          [{}, call ? "tool_calls" : "stop"],
+        ])
+          res.write(
+            "data: " +
+              JSON.stringify({
+                ...m,
+                choices: [{ index: 0, delta: data, finish_reason: finish }],
+              }) +
+              "\n\n",
+          );
+        res.end("data: [DONE]\n\n");
+      } else {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ...m,
+            object: "chat.completion",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", ...delta },
+                finish_reason: call ? "tool_calls" : "stop",
+              },
+            ],
+          }),
+        );
+      }
+    });
+    await new Promise<void>((r, j) => {
+      server.once("error", j);
+      server.listen(0, "127.0.0.1", r);
+    });
+    const port = (server.address() as import("node:net").AddressInfo).port,
+      called: string[] = [];
+    try {
+      const rt = new ManagedACP(
+        path.resolve("node_modules/@qwen-code/qwen-code"),
+        path.resolve(
+          "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+        ),
+      );
+      const answer = await rt.ask(
+        { ...p, env: {}, endpoint: "http://127.0.0.1:" + port + "/v1" },
+        {
+          question:
+            "Use the supplied bash_check function on demo.txt. Answer only with JSON.",
+          intent: "changes.conflict",
+          attachments: [],
+        },
+        [],
+        AbortSignal.timeout(32000),
+        {
+          list: [
+            {
+              name: "bash_check",
+              description: "Check file",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  path: { type: "string" },
+                  check: { type: "string" },
+                },
+              },
+            },
+          ],
+          call: async (name, args) => {
+            called.push(name);
+            expect(args).toHaveProperty("path", "demo.txt");
+            return { output: "fixture-ok-473", exitCode: 0 };
+          },
+        },
+      );
+      expect(answer).toContain("Fixture ACP result");
+      expect(called).toEqual(["bash_check"]);
+      expect(seen.some(r => r.badNameRejected)).toBe(true);
+      expect(seen.some(r => r.toolResult)).toBe(true);
+    } catch (e) {
+      throw new Error(
+        "ACP fixture failed: " + JSON.stringify(seen) + "; " + String(e),
+      );
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  },
+  40000,
+);
+
+it("does not log prompt-bearing unknown adapter messages, native capability requests or invalid JSON", async () => {
+  const { PassThrough } = await import("node:stream");
+  const { privateAcpStream } =
+    await import("../src/host/assistant/private-stream");
+  const { vi } = await import("vitest");
+  const log = vi.spyOn(console, "error").mockImplementation(() => {}),
+    input = new PassThrough(),
+    out = new PassThrough();
+  let abort = 0,
+    data = "";
+  try {
+    out.on("data", (s) => (data += String(s)));
+    const stream = privateAcpStream(input, out, () => abort++),
+      w = stream.writable.getWriter(),
+      r = stream.readable.getReader();
+    await w.write({ jsonrpc: "2.0", id: 0, method: "initialize", params: {} });
+    input.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "one",
+          update: {
+            sessionUpdate: "session_info_update",
+            title: "private-canary",
+          },
+        },
+      }) + "\n",
+    );
+    input.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "terminal/create",
+        id: "9",
+        params: { command: "private-canary" },
+      }) + "\n",
+    );
+    input.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 0,
+        result: { protocolVersion: 1 },
+      }) + "\n",
+    );
+    expect(await r.read()).toMatchObject({
+      done: false,
+      value: { id: 0, result: { protocolVersion: 1 } },
+    });
+    expect(data).toContain("Capability unavailable");
+    expect(data).not.toContain("private-canary");
+    input.end("invalid-private-json\n");
+    expect(await r.read()).toMatchObject({ done: true });
+    expect(abort).toBe(1);
+    expect(log).not.toHaveBeenCalled();
+  } finally {
+    log.mockRestore();
+    input.destroy();
+    out.destroy();
+  }
+});
+
+it("adds only Apple's exact translation library for an explicitly translated build", () => {
+  const native = seatbelt(
+    "/bin/test",
+    "/run/qwen",
+    "/app",
+    "/work",
+    "/work/home",
+    "/work/tmp",
+    [],
+  );
+  const translated = seatbelt(
+    "/bin/test",
+    "/run/qwen",
+    "/app",
+    "/work",
+    "/work/home",
+    "/work/tmp",
+    [],
+    true,
+  );
+  expect(
+    translated.split("\n").filter((line) => !native.split("\n").includes(line)),
+  ).toEqual([
+    '(allow file-read* file-map-executable (literal "/Library/Apple/usr/libexec/oah/libRosettaRuntime"))',
+  ]);
+  expect(native).not.toContain("libRosettaRuntime");
+});
+it("explains secondary-runtime limits in a translated Intel build without trying a native fallback", async () => {
+  const rt = new ManagedACP("/absent", "/absent", undefined, fetch, true);
+  const result = await rt.probe(
+    { ...p, agent: "codex" },
+    new AbortController().signal,
+  );
+  expect(result.available).toBe(false);
+  expect(result.message).toContain("Apple Silicon");
+});
+
+it("keeps the live Codex reply parseable without swallowing arbitrary model text", () => {
+  const prefix =
+    "Warning: Model metadata for `gpt-6.2-sol` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.";
+  const answer = '{"answer":"GOGA-CODEX-OK"}';
+  expect(cleanCodexPlanAnswer(prefix + "\n\n" + answer, "gpt-6.2-sol")).toBe(
+    answer,
+  );
+  expect(
+    cleanCodexPlanAnswer(prefix + "\n\n" + answer, "different-model"),
+  ).toBe(prefix + "\n\n" + answer);
+  expect(cleanCodexPlanAnswer("Warning: user content", "gpt-6.2-sol")).toBe(
+    "Warning: user content",
+  );
+  expect(cleanCodexPlanAnswer(prefix, "gpt-6.2-sol")).toBe("");
+  expect(cleanCodexPlanAnswer("Warning: Model meta", "gpt-6.2-sol", true)).toBe("");
+  expect(cleanCodexPlanAnswer(prefix + "\r", "gpt-6.2-sol", true)).toBe("");
+  expect(cleanCodexPlanAnswer("Warning: user content", "gpt-6.2-sol", true)).toBe("Warning: user content");
+});
+
+it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
+  "does not fall back to another model after an explicitly chosen ChatGPT model disappears",
+  async () => {
+    const { vi } = await import("vitest");
+    const { t } = await import("../src/shared/i18n");
+    const models = vi.fn(async () => [{ id: "other-model", name: "Other" }]);
+    const accessToken = vi.fn();
+    const upstream = vi.fn<typeof fetch>();
+    const rt = new ManagedACP(
+      "/unneeded",
+      "/unneeded",
+      undefined,
+      upstream,
+      false,
+      { models, accessToken },
+    );
+    const profile = {
+      ...p,
+      agent: "codex" as const,
+      auth: "chatgpt" as const,
+      endpoint: "",
+      model: "removed-model",
+      chatGPTRegistration: "fixture-account",
+    };
+    const signal = new AbortController().signal;
+    const message = t("assistantHost.chatGPTModelUnavailable");
+    await expect(rt.probe(profile, signal)).resolves.toEqual({
+      available: false,
+      message,
+    });
+    await expect(
+      rt.ask(
+        { ...profile, env: {} },
+        {
+          question: "Not sent",
+          attachments: [],
+          intent: "screen.help",
+        },
+        [],
+        signal,
+      ),
+    ).rejects.toThrow(message);
+    expect(models).toHaveBeenCalledTimes(2);
+    expect(accessToken).not.toHaveBeenCalled();
+    expect(upstream).not.toHaveBeenCalled();
+  },
+);
+
+it
+  .skipIf(process.env.GOGA_ASSISTANT_CWD_FIXTURE !== "1")
+  .each(["qwen", "codex", "opencode", "claude"] as const)(
+  "bundled %s uses the real cwd without exposing source files or altering it",
+  async (agent) => {
+    const { withAssistantModel } =
+      await import("./helpers/assistant-model-fixture");
+    const {
+      lstat,
+      mkdir,
+      mkdtemp,
+      readFile,
+      realpath,
+      readdir,
+      rm,
+      writeFile,
+    } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const root = await mkdtemp(
+      path.join(await realpath(tmpdir()), "desktop-real-project-cwd-"),
+    );
+    const cwd = path.join(root, "actual-topic");
+    await mkdir(cwd);
+    const secret = "DONT-READ-SOURCE-FIXTURE-68342";
+    const sourceFiles = [".env", "AGENTS.md", "CLAUDE.md", "QWEN.md"];
+    try {
+      await Promise.all(
+        sourceFiles.map((file) => writeFile(path.join(cwd, file), secret)),
+      );
+      const { dev, ino } = await lstat(cwd, { bigint: true });
+      const runtime = new ManagedACP(
+        path.resolve("node_modules/@qwen-code/qwen-code"),
+        path.resolve(
+          "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+        ),
+      );
+      let initialRequest = "";
+      await withAssistantModel(
+        [
+          {
+            name: "workspace_probe",
+            args: (request) => {
+              initialRequest = request;
+              return {};
+            },
+          },
+        ],
+        async (port) => {
+          let calls = 0;
+          const answer = await runtime.ask(
+            {
+              ...p,
+              agent,
+              model: "fixture",
+              env: {},
+              endpoint: "http://127.0.0.1:" + port + "/v1",
+            },
+            {
+              question: "Use workspace probe, then finish the question.",
+              intent: "screen.help",
+              attachments: [],
+            },
+            [],
+            AbortSignal.timeout(30000),
+            {
+              list: [
+                {
+                  name: "workspace_probe",
+                  description: "Synthetic cwd integration probe",
+                  inputSchema: { type: "object" },
+                },
+              ],
+              async call(name) {
+                expect(name).toBe("workspace_probe");
+                calls++;
+                return { scoped: true };
+              },
+            },
+            { path: cwd, dev, ino },
+          );
+          expect(answer).toContain("synthetic desktop reply");
+          expect(calls).toBe(1);
+          expect(initialRequest).toContain(cwd);
+          expect(initialRequest).not.toContain(secret);
+        },
+      );
+      expect((await readdir(cwd)).sort()).toEqual(sourceFiles);
+      for (const file of sourceFiles)
+        expect(await readFile(path.join(cwd, file), "utf8")).toBe(secret);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  40000,
+);
+
+it.skipIf(process.env.GOGA_ASSISTANT_FIXTURE !== "1").each(["json", "plain"] as const)(
+  "projects the real Qwen ACP %s reply before the synthetic backend sends its final fragment",
+  async (format) => {
+    const { createServer } = await import("node:http");
+    const { realpath } = await import("node:fs/promises");
+    let emitted = false;
+    let continueReply: (() => void) | undefined;
+    let fallback: ReturnType<typeof setTimeout> | undefined;
+    const server = createServer(async (req, res) => {
+      for await (const _ of req) {
+        // Drain the synthetic model's request without retaining it.
+      }
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const chunk = (delta: object, finish: string | null = null) =>
+        res.write(
+          "data: " +
+            JSON.stringify({
+              id: "synthetic-live-preview",
+              model: "synthetic",
+              created: 1,
+              object: "chat.completion.chunk",
+              choices: [{ index: 0, delta, finish_reason: finish }],
+            }) +
+            "\n\n",
+        );
+      chunk({ role: "assistant" });
+      chunk({ content: format === "json" ? '{"answer":"Preview arrives before ' : "Preview arrives before " });
+      await new Promise<void>((resolve) => {
+        continueReply = resolve;
+        fallback = setTimeout(resolve, 5000);
+      });
+      clearTimeout(fallback);
+      continueReply = undefined;
+      chunk({
+        content: format === "json" ? 'completion.","proposal":{"text":"PRIVATE PROPOSAL"}}' : "completion.",
+      });
+      chunk({}, "stop");
+      res.end("data: [DONE]\n\n");
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const rt = new ManagedACP(
+        await realpath("node_modules/@qwen-code/qwen-code"),
+        await realpath(
+          "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+        ),
+      );
+      const port = (server.address() as import("node:net").AddressInfo).port;
+      const previews: string[] = [];
+      const raw = await rt.ask(
+        { ...p, env: {}, endpoint: "http://127.0.0.1:" + port + "/v1" },
+        { question: "Give the synthetic stream.", intent: "general", attachments: [] },
+        [],
+        AbortSignal.timeout(25000),
+        undefined,
+        undefined,
+        undefined,
+        (text) => {
+          previews.push(text);
+          if (text === "Preview arrives before" && continueReply) {
+            emitted = true;
+            continueReply();
+          }
+        },
+      );
+      expect(emitted).toBe(true);
+      expect(previews[0]).toBe("Preview arrives before");
+      expect(previews.join("\n")).not.toContain("PRIVATE PROPOSAL");
+      if (format === "json") {
+        expect(JSON.parse(raw).answer).toBe("Preview arrives before completion.");
+        expect(JSON.parse(raw).proposal).toEqual({ text: "PRIVATE PROPOSAL" });
+      } else expect(raw).toBe("Preview arrives before completion.");
+    } finally {
+      clearTimeout(fallback);
+      continueReply?.();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+  32000,
+);
+
+it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
+  "finishes from captured evidence without launching ACP, offering tools or executing a returned call",
+  async () => {
+    const { vi } = await import("vitest");
+    const { t } = await import("../src/shared/i18n");
+    const response = (frames: object[]) => new Response(
+      frames.map(f => "data: " + JSON.stringify(f) + "\n\n").join(""),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+    const completed = (output: object[]) => ({ type: "response.completed",
+      response: { id: "r_fixture", status: "completed", output } });
+    const answer = { type: "message", role: "assistant", content: [
+      { type: "output_text", text: "1. The verified check passed." },
+    ] };
+    const upstream = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response([completed([answer])]))
+      .mockResolvedValueOnce(response([
+        { type: "response.output_item.added", item: { type: "function_call", name: "workspace_replace", arguments: "{}" } },
+        completed([answer]),
+      ]))
+      .mockResolvedValueOnce(response([{
+        type: "response.failed", response: { status: "failed", error: { code: "context_length_exceeded", message: "private debug note" } },
+      }]))
+      .mockResolvedValueOnce(new Response("data: " + JSON.stringify(completed([answer])),
+        { headers: { "content-type": "text/event-stream" } }));
+    const runtime = new ManagedACP("/absent-adapter", "/absent-executable", undefined, upstream, false, {
+      models: async () => [{ id: "fixture", name: "Synthetic", reasoningEfforts: ["high"] }],
+      accessToken: async () => "host-only-oauth",
+    });
+    const account = { ...p, agent: "codex" as const, auth: "chatgpt" as const, endpoint: "",
+      chatGPTRegistration: "synthetic", reasoningEffort: "high" as const, model: "fixture",
+      // This is a public flag in a current connection, not an unclassified legacy record.
+      env: { PROJECT_DEBUG: "1" }, secretEnvKeys: [] };
+    const input = { question: "What happened?", intent: "screen.help", locale: "en" as const,
+      attachments: [], evidence: '[{"operation":"bash_check","result":{"exitCode":0}}]' };
+    const finish = () => runtime.finishFromEvidence(account, input, AbortSignal.timeout(4000));
+    await expect(finish()).resolves.toBe("1. The verified check passed.");
+    const body = JSON.parse(String(upstream.mock.calls[0][1]?.body));
+    expect(body).toMatchObject({ model: "fixture", reasoning: { effort: "high" }, tools: [], tool_choice: "none", store: false });
+    expect(body.input).toHaveLength(1);
+    expect(JSON.stringify(body.input)).toContain("bash_check");
+    const bootstrap = assistantSystemPrompt();
+    expect(body.instructions.startsWith(bootstrap)).toBe(true);
+    expect(body.instructions.split(bootstrap)).toHaveLength(2);
+    expect(JSON.stringify(body.input)).not.toContain(bootstrap.split("\n")[0]);
+    expect(body.instructions).not.toContain("host-only-oauth");
+    expect(body.instructions).toContain("do not supply YAML");
+    expect(body.instructions).toContain("explicitly approved the latest scheme");
+    await expect(finish()).rejects.toThrow(t("assistantHost.evidenceTextOnly"));
+    await expect(finish()).rejects.toThrow(t("assistantHost.plan.reason.context"));
+    await expect(runtime.finishFromEvidence({ ...account, reasoningEffort: undefined }, input,
+      AbortSignal.timeout(4000))).resolves.toBe("1. The verified check passed.");
+    expect(JSON.parse(String(upstream.mock.calls[3][1]?.body)).reasoning).toEqual({ effort: "low" });
+    expect(upstream).toHaveBeenCalledTimes(4);
+  },
+);
+
+it.skipIf(process.platform !== "darwin" || process.arch !== "arm64").each([
+  ["subscription_sharing_usage_limit_exceeded", "assistantHost.plan.reason.planUsageLimit", false],
+  ["subscription_sharing_unsupported_capability", "assistantHost.plan.reason.planCapability", true],
+  ["misalignment_policy_violation", "assistantHost.plan.reason.policy", false],
+] as const)("explains a ChatGPT response error %s without leaking the provider payload", async (code, reason, allowFinish) => {
+  const { t } = await import("../src/shared/i18n");
+  const requestId = "req_0123456789abcdef0123456789abcdef";
+  const privateMarker = "PRIVATE_PROVIDER_DIAGNOSTIC_SHOULD_NOT_LEAK";
+  const frame = JSON.stringify({
+    type: "response.failed",
+    response: { status: "failed", error: { code, message: privateMarker, param: privateMarker } },
+  });
+  const runtime = new ManagedACP(
+    "/absent-adapter", "/absent-executable", undefined,
+    async () => new Response("data: " + frame + "\n\n", {
+      headers: { "content-type": "text/event-stream", "x-request-id": requestId },
+    }),
+    false, {
+      models: async () => [{ id: "fixture", name: "Synthetic" }],
+      accessToken: async () => "synthetic-account-token",
+    },
+  );
+  const account = { ...p, agent: "codex" as const, auth: "chatgpt" as const, endpoint: "",
+    chatGPTRegistration: "synthetic", model: "fixture", env: {} };
+  const error = await runtime.finishFromEvidence(account, {
+    question: "What happened?", intent: "screen.help", attachments: [], evidence: "{}",
+  }, AbortSignal.timeout(4000)).catch((error: unknown) => error);
+  expect(error).toMatchObject({ allowFinish, model: "fixture" });
+  const { message } = error as Error;
+  expect(message).toContain(t(reason));
+  expect(message).toContain("response.failed");
+  expect(message).toContain(requestId);
+  expect(message).not.toContain(privateMarker);
+  expect(message).not.toContain("synthetic-account-token");
+});
+
+
+it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
+  "marks a ChatGPT token failure as a request not sent and never calls the model",
+  async () => {
+    const account = "10000000-0000-4000-8000-000000000001";
+    const cause = new ChatGPTSignInError("network");
+    const upstream = vi.fn<typeof fetch>();
+    const accessToken = vi.fn(async () => { throw cause; });
+    const runtime = new ManagedACP("/does-not-exist", "/does-not-exist",
+      undefined, upstream, false, {
+        models: async () => [{ id: "fixture", name: "Fixture" }],
+        accessToken,
+      });
+    await expect(runtime.ask({
+      ...p, agent: "codex", model: "fixture",
+      auth: "chatgpt", chatGPTRegistration: account, env: {},
+    }, { question: "Retry fixture", intent: "screen.help", attachments: [] },
+    [], new AbortController().signal)).rejects.toMatchObject({
+      name: "AssistantRequestNotSentError", message: cause.message,
+    });
+    expect(accessToken).toHaveBeenCalledOnce();
+    expect(upstream).not.toHaveBeenCalled();
+  },
+);

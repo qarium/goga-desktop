@@ -1,5 +1,7 @@
 import { t as msg } from "../shared/i18n";
 import { z } from "zod";
+import type { DesktopDiagnosticOperation } from "../shared/desktop-diagnostics";
+import type { FailureSource } from "./assistant/failure-evidence";
 import {
   applyOrganizationCommand,
   emptyOrganization,
@@ -38,17 +40,30 @@ const schema = z
     );
   });
 
-type Issue = { kind: "unsaved" | "protected"; message: string };
+type Issue = { kind: "unsaved" | "protected"; message: string; source?: FailureSource };
 type Snapshot = { organization: ProjectOrganization; issue: Issue | null };
 type StorageAccess = Pick<Storage, "getItem" | "setItem">;
 const protectedIssue: Issue = {
   kind: "protected",
   get message() { return msg("workspace.couldNotReadTheLayoutThisWindowIsUsingA"); },
 };
-const unsavedIssue: Issue = {
-  kind: "unsaved",
-  get message() { return msg("workspace.projectOrderWasNotSavedYourChangesRemainUntilYou"); },
+const operationByCommand: Partial<Record<OrganizationCommand["type"], DesktopDiagnosticOperation>> = {
+  createGroup: "project-group.create",
+  renameGroup: "project-group.rename",
+  dissolveGroup: "project-group.dissolve",
+  moveProject: "project-group.reorder",
+  moveGroup: "project-group.reorder",
 };
+function unsavedIssue(operation?: DesktopDiagnosticOperation): Issue {
+  return {
+    kind: "unsaved",
+    get message() { return msg("workspace.projectOrderWasNotSavedYourChangesRemainUntilYou"); },
+    source: operation ? {
+      owner: null, diagnosticOperation: operation, occurrenceId: crypto.randomUUID(),
+      action: msg("shell.projectList"),
+    } : undefined,
+  };
+}
 /** Sole writer for sidebar preferences. Mutations run against current state, not
  * captured React snapshots. A corrupt/future version requires explicit recovery. */
 export function createOrganizationStore(storage: () => StorageAccess) {
@@ -81,7 +96,7 @@ export function createOrganizationStore(storage: () => StorageAccess) {
     }
   }
   read();
-  function save(o: ProjectOrganization, force = false) {
+  function save(o: ProjectOrganization, force = false, operation?: DesktopDiagnosticOperation) {
     let issue = snapshot.issue;
     if (issue?.kind !== "protected" || force) {
       try {
@@ -90,8 +105,11 @@ export function createOrganizationStore(storage: () => StorageAccess) {
         issue = null;
         sessionEdits = false;
       } catch {
-        issue =
-          snapshot.issue?.kind === "protected" ? protectedIssue : unsavedIssue;
+        issue = snapshot.issue?.kind === "protected"
+          ? protectedIssue
+          : !operation && snapshot.issue?.kind === "unsaved"
+            ? snapshot.issue
+            : unsavedIssue(operation);
       }
     }
     snapshot = { organization: o, issue };
@@ -121,12 +139,12 @@ export function createOrganizationStore(storage: () => StorageAccess) {
       const next = applyOrganizationCommand(snapshot.organization, command);
       if (next !== snapshot.organization) {
         sessionEdits = true;
-        save(next);
+        save(next, false, operationByCommand[command.type]);
       }
     },
     retry() {
       if (snapshot.issue?.kind === "unsaved" && catalogReady)
-        save(snapshot.organization);
+        save(snapshot.organization, false, snapshot.issue.source?.diagnosticOperation);
     },
     recover() {
       if (snapshot.issue?.kind === "protected" && catalogReady)

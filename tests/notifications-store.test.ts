@@ -298,6 +298,124 @@ describe("NotificationCenter", () => {
     expect(await center.markRead("seen")).toEqual(after);
   });
 
+  it("clears read and unread entries on every page and persists the result without changing settings", async () => {
+    const { center, dataDir } = await setup();
+    await center.setSystemEnabled(true);
+    const oldest = await center.add(input("old read"));
+    await center.markRead(oldest!.id);
+    await center.add(input("middle", { projectId: "other", runId: "other" }));
+    const latest = await center.add(input("new unread"));
+    const oldPage = center.snapshot(1, latest!.sequence);
+    expect(oldPage).toMatchObject({
+      records: [{ id: "middle" }],
+      hasMore: true,
+      throughSequence: latest!.sequence,
+      unreadCount: 2,
+    });
+    const listener = vi.fn();
+    center.onChanged(listener);
+
+    const cleared = await center.clearAll(oldPage.throughSequence);
+    expect(cleared).toMatchObject({
+      records: [],
+      hasMore: false,
+      throughSequence: 0,
+      unreadCount: 0,
+      byProject: {},
+      byRun: {},
+      unreadRunIds: [],
+      systemEnabled: true,
+    });
+    expect(cleared.revision).toBeGreaterThan(oldPage.revision);
+    expect(listener).toHaveBeenCalledExactlyOnceWith(cleared, undefined);
+    expect(center.snapshot(1, latest!.sequence)).toEqual(cleared);
+    expect(center.find(oldest!.id)).toBeUndefined();
+    expect(center.find(latest!.id)).toBeUndefined();
+    expect(await center.clearAll(oldPage.throughSequence)).toEqual(cleared);
+    expect(await center.markRead("middle")).toEqual(cleared);
+    expect(await center.markAllRead(oldPage.throughSequence)).toEqual(cleared);
+    const matches = vi.fn(() => true);
+    expect(
+      await center.markMatchingRead(oldPage.throughSequence, matches),
+    ).toEqual(cleared);
+    expect(matches).not.toHaveBeenCalled();
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    const reloaded = new NotificationCenter(dataDir);
+    await reloaded.initialize();
+    expect(reloaded.snapshot()).toEqual(cleared);
+    expect(await reloaded.add(input("new unread"))).toBeNull();
+    const arrival = await reloaded.add(input("next"));
+    expect(arrival!.sequence).toBeGreaterThan(oldPage.throughSequence);
+    expect(reloaded.snapshot().unreadCount).toBe(1);
+  });
+
+  it("preserves arrivals and terminal upgrades queued ahead of a clear from an older snapshot", async () => {
+    const { center } = await setup();
+    await center.add(input("old"));
+    await center.add(input("terminal", { kind: "process-exited" }));
+    const captured = center.snapshot();
+    const arrival = center.add(input("arrived", { projectId: "second" }));
+    const upgrade = center.add(input("terminal", { kind: "run-failed" }));
+    const clear = center.clearAll(captured.throughSequence);
+    const [added, upgraded, result] = await Promise.all([
+      arrival,
+      upgrade,
+      clear,
+    ]);
+    expect(result).toMatchObject({
+      records: [upgraded, added],
+      unreadCount: 2,
+      byProject: { "project-1": 1, second: 1 },
+    });
+    expect(center.find("old")).toBeUndefined();
+    expect(await center.clearAll(captured.throughSequence)).toEqual(result);
+    expect(await center.markAllRead(captured.throughSequence)).toEqual(result);
+    expect(await center.add(input("old"))).toBeNull();
+    expect(
+      await center.add(input("terminal", { kind: "process-exited" })),
+    ).toBeNull();
+  });
+
+  it("does not accept a future clear that would hide an arrival not yet present", async () => {
+    const { center } = await setup();
+    const before = center.snapshot();
+    expect(await center.clearAll(Number.MAX_SAFE_INTEGER)).toEqual(before);
+    expect(center.snapshot()).toEqual(before);
+    const first = await center.add(input("first"));
+    await center.clearAll(Number.MAX_SAFE_INTEGER);
+    expect(center.find(first!.id)).toEqual(first);
+    const later = await center.add(input("later"));
+    expect(later!.sequence).toBeGreaterThan(first!.sequence);
+    expect(center.find(later!.id)).toEqual(later);
+  });
+
+  it("rejects a missing clear boundary without restoring dismissed events", async () => {
+    const { center } = await setup();
+    const added = await center.add(input());
+    await center.clearAll(added!.sequence);
+    await expect(
+      center.clearAll(undefined as unknown as number),
+    ).rejects.toThrow();
+    expect(center.snapshot().records).toEqual([]);
+  });
+
+  it("keeps the visible history and unread counts when saving a clear fails", async () => {
+    const { center, dataDir } = await setup();
+    const kept = await center.add(input("will remain"));
+    vi.mocked(fs.rename).mockRejectedValueOnce(new Error("disk error"));
+    await expect(center.clearAll(kept!.sequence)).rejects.toThrow();
+    expect(center.snapshot()).toMatchObject({
+      records: [kept],
+      unreadCount: 1,
+      byRun: { "run-1": 1 },
+    });
+    const reloaded = new NotificationCenter(dataDir);
+    await reloaded.initialize();
+    expect(reloaded.find(kept!.id)).toEqual(kept);
+    expect((await center.clearAll(kept!.sequence)).records).toEqual([]);
+  });
+
   it("upgrades one terminal record with a fresh sequence without readAll swallowing it", async () => {
     const { center } = await setup();
     await center.add(input("terminal", { kind: "process-exited" }));

@@ -10,6 +10,7 @@ import {
   createSettingsDocuments,
   type SettingsDocuments,
 } from "./settings-documents";
+import { AssistantSettings } from "./assistant/AssistantSettings";
 import { DemoSettings } from "./DemoSettings";
 import { TerminalPresetSettings } from "./TerminalPresetSettings";
 
@@ -83,7 +84,7 @@ export function Settings({
   const tab = selectedTab ?? ownTab,
     setTab = onTabChange ?? setOwnTab;
   const standalone =
-    tab === "workspace" || tab === "terminal" || tab === "demonstrations";
+    tab === "assistants" || tab === "workspace" || tab === "terminal" || tab === "demonstrations";
   const viewActive = useViewActive();
   const read = useReadScope("settings");
   useEffect(() => {
@@ -185,6 +186,9 @@ export function Settings({
           ...(typeof window.goga?.demoState === "function"
             ? [["demonstrations", t("general.demonstrationTab")] as const]
             : []),
+          ...(window.goga?.assistant
+            ? [["assistants", t("assistant.settingsTab")] as const]
+            : []),
           ["profiles", t("general.profiles")],
         ]}
         current={tab}
@@ -193,6 +197,8 @@ export function Settings({
       <RetainedViews activeKey={tab}>
         {tab === "workspace" ? (
           <div className="workspace-settings-sections"><InterfaceLanguageSettings /><WorkspaceSaveSettings /></div>
+        ) : tab === "assistants" ? (
+          <AssistantSettings />
         ) : tab === "demonstrations" ? (
           <DemoSettings />
         ) : tab === "terminal" ? (

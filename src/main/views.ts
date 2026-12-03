@@ -65,6 +65,9 @@ function navigateDocument(page: DashboardPage, url?: string): Promise<boolean> {
 /** Healthy pages are retained per run; explicit restoration replaces only failed pages. */
 export class DashboardViews {
   private pages = new Map<string, DashboardPage>();
+  // View generations can be replaced or reloaded. Keep the user’s choice with the
+  // owning run instead, not with a URL, a web page, or a project-wide preference.
+  private readonly focusOptOut = new Set<string>();
   private restoring = new Map<string, Promise<boolean>>();
   private cleanups = new Map<string, Promise<void>>();
   private allowed: Set<string> | null = null;
@@ -222,6 +225,20 @@ export class DashboardViews {
       this.failPage(id, entry, message);
     };
     const wc = view.webContents;
+    if (!external) {
+      // This handler belongs to one WebContents. The isolated preload supplies
+      // only a boolean, never a run ID. Observer pages get no preload or handler.
+      wc.ipc.handle("goga:afm-focus-preference", (event, ...args: unknown[]) => {
+        const frame = event.senderFrame;
+        if (!alive() || entry.failed || event.sender !== wc || !frame ||
+            frame !== wc.mainFrame || !sameDashboardOrigin(url, frame.url)) return null;
+        if (args.length === 1 && typeof args[0] === "boolean") {
+          if (args[0]) this.focusOptOut.delete(id);
+          else this.focusOptOut.add(id);
+        } else if (args.length !== 0) return null;
+        return !this.focusOptOut.has(id);
+      });
+    }
     wc.on("dom-ready", () => {
       if (alive() && sameDashboardOrigin(url, wc.getURL())) {
         void wc.insertCSS(AFM_EMBEDDED_STYLE).catch(() => {
@@ -474,6 +491,7 @@ export class DashboardViews {
     return cleanup;
   }
   remove(id: string) {
+    this.focusOptOut.delete(id);
     this.closed.add(id); // Prevent a stale runs event from recreating this page.
     if (this.selected === id) this.selected = null;
     void this.detach(id).catch(() => {});
@@ -486,6 +504,7 @@ export class DashboardViews {
   }
   dispose() {
     this.disposed = true;
+    this.focusOptOut.clear();
     for (const id of this.pages.keys()) this.remove(id);
   }
 }

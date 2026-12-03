@@ -15,6 +15,7 @@ Goga Desktop is a macOS app for running [Goga](https://github.com/qarium/goga) p
 - **Keep work separate.** Use the original project folder, or give a Git topic its own working copy. Track topics in a table or on a board.
 - **Run pipelines and builds.** Choose a workflow, profile and stages; follow progress in the run tab and revisit logs in **Runs**.
 - **Work across projects.** Add projects to the sidebar, group them by team or product, and see their active runs on **Home**.
+- **Ask about your workspace.** [Configure the assistant](guides/assistant.md) to explain an error, review pipeline or workflow edits, and prepare changes in an editor draft.
 - **Show a prototype.** Open a web page in an isolated demonstration tab and optionally let a trusted local agent control it.
 
 ## 1. Install Goga Desktop

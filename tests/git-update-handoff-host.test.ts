@@ -14,6 +14,7 @@ async function fixture(
   kind: "primary" | "managed",
   strategy = "merge",
   nativeEmptyTopic = false,
+  conflicting = true,
 ) {
   const base = await fs.mkdtemp("/private/tmp/goga-handoff-host-"),
     home = path.join(base, "home"),
@@ -68,7 +69,7 @@ async function fixture(
   await git(source, ["branch", "feature"]);
   await fs.writeFile(path.join(source, "file"), "incoming\n");
   await git(source, ["commit", "-am", "incoming"]);
-  let refusal: Error = new CommandExitError(
+  let refusal: Error | undefined = new CommandExitError(
       "opaque refusal",
       1,
       "",
@@ -123,19 +124,22 @@ async function fixture(
       if (args.includes("update")) {
         updates++;
         await onUpdate?.(cwd, args);
-        throw refusal;
+        if (refusal) throw refusal;
+        return { stdout: "", stderr: "" };
       }
       throw Error("unexpected fixture Goga: " + args.join(" "));
     },
   };
-  const rawHost = new HostService({
-    home,
-    dataDir: path.join(base, "data"),
-    runner,
-    goga: "fixture-goga",
-  });
+  const createHost = () =>
+    new HostService({
+      home,
+      dataDir: path.join(base, "data"),
+      runner,
+      goga: "fixture-goga",
+    });
+  let rawHost = createHost(),
+    host = fixtureScope().own(rawHost);
   fixtureScope().cleanup(() => rawHost.dispose());
-  const host = fixtureScope().own(rawHost);
   const project = await host.addProject(source),
     manager = new CloneManager(home, runner);
   const record =
@@ -150,8 +154,10 @@ async function fixture(
   const root = record?.path ?? source,
     scope = record ? worktreeContextRef(record) : project.id;
   if (!record) await git(root, ["checkout", "feature"]);
-  await fs.writeFile(path.join(root, "file"), "local\n");
-  await git(root, ["commit", "-am", "local"]);
+  const localPath = conflicting ? "file" : "independent";
+  await fs.writeFile(path.join(root, localPath), "local\n");
+  await git(root, ["add", localPath]);
+  await git(root, ["commit", "-m", "local"]);
   // Materialize settings so synchronous publication pins refer to a durable owner.
   await host.readProjectSettings(scope);
   const prepareUpdate = async () => {
@@ -170,7 +176,14 @@ async function fixture(
   const update = async () =>
     host.executeTopicOperation((await prepareUpdate()).token);
   return {
-    host,
+    get host() {
+      return host;
+    },
+    reopen: async () => {
+      await host.dispose();
+      rawHost = createHost();
+      host = fixtureScope().own(rawHost);
+    },
     project,
     root,
     scope,
@@ -179,16 +192,14 @@ async function fixture(
     update,
     prepareUpdate,
     setUpdate: (fn: typeof onUpdate) => (onUpdate = fn),
-    setRefusal: (e: Error) => (refusal = e),
+    setRefusal: (e?: Error) => (refusal = e),
     updates: () => updates,
     postFailureStatus,
   };
 }
 it.each([
   ["primary", "merge"],
-  ["managed", "merge"],
   ["primary", "rebase"],
-  ["managed", "rebase"],
 ] as const)(
   "%s %s card refusal offers a separately confirmed native operation",
   fixtureScope.run(async (kind, strategy) => {
@@ -243,10 +254,82 @@ it.each([
   }),
   gitIntegrationBudget(60000),
 );
+it.each(["merge", "rebase"] as const)(
+  "managed card Update retains a real %s conflict in its own copy and is retryable after resolution",
+  fixtureScope.run(async (strategy) => {
+    const f = await fixture("managed", strategy);
+    const primaryRefs = () =>
+      f.git(f.source, ["show-ref", "--heads"]).then((r) => r.stdout);
+    const original = await primaryRefs();
+    f.setRefusal();
+    const result = await f.update();
+    expect(result).toMatchObject({
+      projectId: f.project.id,
+      status: "failed",
+      conflict: { scope: f.scope, operation: strategy, paths: ["file"] },
+    });
+    expect(result.handoff).toBeUndefined();
+    expect(f.updates()).toBe(0);
+    expect((await f.host.readGitWorkspace(f.scope)).operation).toBe(strategy);
+    expect(
+      (
+        await f.git(f.root, ["diff", "--name-only", "--diff-filter=U"])
+      ).stdout.trim(),
+    ).toBe("file");
+    expect(await primaryRefs()).toBe(original);
+    expect((await f.git(f.source, ["status", "--porcelain"])).stdout).toBe("");
+    expect((await f.host.readGitWorkspace(f.project.id)).operation).toBe(
+      "none",
+    );
+
+    await f.reopen();
+    if (typeof f.scope === "string")
+      throw Error("expected managed fixture scope");
+    if (strategy === "rebase") {
+      await expect(f.host.resolveTopicContext(f.scope)).rejects.toThrow();
+    }
+    const recovered = await f.host.resolveTopicConflictContext(f.scope);
+    expect(recovered.operation).toBe(strategy);
+    expect(worktreeContextRef(recovered.record)).toEqual(f.scope);
+    expect(recovered.record.state).toBe(
+      strategy === "rebase" ? "conflict" : "ready",
+    );
+    const reopened = await f.host.readGitWorkspace(f.scope);
+    expect(reopened.operation).toBe(strategy);
+    expect(reopened.files.map((file) => file.path)).toContain("file");
+    await fs.writeFile(path.join(f.root, "file"), "resolved both\n");
+    await f.git(f.root, ["add", "file"]);
+    const request = {
+      scope: f.scope,
+      action: "continue" as const,
+      revision: (await f.host.readGitWorkspace(f.scope)).revision,
+    };
+    const followup =
+      strategy === "merge"
+        ? await f.host.executeGitMergeOperation(
+            (await f.host.prepareGitMergeOperation(request)).token,
+          )
+        : await f.host.executeGitRebaseOperation(
+            (await f.host.prepareGitRebaseOperation(request)).token,
+          );
+    expect(followup.status).toBe("success");
+    expect((await f.host.resolveTopicContext(f.scope)).state).toBe("ready");
+    expect((await f.host.readGitWorkspace(f.scope)).operation).toBe("none");
+    const retry = await f.update();
+    expect(retry.status).toBe("success");
+    expect(retry.conflict).toBeUndefined();
+    expect(f.updates()).toBe(1);
+    expect(await fs.readFile(path.join(f.root, "file"), "utf8")).toBe(
+      "resolved both\n",
+    );
+    expect(await primaryRefs()).toBe(original);
+  }),
+  gitIntegrationBudget(120000),
+);
 it(
   "the topic card can address a legacy empty clone before resolving the native update target",
   fixtureScope.run(async () => {
-    const f = await fixture("managed", "merge", true);
+    const f = await fixture("managed", "merge", true, false);
     const relative = ".goga/history/2026/feature";
     await expect(fs.lstat(path.join(f.root, relative))).rejects.toMatchObject({
       code: "ENOENT",
@@ -277,7 +360,7 @@ it(
 );
 
 it(
-  "header update-base captures the clone only after refreshing its original base",
+  "header update-base retains the conflict against the upstream tip without moving the original base",
   fixtureScope.run(async () => {
     const f = await fixture("managed");
     const remote = path.join(path.dirname(f.source), "remote.git");
@@ -307,26 +390,19 @@ it(
       action: "update-base",
     });
     expect(result.status).toBe("error");
-    expect(result.handoff).toMatchObject({
+    expect(result.conflict).toEqual({
       scope: f.scope,
-      baseRef: "main",
-      targetBranch: "feature",
-      sourceOid: remoteHead,
+      operation: "merge",
+      paths: ["file"],
     });
+    expect(result.handoff).toBeUndefined();
+    expect(f.updates()).toBe(0);
     expect((await f.git(f.source, ["rev-parse", "HEAD"])).stdout.trim()).toBe(
-      remoteHead,
+      originalBase,
     );
-    expect(result.handoff!.sourceRef).toMatch(
-      /^refs\/desktop\/repository-actions\//,
-    );
-    const preview = await f.host.prepareGitUpdateHandoff({
-      scope: f.scope,
-      revision: (await f.host.readGitWorkspace(f.scope)).revision,
-      candidateId: result.handoff!.candidateId,
-    });
-    expect((await f.host.executeGitUpdateHandoff(preview.token)).status).toBe(
-      "conflict",
-    );
+    expect(
+      (await f.git(f.root, ["rev-parse", "MERGE_HEAD"])).stdout.trim(),
+    ).toBe(remoteHead);
   }),
   gitIntegrationBudget(60000),
 );
@@ -395,7 +471,7 @@ it(
 it(
   "managed Goga probes use physical native admission without repeating the display resolver",
   fixtureScope.run(async () => {
-    const f = await fixture("managed");
+    const f = await fixture("managed", "merge", false, false);
     const head = (await f.git(f.root, ["rev-parse", "HEAD"])).stdout;
     const display = vi.spyOn(CloneManager.prototype, "resolveGitRead");
     const counts: number[][] = [];

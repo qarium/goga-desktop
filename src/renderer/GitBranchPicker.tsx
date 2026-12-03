@@ -1,3 +1,5 @@
+import { useOperationResult } from "./assistant/useOperationResult";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { HintButton } from "./ActionHint";
 import type { MessageKey } from "../shared/locale-packs.generated";
 import { t as msg } from "../shared/i18n";
@@ -76,7 +78,7 @@ function BranchOwner({
     [switchTo, setSwitchTo] = useState(true);
   const [pending, setPending] = useState<"prepare" | "execute" | null>(null),
     [preview, setPreview] = useState<GitBranchPreview | null>(null);
-  const [result, setResult] = useState(""),
+  const [result, setResult, resultSource] = useOperationResult(projectId, msg("assistantErrors.branches")),
     [resultConflict, setResultConflict] = useState(false),
     [attempt, setAttempt] = useState(0);
   const anchor = useRef<HTMLButtonElement>(null),
@@ -209,7 +211,7 @@ function BranchOwner({
       setPreview(value);
     } catch (error) {
       if (alive.current && !controller.signal.aborted)
-        setResult(topicError(error));
+        setResult(topicError(error), true, `git.branch.${typeof input === "string" ? input : input.action}`);
     } finally {
       flight.current = false;
       if (preparing.current === controller) preparing.current = null;
@@ -231,12 +233,13 @@ function BranchOwner({
         );
       if (hasGitDiagnostics(value)) {
         setResultConflict(value.status === "conflict");
-        setResult(formatGitDiagnostics(value));
+        setResult(formatGitDiagnostics(value), value.status !== "conflict" && (value.status !== "success" || !!value.recoveryPath || !!value.lockRetained), `git.branch.${submitted.action}`);
       }
     } catch (error) {
       if (alive.current)
         setResult(
           msg("git.checkTheGitStateTheResponseDoesNotConfirmThat", { value1: String(topicError(error)) }),
+          true, `git.branch.${submitted.action}`,
         );
     } finally {
       flight.current = false;
@@ -410,7 +413,11 @@ function BranchOwner({
             )}
             {menuState.error && (
               <div className="git-branch-refresh-error" role="alert">
-                <pre>{menuState.error}</pre>
+                {menuState.diagnostics.map(({ text, source }, index) => (
+                  <div key={source?.occurrenceId ?? index}>
+                    <pre>{text}</pre>{source && <FailureHelp {...source} error={text}/>}
+                  </div>
+                ))}
                 <button type="button" onClick={() => setOpen(false)}>{msg("git.closeMenu")}</button>
               </div>
             )}
@@ -745,6 +752,7 @@ function BranchOwner({
           onClose={closeResult}
         >
           <pre className="git-branch-log">{result}</pre>
+          {resultSource && <FailureHelp {...resultSource} error={result}/>}
           <div className="git-branch-dialog-actions">
             {resultConflict && onShowChanges && (
               <button

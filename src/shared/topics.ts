@@ -1,3 +1,4 @@
+import type { TopicRepositoryConflict } from "./repository-actions";
 import type { GitUpdateHandoffCandidate } from "./git-update-handoff";
 import type { TopicContextRef } from "./worktrees";
 export interface TopicBoardRecord {
@@ -95,6 +96,7 @@ export interface TopicOperationPlan {
   expiresAt: number;
 }
 export interface TopicOperationResult {
+  conflict?: TopicRepositoryConflict;
   handoff?: GitUpdateHandoffCandidate;
   projectId: string;
   status: "success" | "partial" | "failed";

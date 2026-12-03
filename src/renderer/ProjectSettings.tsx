@@ -1,3 +1,4 @@
+import {FailureHelp} from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { createSpecificationsState, type SpecificationsStateStore } from "./project-specifications-state";
@@ -545,7 +546,7 @@ export function ProjectSettings({
                     {profileCatalogError && (
                       <div>
                         <p className="error" role="alert">
-                          {profileCatalogError}
+                          {profileCatalogError}<FailureHelp owner={scope} action={msg("project.profiles")} error={profileCatalogError}/>
                         </p>
                         <button
                           type="button"
@@ -736,7 +737,7 @@ export function ProjectSettings({
           )}
           {(Object.values(inputErrors)[0] || error) && (
             <p role="alert" className="error">
-              {Object.values(inputErrors)[0] || error}
+              {Object.values(inputErrors)[0] || error}<FailureHelp owner={scope} action={msg("project.loadingSettings")} error={Object.values(inputErrors)[0] || error}/>
             </p>
           )}
           {registryDraft.conflict && (

@@ -10,15 +10,40 @@ import type { Project } from "../shared/types";
 import type { TopicContextRef, WorktreeRecord } from "../shared/worktrees";
 import { worktreeContextRef } from "../shared/worktrees";
 import type { ContextSyncState } from "../shared/context-sync";
+import type { DesktopDiagnosticErrorCode, DesktopDiagnosticPhase } from "../shared/desktop-diagnostics";
+import { GitMetadataLockCleanupError } from "./git-merge-safety";
 import type {
   RepositoryActionRequest,
   RepositoryActionResult,
+  TopicRepositoryConflict,
 } from "../shared/repository-actions";
 import { assertLocalOrigin } from "./local-origin";
 import { noSymlinks } from "./settings";
 import { CommandExitError } from "./process";
+import { gitUpdateStrategySchema } from "../shared/git-update-handoff";
+
+export type TopicIntegration = { operation: "merge"; source: string } |
+  { operation: "rebase"; source: string; backend: "merge" | "apply" };
+type TopicPin = { oid: string; verify: () => Promise<void> };
+type TopicConflictResult = { outcome: "clean" } |
+  { outcome: "conflicts"; conflicts: string[]; log: string } |
+  { outcome: "blocked" | "uncertain"; log: string };
+
+type DiagnosticTarget = "project" | "topic";
+
+export type RepositoryActionObservation = {
+  phase: DesktopDiagnosticPhase;
+  target: DiagnosticTarget;
+} & (
+  | { outcome: "started" }
+  | { outcome: "unconfirmed" }
+  | { outcome: "succeeded"; progress: boolean }
+  | { outcome: "stage-failed" }
+  | { outcome: "failed" | "partial"; errorCode: DesktopDiagnosticErrorCode; recorded?: boolean }
+);
 
 interface Dependencies {
+  observe?(fact: RepositoryActionObservation): void;
   project(): Promise<Project>;
   resolve(ref: TopicContextRef): Promise<WorktreeRecord>;
   inventory(): Promise<WorktreeRecord[]>;
@@ -26,12 +51,25 @@ interface Dependencies {
     project: Project,
     ref: TopicContextRef,
     onDiagnostic: (stdout: string, stderr: string) => void,
+    expectedSourceOid?: string,
   ): Promise<ContextSyncState>;
+  readTopicConflicts?(scope: TopicContextRef): Promise<TopicRepositoryConflict | undefined>;
+  leaveTopicConflict?(
+    scope: TopicContextRef,
+    start: TopicIntegration,
+    verify: () => Promise<void>,
+  ): Promise<TopicConflictResult>;
   mergeTopic?(
     ref: TopicContextRef,
     source: string,
     verifySource: () => Promise<void>,
-  ): Promise<{ outcome: string; log: string; lockRetained?: boolean }>;
+  ): Promise<{
+    outcome: string;
+    log: string;
+    afterHead: string | null;
+    lockRetained?: boolean;
+    conflicts?: string[];
+  }>;
   git(args: string[], cwd: string): Promise<{ stdout: string; stderr: string }>;
   goga(args: string[]): Promise<{ stdout: string; stderr: string }>;
   gogaUpdate?(
@@ -44,6 +82,7 @@ interface Dependencies {
     expectedOid: string,
     action: () => Promise<void>,
     diagnostic: (message: string) => void,
+    restore?: (status: "succeeded" | "failed") => void,
   ): Promise<void>;
   verify(): Promise<void>;
   secrets: string[];
@@ -106,8 +145,42 @@ export class RepositoryActions {
   private owner?: WorktreeRecord;
   private project!: Project;
   private common = "";
+  private conflict?: TopicRepositoryConflict;
+  private temporaryPins: { cwd: string; ref: string; oid: string }[] = [];
   private propagation?: RepositoryActionRequest["propagation"];
+  private diagnosticPhase: DesktopDiagnosticPhase = "prepare";
+  private diagnosticTarget: DiagnosticTarget = "project";
+  private diagnosticFailure?: { outcome: "unconfirmed" } |
+    { outcome: "failed" | "partial"; errorCode: DesktopDiagnosticErrorCode; recorded?: boolean };
   constructor(private deps: Dependencies) {}
+  private observe(fact: RepositoryActionObservation) {
+    try { this.deps.observe?.(fact); } catch {
+      // Diagnostics never changes the Git action or its recovery path.
+    }
+  }
+  private enter(phase: DesktopDiagnosticPhase, target: DiagnosticTarget) {
+    this.diagnosticPhase = phase;
+    this.diagnosticTarget = target;
+    this.observe({ phase, target, outcome: "started" });
+  }
+  private done(progress = true) {
+    this.observe({
+      phase: this.diagnosticPhase, target: this.diagnosticTarget, outcome: "succeeded", progress,
+    });
+  }
+  private async exportTopic(request: RepositoryActionRequest, expected?: string) {
+    this.enter("export", "project");
+    const result = await this.deps.sync(
+      this.project,
+      request.context!,
+      (stdout, stderr) => this.lines.push(stdout, stderr),
+      expected,
+    );
+    if (result.status === "synced" && result.importedOid) this.done();
+    else if (["new", "waiting", "syncing", "synced"].includes(result.status))
+      this.diagnosticFailure = { outcome: "unconfirmed" };
+    return result;
+  }
   private async git(args: string[], cwd = this.project.path, output = false) {
     await this.deps.verify();
     await noSymlinks(cwd);
@@ -184,6 +257,17 @@ export class RepositoryActions {
       );
     return ref.slice(11);
   }
+  private async readTemporaryPin(ref: string, cwd = this.project.path) {
+    const value = oid(await this.git(["rev-parse", "--verify", `${ref}^{commit}`], cwd));
+    this.temporaryPins.push({ cwd, ref, oid: value });
+    return value;
+  }
+  private async clearTemporaryPins() {
+    for (const { cwd, ref, oid: expected } of this.temporaryPins.splice(0)) {
+      try { await this.git(["update-ref", "--no-deref", "-d", ref, expected], cwd); }
+      catch { /* Do not delete a changed pin or replace the operation result. */ }
+    }
+  }
   private async directBranch(value: string, cwd = this.project.path) {
     const branch = value.startsWith("refs/heads/") ? value.slice(11) : value;
     if (
@@ -222,7 +306,11 @@ export class RepositoryActions {
       );
     return { branch, ref, oid: oid(match[1]) };
   }
-  private async remote(name: string, push: boolean, cwd = this.project.path) {
+  private async configuredRemoteSeal(
+    name: string,
+    push: boolean,
+    cwd = this.project.path,
+  ) {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(name) || name === ".")
       throw Error(tr("host.theUpstreamRemoteIsMissingOrAmbiguous"));
     const prefix = `remote.${name}.`;
@@ -238,8 +326,8 @@ export class RepositoryActions {
         return [row.slice(0, n), row.slice(n + 1)];
       })
       .filter(([key]) => key.startsWith(prefix));
+    if (!rows.length) return undefined;
     if (
-      !rows.length ||
       rows.some(
         ([key]) =>
           !["url", "pushurl", "fetch"].includes(key.slice(prefix.length)),
@@ -268,13 +356,233 @@ export class RepositoryActions {
       throw Error(tr("host.remoteNameHasAnInvalidAddress", { name: name }));
     return JSON.stringify([rows, endpoint]);
   }
-  private async publish(branch: string, expected?: string) {
+  private async remote(name: string, push: boolean, cwd = this.project.path) {
+    const seal = await this.configuredRemoteSeal(name, push, cwd);
+    if (seal === undefined)
+      throw Error(
+        tr("host.remoteNameIsMissingOrHasUnsafeSettings", { name: name }),
+      );
+    return seal;
+  }
+  private async checkForExistingTopicOperation() {
+    const owner = this.owner;
+    if (!owner || !this.deps.readTopicConflicts) return;
+    const gitPath = (await this.git(["rev-parse", "--absolute-git-dir"], owner.path)).trim();
+    if (gitPath !== owner.gitCommonDir) throw changed();
+    for (const marker of ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"]) {
+      const file = path.join(gitPath, marker);
+      await noSymlinks(file);
+      try { await lstat(file); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      const pending = await this.deps.readTopicConflicts(worktreeContextRef(owner));
+      if (pending) await this.recordConflict(pending.operation, pending.paths);
+      throw Error(tr("host.topicOperationAlreadyOpen"));
+    }
+  }
+  private async recordConflict(operation: "merge" | "rebase", paths: string[]) {
+    if (!this.owner || !paths.length) throw changed();
+    this.conflict = { scope: worktreeContextRef(this.owner), operation, paths };
+    this.diagnosticFailure = { outcome: "partial", errorCode: "conflicts" };
+    throw Error(tr("host.topicConflictLeftBeforeAction"));
+  }
+  private async topicHead() {
+    if (!this.owner) throw changed();
+    return oid(await this.git(["rev-parse", "--verify", "HEAD^{commit}"], this.owner.path));
+  }
+  private async requireConflictFree(
+    pin: TopicPin,
+    strategy: "merge" | "rebase" = "merge",
+  ) {
+    if (!this.owner || !this.deps.leaveTopicConflict) return;
+    const owner = this.owner;
+    const readHead = () => this.topicHead();
+    const head = await readHead();
+    if (await this.ancestor(pin.oid, head, owner.path) || await this.ancestor(head, pin.oid, owner.path)) {
+      await pin.verify();
+      if (await readHead() !== head) throw changed();
+      return;
+    }
+    let backend: "merge" | "apply" = "merge";
+    if (strategy === "rebase") {
+      try {
+        backend = z.enum(["merge", "apply"]).parse(
+          (await this.git(["config", "--get", "rebase.backend"], this.owner.path)).trim(),
+        );
+      } catch (error) {
+        if (!(error instanceof CommandExitError) || error.exitCode !== 1) throw error;
+      }
+    }
+    const result = await this.deps.leaveTopicConflict(
+      worktreeContextRef(this.owner),
+      strategy === "merge" ? { operation: "merge", source: pin.oid }
+        : { operation: "rebase", backend, source: pin.oid },
+      async () => {
+        await this.verify(true);
+        await pin.verify();
+        if (await readHead() !== head) throw changed();
+      },
+    );
+    if (result.outcome === "clean") {
+      await pin.verify();
+      if (await readHead() !== head) throw changed();
+      return;
+    }
+    this.lines.push(result.log);
+    if (result.outcome === "conflicts")
+      await this.recordConflict(strategy, result.conflicts);
+    this.diagnosticFailure = { outcome: "unconfirmed" };
+    throw Error(tr("host.topicConflictCheckNotConfirmed"));
+  }
+  /** This import moves only objects; no local/remote branch or FETCH_HEAD is updated. */
+  private async importPin(pin: TopicPin): Promise<TopicPin> {
+    const owner = this.owner!;
+    await pin.verify();
+    try {
+      if ((await this.git(["cat-file", "-t", pin.oid], owner.path)).trim() === "commit") return pin;
+      throw changed();
+    } catch (error) {
+      if (!(error instanceof CommandExitError)) throw error;
+    }
+    await this.git(
+      ["-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+        "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+        "--refmap=", "origin", pin.oid],
+      owner.path,
+      true,
+    );
+    if ((await this.git(["cat-file", "-t", pin.oid], owner.path)).trim() !== "commit")
+      throw changed();
+    await pin.verify();
+    return pin;
+  }
+  private async originalTopicTip(): Promise<TopicPin | undefined> {
+    const ref = `refs/heads/${this.owner!.branch}`;
+    const rows = (await this.git(["for-each-ref", "--format=%(refname)", ref])).trim().split("\n");
+    if (!rows.includes(ref)) return;
+    const source = await this.directBranch(this.owner!.branch);
+    return {
+      oid: source.oid,
+      verify: async () => {
+        if ((await this.directBranch(source.branch)).oid !== source.oid) throw changed();
+      },
+    };
+  }
+  /** Query only the exact destination; an absent branch is not a conflict. */
+  private async remoteTip(branch: string, push: boolean, expectedEndpoint?: string): Promise<TopicPin | undefined> {
+    const ref = `refs/heads/${branch}`;
+    await this.git(["check-ref-format", ref]);
+    const endpointSeal = await this.remote("origin", push);
+    if (expectedEndpoint !== undefined && endpointSeal !== expectedEndpoint) throw changed();
+    const fetchSeal = await this.remote("origin", false);
+    const endpoint = (JSON.parse(endpointSeal) as [unknown, string])[1];
+    // The common case keeps Git's configured remote/auth behavior. A distinct
+    // push URL must not be compared against the fetch URL's branch.
+    const remote = endpointSeal === fetchSeal ? "origin" : endpoint;
+    let source: string;
+    try {
+      const rows = (await this.git(["ls-remote", "--refs", "--exit-code", "--", remote, ref]))
+        .trim().split("\n").map(row => row.split("\t"));
+      if (rows.length !== 1 || rows[0][1] !== ref) throw changed();
+      source = oid(rows[0][0]);
+    } catch (error) {
+      if (error instanceof CommandExitError && error.exitCode === 2) return;
+      throw error;
+    }
+    // Fetch by branch and verify its fetched commit against the advertisement.
+    const pinned = `refs/desktop/repository-actions/${randomUUID()}`;
+    await this.git(["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+      "--refmap=", "--", remote, `${ref}:${pinned}`], this.project.path, true);
+    if (await this.readTemporaryPin(pinned) !== source) throw changed();
+    const verify = async () => {
+      if (await this.remote("origin", push) !== endpointSeal ||
+          oid(await this.git(["rev-parse", "--verify", `${pinned}^{commit}`])) !== source)
+        throw changed();
+    };
+    await verify();
+    return { oid: source, verify };
+  }
+  private async ancestor(a: string, b: string, cwd = this.project.path): Promise<boolean> {
+    try {
+      await this.git(["merge-base", "--is-ancestor", a, b], cwd);
+      return true;
+    } catch (error) {
+      if (error instanceof CommandExitError && error.exitCode === 1) return false;
+      throw error;
+    }
+  }
+  private async checkOutboundTopic() {
+    if (!this.owner || !this.deps.leaveTopicConflict) return;
+    const pin = await this.originalTopicTip();
+    if (pin) await this.requireConflictFree(await this.importPin(pin));
+  }
+  private async checkPropagation(value?: string) {
+    if (!this.owner || !this.deps.leaveTopicConflict) return;
+    const config = parseDocument((await this.deps.goga(["config", "topics"])).stdout, { uniqueKeys: true });
+    if (config.errors.length) throw Error(tr("host.invalidEffectiveTopicsConfiguration"));
+    const { base_ref, propagate } = z.object({
+      base_ref: z.string().min(1).nullish(),
+      propagate: z.object({ strategy: z.enum(["merge", "ff", "squash"]).nullish() }).nullish(),
+    }).parse(config.toJS({ maxAliasCount: 10 }));
+    const selected = value ?? base_ref;
+    if (!selected) throw Error(tr("host.topicConflictCheckNotConfirmed"));
+    // Goga treats a literal local origin/* branch as a branch name before
+    // interpreting the shorthand as a remote twin.
+    const localName = selected.replace(/^refs\/heads\//, "");
+    const listed = (await this.git(["for-each-ref", "--format=%(refname)", `refs/heads/${localName}`]))
+      .trim().split("\n");
+    const name = listed.includes(`refs/heads/${localName}`) ? localName
+      : localName.replace(/^(?:refs\/remotes\/)?origin\//, "");
+    if (name === this.owner.branch) throw Error(tr("host.theDestinationBranchMustDifferFromTheTopicBranch"));
+    const found = (await this.git(["for-each-ref", "--format=%(refname)", `refs/heads/${name}`]))
+      .trim().split("\n").includes(`refs/heads/${name}`);
+    const local = found ? await this.directBranch(name) : undefined;
+    const upstream = await this.remoteTip(name, false);
+    const targetHead = await this.topicHead();
+    if (!local && !upstream) throw Error(tr("host.topicConflictCheckNotConfirmed"));
+    let incoming: TopicPin | undefined = local ? {
+      oid: local.oid,
+      verify: async () => {
+        if ((await this.directBranch(name)).oid !== local.oid) throw changed();
+      },
+    } : undefined;
+    if (local && upstream && local.oid !== upstream.oid) {
+      if (await this.ancestor(local.oid, upstream.oid)) incoming = upstream;
+      else if (!(await this.ancestor(upstream.oid, local.oid))) {
+        // Goga would have to reconcile two *base* tips. That is not a
+        // topic file conflict and we must not merge either guessed side.
+        await this.importPin(incoming!);
+        await this.importPin(upstream);
+        if (await this.ancestor(local.oid, targetHead, this.owner.path) &&
+            await this.ancestor(upstream.oid, targetHead, this.owner.path)) return;
+        throw Error(tr("host.topicConflictBaseDiverged"));
+      }
+    }
+    incoming ??= upstream!;
+    const pin = incoming;
+    const verify = async () => {
+      await pin.verify();
+      if (local && (await this.directBranch(name)).oid !== local.oid) throw changed();
+      if (upstream && upstream !== pin) await upstream.verify();
+    };
+    if (propagate?.strategy !== "ff")
+      await this.requireConflictFree(await this.importPin({oid:pin.oid, verify}));
+    return verify;
+  }
+  private async publish(
+    branch: string,
+    expected?: string,
+    expectedEndpoint?: string | null,
+  ) {
     this.lines.push(
       tr("host.publishingBranchBranchFromTheOriginalProjectToOrigin", { branch: branch }),
     );
+    this.enter("publish", "project");
     const source = await this.directBranch(branch);
     if (expected && source.oid !== expected) throw changed();
     const endpoint = await this.remote("origin", true);
+    if (expectedEndpoint !== undefined && endpoint !== expectedEndpoint) throw changed();
     await this.verify();
     if (
       (await this.remote("origin", true)) !== endpoint ||
@@ -298,8 +606,16 @@ export class RepositoryActions {
       this.project.path,
       true,
     );
-    await this.verify();
-    if ((await this.remote("origin", true)) !== endpoint) throw changed();
+    this.enter("verify", "project");
+    try {
+      await this.verify();
+      if ((await this.remote("origin", true)) !== endpoint) throw changed();
+    } catch (error) {
+      this.diagnosticFailure = { outcome: "partial", errorCode: "not-confirmed" };
+      throw error;
+    }
+    this.observe({ phase: "publish", target: "project", outcome: "succeeded", progress: true });
+    this.done(false);
     this.lines.push(tr("host.publicationComplete"));
   }
   private async refreshBase(
@@ -312,17 +628,20 @@ export class RepositoryActions {
       guard?: () => Promise<void>;
     },
     allowLocalBase = false,
+    preflight?: (pin: TopicPin) => Promise<void>,
   ) {
     const branchLabel = source ? tr("host.topicBranch") : tr("host.baseBranch");
     const cwd = source?.cwd ?? this.project.path;
+    const target = cwd === this.project.path ? "project" : "topic";
+    this.enter("update-local", target);
     const git = (args: string[], _cwd = cwd, output = false) =>
       this.git(args, _cwd, output);
     const base = await this.directBranch(value, cwd);
     const common = (
       await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])
     ).trim();
-    const verifyOwner = async () => {
-      await this.verify();
+    const verifyOwner = async (nativeOwnerAdmitted = false) => {
+      await this.verify(nativeOwnerAdmitted);
       await source?.guard?.();
       if (source && this.owner) {
         if (
@@ -394,6 +713,10 @@ export class RepositoryActions {
       await assertIdle();
       if ((await this.directBranch(base.branch, cwd)).oid !== base.oid)
         throw changed();
+      await preflight?.({ oid: base.oid, verify: async () => {
+        await verifyOwner(true);
+        if ((await this.directBranch(base.branch, cwd)).oid !== base.oid) throw changed();
+      } });
       this.lines.push(
         tr("host.usingLocalBaseBranchTheBranchDoesNotHaveTo", { branch: base.branch }),
       );
@@ -412,8 +735,8 @@ export class RepositoryActions {
     )
       return localBase();
     const endpoint = await this.remote(tracking[1], false, cwd);
-    const verify = async () => {
-      await verifyOwner();
+    const verify = async (nativeOwnerAdmitted = false) => {
+      await verifyOwner(nativeOwnerAdmitted);
       await assertIdle();
       if (
         (!source &&
@@ -452,6 +775,7 @@ export class RepositoryActions {
       await verify();
     }
     const fetched = `refs/desktop/repository-actions/${randomUUID()}`;
+    this.enter("fetch", target);
     await git(
       [
         ...(cwd !== this.project.path
@@ -467,7 +791,18 @@ export class RepositoryActions {
       cwd,
       true,
     );
-    let next = oid(await git(["rev-parse", "--verify", `${fetched}^{commit}`]));
+    this.done();
+    this.enter("update-local", target);
+    const fetchedOid = await this.readTemporaryPin(fetched, cwd);
+    let next = fetchedOid;
+    const gate = async () => preflight?.({
+      oid: next,
+      verify: async () => {
+        await verify(true);
+        if (oid(await git(["rev-parse", "--verify", `${fetched}^{commit}`])) !== fetchedOid)
+          throw changed();
+      },
+    });
     if (source?.expected && next !== source.expected) throw changed();
     try {
       await git(["merge-base", "--is-ancestor", base.oid, next]);
@@ -483,12 +818,16 @@ export class RepositoryActions {
           reverseError.exitCode !== 1
         )
           throw reverseError;
+        // Remote update can compare its exact incoming branch in the topic
+        // even when the original project's branch cannot fast-forward.
+        if (source && cwd === this.project.path) await gate();
         throw Error(
           tr("host.theHistoriesOfBranchlabelBranchAndValue3HaveDivergedMerge", { branchLabel: branchLabel, branch: base.branch, value3: source?.remote ?? "upstream" }),
         );
       }
       next = base.oid;
     }
+    await gate();
     await verify();
     const assertNotElsewhere = async () => {
       const worktrees = (
@@ -543,11 +882,19 @@ export class RepositoryActions {
         true,
       );
     }
-    await verifyOwner();
-    if ((await this.remote(tracking[1], false, cwd)) !== endpoint)
-      throw changed();
-    if ((await this.directBranch(base.branch, cwd)).oid !== next)
-      throw changed();
+    this.enter("verify", target);
+    try {
+      await verifyOwner();
+      if ((await this.remote(tracking[1], false, cwd)) !== endpoint)
+        throw changed();
+      if ((await this.directBranch(base.branch, cwd)).oid !== next)
+        throw changed();
+    } catch (error) {
+      this.diagnosticFailure = { outcome: "partial", errorCode: "not-confirmed" };
+      throw error;
+    }
+    this.observe({ phase: "update-local", target, outcome: "succeeded", progress: next !== base.oid });
+    this.done(false);
     this.lines.push(
       source
         ? tr("host.topicBranchBranchUpdated", { branch: base.branch })
@@ -556,8 +903,9 @@ export class RepositoryActions {
     return { ...base, oid: next };
   }
   /** Manual sync receives only the same named local branch, never base_ref or server origin. */
-  private async receiveTopicBranch() {
+  private async receiveTopicBranch(): Promise<string> {
     const owner = this.owner!;
+    this.enter("verify", "project");
     const sourceRef = `refs/heads/${owner.branch}`;
     await this.git(["check-ref-format", sourceRef]);
     const sourceRows = (
@@ -565,16 +913,16 @@ export class RepositoryActions {
     )
       .trim()
       .split("\n");
+    const head = oid(
+      await this.git(["rev-parse", "--verify", "HEAD^{commit}"], owner.path),
+    );
     if (!sourceRows.includes(sourceRef)) {
       this.lines.push(
         tr("host.thereIsNoMatchingBranchInTheOriginalProjectYet"),
       );
-      return;
+      return head;
     }
     const source = await this.directBranch(owner.branch);
-    const head = oid(
-      await this.git(["rev-parse", "--verify", "HEAD^{commit}"], owner.path),
-    );
     const verifySource = async (nativeOwnerAdmitted = false) => {
       // Native context already holds and verifies the clone lifecycle lock.
       // Do not re-enter the ordinary resolving/repairing clone path under it.
@@ -587,6 +935,8 @@ export class RepositoryActions {
         throw changed();
     };
     await verifySource();
+    this.done(false);
+    this.enter("fetch", "topic");
     this.lines.push(tr("host.fetchingTheMatchingBranchFromTheOriginalProjectIntoThe"));
     // Object-only fetch: no FETCH_HEAD or persistent scratch/tracking references.
     // The original direct ref is pinned/rechecked; native Git seals the exact OID.
@@ -607,7 +957,11 @@ export class RepositoryActions {
       owner.path,
       true,
     );
+    this.done();
+    this.enter("verify", "project");
     await verifySource();
+    this.done(false);
+    this.enter("verify", "topic");
     if (
       (await this.git(["cat-file", "-t", source.oid], owner.path)).trim() !==
         "commit" ||
@@ -616,6 +970,9 @@ export class RepositoryActions {
       ) !== head
     )
       throw changed();
+    this.done(false);
+    this.enter("update-local", "topic");
+    await this.requireConflictFree({ oid: source.oid, verify: () => verifySource(true) });
     try {
       await this.git(
         ["merge-base", "--is-ancestor", source.oid, head],
@@ -624,7 +981,8 @@ export class RepositoryActions {
       this.lines.push(
         tr("host.theCopyAlreadyContainsTheSourceBranchCommitsItsFiles"),
       );
-      return;
+      this.done(false);
+      return head;
     } catch (error) {
       if (!(error instanceof CommandExitError) || error.exitCode !== 1)
         throw error;
@@ -640,15 +998,25 @@ export class RepositoryActions {
     );
     this.lines.push(merged.log);
     if (merged.outcome === "conflicts")
-      throw Error(
-        tr("host.theCopyHasConflictsResolveThemInChangesFinishThe"),
-      );
-    if (merged.outcome !== "completed" || merged.lockRetained)
+      await this.recordConflict("merge", merged.conflicts ?? []);
+    if (
+      merged.outcome !== "completed" ||
+      merged.lockRetained ||
+      !merged.afterHead
+    ) {
+      this.diagnosticFailure = merged.lockRetained
+        ? { outcome: "partial", errorCode: "recovery-required" }
+        : { outcome: "unconfirmed" };
       throw Error(
         tr("host.theResultOfFetchingCommitsNeedsVerificationTheReturnTransfer"),
       );
+    }
+    this.done();
+    this.enter("verify", "project");
     await verifySource();
+    this.done(false);
     this.lines.push(tr("host.theCopyIncludesTheSourceBranchCommits"));
+    return oid(merged.afterHead);
   }
   private async updateCloneTracking(branch: string, next: string) {
     const ref = `refs/remotes/origin/${branch}`;
@@ -691,6 +1059,7 @@ export class RepositoryActions {
     verify: () => Promise<void>,
     message: string,
   ) {
+    this.enter("propagate", "project");
     await this.deps.withOriginalTopicBranch(
       branch,
       expectedOid,
@@ -699,6 +1068,7 @@ export class RepositoryActions {
         this.lines.push(message);
         try {
           const result = await this.deps.gogaOriginal(args);
+          this.done();
           this.lines.push(
             result.stdout,
             result.stderr,
@@ -706,6 +1076,12 @@ export class RepositoryActions {
           );
         } catch (error) {
           // Keep CLI diagnostics even if returning to the original branch fails.
+          this.diagnosticFailure = {
+            outcome: "failed",
+            errorCode: error instanceof CommandExitError ? "command-failed" : "operation-failed",
+            recorded: true,
+          };
+          this.observe({ phase: "propagate", target: "project", outcome: "stage-failed" });
           if (error instanceof CommandExitError) {
             this.lines.push(error.stdout, error.stderr);
             throw Error(error.message, { cause: error });
@@ -714,6 +1090,14 @@ export class RepositoryActions {
         }
       },
       (message) => this.lines.push(message),
+      (status) => {
+        if (status === "succeeded") {
+          this.observe({ phase: "restore", target: "project", outcome: "succeeded", progress: false });
+        } else {
+          this.enter("restore", "project");
+          this.diagnosticFailure = { outcome: "partial", errorCode: "recovery-required" };
+        }
+      },
     );
   }
   /** Explicit card publication never borrows the selected header owner or configured base. */
@@ -771,15 +1155,13 @@ export class RepositoryActions {
     };
     await guard();
     let imported: string | undefined;
+    let verifyCheckedBase: (() => Promise<void>) | undefined;
     if (this.owner) {
+      await this.checkOutboundTopic();
+      verifyCheckedBase = await this.checkPropagation(base.branch);
+      await guard();
       this.lines.push(tr("host.syncingTopicToLocalOrigin"));
-      const result = await this.deps.sync(
-        this.project,
-        request.context!,
-        (stdout, stderr) => {
-          this.lines.push(stdout, stderr);
-        },
-      );
+      const result = await this.exportTopic(request, source.oid);
       if (result.status !== "synced" || !result.importedOid)
         throw Error(
           result.error ??
@@ -802,13 +1184,17 @@ export class RepositoryActions {
         base.branch,
         "-y",
       ],
-      () => guard(imported),
+      async () => {
+        await guard(imported);
+        await verifyCheckedBase?.();
+      },
       tr("host.publishingTopicBranchToBranchValue2GogaTopicsPropagateOriginal", { branch: target.branch, value2: base.branch }),
     );
     this.lines.push(tr("host.topicPublicationComplete"));
   }
   async run(request: RepositoryActionRequest): Promise<RepositoryActionResult> {
     try {
+      this.enter("prepare", request.context ? "topic" : "project");
       this.propagation = request.propagation;
       this.project = await this.deps.project();
       await noSymlinks(this.project.path);
@@ -835,6 +1221,8 @@ export class RepositoryActions {
         throw Error(
           tr("host.theCloneHasNoLocalOriginSettingsWereNotChanged"),
         );
+      await this.checkForExistingTopicOperation();
+      this.done(false);
       if (request.action === "propagate" && request.propagation) {
         await this.propagateSelected(request);
       } else if (request.action === "update-remote") {
@@ -871,6 +1259,9 @@ export class RepositoryActions {
             guard: assertOriginalOrigin,
           },
           true,
+          this.deps.leaveTopicConflict
+            ? async pin => this.requireConflictFree(await this.importPin(pin))
+            : undefined,
         );
         await this.verify();
         if (
@@ -907,17 +1298,25 @@ export class RepositoryActions {
         const parsed = z
           .object({
             base_ref: z.string().min(1),
-            update: z.object({ strategy: z.string().optional() }).optional(),
+            update: z.object({ strategy: z.string().nullish() }).nullish(),
           })
           .safeParse(document.toJS({ maxAliasCount: 10 }));
         if (!parsed.success)
           throw Error(
             tr("host.theEffectiveTopicsConfigurationIsMissingBaseRefOrHas"),
           );
+        const configuredStrategy = gitUpdateStrategySchema.safeParse(parsed.data.update?.strategy ?? "merge");
+        const checkedHead = await this.topicHead();
         const base = await this.refreshBase(
           parsed.data.base_ref,
           undefined,
           true,
+          this.deps.leaveTopicConflict && configuredStrategy.success
+            ? async pin => this.requireConflictFree(
+                await this.importPin(pin),
+                configuredStrategy.data.endsWith("rebase") ? "rebase" : "merge",
+              )
+            : undefined,
         );
         await this.verify();
         if (
@@ -927,6 +1326,7 @@ export class RepositoryActions {
         )
           throw Error(tr("host.theCloneHasNoLocalOrigin"));
         const cloneRef = `refs/desktop/repository-actions/${randomUUID()}`;
+        this.enter("fetch", "topic");
         this.lines.push(tr("host.fetchingTheUpdatedBaseIntoTheClone"));
         await this.git(
           [
@@ -944,6 +1344,8 @@ export class RepositoryActions {
           this.owner.path,
           true,
         );
+        this.done();
+        this.enter("update-base", "topic");
         if (
           oid(
             await this.git(
@@ -954,6 +1356,8 @@ export class RepositoryActions {
         )
           throw changed();
         await this.updateCloneTracking(base.branch, base.oid);
+        this.done();
+        this.enter("verify", "topic");
         await this.verify();
         if (
           !(await assertLocalOrigin(this.owner, (args, cwd) =>
@@ -974,6 +1378,9 @@ export class RepositoryActions {
           "--base-ref",
           cloneRef,
         ];
+        this.done(false);
+        if (await this.topicHead() !== checkedHead) throw changed();
+        this.enter("update-topic", "topic");
         const result = this.deps.gogaUpdate
           ? await this.deps.gogaUpdate(updateArgs, {
               targetBranch: this.owner.branch,
@@ -981,21 +1388,40 @@ export class RepositoryActions {
               baseRef: parsed.data.base_ref,
             })
           : await this.deps.goga(updateArgs);
+        this.done();
         this.lines.push(
           result.stdout,
           result.stderr,
           tr("host.topicUpdateComplete"),
         );
       } else if (this.owner) {
-        if (request.action === "sync") await this.receiveTopicBranch();
+        const expectedSourceOid =
+          request.action === "sync" ? await this.receiveTopicBranch() : await this.topicHead();
+        let verifyCheckedBase: (() => Promise<void>) | undefined;
+        // null records a missing server origin, not an unchecked destination.
+        // In that case the local topic exchange can still finish.
+        let checkedPushEndpoint: string | null | undefined;
+        if (request.action === "publish" || request.action === "propagate") {
+          await this.checkOutboundTopic();
+          if (this.deps.leaveTopicConflict) {
+            if (request.action === "publish") {
+              checkedPushEndpoint = (await this.configuredRemoteSeal("origin", true)) ?? null;
+              if (checkedPushEndpoint !== null) {
+                const upstream = await this.remoteTip(this.owner.branch, true, checkedPushEndpoint);
+                if (upstream) {
+                  await this.requireConflictFree(await this.importPin(upstream));
+                  if (!(await this.ancestor(upstream.oid, expectedSourceOid, this.owner.path)))
+                    throw Error(tr("host.topicPublicationRequiresRemoteUpdate"));
+                }
+              }
+            } else verifyCheckedBase = await this.checkPropagation();
+          }
+        }
+        if (checkedPushEndpoint !== undefined &&
+            ((await this.configuredRemoteSeal("origin", true)) ?? null) !== checkedPushEndpoint)
+          throw changed();
         this.lines.push(tr("host.syncingTopicToLocalOrigin"));
-        const result = await this.deps.sync(
-          this.project,
-          request.context!,
-          (stdout, stderr) => {
-            this.lines.push(stdout, stderr);
-          },
-        );
+        const result = await this.exportTopic(request, expectedSourceOid);
         if (result.status !== "synced" || !result.importedOid)
           throw Error(
             result.error ??
@@ -1004,7 +1430,7 @@ export class RepositoryActions {
         this.lines.push(tr("host.topicSyncComplete"));
         await this.verify();
         if (request.action === "publish")
-          await this.publish(this.owner.branch, result.importedOid);
+          await this.publish(this.owner.branch, result.importedOid, checkedPushEndpoint);
         else if (request.action === "propagate") {
           if (
             (await this.directBranch(this.owner.branch)).oid !==
@@ -1026,6 +1452,7 @@ export class RepositoryActions {
             ],
             async () => {
               await this.verify();
+              await verifyCheckedBase?.();
               if (
                 (await this.directBranch(this.owner!.branch)).oid !==
                 result.importedOid
@@ -1039,6 +1466,7 @@ export class RepositoryActions {
       } else if (request.action === "publish")
         await this.publish(await this.currentBranch());
       else await this.refreshBase(await this.currentBranch());
+      this.enter("verify", request.context ? "topic" : "project");
       await this.verify();
       return {
         projectId: request.projectId,
@@ -1048,14 +1476,23 @@ export class RepositoryActions {
         log: sanitizeRepositoryLog(this.lines.join("\n"), this.deps.secrets),
       };
     } catch (error) {
+      this.observe({
+        phase: this.diagnosticPhase,
+        target: this.diagnosticTarget,
+        ...(this.diagnosticFailure ?? {
+          outcome: error instanceof GitMetadataLockCleanupError ? "partial" : "failed",
+          errorCode: error instanceof GitMetadataLockCleanupError ? "recovery-required"
+            : error instanceof CommandExitError ? "command-failed" : "operation-failed",
+        }),
+      });
       if (error instanceof CommandExitError)
         this.lines.push(error.stdout, error.stderr);
-      return repositoryActionFailure(
-        request,
-        error,
-        this.lines.join("\n"),
-        this.deps.secrets,
-      );
+      return {
+        ...repositoryActionFailure(request, error, this.lines.join("\n"), this.deps.secrets),
+        ...(this.conflict && { conflict: this.conflict }),
+      };
+    } finally {
+      await this.clearTemporaryPins();
     }
   }
 }

@@ -14,6 +14,7 @@ vi.mock("electron", () => ({
       super();
       this.webContents = Object.assign(new EventEmitter(), {
         id: fake.created.length + 10,
+        ipc: { handle: vi.fn() },
         loadURL: vi.fn(async (url: string) => {
           this.webContents.url = url;
           const next=fake.loads.shift();if(next)await next(url);
@@ -59,6 +60,8 @@ import { dialog, ipcMain } from "electron";
 import { DashboardViews } from "../src/main/views";
 import { WindowDashboards } from "../src/main/dashboard-window";
 import type { Run } from "../src/shared/types";
+import type { DesktopDiagnosticInvocation } from "../src/shared/desktop-diagnostics";
+import { DesktopDiagnosticsJournal } from "../src/host/desktop-diagnostics";
 describe("independent AFM views", () => {
   beforeEach(() => {
     fake.created.length = 0;
@@ -108,13 +111,107 @@ describe("independent AFM views", () => {
       const host = {
         runCatalog: () => runs,
         withDemonstrationOwner: vi.fn(async (_scope,action)=>action("Owner")),
+        beginDashboardDiagnostic: async () => undefined,
+        finishDashboardDiagnostic: vi.fn(),
       };
       const changed=vi.fn();
       const panels = new WindowDashboards(host as any,views,changed);
       opened.mockImplementation((id,url)=>panels.opened(id,url));
-      return {panels,views,fetcher,runs,error,changed};
+      return {panels,views,fetcher,runs,error,changed,finishDiagnostic:host.finishDashboardDiagnostic};
     }
     afterEach(()=>vi.restoreAllMocks());
+    it("returns the exact journal ref for a verified attachment load failure, not malformed or canceled requests", async () => {
+      const journal = new DesktopDiagnosticsJournal();
+      const owner = { kind: "project", projectIdentity: "a".repeat(64), workspaceIdentity: "b".repeat(64) } as const;
+      const { views, opened } = fixture();
+      const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status()).mockRejectedValue(Error("private-fetch-error"));
+      const host = {
+        runCatalog: () => [],
+        withDemonstrationOwner: async (_scope: string, action: () => Promise<void>) => action(),
+        beginDashboardDiagnostic: async (scope: string, operationKey: "run.dashboard.attach") => {
+          expect(scope).toBe("p");
+          return journal.begin({ owner, operationKey, origin: "user" });
+        },
+        finishDashboardDiagnostic: vi.fn((attempt: Parameters<typeof journal.finish>[0],
+            outcome: "succeeded" | "failed" | "unconfirmed", invocation?: DesktopDiagnosticInvocation) =>
+          journal.finish(attempt, outcome === "failed"
+            ? { phase: "dashboard", outcome, errorCode: "dashboard-load-failed", invocation }
+            : { phase: "dashboard", outcome, invocation })),
+      };
+      const panels = new WindowDashboards(host as any, views, vi.fn());
+      opened.mockImplementation((id, url) => panels.opened(id, url));
+      await expect(panels.connect("p", "not a local url", "invalid")).rejects.toThrow();
+      expect(journal.read(owner, { view: "recent" })).toEqual({ status: "ok", entries: [] });
+      const result = await panels.connect("p", origin, "failed");
+      expect(result).toHaveProperty("diagnosticFailure.ref");
+      if (!("diagnosticFailure" in result)) return;
+      const focused = journal.read(owner, { view: "focused" }, result.diagnosticFailure.ref);
+      expect(focused).toMatchObject({
+        status: "ok", entries: [{
+          operationKey: "run.dashboard.attach", errorCode: "dashboard-load-failed",
+          invocation: { kind: "operation", operation: "run.dashboard.attach" },
+        }],
+      });
+      expect(JSON.stringify(focused)).not.toMatch(/private-fetch-error|localhost/);
+      expect(panels.list()).toEqual([]);
+      expect(host.finishDashboardDiagnostic).toHaveBeenLastCalledWith(
+        expect.any(Object), "failed", { kind: "operation", operation: "run.dashboard.attach" },
+      );
+
+      const hold = deferred<Response>();
+      fetcher.mockReturnValueOnce(hold.promise);
+      const cancelled = panels.connect("p", origin, "canceled");
+      const rejection = expect(cancelled).rejects.toThrow();
+      await vi.waitFor(() => expect(journal.read(owner, { view: "recent" })).toMatchObject({
+        status: "ok", entries: expect.arrayContaining([expect.objectContaining({ kind: "action", outcome: "unconfirmed" })]),
+      }));
+      panels.cancel("canceled");
+      hold.resolve(status());
+      await rejection;
+      expect(host.finishDashboardDiagnostic).toHaveBeenLastCalledWith(expect.any(Object), "unconfirmed", undefined);
+      const recent = journal.read(owner, { view: "recent" });
+      if (recent.status === "ok") expect(recent.entries.filter(item => item.kind === "error")).toHaveLength(1);
+      panels.dispose();
+    });
+    it("marks only observed native Dashboard operations, not a probe failure or reusing an existing observation", async () => {
+      const { panels, views, fetcher, error, finishDiagnostic } = setup();
+      fetcher.mockRejectedValueOnce(Error("private probe failure"));
+      await expect(panels.connect("p", origin, "probe-only")).rejects.toThrow();
+      expect(finishDiagnostic.mock.calls.at(-1)?.[2]).toBeUndefined();
+      expect(fake.created).toHaveLength(0);
+
+      const opened = await panels.connect("p", origin, "open-native");
+      if (!("kind" in opened) || opened.kind !== "attached") throw Error("Expected attached Dashboard");
+      expect(finishDiagnostic).toHaveBeenLastCalledWith(
+        undefined, "succeeded", { kind: "operation", operation: "run.dashboard.attach" },
+      );
+      expect(fake.created[0].webContents.loadURL).toHaveBeenCalledExactlyOnceWith(origin);
+
+      await panels.connect("p", origin, "reuse");
+      expect(finishDiagnostic.mock.calls.at(-1)?.[2]).toBeUndefined();
+      expect(fake.created[0].webContents.loadURL).toHaveBeenCalledTimes(1);
+
+      const id = opened.panel.id;
+      panels.select("p", id);
+      await panels.refresh("p", id, false);
+      expect(fake.created[0].webContents.reload).toHaveBeenCalledOnce();
+      expect(finishDiagnostic).toHaveBeenLastCalledWith(
+        undefined, "succeeded", { kind: "operation", operation: "run.dashboard.refresh" },
+      );
+
+      fetcher.mockResolvedValueOnce(status("other-instance"));
+      await expect(panels.refresh("p", id, false)).rejects.toThrow();
+      expect(fake.created[0].webContents.reload).toHaveBeenCalledTimes(1);
+      expect(finishDiagnostic.mock.calls.at(-1)?.[2]).toBeUndefined();
+
+      await views.restore(id, origin);
+      error.mockImplementation((failedId: string) => void panels.dashboardFailed(failedId));
+      fake.created.at(-1).webContents.emit("render-process-gone");
+      await vi.waitFor(() => expect(finishDiagnostic).toHaveBeenLastCalledWith(
+        undefined, "failed", { kind: "operation", operation: "run.dashboard.load" },
+      ));
+      panels.dispose();
+    });
     it.each(["probe","native","post-load"] as const)("releases the slot and tentative view synchronously when cancelling %s", async phase=>{
       const {panels,fetcher} = setup();
       const heldFetch=deferred<Response>(), heldLoad=deferred<void>();
@@ -130,7 +227,7 @@ describe("independent AFM views", () => {
       panels.cancel("old");
       if(phase!=="probe")expect(fake.created[0].webContents.close).toHaveBeenCalledOnce();
       const next=await panels.connect("p",origin,"new");
-      expect(next.kind).toBe("attached");
+      expect(next).toMatchObject({ kind: "attached" });
       heldFetch.resolve(status("superseded"));
       heldLoad.resolve();
       await rejected;
@@ -158,7 +255,7 @@ describe("independent AFM views", () => {
         expect(panels.list()).toHaveLength(0);
       } else {
         const first = await panels.connect("p",origin,"a");
-        if(first.kind!=="attached") throw Error("expected external");
+        if(!("kind" in first) || first.kind!=="attached") throw Error("expected external");
         const id=first.panel.id;
         panels.select("p",id);
         if(phase==="post-refresh")fetcher.mockResolvedValueOnce(status());
@@ -174,7 +271,7 @@ describe("independent AFM views", () => {
     it("ignores recovery requested by a hidden tab", async ()=>{
       const {panels,views,fetcher}=setup();
       const result=await panels.connect("p",origin,"a");
-      if(result.kind!=="attached")throw Error();
+      if(!("kind" in result) || result.kind!=="attached")throw Error();
       const page=fake.created[0];
       panels.select("p",result.panel.id);
       page.webContents.emit("render-process-gone");
@@ -194,7 +291,7 @@ describe("independent AFM views", () => {
     it("a renderer recovery flag cannot leave a healthy but replaced document visible", async ()=>{
       const {panels,views,fetcher}=setup();
       const first=await panels.connect("p",origin,"first");
-      if(first.kind!=="attached")throw Error();
+      if(!("kind" in first) || first.kind!=="attached")throw Error();
       panels.select("p",first.panel.id);
       fetcher.mockResolvedValueOnce(status("new-owner"));
       await expect(panels.refresh("p",first.panel.id,true)).rejects.toThrow(/другому запуску/);
@@ -875,6 +972,51 @@ describe("independent AFM views", () => {
     expect(fake.created[0].visible).toBe(false);
     views.select("a");
     expect(fake.created[0].visible).toBe(false);
+  });
+  it("remembers only a trusted manual Focus choice for this run, including after panel recovery", async () => {
+    const { views } = fixture();
+    const url = "http://localhost:4101";
+    views.reconcile(["first", "second", "attached:observer"]);
+    const channel = "goga:afm-focus-preference";
+    const binding = (index: number) => {
+      const wc = fake.created[index].webContents;
+      wc.mainFrame = { url };
+      const handler = wc.ipc.handle.mock.calls.find(([name]: [string]) => name === channel)?.[1];
+      expect(handler).toBeTypeOf("function");
+      const event = { sender: wc, senderFrame: wc.mainFrame };
+      return { wc, handler, event, pref: (...values: unknown[]) => handler(event, ...values) };
+    };
+    await views.ensure("first", url);
+    const first = binding(0);
+    expect(first.pref()).toBe(true);
+    expect(first.handler({ ...first.event, senderFrame: { url } }, false)).toBeNull();
+    expect(first.handler({ ...first.event, sender: {} }, false)).toBeNull();
+    first.wc.mainFrame.url = "http://localhost:4102";
+    expect(first.pref(false)).toBeNull();
+    first.wc.mainFrame.url = url;
+    expect(first.pref("false")).toBeNull();
+    expect(first.pref(false, "second")).toBeNull();
+    expect(first.pref()).toBe(true);
+    expect(first.pref(false)).toBe(false);
+    views.select("first");
+    expect(await views.refresh("first")).toBe(true);
+    expect(first.pref()).toBe(false);
+
+    await views.ensure("second", url); // Even the same origin cannot share the first run's choice.
+    expect(binding(1).pref()).toBe(true);
+    first.wc.emit("render-process-gone");
+    expect(first.pref(true)).toBeNull();
+    expect(await views.restore("first", url)).toBe(true);
+    const restored = binding(2);
+    expect(restored.pref()).toBe(false);
+    expect(first.pref(true)).toBeNull(); // Stale generation.
+    expect(restored.pref(true)).toBe(true);
+    expect(restored.pref()).toBe(true);
+
+    await views.ensure("attached:observer", url);
+    expect(fake.created[3].webContents.ipc.handle).not.toHaveBeenCalled();
+    views.remove("first");
+    expect(restored.pref(false)).toBeNull();
   });
   it("loads without per-run consent and denies browser notifications to avoid duplicate Desktop delivery", async () => {
     vi.mocked(dialog.showMessageBox).mockClear();

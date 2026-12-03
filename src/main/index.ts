@@ -1,3 +1,20 @@
+import {createTerminalPresetCrypto} from "./terminal-preset-crypto";
+import {ChatGPTSignIn} from "../host/assistant/siwc";
+import {TerminalPrivateFile,PrivateFileError} from "../host/terminal-private-file";
+import {lstat,realpath} from "node:fs/promises";
+import {randomUUID} from "node:crypto";
+import {AssistantDomain} from "../host/assistant/domain";
+import {createPrivateClaudeInstaller,importPrivateClaude} from "../host/assistant/private-claude";
+import {createClaudeNativeAccounts} from "../host/assistant/claude-native-accounts";
+import {ManagedACP} from "../host/assistant/transport";
+import {assistantExecutor} from "../host/assistant/tools";
+import { createDeferredActionExecutor } from "../host/assistant/deferred-actions";
+import { resolvePackagedOpenCodeGuestAssets } from "../host/assistant/opencode-bundle-assets";
+import { desktopOpenCodeChatGPTQualified, mountOpenCodeChatGPT } from "./opencode-chatgpt";
+import { desktopNativeOpenCodeDirect, desktopNativeOpenCodeManifestSHA } from "./opencode-native-build-seal";
+import { packagedOpenCodeSDKDigest } from "../host/assistant/opencode-sdk-packaged";
+import { openCodePublicationArgument } from "../shared/opencode-editor-publication";
+import {safeStorage} from "electron";
 import { DesktopLanguagePreference } from "./interface-language";
 import { getLocale, setLocale, t } from "../shared/i18n";
 import {Demonstrations} from "../host/demonstrations/runtime";
@@ -21,7 +38,7 @@ import {
 } from "electron";
 import path from "node:path";
 import os from "node:os";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { createFileClipboard } from "./file-clipboard";
 import { HostService } from "../host/service";
@@ -36,6 +53,8 @@ import { prepareRendererAssets } from "./renderer-assets";
 import { handleDesktopStartupFailure } from "./desktop-state-startup";
 import { installApplicationIcon } from "./app-icon";
 import { NotificationCenter } from "../host/notifications/store";
+import { DesktopDiagnosticsJournal, createDesktopDiagnosticReports, createDesktopDiagnosticsFilePersistence, createFocusedDesktopDiagnosticReader } from "../host/desktop-diagnostics";
+import {desktopDiagnosticsArgument,type DesktopDiagnosticOperation} from "../shared/desktop-diagnostics";
 import { NotificationMonitor } from "./notification-monitor";
 import { NotificationDelivery } from "./notification-delivery";
 import { NotificationNavigation, installNotificationViewLifecycle, notificationWindowForeground, registerNotificationIPC } from "./notification-ipc";
@@ -56,6 +75,13 @@ if (process.env.GOGA_DESKTOP_DATA_DIR) {
 }
 let exiting = false;
 let rendererAssets: Awaited<ReturnType<typeof prepareRendererAssets>> | undefined;
+let desktopDiagnostics: DesktopDiagnosticsJournal | undefined;
+function diagnosticsJournal() {
+  return desktopDiagnostics ??= new DesktopDiagnosticsJournal({
+    persistence: createDesktopDiagnosticsFilePersistence(
+      path.join(app.getPath("userData"),"desktop-diagnostics.json"), createTerminalPresetCrypto(safeStorage)),
+  });
+}
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -73,6 +99,20 @@ if (!app.requestSingleInstanceLock()) {
         app.isPackaged,
       );
       const { html } = rendererAssets;
+      const openCodeSDKSeal = packagedOpenCodeSDKDigest({
+        packaged:app.isPackaged, platform:process.platform, arch:process.arch,
+        signedManifestSha256:desktopNativeOpenCodeManifestSHA,
+      });
+      const openCodeGuestAssets = !openCodeSDKSeal && desktopOpenCodeChatGPTQualified && process.platform === "darwin" && process.arch === "arm64"
+        ? await resolvePackagedOpenCodeGuestAssets(app.isPackaged, process.resourcesPath)
+        : undefined;
+      const openCodeRuntime = openCodeSDKSeal
+        ? {type:"sdk" as const,resources:process.resourcesPath,manifestSha256:openCodeSDKSeal,
+            ...(desktopNativeOpenCodeDirect && {direct:true as const}) }
+        : openCodeGuestAssets
+          ? {type:"docker" as const,resources:openCodeGuestAssets}
+          : undefined;
+      const diagnosticsSupported = process.platform === "darwin" && process.arch === "arm64";
       const win = new BrowserWindow({
         width: 1320,
         height: 900,
@@ -84,7 +124,10 @@ if (!app.requestSingleInstanceLock()) {
         backgroundColor: "#0a0e1a",
         webPreferences: {
           preload: path.join(__dirname, "preload.cjs"),
-          additionalArguments: ["--goga-interface-language=" + getLocale()],
+          additionalArguments: ["--goga-interface-language=" + getLocale(),
+            ...(diagnosticsSupported ? [desktopDiagnosticsArgument] : []),
+            ...(openCodeRuntime && !(openCodeRuntime.type === "sdk" && openCodeRuntime.direct)
+              ? [openCodePublicationArgument] : [])],
           sandbox: true,
           contextIsolation: true,
           nodeIntegration: false,
@@ -127,10 +170,20 @@ if (!app.requestSingleInstanceLock()) {
       refreshMenu();
       const settings = new SettingsStore(os.homedir());
       const demos = new Demonstrations({settingsFile:path.join(app.getPath("userData"),"demonstrations.json")});
+      const assistantHome = os.homedir();
+      const assistantCrypto = createTerminalPresetCrypto(safeStorage);
+      const diagnostics = diagnosticsSupported
+        ? diagnosticsJournal() : undefined;
       const service = new HostService({
+        navigationInstalled:
+          !app.isPackaged || existsSync(path.join(process.resourcesPath, "navigation-runtimes")),
+        navigationResources: app.isPackaged
+          ? path.join(process.resourcesPath, "navigation-runtimes")
+          : path.join(app.getAppPath(), "dist-electron", "navigation-runtimes", process.arch),
         demonstrationActive:(projectId,contextId)=>contextId?
           demos.shows().some(s=>typeof s.scope!=="string" && s.scope.projectId===projectId && s.scope.contextId===contextId):demos.hasProject(projectId),
         dataDir: app.getPath("userData"),
+        diagnostics,
         settings,
         fileClipboard: createFileClipboard(clipboard, data => new ClipboardItem(data)),
         showItemInFolder: (absolutePath) =>
@@ -138,21 +191,54 @@ if (!app.requestSingleInstanceLock()) {
         trashItem: (absolutePath) =>
           shell.trashItem(path.resolve(absolutePath)),
       });
+      const releaseNavigation = () => { void service.stopOverviewNavigation().catch(()=>{}); };
+      win.webContents.on("render-process-gone",releaseNavigation);
+      win.webContents.on("destroyed",releaseNavigation);
+      win.webContents.on("did-start-navigation", ({isMainFrame,isSameDocument}) => { if (isMainFrame && !isSameDocument) releaseNavigation(); });
       await service.initialize();
       const send = (channel: string, value: unknown) => {
         if (!win.isDestroyed()) win.webContents.send(`goga:${channel}`, value);
+      };
+      const diagnosticReports = diagnostics && createDesktopDiagnosticReports(diagnostics,scope=>service.assistantOwner(scope));
+      const appDiagnostic = async (operation:DesktopDiagnosticOperation,message:string) => {
+        const ref = await diagnosticReports?.report({scope:null,operation,occurrence:randomUUID()});
+        if (!ref || win.isDestroyed() || win.webContents.isLoadingMainFrame()) return false;
+        send("desktop-diagnostic-failure",{ref,operation,message});
+        return true;
       };
       const notifications = new NotificationCenter(app.getPath("userData"));
       // Broken notification storage must never prevent the app/pipeline UI loading.
       await notifications.initialize().catch(()=>{});
       let panels:WindowDashboards;
+      const explicitDashboard = new Set<string>();
+      async function dashboardFailure(id:string,error:string) {
+        if (explicitDashboard.has(id)) return;
+        const diagnostic = id.startsWith("attached:")
+          ? await panels.dashboardFailed(id).catch(()=>undefined)
+          : await service.dashboardFailed(id,error).catch(()=>undefined);
+        send("view-error",{id,error,diagnosticRef:diagnostic?.errorRef});
+      }
+      async function dashboardAction(id:string, operation:"run.dashboard.restore"|"run.dashboard.refresh",
+        action:()=>Promise<void>) {
+        if (explicitDashboard.has(id)) throw Error(t("native.runDashboardUnavailable"));
+        explicitDashboard.add(id);
+        try {
+          const attempt = await service.beginRunDashboardDiagnostic(id,operation).catch(()=>undefined);
+          try {
+            await action();
+            service.finishDashboardDiagnostic(attempt,"succeeded");
+          } catch(error) {
+            const reference = service.finishDashboardDiagnostic(attempt,"failed");
+            if (!reference) throw error;
+            const key = operation === "run.dashboard.restore" ? "native.restorePanelFailed" : "native.refreshPanelFailed";
+            return {diagnosticFailure:{message:t(key),ref:reference.errorRef}};
+          }
+        } finally { explicitDashboard.delete(id); }
+      }
       const views = new DashboardViews(
         win,
         (id) => send("focus-run", id),
-        (id, error) => {
-          send("view-error", { id, error });
-          if(!id.startsWith("attached:"))void service.dashboardFailed(id, error).catch(() => {});
-        },
+        (id, error) => { void dashboardFailure(id,error); },
         (id, url) => id.startsWith("attached:")?panels.opened(id,url):service.dashboardLoaded(id, url),
         id=>send("dashboard-refresh",id),
       );
@@ -219,7 +305,137 @@ if (!app.requestSingleInstanceLock()) {
         return result.response === 1;
       });
       const topicPopup = new TopicPopup(win, shellURL);
+      const privateRuntimeRoot=path.join(app.getPath("userData"), "assistant-private-runtimes");
+      const privateClaudeRuntime = createPrivateClaudeInstaller(privateRuntimeRoot);
+      const nativeClaude = createClaudeNativeAccounts(
+        privateRuntimeRoot,
+        path.join(app.getPath("userData"), "assistant-claude-account"),
+        { retire: (id): Promise<void> => assistant.retireClaudeNativeAccount(id) },
+      );
+      let importingPrivateRuntime=false;
+      const messages={
+        invalid:t("assistantHost.invalid"),
+        conflict:t("assistantHost.changed"),
+        unavailable:t("assistantHost.unavailable"),
+      };
+      const privateAccounts=new TerminalPrivateFile(assistantHome,"assistant-chatgpt",messages);
+      // An installation ID is not an account identifier or bearer credential.
+      const hostIdentity=new TerminalPrivateFile(assistantHome,"assistant-host-id",messages);
+      const hostId=()=>hostIdentity.run((raw,changed)=>{
+        if(changed)throw new PrivateFileError(t("assistantHost.changed"));
+        if(raw===undefined){
+          const uuid="urn:uuid:"+randomUUID();
+          return {value:uuid,next:{version:1,id:uuid}};
+        }
+        const entry=JSON.parse(raw);
+        if(entry.version!==1||typeof entry.id!=="string"||!/^urn:uuid:[0-9a-f-]{36}$/.test(entry.id))
+          throw new PrivateFileError(t("assistantHost.invalid"));
+        return {value:entry.id as string};
+      });
+      const openBrowser=async(url:string)=>{
+        const destination=new URL(url);
+        if(destination.origin!=="https://auth.openai.com" || destination.pathname!=="/api/accounts/authorize" || destination.username || destination.password)
+          throw Error(t("assistantHost.invalid"));
+        await shell.openExternal(destination.href);
+      };
+      const browserSupported=process.platform==="darwin" && process.arch==="arm64";
+      const chatGPT=browserSupported ? new ChatGPTSignIn({
+        hostId, openBrowser,
+        storage:{
+          load:()=>privateAccounts.run((raw,changed)=>{
+            if(changed) throw new PrivateFileError(t("assistantHost.changed"));
+            if(raw===undefined) return {value:null};
+            try{return {value:assistantCrypto.open(JSON.parse(raw).sealed)}}
+            catch{throw new PrivateFileError(t("assistantHost.invalid"))}
+          }),
+          save:(value)=>privateAccounts.run((_,changed)=>{
+            if(changed)throw new PrivateFileError(t("assistantHost.changed"));
+            return {value:undefined,next:{version:1,sealed:assistantCrypto.seal(value)}};
+          }),
+        },
+      }):undefined;
+      const assistant = new AssistantDomain(
+        assistantHome,
+        assistantCrypto,
+        (scope) => service.assistantOwner(scope),
+        new ManagedACP(
+          app.isPackaged
+            ? path.join(process.resourcesPath, "assistant-runtimes", "qwen")
+            : path.join(app.getAppPath(), "node_modules", "@qwen-code", "qwen-code"),
+          process.execPath,
+          privateRuntimeRoot,
+          undefined,
+          process.platform === "darwin" && process.arch === "x64" && app.runningUnderARM64Translation,
+          chatGPT,
+          undefined, undefined,
+          nativeClaude,
+          process.env.GOGA_CLAUDE_NATIVE_PARITY === "1"
+            ? path.join(await realpath(app.getPath("userData")), "claude-session-workspaces")
+            : undefined,
+          browserSupported
+            ? path.join(await realpath(app.getPath("userData")), "claude-custom-session-workspaces")
+            : undefined,
+        ),
+        assistantExecutor(service),
+        (scope) => service.assistantArchiveSource(scope),
+        chatGPT,
+        browserSupported ? {
+          // Inspect presence without decrypting: a saved account can exist on
+          // its own, before any Codex connection has been created.
+          hasSaved: async () => {
+            for (const name of ["assistant-connections.json", "assistant-chatgpt.json"]) {
+              try {
+                await lstat(path.join(assistantHome, ".goga", "desktop", name));
+                return true;
+              } catch (e) {
+                if ((e as NodeJS.ErrnoException).code !== "ENOENT") return true;
+              }
+            }
+            return false;
+          },
+        } : undefined,
+        (scope, owner) => service.assistantWorkingDirectory(scope, owner),
+        undefined,
+        createDeferredActionExecutor(service),
+        diagnostics && createFocusedDesktopDiagnosticReader(diagnostics),
+        (id) => nativeClaude.has(id),
+        (scope, owner, workdir, signal) => service.assistantProjectSecretValues(scope, owner, workdir, signal),
+      );
+      const nativeChatGPT = openCodeRuntime && chatGPT ? mountOpenCodeChatGPT({
+        ipc: ipcMain, window: win, shellURL, legacy: assistant, home: assistantHome,
+        crypto: assistantCrypto, service, runtime: openCodeRuntime, account: chatGPT, diagnostics,
+        ...(diagnostics && {diagnosticsWorkspace:path.join(await realpath(app.getPath("userData")),"diagnostics-workspace")}),
+      }) : undefined;
+      win.once("closed", () => {
+        void privateClaudeRuntime.close();
+        void nativeClaude.close();
+        void nativeChatGPT?.dispose().catch(() => {});
+        assistant.dispose();
+        chatGPT?.close();
+      });
       registerIPC(ipcMain, {
+        assistant: nativeChatGPT?.assistant ?? assistant,
+        privateClaudeRuntime,
+        nativeClaudeAccount: nativeClaude,
+        ...(diagnostics && {
+          async getStartupDiagnostic() {
+            await diagnostics.ready();
+            const ref = diagnostics.pendingStartupNotice();
+            return ref ? {ref,message:t("native.previousStartupDiagnostic")} : undefined;
+          },
+          acknowledgeStartupDiagnostic:ref=>diagnostics.acknowledgeStartupNotice(ref),
+        }),
+        importPrivateClaude:async()=>{
+          if(importingPrivateRuntime||process.platform!=="darwin"||process.arch!=="arm64")throw Error(t("assistantRuntime.invalid"));
+          importingPrivateRuntime=true;
+          try{
+            const info=await dialog.showMessageBox(win,{type:"info",message:t("assistantRuntime.import"),detail:t("assistantRuntime.notice"),buttons:[t("assistantRuntime.cancel"),t("assistantRuntime.continue")],defaultId:0,cancelId:0});
+            if(info.response!==1)return "cancelled";
+            const pick=await dialog.showOpenDialog(win,{title:t("assistantRuntime.choose"),properties:["openDirectory"]});
+            if(pick.canceled||pick.filePaths.length!==1)return "cancelled";
+            await importPrivateClaude(pick.filePaths[0],privateRuntimeRoot); return "installed";
+          }finally{importingPrivateRuntime=false;}
+        },
         interfaceLanguage: {
           get: getLocale,
           set: (tag) => {
@@ -259,17 +475,19 @@ if (!app.requestSingleInstanceLock()) {
           if(!run?.url||run.status!=="running"||run.kind==="build"||run.recovery==="unverified")
             throw Error(t("native.runDashboardUnavailable"));
           const {url,dashboardRunId:pin}=run;
+          return dashboardAction(id,"run.dashboard.refresh",async()=>{
           const verify=async()=>{
             if(pin&&await readDashboardIdentity(url)!==pin)return false;
             const current=service.runCatalog().find(r=>r.id===id);
             return current?.status==="running"&&current.url===url&&current.recovery!=="unverified"&&(!pin||current.dashboardRunId===pin);
           };
           if(!await views.refresh(id,verify))throw Error(t("native.refreshPanelFailed"));
+          });
         },
-        restoreDashboard: async (id) => {
+        restoreDashboard: (id) => dashboardAction(id,"run.dashboard.restore",async()=>{
           const url=await service.prepareDashboardReconnect(id);
           if(!(await views.restore(id,url)))throw Error(t("native.restorePanelFailed"));
-        },
+        }),
         select: (id) => views.select(id),
         viewport: (bounds) => views.setViewport(bounds),
         stop: async (id) => {
@@ -298,8 +516,7 @@ if (!app.requestSingleInstanceLock()) {
           else if (run.url)
             void views.ensure(run.id, run.url).catch(() => {
               const error = t("native.invalidDashboardURL");
-              send("view-error", { id: run.id, error });
-              void service.dashboardFailed(run.id, error).catch(() => {});
+              void dashboardFailure(run.id,error);
             });
         }
       };
@@ -318,6 +535,7 @@ if (!app.requestSingleInstanceLock()) {
       );
       win.webContents.session.setPermissionCheckHandler(() => false);
       const terminal = createWindowTerminal({
+        reportExternalLinkFailure:()=>appDiagnostic("terminal.link.open",t("native.openLinkFailed")),
         window: win,
         shellURL,
         home: os.homedir(),
@@ -350,7 +568,14 @@ if (!app.requestSingleInstanceLock()) {
         },
         finalize: async () => {
           overviewExit.validate();
+          await privateClaudeRuntime.close();
+          await nativeClaude.close();
+          // Keep Main alive until the native worker has stopped and its owned
+          // runtime/projection is gone. The closed handler is a fallback only.
+          if (openCodeRuntime?.type === "sdk") await nativeChatGPT?.dispose();
           await service.finalizeShutdown();
+          // Diagnostics never controls shutdown, even if encrypted storage is unavailable.
+          await Promise.race([diagnostics?.flush().catch(()=>{}), new Promise<void>(resolve => setTimeout(resolve,250).unref())]);
           await demonstrations.close();
           terminal.sessions.finalizeShutdown();
           terminal.disposeAfterExit();
@@ -373,14 +598,15 @@ if (!app.requestSingleInstanceLock()) {
         isExiting: () => exiting,
         beforeClose: () => overviewExit.beforeClose(),
         report: async (result) => {
+          const detail = (result.message ?? t("native.staysOpen")) +
+            (result.inventoryComplete === false
+              ? t("native.quitNotConfirmed")
+              : t("native.processCounts", { completed: result.completed.length, remaining: result.remaining.length }) + (result.retained?.length ? t("native.processRetained", { count: result.retained.length }) : ""));
+          if (await appDiagnostic("app.shutdown", t("native.quitFailed") + "\n\n" + detail)) return;
           await dialog.showMessageBox(win, {
             type: "error",
             message: t("native.quitFailed"),
-            detail:
-              (result.message ?? t("native.staysOpen")) +
-              (result.inventoryComplete === false
-                ? t("native.quitNotConfirmed")
-                : t("native.processCounts", { completed: result.completed.length, remaining: result.remaining.length }) + (result.retained?.length ? t("native.processRetained", { count: result.retained.length }) : "")),
+            detail,
             buttons: [t("native.close")],
           });
         },
@@ -398,6 +624,14 @@ if (!app.requestSingleInstanceLock()) {
     })
     .catch(async (error) => {
       await rendererAssets?.dispose().catch(() => {});
+      if (app.isReady() && app.isPackaged && desktopNativeOpenCodeDirect) {
+        const journal = diagnosticsJournal();
+        const reports = createDesktopDiagnosticReports(journal,async()=> '["local","general"]');
+        await Promise.race([
+          reports.report({scope:null,operation:"app.startup",occurrence:randomUUID()}).then(()=>journal.flush()).catch(()=>{}),
+          new Promise<void>(resolve=>setTimeout(resolve,350).unref()),
+        ]);
+      }
       return handleDesktopStartupFailure(error, {
         confirmRecovery: async () => {
           const answer = await dialog.showMessageBox({

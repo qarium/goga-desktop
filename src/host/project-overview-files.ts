@@ -11,6 +11,7 @@ import {
   saveSourceFile,
   sourceDirectories,
   verifySourceDirectories,
+  type SourceRootIdentity,
 } from "./project-documents";
 import { assertReadActive } from "./read-scope";
 const MAX_ENTRIES = 2048,
@@ -22,10 +23,11 @@ const validate = (p: string, root = false) => {
 export async function listOverviewDirectory(
   root: string,
   relative: string,
+  expectedRoot?: SourceRootIdentity,
 ): Promise<OverviewDirectory> {
   validate(relative, true);
   assertReadActive();
-  const dirs = await sourceDirectories(root, relative);
+  const dirs = await sourceDirectories(root, relative, false, expectedRoot);
   const entries: OverviewEntry[] = [];
   let truncated = false;
   const directory = await opendir(path.join(root, relative));

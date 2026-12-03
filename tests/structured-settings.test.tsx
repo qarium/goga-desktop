@@ -558,7 +558,7 @@ it("retains rejected environment input errors across inner tabs", async () => {
   expect(
     (
       screen.getByRole("switch", {
-        name: "Скрывать значение 1",
+        name: "Секретная переменная 1",
       }) as HTMLInputElement
     ).checked,
   ).toBe(true);

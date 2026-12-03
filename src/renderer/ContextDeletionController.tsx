@@ -1,3 +1,4 @@
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { createContext, useContext, useRef, useState } from "react";
@@ -21,6 +22,7 @@ interface Operation {
   owner: TopicContextRef;
   plan: DeletionPreview;
   allowAhead: boolean;
+  occurrenceId: string;
   log: string[];
   error?: string;
 }
@@ -51,7 +53,8 @@ export function useContextDeletionController(
     const log: string[] = previous
       ? [...previous.log, msg("workspace.retryingUnfinishedOperation")]
       : [];
-    const item = () => ({ owner, plan, allowAhead, log: [...log] });
+    const occurrenceId = crypto.randomUUID();
+    const item = () => ({ owner, plan, allowAhead, occurrenceId, log: [...log] });
     try {
       const result = await performContextDeletion(
         owner,
@@ -106,7 +109,8 @@ export function ContextDeletionPopup({
         {controller.busy && <LoadingState label={msg("workspace.deletingTopic")} />}
         {operation.error && (
           <p role="alert" className="error">
-            {operation.error}
+            {operation.error}<FailureHelp owner={operation.owner} occurrenceId={operation.occurrenceId}
+              diagnosticOperation="topic.copy.deletion-recovery" action={msg("workspace.resumeDeletion2")} error={operation.error}/>
           </p>
         )}
         {!controller.busy && (

@@ -11,8 +11,13 @@ import {
 } from "@testing-library/react";
 import { EditorView } from "@codemirror/view";
 import { undo, undoDepth, redo } from "@codemirror/commands";
-import { GitWorkspace } from "../src/renderer/GitWorkspace";
+import {
+  GitWorkspace,
+  type GitWorkspaceProps,
+} from "../src/renderer/GitWorkspace";
 import { RetainedViews } from "../src/renderer/RetainedViews";
+import { createOpenCodeEditorLeaseGate } from "../src/renderer/assistant/opencode-editor-leases";
+import type { ScopeRef } from "../src/shared/context";
 import type { GitConflictDocument } from "../src/shared/git-conflicts";
 import type { GitWorkspaceSnapshot } from "../src/shared/git-workspace";
 let portal: HTMLDivElement, api: any;
@@ -134,6 +139,7 @@ function view(
   rev = 0,
   onClose = vi.fn(),
   onChanged = vi.fn(),
+  onConflictDraftGuard?: GitWorkspaceProps["onConflictDraftGuard"],
 ) {
   return (
     <GitWorkspace
@@ -143,6 +149,7 @@ function view(
       onOpen={vi.fn()}
       onClose={onClose}
       onChanged={onChanged}
+      onConflictDraftGuard={onConflictDraftGuard}
       revision={rev}
     />
   );
@@ -240,6 +247,80 @@ it("retains separate per-file drafts, selection and history across hidden owner 
     api.readGitConflict.mock.calls.filter((c: any) => c[0].scope === "p"),
   ).toHaveLength(2);
 });
+function collectConflictDraftGuards() {
+  const registered = new Map<ScopeRef, (path?: string) => boolean>();
+  const register: NonNullable<GitWorkspaceProps["onConflictDraftGuard"]> = (
+    scope,
+    blocks,
+  ) => {
+    registered.set(scope, blocks);
+    return () => {
+      if (registered.get(scope) === blocks) registered.delete(scope);
+    };
+  };
+  return { registered, register };
+}
+it("exposes a live per-file conflict draft guard across retained workspace switches", async () => {
+  const { registered, register } = collectConflictDraftGuards();
+  const ownerView = (scope: string) => (
+    <RetainedViews activeKey={scope}>
+      {view(scope, true, 0, vi.fn(), vi.fn(), register)}
+    </RetainedViews>
+  );
+  const rendered = render(ownerView("p"));
+  await select();
+  expect(registered.has("p")).toBe(true);
+  const check = registered.get("p")!;
+  expect(check("file.txt")).toBe(false);
+  expect(check()).toBe(false);
+  act(() => {
+    pane("Результат разрешения")!.dispatch({
+      changes: { from: 0, insert: "unsaved resolution\n" },
+    });
+    // CodeMirror has reported the change; React need not commit a render first.
+    expect(check("file.txt")).toBe(true);
+    expect(check()).toBe(true);
+  });
+  expect(check("other.txt")).toBe(false);
+
+  rendered.rerender(ownerView("q"));
+  await select();
+  expect(registered.get("p")?.("file.txt")).toBe(true);
+  expect(registered.get("q")?.("file.txt")).toBe(false);
+  expect(registered.get("p")?.()).toBe(true);
+  expect(registered.get("q")?.()).toBe(false);
+  rendered.unmount();
+  expect(registered.size).toBe(0);
+});
+it("blocks assistant writes while conflict preparation or a user preview holds the workspace", async () => {
+  const { registered, register } = collectConflictDraftGuards();
+  const prepare = deferred<unknown>();
+  api.prepareGitConflictSave.mockReturnValue(prepare.promise);
+  render(view("p", true, 0, vi.fn(), vi.fn(), register));
+  await select();
+  expect(registered.has("p")).toBe(true);
+  const check = registered.get("p")!;
+  expect(check("file.txt")).toBe(false);
+  fireEvent.click(screen.getByText("Решение для файла целиком"));
+  fireEvent.click(screen.getByRole("button", { name: "Принять текущий файл…" }));
+  expect(check("file.txt")).toBe(true);
+  expect(check()).toBe(true);
+  await act(async () => {
+    prepare.resolve({
+      token: "d".repeat(64),
+      scope: "p",
+      path: "file.txt",
+      branch: "main",
+      resolution: "current",
+      bytes: 10,
+      expiresAt: Date.now() + 60000,
+      hooks: "disabled",
+      canonicalization: "git-text-attributes",
+    });
+  });
+  expect(check("file.txt")).toBe(true);
+});
+
 it("requires an explicit whole-file manual decision, freezes prepare preview, then saves exact text", async () => {
   const changed = vi.fn();
   render(view("p", true, 0, vi.fn(), changed));
@@ -1321,4 +1402,31 @@ it("explains why a changed working file cannot receive automatic block mapping",
   expect(pane("Результат разрешения")!.state.doc.toString()).toBe(
     documentFor().working.text,
   );
+});
+
+it("keeps both CodeMirror and the retained conflict draft clean during an aliased publication lease", async () => {
+  const scope = {
+    projectId: "p", year: "2026", topic: "topic", branch: "topic",
+    contextId: "ctx-" + "1".repeat(64), revision: "11111111-1111-4111-8111-111111111111",
+  };
+  const gate = createOpenCodeEditorLeaseGate();
+  let guard: ((path: string) => boolean) | undefined;
+  render(<GitWorkspace scope={scope} open bodyContainer={portal} onOpen={vi.fn()}
+    onClose={vi.fn()} revision={0} editorLeases={gate}
+    onConflictDraftGuard={(_, blocks) => { guard = blocks; return () => { guard = undefined; }; }} />);
+  await select();
+  const editor = pane("Результат разрешения")!;
+  const prior = editor.state.doc.toString();
+  const done = deferred<void>();
+  const request = gate.withPublication(scope, "FILE.TXT", () => !guard?.("FILE.TXT"), () => done.promise);
+  act(() => editor.dispatch({ changes: { from: 0, insert: "blocked" } }));
+  expect(editor.state.doc.toString()).toBe(prior);
+  expect(guard?.("FILE.TXT")).toBe(false);
+  done.resolve();
+  await request;
+  act(() => {
+    editor.dispatch({ changes: { from: 0, insert: "allowed" } });
+    expect(guard?.("FILE.TXT")).toBe(true);
+  });
+  expect(editor.state.doc.toString()).toContain("allowed");
 });

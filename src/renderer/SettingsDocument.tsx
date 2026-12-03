@@ -1,3 +1,5 @@
+import { DocumentHelp } from "./assistant/ProjectDocumentHelp";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { HintButton } from "./ActionHint";
 import { t } from "../shared/i18n";
 import { useLocale } from "./useLocale";
@@ -37,6 +39,7 @@ export function SettingsDocument({
   description,
   saveDisabled = false,
   postSaveRefresh = false,
+  assistantCreate,
 }: {
   store: SettingsDocuments;
   source: DocumentSource;
@@ -45,6 +48,7 @@ export function SettingsDocument({
   description: string;
   saveDisabled?: boolean;
   postSaveRefresh?: boolean;
+  assistantCreate?: () => void;
 }) {
   useLocale();
   const dockerfile =
@@ -118,6 +122,7 @@ export function SettingsDocument({
     void store.open(source);
   }, [store, key, active]);
   const editorKey = store.editorIdentity(source);
+  const [mountedEditorKey, setMountedEditorKey] = useState<typeof editorKey | null>(null);
   const pane = useRef<HTMLElement>(null);
   const expansion = useProjectDocumentExpansion(
     pane,
@@ -146,6 +151,7 @@ export function SettingsDocument({
       {(draft.error || draft.reloadError) && (
         <p className="error" role="alert">
           {draft.reloadError || draft.error}
+          {active && draft.failureSource && <FailureHelp {...draft.failureSource} error={draft.reloadError || draft.error}/> }
         </p>
       )}
       {draft.error && !draft.document && (
@@ -214,6 +220,7 @@ export function SettingsDocument({
                 />
               )}
               {format}
+              {active && draft.document && source.scope==="project" && <DocumentHelp key={editorKey} source={source} path={path} store={store} editor={()=>expansion.editor.current} ready={!draft.busy && mountedEditorKey === editorKey} auto={assistantCreate}/>}
               {renamable && (
                 <HintButton
                   type="button"
@@ -277,6 +284,7 @@ export function SettingsDocument({
         <p className="description">{description}</p>
         {active && renamable && renameKey === key && (
           <DocumentRenameDialog
+            failureSource={{owner:source.context??source.projectId,action:path,diagnosticOperation:"file.rename"}}
             key={key}
             original={
               source.target.kind === "tool"
@@ -339,9 +347,12 @@ export function SettingsDocument({
               label={dockerfile ? "Dockerfile" : "YAML"}
               value={draft.text}
               onChange={(text) => store.edit(source, text)}
+              canEdit={() => !store.isPublicationLocked(source)}
               readOnly={draft.busy && !draft.reloading}
               onView={(view) => {
                 expansion.editor.current = view;
+                if (source.scope === "project" && window.goga?.assistant)
+                  setMountedEditorKey(view ? editorKey : null);
               }}
             />
             <div className="document-editor-footer">

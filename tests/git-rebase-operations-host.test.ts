@@ -141,6 +141,7 @@ async function fixture(
   return {
     base,
     home,
+    env,
     source,
     root,
     record,
@@ -178,15 +179,75 @@ it.each(["primary", "managed"] as const)(
     );
     expect((await f.host.readGitWorkspace(f.scope)).operation).toBe("none");
     await expect(f.host.executeGitRebaseOperation(p.token)).rejects.toThrow();
-    if (f.record)
+    if (f.record) {
       expect(
         (
           await f.git(f.source, ["rev-parse", "--abbrev-ref", "HEAD"])
         ).stdout.trim(),
       ).toBe("main");
+      const scope = worktreeContextRef(f.record);
+      await expect(f.host.resolveTopicConflictContext(scope)).rejects.toThrow();
+      await expect(f.host.resolveTopicContext(scope)).resolves.toMatchObject({
+        state: "ready",
+        path: f.record.path,
+        revision: scope.revision,
+      });
+    }
   }),
   gitIntegrationBudget(60000),
 );
+
+it(
+  "restores the exact detached conflict context after restart without admitting a normal workspace",
+  fixtureScope.run(async () => {
+    const f = await fixture("managed");
+    const row = f.record!;
+    const scope = worktreeContextRef(row);
+    const registry = path.join(new CloneManager(f.home, f.runner).store.root, "registry.json");
+    const before = await fs.readFile(registry);
+    const paused = {
+      operation: "rebase",
+      record: { ...row, state: "conflict", reason: "branch" },
+    };
+    await expect(f.host.resolveTopicConflictContext(scope)).resolves.toEqual(paused);
+    await expect(f.host.resolveTopicContext(scope)).rejects.toThrow();
+    await expect(
+      f.host.resolveTopicConflictContext({ ...scope, revision: randomUUID() }),
+    ).rejects.toThrow();
+    expect(await fs.readFile(registry)).toEqual(before);
+    await f.host.dispose();
+
+    const runner = fixtureScope.runner(new NodeRunner(undefined, f.env));
+    const restarted = fixtureScope().own(new HostService({
+      home: f.home,
+      dataDir: path.join(f.base, "data"),
+      runner,
+      goga: "/nonexistent/disabled",
+    }));
+    await expect(restarted.resolveTopicConflictContext(scope)).resolves.toEqual(paused);
+    await expect(restarted.resolveTopicContext(scope)).rejects.toThrow();
+    expect(await fs.readFile(registry)).toEqual(before);
+
+    await fs.writeFile(path.join(f.root, "file"), "resolved\n");
+    await runner.command("git", ["add", "--", "file"], f.root, f.env);
+    await expect(restarted.resolveTopicConflictContext(scope)).resolves.toEqual(paused);
+    const snapshot = await restarted.readGitWorkspace(scope);
+    expect(snapshot.files.some(file => file.kind === "conflict")).toBe(false);
+    const continuation = await restarted.prepareGitRebaseOperation({
+      scope,
+      revision: snapshot.revision,
+      action: "continue",
+    });
+    await expect(restarted.executeGitRebaseOperation(continuation.token))
+      .resolves.toMatchObject({ status: "success", native: { outcome: "completed" } });
+    await expect(restarted.resolveTopicConflictContext(scope)).rejects.toThrow();
+    await expect(restarted.resolveTopicContext(scope)).resolves.toEqual(row);
+    expect(await fs.readFile(registry)).toEqual(before);
+    expect(await fs.readFile(path.join(f.source, "file"), "utf8")).toBe("base\n");
+  }),
+  gitIntegrationBudget(60000),
+);
+
 it(
   "preserves completed abort facts if lifecycle release throws",
   fixtureScope.run(async () => {

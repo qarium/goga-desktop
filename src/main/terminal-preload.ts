@@ -9,6 +9,7 @@ const subscribe = (channel: string, callback: (value: unknown) => void) => {
   };
 };
 const bridge: TerminalScreenBridge = {
+  excerpt: (reply) => ipcRenderer.send("terminal-screen:excerpt", reply),
   link: (value) => ipcRenderer.send("terminal-screen:link", value),
   ready: () => ipcRenderer.send("terminal-screen:ready"),
   input: (value) => ipcRenderer.send("terminal-screen:input", value),

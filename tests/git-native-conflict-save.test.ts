@@ -1078,3 +1078,15 @@ it("throwing context cannot expose unsanitized conflict-save diagnostics", async
     }).assertAdmission(f.root, await f.context.native!.owner()),
   ).rejects.toThrow();
 });
+
+it("honours a revoked assistant turn immediately before first publication", async () => {
+  const f = await fixture();
+  const preview = await f.prepare(), original = await fs.readFile(path.join(f.root, f.name));
+  const initialIndex = await f.index();
+  const signal = new AbortController();
+  f.seams.beforePublishWork = () => signal.abort();
+  const result = await f.actions.execute(preview.token, () => signal.signal.throwIfAborted());
+  expect(result).toMatchObject({worktreePublished:false,indexPublished:false});
+  expect(await fs.readFile(path.join(f.root, f.name))).toEqual(original);
+  expect(await f.index()).toEqual(initialIndex);
+});

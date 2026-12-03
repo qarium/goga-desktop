@@ -1,3 +1,5 @@
+import { t as trAssist } from "../shared/i18n";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { HintButton } from "./ActionHint";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
@@ -103,7 +105,7 @@ export function RunHistoryClear({
               <span className="loading-spinner" aria-hidden="true" />{tr("launch.clearingHistory")}</>
           ) : (
             error || message
-          )}
+          )}{error && <FailureHelp owner={scope} action={trAssist("assistantErrors.clearHistory")} error={error} kind="runs.failure" diagnosticOperation="run.history.clear"/>}
         </span>
       )}
       {confirmedIds && (

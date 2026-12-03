@@ -1,3 +1,5 @@
+import { useOperationResult } from "./assistant/useOperationResult";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import {
@@ -193,7 +195,7 @@ export function useGitSequencerOperation(options: Options) {
     null,
   );
   const [pending, setPending] = useState<"prepare" | "execute" | null>(null);
-  const [result, setResult] = useState("");
+  const [result, setResult, resultSource] = useOperationResult(options.scope, msg("assistantErrors.gitSequence"));
   const [rereadAfter, setRereadAfter] = useState<number | null>(null);
   const [expired, setExpired] = useState(false);
   const alive = useRef(true),
@@ -326,7 +328,7 @@ export function useGitSequencerOperation(options: Options) {
       ) {
         setAction(null);
         setPreview(null);
-        setResult(topicError(error));
+        setResult(topicError(error), true, `git.${parsedRequest.data.operation}`);
       }
     } finally {
       if (read.current === controller) {
@@ -387,7 +389,7 @@ export function useGitSequencerOperation(options: Options) {
           msg("git.theResultBelongsToAnotherContextOrActionItsData"),
         );
       const verified = verifiedResult(value, submitted);
-      setResult(diagnostics(value, verified));
+      setResult(diagnostics(value, verified), !verified, `git.${submitted.operation}`);
       if (verified) latest.current.onSucceeded(submitted.scope);
     } catch (error) {
       if (
@@ -398,6 +400,7 @@ export function useGitSequencerOperation(options: Options) {
         setRereadAfter(latest.current.getIssuedReadVersion());
         setResult(
           msg("git.resultUnconfirmedCheckTheGitStateTheOperationMayHave", { value1: String(topicError(error)) }),
+          true, `git.${submitted.operation}`,
         );
       }
     } finally {
@@ -413,7 +416,7 @@ export function useGitSequencerOperation(options: Options) {
     pending,
     preview,
     action,
-    result,
+    result, resultSource,
     expired,
     needsRefresh,
     locked: !!pending || !!action,
@@ -604,6 +607,7 @@ export function GitSequencerOperationDialogs({
             onClose={s.closeResult}
           >
             <pre>{s.result}</pre>
+            {s.resultSource && <FailureHelp {...s.resultSource} error={s.result}/>}
           </TopicModal>
         </div>
       )}

@@ -1,3 +1,6 @@
+import { t as trAssist } from "../shared/i18n";
+import type { FailureSource } from "./assistant/failure-evidence";
+import { FailureHelp } from "./assistant/FailureHelp";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { TopicRepositoryNotice, type TopicRepositoryState } from "./topic-repository";
@@ -34,6 +37,7 @@ export type TopicCreationProgress = {
   identity: TopicContextIdentity;
   state: "busy" | "error";
   message?: string;
+  failureSource?: FailureSource;
   retry: () => void;
 };
 
@@ -69,6 +73,7 @@ export function TopicCreationFeedback({
         <span className="topic-context-creation-message">{tr("topics.creationFailed")}</span>
         <span aria-hidden="true">↗</span>
       </button>
+      {progress.message && progress.failureSource && <FailureHelp {...progress.failureSource} error={progress.message}/>}
     </div>
   );
 }
@@ -119,6 +124,7 @@ type Preparation =
       state: "error";
       identity: TopicContextIdentity;
       message: string;
+      failureSource?: FailureSource;
       create?: boolean;
       owner?: WorktreeRecord;
     }
@@ -207,6 +213,7 @@ export function TopicContextPicker({
             state: preparation.state,
             message:
               preparation.state === "error" ? preparation.message : undefined,
+            failureSource: preparation.state === "error" ? preparation.failureSource : undefined,
             retry: () => prepare(preparation.identity, true, preparation.owner),
           }
         : null,
@@ -216,6 +223,7 @@ export function TopicContextPicker({
   const current = selected?.projectId === project.id ? selected : null;
   const snapshot = board?.projectId === project.id ? board : null;
   const scopeKey = JSON.stringify([project.id, project.path]);
+  const catalogOccurrence = useMemo(() => catalogError ? crypto.randomUUID() : undefined, [scopeKey, catalogError]);
   const selectedKey = current ? ownerKey(current) : null;
   const headerTarget = current
     ? { topic: current.topic, branch: current.branch, remote: false }
@@ -486,6 +494,12 @@ export function TopicContextPicker({
       // validates and consumes it. Never issue a second ensure/create blindly.
       void flight.then(undefined, forget);
     }
+    const failureSource: FailureSource = {
+      owner: owner ? contextRef(owner) : project.id,
+      diagnosticOperation: create ? "topic.create" : "topic.switch",
+      action: create ? trAssist("assistantErrors.createTopic") : tr("topics.checkingTopicContext"),
+      occurrenceId: crypto.randomUUID(),
+    };
     const isLatest = () => mounted.current && token === epoch.current;
     const matchesRequest = (record: WorktreeRecord) =>
       !!record &&
@@ -544,6 +558,7 @@ export function TopicContextPicker({
             identity,
             create,
             owner,
+            failureSource,
             message:
               tr("topics.thePreparationResponseDoesNotMatchTheSelected"),
           });
@@ -561,6 +576,7 @@ export function TopicContextPicker({
             identity,
             create,
             owner,
+            failureSource,
             message:
               tr("topics.theWorkingCopyIsUnavailableCheckBranchConflicts"),
           });
@@ -586,6 +602,7 @@ export function TopicContextPicker({
           identity,
           create,
           owner,
+          failureSource,
           message: tr("topics.messageThePreviousContextWasKept", { message: message }),
         });
       },
@@ -817,7 +834,7 @@ export function TopicContextPicker({
             ) : <>
             {catalogError && (
               <div className="context-board-error">
-                <p role="alert">{catalogError}</p>
+                <p role="alert">{catalogError}<FailureHelp owner={project.id} occurrenceId={catalogOccurrence} diagnosticOperation="topic.board.read" action={trAssist("assistantErrors.board")} error={catalogError}/></p>
                 {onRetryCatalog && (
                   <button type="button" onClick={onRetryCatalog}>{tr("topics.retryLoadingTopics")}</button>
                 )}
@@ -949,7 +966,8 @@ export function TopicContextPicker({
             {preparation?.state === "error" && (
               <div className="topic-context-feedback">
                 <p role={preparation.create ? undefined : "alert"}>
-                  {preparation.message}
+                  {preparation.message}{!preparation.create && preparation.failureSource &&
+                    <FailureHelp {...preparation.failureSource} error={preparation.message}/>}
                 </p>
                 <button
                   type="button"

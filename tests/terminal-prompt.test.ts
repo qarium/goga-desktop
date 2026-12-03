@@ -180,6 +180,75 @@ finally:
         }
         return f.integration.activity.idle(pid);
       });
+      const token = f.integration.commandToken;
+      expect(token).toMatch(/^[a-f0-9]{32}$/);
+      const raw = "builtin printf '%s\\n' 'DIAG_FIXTURE_Ж%;'; (exit 7)";
+      const start =
+        "\x1b]6973;goga;" +
+        token +
+        ";B;" +
+        Buffer.from(raw).toString("base64") +
+        "\x07";
+      const end = "\x1b]6973;goga;" + token + ";E;7\x07";
+      child.stdin.write(raw);
+      await waitFor(async () => output.includes("(exit 7)"));
+      expect(output).not.toContain(start);
+      child.stdin.write("\r");
+      await waitFor(
+        async () => output.includes(end) && f.integration.activity.idle(pid),
+      );
+      expect(
+        output.slice(output.indexOf(start) + start.length, output.indexOf(end)),
+      ).toContain("DIAG_FIXTURE_Ж%;");
+      expect(output).toContain(start);
+      // The command's status is still visible to the next interactive command.
+      child.stdin.write("builtin printf 'STATUS_WAS_%s\\n' \"$?\"\r");
+      await waitFor(
+        async () =>
+          output.includes("STATUS_WAS_7") && f.integration.activity.idle(pid),
+      );
+      // Continuation prompts are not command boundaries. zsh reports the
+      // whole submitted command, including its actual embedded newlines.
+      const multi = "if true; then\nbuiltin print MULTILINE_FIXTURE\nfi";
+      const multiAt = output.length;
+      child.stdin.write(multi.replace(/\n/g, "\r") + "\r");
+      await waitFor(
+        async () =>
+          output.slice(multiAt).includes(";E;0\x07") &&
+          f.integration.activity.idle(pid),
+      );
+      expect(output.slice(multiAt)).toContain(
+        ";B;" + Buffer.from(multi).toString("base64") + "\x07",
+      );
+      // Do not substitute an older command when the submitted one exceeds
+      // the transport limit. Generate it inside zsh to avoid PTY echo limits.
+      const tailStart = output.length;
+      child.stdin.write(
+        "long=$(builtin printf '世%.0s' {1..700}); _goga_desktop_command_begin \"$long\"\r",
+      );
+      const absentStart = "\x1b]6973;goga;" + token + ";B;\x07";
+      await waitFor(
+        async () =>
+          output.slice(tailStart).includes(absentStart) &&
+          f.integration.activity.idle(pid),
+      );
+      const traceStart = output.length;
+      child.stdin.write("setopt xtrace\r");
+      await waitFor(
+        async () =>
+          output.slice(traceStart).includes("_goga_desktop_command_end") &&
+          f.integration.activity.idle(pid),
+      );
+      child.stdin.write("unsetopt xtrace\r");
+      await waitFor(
+        async () =>
+          output.slice(traceStart).includes("unsetopt xtrace") &&
+          f.integration.activity.idle(pid),
+      );
+      const trace = output
+        .slice(traceStart)
+        .replace(/\x1b\]6973;goga;[^\x07]*\x07/g, "");
+      expect(trace).not.toContain(token);
       // Send through the PTY directly so this proves shell hooks, not host input invalidation.
       child.stdin.write("read -t 1 answer\r");
       await waitFor(async () => !f.integration.activity.idle(pid));

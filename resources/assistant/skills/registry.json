@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "skills": [
+    {
+      "id": "goga-pipeline-yaml",
+      "when": "Explain or validate pipeline YAML",
+      "relatedSources": ["pipeline-catalog", "pipeline-file"],
+      "dependencies": []
+    },
+    {
+      "id": "goga-pipeline-create",
+      "when": "Design or create a new pipeline",
+      "relatedSources": ["pipeline-catalog"],
+      "dependencies": [
+        {
+          "id": "goga-pipeline-yaml",
+          "when": "Load the YAML reference when you need syntax"
+        }
+      ]
+    },
+    {
+      "id": "goga-git-conflict-resolution",
+      "when": "Investigate or resolve a specific Git conflict in a project or topic",
+      "relatedSources": ["git-conflict"],
+      "dependencies": []
+    }
+  ]
+}

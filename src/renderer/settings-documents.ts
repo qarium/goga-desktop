@@ -1,12 +1,16 @@
 import { t as msg } from "../shared/i18n";
 import {
+  DocumentRenameNotReady,
   documentSaveErrorMessage,
   preparationErrorMessage,
 } from "./preparation-error";
 import type { SettingsConflict } from "./project-settings-save";
 import type { ProjectSettings, ProjectSettingsView } from "../shared/types";
 import type { TopicContextRef } from "../shared/worktrees";
+import type { DesktopDiagnosticOperation } from "../shared/desktop-diagnostics";
+import type { FailureSource } from "./assistant/failure-evidence";
 import type { ScopeRef } from "../shared/context";
+import type { createOpenCodeEditorLeaseGate } from "./assistant/opencode-editor-leases";
 import { contextRef, contextRequestKey } from "./topic-context";
 import { readRequest } from "./read-request";
 import {
@@ -15,6 +19,7 @@ import {
 } from "../shared/document-deletion";
 import type { SettingsFile, SettingsKind } from "../shared/bridge";
 import {
+  DOCUMENT_SAVE_CONFLICT_PREFIX,
   renamedProjectDocumentTarget,
   isProjectWorkflowName,
   isProjectProfileName,
@@ -38,6 +43,23 @@ export type DocumentSource =
       context?: TopicContextRef;
       target: ProjectDocumentTarget;
     };
+function editorPath(target: ProjectDocumentTarget, document?: DocumentDraft["document"]) {
+  return document?.relativePath || (target.kind === "tool" ? `.goga/tools/${target.tool}/${target.path}`
+    : target.kind === "config" ? ".goga/config.yml" : target.kind === "dockerfile" ? target.path
+    : `.goga/${target.kind}s/${target.name}.yml`);
+}
+function documentFailure(
+  source: DocumentSource,
+  diagnosticOperation: DesktopDiagnosticOperation,
+  document?: DocumentDraft["document"],
+): FailureSource | undefined {
+  return source.scope === "project" ? {
+    owner: source.context ? contextRef(source.context) : source.projectId,
+    occurrenceId: crypto.randomUUID(),
+    diagnosticOperation,
+    action: editorPath(source.target, document),
+  } : undefined;
+}
 export const documentScopeId = (scope: ScopeRef) =>
   typeof scope === "string" ? scope : contextRequestKey(scope);
 export const documentKey = (source: DocumentSource) =>
@@ -105,6 +127,7 @@ export interface DocumentDraft {
   saving?: boolean;
   reloading?: boolean;
   reloadError?: string;
+  failureSource?: FailureSource;
   error: string;
   notice: string;
 }
@@ -124,7 +147,21 @@ const empty: DocumentDraft = { text: "", busy: false, error: "", notice: "" };
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 // Owned by App: raw documents survive every settings navigation, never persisted
 // implicitly. Operation results are keyed to the captured source, not the selection.
-export function createSettingsDocuments() {
+type EditorMutationGate = Pick<ReturnType<typeof createOpenCodeEditorLeaseGate>,
+  "beginEditorMutation" | "isLocked">;
+
+export function createSettingsDocuments(opencode?: EditorMutationGate) {
+  const noReservation = () => {};
+  const refusal = () => Error(msg("assistant.stale"));
+  function beginMutation(source: DocumentSource, paths: string[]) {
+    return source.scope === "project" && source.context && opencode
+      ? opencode.beginEditorMutation(source.context, paths)
+      : noReservation;
+  }
+  function isPublicationLocked(source: DocumentSource): boolean {
+    return source.scope === "project" && !!source.context && !!opencode &&
+      opencode.isLocked(source.context, editorPath(source.target, get(source).document));
+  }
   const entries = new Map<string, DocumentDraft>();
   const sources = new Map<string, DocumentSource>();
   // Opaque, session-only buffer identity. Closing/reopening a source with the
@@ -343,6 +380,7 @@ export function createSettingsDocuments() {
           busy: false,
           reloading: false,
           deletion: undefined,
+          failureSource: documentFailure(source, "file.read", before.document),
           ...(reloading
             ? {
                 reloadError: msg("workspace.couldNotRefreshTheFileEditorTextHasNotChanged", { reason: String(reason) }),
@@ -354,12 +392,14 @@ export function createSettingsDocuments() {
       if (loads.get(key) === loading) loads.delete(key);
     }
   }
-  function createFlat(
+  const flatNameInUse = (kind: FlatKind) =>
+    Error(msg(`workspace.nameInUse.${kind}`));
+  function availableFlatSource(
     kind: FlatKind,
     projectId: ScopeRef,
     name: string,
     catalog: ProjectWorkflow[],
-  ) {
+  ): Extract<DocumentSource, { scope: "project" }> {
     const validName =
       kind === "profile"
         ? isProjectProfileName
@@ -389,10 +429,8 @@ export function createSettingsDocuments() {
       ...existingNames.map((item) => `${item}.yml`),
     ];
     if (filenames.some((filename) => aliasKey(filename) === alias))
-      throw new Error(
-        msg(`workspace.nameInUse.${kind}`),
-      );
-    const source: DocumentSource = {
+      throw flatNameInUse(kind);
+    return {
       scope: "project",
       projectId:
         typeof projectId === "string" ? projectId : projectId.projectId,
@@ -401,6 +439,16 @@ export function createSettingsDocuments() {
         : { context: contextRef(projectId) }),
       target: { kind, name },
     };
+  }
+  function createFlat(
+    kind: FlatKind,
+    projectId: ScopeRef,
+    name: string,
+    catalog: ProjectWorkflow[],
+  ) {
+    const source = availableFlatSource(kind, projectId, name, catalog);
+    if (isPublicationLocked(source)) throw refusal();
+    const state = flatState(projectId, kind);
     // Never read or write a file while creating an explicit in-memory draft.
     trackSource(source);
     removed.delete(documentKey(source));
@@ -429,6 +477,7 @@ export function createSettingsDocuments() {
       };
     },
     get,
+    isPublicationLocked,
     // An editor belongs to its buffer, not the filename. Retain undo, cursor and
     // expanded state when a rename transfers the same buffer to another key.
     editorIdentity(source: DocumentSource) {
@@ -459,16 +508,7 @@ export function createSettingsDocuments() {
           instance = instances.get(key);
         if (!instance || !draft?.document || draft.text === draft.document.text)
           continue;
-        const target = source.target;
-        const relativePath =
-          draft.document.relativePath ||
-          (target.kind === "tool"
-            ? `.goga/tools/${target.tool}/${target.path}`
-            : target.kind === "config"
-              ? ".goga/config.yml"
-              : target.kind === "dockerfile"
-                ? target.path
-                : `.goga/${target.kind}s/${target.name}.yml`);
+        const relativePath = editorPath(source.target, draft.document);
         result.push({ source, instance, relativePath, busy: draft.busy });
       }
       return result;
@@ -593,6 +633,7 @@ export function createSettingsDocuments() {
         ...(typeof scope === "string" ? {} : { context: contextRef(scope) }),
         target: { kind: "tool", tool, path },
       };
+      if (isPublicationLocked(source)) throw refusal();
       // Creation never invokes host reads or writes. Only the existing Save flow
       // can materialize this missing leaf inside an already existing parent.
       trackSource(source);
@@ -712,6 +753,24 @@ export function createSettingsDocuments() {
         !!latest && latest.value > revision && latest.lastNonSave <= revision
       );
     },
+    // A verified external create adds one file; the catalog must re-read,
+    // but existing editor baselines and unsaved selections are unchanged.
+    assistantFileCreated(scope: ScopeRef) {
+      advanceRevision(documentScopeId(scope), "save");
+      listeners.forEach((fn) => fn());
+    },
+    // Memory-only drafts reserve their full path even when the editor is still empty.
+    hasUnsavedFile(scope: ScopeRef, path?: string) {
+      const owner = documentScopeId(scope), alias = path === undefined ? undefined : projectWorkflowAliasKey(path);
+      for (const [key, source] of sources) {
+        if (source.scope !== "project" || documentScopeId(source.context ?? source.projectId) !== owner) continue;
+        const entry = entries.get(key);
+        if (!entry?.document || (alias !== undefined &&
+            projectWorkflowAliasKey(editorPath(source.target, entry.document)) !== alias)) continue;
+        if (entry.memoryOnly || entry.saving || entry.text !== entry.document.text) return true;
+      }
+      return false;
+    },
     pipelineState,
     updatePipeline,
     createWorkflow: (
@@ -724,6 +783,66 @@ export function createSettingsDocuments() {
       name: string,
       catalog: ProjectWorkflow[],
     ) => createFlat("pipeline", projectId, name, catalog),
+    async saveProposedFlat(
+      kind: "pipeline" | "workflow",
+      scope: ScopeRef,
+      name: string,
+      text: string,
+      catalog: ProjectWorkflow[],
+      stillCurrent: () => boolean,
+    ) {
+      if (!stillCurrent()) throw Error(msg("assistantPlaces.scopeError"));
+      const source = availableFlatSource(kind, scope, name, catalog);
+      const key = documentKey(source);
+      const tracked = sources.has(key);
+      const registered = instances.has(key);
+      const release = beginMutation(source, [editorPath(source.target)]);
+      if (!release) throw refusal();
+      const reserved = { ...empty, busy: true, saving: true };
+      // Reserve only the destination. Do not open an empty editor or change
+      // the selection before the no-overwrite write has actually succeeded.
+      try {
+        trackSource(source);
+        entries.set(key, reserved);
+        listeners.forEach((listener) => listener());
+        const document = await window.goga.saveProjectDocument(
+          source.context ?? source.projectId,
+          source.target,
+          text,
+          "missing",
+        );
+        if (get(source) !== reserved) return false;
+        const reveal = stillCurrent();
+        invalidate(source, "save");
+        if (reveal)
+          selections.set(JSON.stringify([documentScopeId(scope), kind]), {
+            ...flatState(scope, kind),
+            selected: name,
+          });
+        put(source, {
+          ...empty,
+          document,
+          text: document.text,
+          notice: msg("workspace.saved"),
+          savedAt: Date.now(),
+          noticeKind: "saved",
+        });
+        return true;
+      } catch (error) {
+        const reason = preparationErrorMessage(error);
+        throw reason.startsWith(DOCUMENT_SAVE_CONFLICT_PREFIX)
+          ? flatNameInUse(kind)
+          : Error(reason);
+      } finally {
+        release();
+        if (get(source) === reserved) {
+          entries.delete(key);
+          if (!tracked) sources.delete(key);
+          if (!registered) instances.delete(key);
+          listeners.forEach((listener) => listener());
+        }
+      }
+    },
     writeActivity,
     busy: () => writeActivity() !== "idle",
     homeRevision: () => homeRevision,
@@ -742,7 +861,8 @@ export function createSettingsDocuments() {
     },
     async prepareDeletion(source: DocumentSource) {
       const before = get(source);
-      if (!isDeletableDocument(source) || before.busy || before.deletion)
+      if (!isDeletableDocument(source) || before.busy || before.deletion ||
+          isPublicationLocked(source))
         return;
       const pending: DocumentDraft = {
         ...before,
@@ -784,7 +904,8 @@ export function createSettingsDocuments() {
         });
       } catch (error) {
         if (get(source) === pending)
-          put(source, { ...before, error: message(error), notice: "" });
+          put(source, { ...before, error: message(error), notice: "",
+            failureSource: documentFailure(source, "file.trash", before.document) });
       }
     },
     async delete(source: DocumentSource, deletion: DocumentDeletion) {
@@ -792,6 +913,7 @@ export function createSettingsDocuments() {
       if (
         before.busy ||
         before.deletion !== deletion ||
+        isPublicationLocked(source) ||
         !isDeletableDocument(source)
       )
         return false;
@@ -800,6 +922,9 @@ export function createSettingsDocuments() {
         listeners.forEach((fn) => fn());
         return true;
       }
+      const release = beginMutation(source, [source.scope === "project"
+        ? editorPath(source.target, before.document) : ""]);
+      if (!release) return false;
       const pending: DocumentDraft = {
         ...before,
         busy: true,
@@ -807,8 +932,8 @@ export function createSettingsDocuments() {
         error: "",
         notice: "",
       };
-      put(source, pending);
       try {
+        put(source, pending);
         const result = await window.goga.deleteDocument(deletion.ticket.token);
         if (result.status !== "trashed") throw new Error(result.message);
         if (get(source) === pending) remove(source);
@@ -821,10 +946,12 @@ export function createSettingsDocuments() {
             busy: false,
             deleting: false,
             error: message(error),
+            failureSource: documentFailure(source, "file.trash", before.document),
             notice: "",
           });
         return false;
       } finally {
+        release();
         // Even a bridge rejection can follow a completed host-side operation.
         // Refresh catalogs/previews without treating an uncertain outcome as success.
         invalidate(source);
@@ -852,6 +979,7 @@ export function createSettingsDocuments() {
         });
     },
     edit(source: DocumentSource, text: string) {
+      if (isPublicationLocked(source)) return;
       const entry = get(source);
       if (!entry.busy || entry.reloading)
         put(source, {
@@ -867,6 +995,7 @@ export function createSettingsDocuments() {
         });
     },
     reset(source: DocumentSource) {
+      if (isPublicationLocked(source)) return;
       const entry = get(source);
       if (entry.busy || !entry.document) return;
       put(source, {
@@ -880,6 +1009,7 @@ export function createSettingsDocuments() {
       });
     },
     discard(source: DocumentSource) {
+      if (isPublicationLocked(source)) return;
       if (!get(source).busy) {
         instances.delete(documentKey(source));
         if (get(source).memoryOnly)
@@ -913,8 +1043,13 @@ export function createSettingsDocuments() {
         before.busy ||
         before.deletion
       )
-        throw Error(msg("workspace.thisFileCannotBeRenamedRightNow"));
-      const target = renamedProjectDocumentTarget(source.target, newName);
+        throw new DocumentRenameNotReady(msg("workspace.thisFileCannotBeRenamedRightNow"));
+      let target: ReturnType<typeof renamedProjectDocumentTarget>;
+      try {
+        target = renamedProjectDocumentTarget(source.target, newName);
+      } catch (error) {
+        throw new DocumentRenameNotReady(message(error));
+      }
       const dest = { ...source, target };
       const key = documentKey(source),
         destKey = documentKey(dest);
@@ -936,12 +1071,16 @@ export function createSettingsDocuments() {
         key === destKey ||
         [...entries.keys()].some((k) => k !== key && identity(k) === alias)
       )
-        throw Error(msg("workspace.theNameIsAlreadyInUseByAnOpenFile"));
+        throw new DocumentRenameNotReady(msg("workspace.theNameIsAlreadyInUseByAnOpenFile"));
+      const release = beginMutation(source, [
+        editorPath(source.target, before.document), editorPath(target),
+      ]);
+      if (!release) throw new DocumentRenameNotReady(refusal().message);
       const reserved: DocumentDraft = { ...empty, busy: true };
       const pending = { ...before, busy: true, renaming: true };
-      entries.set(destKey, reserved);
-      put(source, pending);
       try {
+        entries.set(destKey, reserved);
+        put(source, pending);
         const document = await window.goga.renameProjectDocument(
           scope,
           source.target,
@@ -991,6 +1130,7 @@ export function createSettingsDocuments() {
         if (get(source) === pending) put(source, before);
         throw Error(preparationErrorMessage(error));
       } finally {
+        release();
         if (entries.get(destKey) === reserved) entries.delete(destKey);
         invalidate(source);
         listeners.forEach((fn) => fn());
@@ -1013,6 +1153,9 @@ export function createSettingsDocuments() {
     async save(source: DocumentSource) {
       const before = get(source);
       if (before.busy || !before.document) return false;
+      const release = beginMutation(source, [source.scope === "project"
+        ? editorPath(source.target, before.document) : ""]);
+      if (!release) return false;
       const pending = {
         ...before,
         deletion: undefined,
@@ -1022,8 +1165,8 @@ export function createSettingsDocuments() {
         notice: "",
         savedAt: undefined,
       };
-      put(source, pending);
       try {
+        put(source, pending);
         const document =
           source.scope === "home"
             ? await window.goga.saveSettings(
@@ -1060,10 +1203,13 @@ export function createSettingsDocuments() {
             busy: false,
             reloadError: undefined,
             error: documentSaveErrorMessage(e),
+            failureSource: documentFailure(source, before.document.exists ? "file.save" : "file.create", before.document),
             notice: "",
             savedAt: undefined,
           });
         return false;
+      } finally {
+        release();
       }
     },
   };

@@ -1,0 +1,9 @@
+{
+  "name": "goga-desktop-codex-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@agentclientprotocol/codex-acp": "2.1.1",
+    "@openai/codex-darwin-arm64": "npm:@openai/codex@0.159.3-darwin-arm64"
+  }
+}

@@ -6,6 +6,47 @@ Read this when changing a Git writer, working-copy resolution, run ownership, or
 
 A topic action in a card and a similarly named repository action in the header need not use the same command. Trace the actual handler and scope. For example, local sync into internal refs and the separate previewed apply to the current base are not remote publication. The explicitly named repository propagation action can synchronize the copy and publish the base. See [context sync](../src/host/context-sync.ts) and [repository actions](../src/host/repository-actions.ts). Keep the confirmation and the actual destination consistent.
 
+## Topic Sync is not topic deletion
+
+Header Sync exchanges the matching branch between the topic copy and the original project. A running terminal command is not evidence of a Git edit or an ownership change: Sync must neither inspect the terminal for idleness nor close it. Deleting the copy has a different lifetime contract. An active managed pipeline in the copy still blocks a merge into its working files.
+
+For an incoming merge, derive the recovery paths from Git's result, not from every file under the copy. A fast-forward has a known target tree; with divergent commits, Git can generate destinations not present in either input (for example, after a directory rename). Check those paths for local collisions again before writing. Keep the index, owner and ref checks, verify the resulting commit, and pass that exact commit to the outgoing step. An unrelated ignored cache is not part of the operation.
+
+## Check topic conflicts before exchange
+
+Update, Sync, Propagate and Publish qualify a conflict against the exact topic
+copy and pinned source commit before exchanging branches. A proven conflict
+starts the existing journaled native merge or rebase **only in that copy**;
+the original action stops before export, checkout changes in the original
+project or publication. Continue and Abort only finish the local Git
+operation. Repeat the original action explicitly to check and run it again.
+
+Read retained conflicts from Git, not an error message or a renderer
+confirmation token. For an admitted detached rebase, the Changes-only
+resolver preserves the working copy's revision without enabling launches
+or ordinary writes. Ref divergence without conflicted files, endpoint or
+authorization errors, and disagreement between the local and remote base
+are not topic file conflicts. If Goga would need to synthesize a different
+effective base that Desktop cannot pin, stop instead of substituting one
+of the base branches.
+
+## Attach Changes to the assistant
+
+The Changes icon adds one reviewable Git badge to the current project or
+topic chat. A commit badge compares the checked whole files with HEAD; it
+is not a staged-only diff. A conflict badge names the unfinished operation
+and unresolved paths. It includes the three source sides and editor result
+only for the focused text block, when available. Neither badge sends a turn
+or provides authority to change Git state. Recapturing Changes replaces
+only the previous Git badge, not unrelated attachments.
+
+Before dispatch, revalidate the observed checkout and Git revision. If it
+changed, keep the typed question and ask the user to attach fresh evidence.
+`goga-git-conflict-resolution` is an associated bundled skill, not embedded
+instructions or activation on click. Both Claude and OpenCode load it on
+request through their existing tool channels. Resolving a file does not
+continue a paused merge or rebase, or retry the original exchange.
+
 ## Write and report a result
 
 - [HostService](../src/host/service.ts) dispatches commit, discard and conflict save to `GitCommitCoordinator`, `NativeGitDiscardActions` and `NativeGitConflictActions`. Branch operations, merge, rebase, cherry-pick/revert and Goga handoff use the native journal. Shared action code for preview and admission must not introduce another executor or a Git-version fallback.

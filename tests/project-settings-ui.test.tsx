@@ -176,11 +176,12 @@ it("masks persisted secret values and keeps independent secret/runtime choices",
   expect((screen.getByLabelText("Значение 1") as HTMLInputElement).type).toBe(
     "password",
   );
+  expect(screen.getByText(/отмеченные как «Секрет»/)).toBeTruthy();
   fireEvent.click(
     screen.getByRole("button", { name: "＋ Добавить переменную" }),
   );
   expect(
-    (screen.getByLabelText("Скрывать значение 2") as HTMLInputElement).checked,
+    (screen.getByLabelText("Секретная переменная 2") as HTMLInputElement).checked,
   ).toBe(false);
   expect(
     (screen.getByLabelText("Передавать в runtime 2") as HTMLInputElement)
@@ -201,6 +202,11 @@ it("masks persisted secret values and keeps independent secret/runtime choices",
   fireEvent.change(screen.getByLabelText("Значение 2"), {
     target: { value: "visible" },
   });
+  fireEvent.click(screen.getByLabelText("Секретная переменная 2"));
+  expect((screen.getByLabelText("Значение 2") as HTMLInputElement).type).toBe("password");
+  expect(
+    (screen.getByLabelText("Передавать в runtime 2") as HTMLInputElement).checked,
+  ).toBe(false);
   fireEvent.click(screen.getByLabelText("Передавать в runtime 2"));
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
   await waitFor(() =>
@@ -210,7 +216,7 @@ it("masks persisted secret values and keeps independent secret/runtime choices",
         ...settings.value,
         env: [
           ...settings.value.env,
-          { key: "PLAIN", value: "visible", secret: false, runtime: true },
+          { key: "PLAIN", value: "visible", secret: true, runtime: true },
         ],
       },
       "v1",
@@ -536,7 +542,7 @@ it("offers a keyboard-accessible runtime toggle independently of Secret", async 
   expect(
     (
       screen.getByRole("switch", {
-        name: "Скрывать значение 1",
+        name: "Секретная переменная 1",
       }) as HTMLInputElement
     ).checked,
   ).toBe(true);
@@ -869,7 +875,7 @@ it.each([true, false])(
     render(<App />);
     await openFirstProject();
     await openSettings();
-    if (!secret) fireEvent.click(screen.getByLabelText("Скрывать значение 1"));
+    if (!secret) fireEvent.click(screen.getByLabelText("Секретная переменная 1"));
     const input = screen.getByLabelText("Значение 1") as HTMLInputElement;
     fireEvent.change(input, { target: { value: "unsaved-draft" } });
     input.focus();
@@ -926,7 +932,7 @@ it.each([true, false])(
     render(<App />);
     await openFirstProject();
     await openSettings();
-    if (!secret) fireEvent.click(screen.getByLabelText("Скрывать значение 1"));
+    if (!secret) fireEvent.click(screen.getByLabelText("Секретная переменная 1"));
     const input = screen.getByLabelText("Значение 1") as HTMLInputElement;
     for (const bad of ["x\ny", "x\ry", "x\r\ny", "x\0y", "x\ud800y"]) {
       const before = new InputEvent("beforeinput", {

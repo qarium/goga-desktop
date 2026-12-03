@@ -1,3 +1,4 @@
+import { FailureHelp } from "../assistant/FailureHelp";
 import { t as msg } from "../../shared/i18n";
 import { useLocale } from "../useLocale";
 import {
@@ -9,6 +10,8 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import type { DesktopAPI } from "../../shared/bridge";
+import type { DesktopDiagnosticOperation } from "../../shared/desktop-diagnostics";
+import type { FailureSource } from "../assistant/failure-evidence";
 import type { ScopeRef } from "../../shared/context";
 import { PasteConflictDialog } from "./PasteConflictDialog";
 import type {
@@ -25,6 +28,12 @@ const parent = (p: string) =>
   p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : "";
 const inside = (p: string, root: string) =>
   p === root || p.startsWith(root + "/");
+class FileActionNotReady extends Error {}
+
+class FileActionOutcomeError extends Error {
+  constructor(message: string, readonly diagnosticRef?: string) { super(message); }
+}
+
 export interface OverviewPasteActivity {
   owner: string;
   destination: string;
@@ -116,7 +125,8 @@ export function OverviewFileActions({
     [rename, setRename] = useState<string | null>(null),
     [name, setName] = useState(""),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
+    [error, setError] = useState<{ text: string; source?: FailureSource } | null>(null),
+    [dialogSuspended, setDialogSuspended] = useState(false);
   const [pastePreview, setPastePreview] = useState<{
     preview: OverviewPastePreview;
     owner: ScopeRef;
@@ -133,7 +143,8 @@ export function OverviewFileActions({
     setPreview(null);
     setRename(null);
     setPastePreview(null);
-    setError("");
+    setDialogSuspended(false);
+    setError(null);
     onCloseMenu();
   }, [key, active]);
   useEffect(
@@ -188,16 +199,28 @@ export function OverviewFileActions({
     if (preview || rename)
       dialogRef.current?.querySelector<HTMLElement>("input,button")?.focus();
   }, [preview, rename]);
-  const guarded = async (action: () => Promise<void>) => {
+  const guarded = async (
+    action: () => Promise<void>,
+    diagnosticOperation?: DesktopDiagnosticOperation,
+    owner = scope,
+  ) => {
     if (running.current) return;
     running.current = true;
     setBusy(true);
-    setError("");
+    setError(null);
     const id = generation.current;
+    const capturedOwner = structuredClone(owner);
     try {
       await action();
     } catch (e) {
-      if (id === generation.current) setError(preparationErrorMessage(e));
+      if (id === generation.current) setError({
+        text: preparationErrorMessage(e),
+        source: !(e instanceof FileActionNotReady) ? {
+          owner: capturedOwner, occurrenceId: crypto.randomUUID(),
+          ...(e instanceof FileActionOutcomeError ? { diagnosticRef: e.diagnosticRef } : { diagnosticOperation }),
+          action: msg("overview.fileActions"),
+        } : undefined,
+      });
     } finally {
       running.current = false;
       setBusy(false);
@@ -210,30 +233,39 @@ export function OverviewFileActions({
         (p) => paths.some((root) => inside(p, root)) && s.files[p].busy,
       )
     )
-      throw Error(
+      throw new FileActionNotReady(
         msg("overview.waitForTheSelectedFilesToFinishSavingOrRefreshing"),
       );
   };
   const execute = async (ticket: OverviewFileActionPreview) => {
     ready(ticket.paths);
-    const result = await api.executeOverviewFileAction(ticket.token);
-    setPreview(null);
-    setRename(null);
-    if (result.completedPaths.length) {
-      await store.applyFileAction(
-        ticket.kind,
-        result.completedPaths,
-        ticket.destination,
-      );
-      onApplied?.(ticket.kind, result.completedPaths, ticket.destination);
+    const release = store.beginEditorMutation(scope, [
+      ...ticket.paths, ...(ticket.destination ? [ticket.destination] : []),
+    ]);
+    if (!release) throw new FileActionNotReady(msg("assistant.stale"));
+    try {
+      const result = await api.executeOverviewFileAction(ticket.token);
+      setPreview(null);
+      setRename(null);
+      if (result.completedPaths.length) {
+        await store.applyFileAction(
+          ticket.kind,
+          result.completedPaths,
+          ticket.destination,
+        );
+        onApplied?.(ticket.kind, result.completedPaths, ticket.destination);
+      }
+      setPreview(null);
+      setRename(null);
+      if (result.status !== "done")
+        throw new FileActionOutcomeError(
+          result.message ||
+            msg("overview.theOperationWasOnlyPartiallyCompletedRefreshTheTreeAnd"),
+          result.diagnosticRef,
+        );
+    } finally {
+      release();
     }
-    setPreview(null);
-    setRename(null);
-    if (result.status !== "done")
-      throw Error(
-        result.message ||
-          msg("overview.theOperationWasOnlyPartiallyCompletedRefreshTheTreeAnd"),
-      );
   };
   const trash = () => {
     const paths = [...(menu?.paths ?? [])];
@@ -246,7 +278,7 @@ export function OverviewFileActions({
         paths,
       });
       if (id === generation.current) setPreview(ticket);
-    });
+    }, "file.trash");
   };
   const submitRename = () => {
     if (!rename) return;
@@ -258,14 +290,14 @@ export function OverviewFileActions({
       name === "." ||
       name === ".."
     ) {
-      setError(msg("overview.enterANameWithoutAPath"));
+      setError({ text: msg("overview.enterANameWithoutAPath") });
       return;
     }
     const destination = (parent(source) ? parent(source) + "/" : "") + name;
     void guarded(async () => {
       ready([source]);
       if (store.getSnapshot().order.some((p) => inside(p, destination)))
-        throw Error(
+        throw new FileActionNotReady(
           msg("overview.aTabWithThisNameIsAlreadyOpenSaveA"),
         );
       const ticket = await prepare({
@@ -274,7 +306,7 @@ export function OverviewFileActions({
         destination,
       });
       if (id === generation.current) await execute(ticket);
-    });
+    }, "file.rename");
   };
   const pasteTarget = (
     paths: string[],
@@ -297,7 +329,7 @@ export function OverviewFileActions({
       captured = [...paths];
     void guarded(async () => {
       await api.copyOverviewEntries(owner, captured);
-    });
+    }, "file.copy", owner);
   };
   const blockedPasteTarget = (path: string) => {
     const state = store.getSnapshot();
@@ -318,11 +350,13 @@ export function OverviewFileActions({
       .filter((d) => d.action === "replace")
       .map((d) => d.path);
     if (replacements.some(blockedPasteTarget))
-      throw Error(
+      throw new FileActionNotReady(
         msg("overview.theFileHasUnsavedChangesOrIsBeingSavedThe"),
       );
-    reportPasteActivity(pending.activity, "copying");
+    const release = pending.store.beginEditorMutation(pending.owner, [pending.activity.destination]);
+    if (!release) throw new FileActionNotReady(msg("assistant.stale"));
     try {
+      reportPasteActivity(pending.activity, "copying");
       let result;
       try {
         result = await api.executeOverviewPaste(
@@ -338,6 +372,7 @@ export function OverviewFileActions({
       await pending.store.applyPaste(result.touchedPaths, pending.owner);
       if (result.status !== "done") throw Error(result.message);
     } finally {
+      release();
       clearPasteActivity(pending.activity);
     }
   };
@@ -367,7 +402,7 @@ export function OverviewFileActions({
       } finally {
         clearPasteActivity(activity);
       }
-    });
+    }, "file.copy", owner);
   };
   useEffect(() => {
     const pane = filePaneRef?.current;
@@ -444,7 +479,7 @@ export function OverviewFileActions({
     : [];
   const run = (fn: () => void) => {
     onCloseMenu();
-    setError("");
+    setError(null);
     fn();
   };
   const items = menu
@@ -496,7 +531,7 @@ export function OverviewFileActions({
           action: () =>
             void guarded(async () => {
               await store.refreshAll();
-            }),
+            }, "overview.read"),
         },
         ...(one && entry?.kind !== "unsupported"
           ? [
@@ -523,7 +558,7 @@ export function OverviewFileActions({
                       [...selected],
                       true,
                     );
-                  }),
+                  }, "workspace.path.copy"),
               },
               {
                 label:
@@ -537,7 +572,7 @@ export function OverviewFileActions({
                       [...selected],
                       false,
                     );
-                  }),
+                  }, "workspace.path.copy"),
               },
             ]
           : []),
@@ -565,7 +600,7 @@ export function OverviewFileActions({
           onConfirm={(decisions) => {
             const pending = pastePreview;
             setPastePreview(null);
-            void guarded(() => executePaste(pending, decisions));
+            void guarded(() => executePaste(pending, decisions), "file.copy", pending.owner);
           }}
         />
       )}
@@ -627,14 +662,14 @@ export function OverviewFileActions({
         )}
       {error && !preview && !rename && (
         <p className="ov-file-action-error ov-notice" role="alert">
-          {error}
-          <button onClick={() => setError("")}>{msg("overview.close")}</button>
+          {error.text}{error.source && <FailureHelp {...error.source} error={error.text}/>}
+          <button onClick={() => setError(null)}>{msg("overview.close")}</button>
         </p>
       )}
       {(preview || rename) &&
         active &&
         createPortal(
-          <div className="ov-modal-backdrop">
+          <div className="ov-modal-backdrop" style={dialogSuspended ? { display: "none" } : undefined}>
             <section
               ref={dialogRef}
               role="dialog"
@@ -647,7 +682,7 @@ export function OverviewFileActions({
                   if (!busy) {
                     setPreview(null);
                     setRename(null);
-                    setError("");
+                    setError(null);
                   }
                 }
                 if (e.key === "Tab") {
@@ -704,7 +739,8 @@ export function OverviewFileActions({
               )}
               {error && (
                 <p className="ov-notice" role="alert">
-                  {error}
+                  {error.text}{error.source && <FailureHelp {...error.source} error={error.text}
+                    suspend={() => setDialogSuspended(true)} resume={() => setDialogSuspended(false)}/>}
                 </p>
               )}
               <footer>
@@ -713,7 +749,7 @@ export function OverviewFileActions({
                   onClick={() => {
                     setPreview(null);
                     setRename(null);
-                    setError("");
+                    setError(null);
                   }}
                 >{msg("overview.cancel")}</button>
                 <button
@@ -721,7 +757,7 @@ export function OverviewFileActions({
                   disabled={busy}
                   onClick={() =>
                     preview
-                      ? void guarded(() => execute(preview))
+                      ? void guarded(() => execute(preview), "file.trash")
                       : submitRename()
                   }
                 >

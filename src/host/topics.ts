@@ -33,6 +33,9 @@ import {
   validateTaskText,
 } from "./topic-task";
 export interface TopicsContext {
+  /** Host-only preflight for the exact, already validated topic action. */
+  beforeCommands?: (request: TopicOperationRequest) =>
+    Promise<import("../shared/repository-actions").TopicRepositoryConflict | undefined>;
   /** Host-only read-only preview; never used by execute. */
   deletionSwitchFrom?: string;
   /** Host-only topic-first removal. Never accepted through IPC. */
@@ -1109,6 +1112,9 @@ export class TopicsDomain {
     // an owner appearing after preview is a rejected admission, not a partial mutation.
     if (["delete", "clear", "update"].includes(ticket.request.action))
       await d.assertPrimaryOwnerAvailable?.(ticket.request);
+    const conflict = await d.beforeCommands?.(ticket.request);
+    if (conflict) return { projectId:id, status:"failed", conflict,
+      message:tr("host.topicConflictLeftBeforeAction") };
     let completed = 0;
     try {
       if (fresh.save) {

@@ -1,4 +1,26 @@
+import { KotlinVisits } from "./navigation/kotlin-visits";
+import { resolveKotlinSource } from "./navigation/kotlin/model";
+import { NavigationBindings } from "./navigation/bindings";
+import { NavigationController } from "./navigation/controller";
+import { bundledNavigationLaunch } from "./navigation/assets";
+import type { NavDocument, NavLanguage, NavPoint } from "../shared/overview-navigation";
 import { t as tr } from "../shared/i18n";
+import type {
+  DesktopDiagnosticErrorCode,
+  DesktopDiagnosticInvocation,
+  DesktopPipelinePreparationEvidence,
+  DesktopDiagnosticErrorRef,
+  DesktopDiagnosticOperation,
+  DesktopDiagnosticOwner,
+  DesktopDiagnosticPhase,
+} from "../shared/desktop-diagnostics";
+import { desktopDiagnosticRequestMethodSchema, desktopDiagnosticTargetSchema } from "../shared/desktop-diagnostics";
+import { observeDesktopFailure, observedDesktopCommand, preserveDesktopFailure } from "./desktop-operation-evidence";
+import {
+  desktopDiagnosticOwner,
+  type DesktopDiagnosticAttempt,
+  type DesktopDiagnosticsJournal,
+} from "./desktop-diagnostics";
 import { runFailureMessage, type RunFailureReason } from "../shared/run-failure";
 import {
   projectRemovalRequestSchema,
@@ -42,11 +64,34 @@ import { createGogaPathReader, gogaEnvironment } from "./goga-environment";
 import { readLaunchTopicIndex } from "./launch-topic-index";
 import { LaunchFormReads, hasLocalTopicMetadata, type FormRead } from "./launch-form-read";
 import {
+  ByteCommandError,
+  CommandOutputLimitError,
   CommandSpawnError,
   CommandExitError,
   RunnerShutdownError,
 } from "./process";
 import * as overviewFiles from "./project-overview-files";
+import { isCreatedProjectPipelinePath } from "./assistant/workspace-create-pipeline";
+import { workspaceCreateRequest } from "./assistant/workspace-create";
+import { assertAssistantUnredactedText, readAssistantWorkspace, type WorkspaceReadRequest } from "./assistant/workspace-reader";
+import { pipelineInfoResultFromCommand, type PipelineInfoReason, type PipelineInfoResult } from "./assistant/pipeline-info-result";
+import { assistantPipelineBashInvocation } from "./assistant/pipeline-bash";
+import { hasKnownAssistantCredential, protectedAssistantEnvValues } from "./assistant/redaction";
+import type { AssistantWorkingDirectory } from "./assistant/domain";
+import type { OpenCodeProjectShell } from "./assistant/opencode-runtime";
+import {
+  readAssistantGitDiff,
+  readAssistantGitStatus,
+  verifyAssistantEditableGitPath,
+  type AssistantGitStatus,
+} from "./assistant/git-reader";
+import { withNativeGitPolicy } from "./git-native-policy";
+import {
+  replaceAssistantWorkspace,
+  type WorkspaceReplaceGrant,
+  type WorkspaceReplaceRequest,
+  type NativeWorkspaceReplacement,
+} from "./assistant/workspace-write";
 import {
   readOverviewSchema,
   readOverviewContract,
@@ -54,13 +99,15 @@ import {
 } from "./project-overview-architecture";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { lstat, readFile, readdir, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, lstat, readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { parseDocument } from "yaml";
+import { z } from "zod";
 import {
   buildPlanProblem,
   buildRequestSchema,
@@ -146,12 +193,16 @@ import {
 import {
   gitUpdateHandoffRequestSchema,
   gitUpdateHandoffTokenSchema,
+  gitUpdateStrategySchema,
   type GitUpdateHandoffCandidate,
   type GitUpdateHandoffRequest,
 } from "../shared/git-update-handoff";
 import {
+  gitDiffBatchRequestSchema,
   gitDiffRequestSchema,
+  type GitDiffBatchRequest,
   type GitDiffRequest,
+  GitWorkspaceChangedError,
   type GitWorkspaceDiff,
   type GitWorkspaceSnapshot,
   type GitWorkspaceSummary,
@@ -170,6 +221,7 @@ import {
   repositoryActionRequestSchema,
   type RepositoryActionRequest,
   type RepositoryActionResult,
+  type TopicRepositoryConflict,
 } from "../shared/repository-actions";
 import { DEFAULT_STARTUP_TIMEOUT_MINUTES } from "../shared/startup-timeout";
 import type { TerminalContext } from "../shared/terminal";
@@ -290,19 +342,23 @@ import {
 } from "./process-environment";
 import { parseDockerfile } from "./project-dockerfile";
 import {
+  createAssistantWorkspaceDocument,
   listProjectPipelines,
   listProjectProfiles,
   listProjectTools,
   listProjectWorkflows,
   prepareSourceDeletion,
+  readOptionalSourceFile,
   readProjectDocument,
   renameProjectDocument,
   saveProjectDocument,
 } from "./project-documents";
-import { assertReadActive, withOfflineGitReadScope } from "./read-scope";
+import { assertReadActive, readSignal, withOfflineGitReadScope, withReadScope } from "./read-scope";
 import {
   RepositoryActions,
   repositoryActionFailure,
+  type RepositoryActionObservation,
+  type TopicIntegration,
   sanitizeRepositoryLog,
 } from "./repository-actions";
 import { captureRunOutput } from "./run-output";
@@ -341,6 +397,16 @@ const slug = (name: string) =>
     .replace(/[^\x00-\x7f]/g, "")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
+class AssistantInfoError extends Error {
+  constructor(readonly reason: PipelineInfoReason) { super(reason); }
+}
+
+function assistantPipelineStem(file: string) {
+  if (typeof file !== "string" || !isCreatedProjectPipelinePath(file))
+    throw new AssistantInfoError("invalid_request");
+  return file.slice(".goga/pipelines/".length, -4);
+}
+
 interface SettingsSnapshot {
   projectId: string;
   scopedProject: Project;
@@ -362,7 +428,137 @@ function assertGitPaths(binding: WorktreeRecord, paths: string[]) {
   if (paths.length !== expected.length || paths.some((p, i) => path.resolve(binding.path, p) !== expected[i]))
     throw Error(tr("host.effectiveGitPathsDoNotMatchTheContextLaunchingIn"));
 }
+type PipelinePreparationCheck = DesktopPipelinePreparationEvidence["check"];
+type PipelinePreparationInvocation = Extract<DesktopDiagnosticInvocation, { kind: "command" }>;
+type PipelinePreparationObservation = {
+  check: PipelinePreparationCheck;
+  invocation?: PipelinePreparationInvocation;
+};
+
+/** Project only recognized parts of argv at the runner boundary, not the
+ * configured executable path, an error label, or a command assembled later. */
+function pipelinePreparationInvocation(
+  check: PipelinePreparationCheck,
+  args: readonly string[],
+  settings: ProjectSettings,
+  env: NodeJS.ProcessEnv,
+): PipelinePreparationInvocation | undefined {
+  if (args[0] !== "pipeline" || args.at(-1) !== "--info") return;
+  if (check === "catalog") return args.length === 3 && args[1] === "--list"
+    ? { kind: "command", program: "goga", args: [...args] } : undefined;
+  if (!args[1] || args[1].startsWith("-")) return;
+
+  const privateValues = new Set(settings.env.filter(row => row.secret).map(row => row.value));
+  const configured = Object.fromEntries(settings.env.map(row => [row.key, row.value]));
+  for (const value of protectedAssistantEnvValues(configured)) privateValues.add(value);
+  for (const [key, value] of Object.entries({ ...process.env, ...env })) {
+    if (value && /token|secret|pass(?:word|wd)|key|auth|credential|cookie|otp/i.test(key))
+      privateValues.add(value);
+  }
+  const secrets = [...privateValues].filter(Boolean);
+  let redacted = false;
+  const operand = (value: string) => {
+    if (/^[A-Za-z0-9_][A-Za-z0-9._+-]{0,127}$/.test(value) && !value.includes("..") &&
+        !hasKnownAssistantCredential(value) &&
+        !secrets.some(secret => value.includes(secret))) return value;
+    redacted = true;
+    return "[redacted]";
+  };
+  const safe = [args[0], operand(args[1])];
+  let i = 2;
+  const end = args.length - 1;
+  if (args[i] === "--no-workflow") safe.push(args[i++]!);
+  else if (args[i] === "--workflow" && i + 1 < end)
+    safe.push(args[i++]!, operand(args[i++]!));
+  if (args[i] === "--profile" && i + 1 < end)
+    safe.push(args[i++]!, operand(args[i++]!));
+  for (; i < end; i += 2) {
+    if (args[i] !== "--skip" || i + 1 === end) return;
+    // Keep complete flag/operand pairs and reserve one slot for --info.
+    if (safe.length + 3 > 24) redacted = true;
+    else safe.push(args[i]!, operand(args[i + 1]!));
+  }
+  safe.push(args[end]!);
+  return { kind: "command", program: "goga", args: safe, ...(redacted && { redacted: true }) };
+}
+
+class GogaCommandFailure extends Error {
+  constructor(
+    message: string,
+    readonly preparation?: DesktopPipelinePreparationEvidence,
+    readonly invocation?: PipelinePreparationInvocation,
+  ) { super(message); }
+}
+class PipelineCompositionValidation extends Error {}
+
+const unsupportedProfileOption = /No such option:\s*--profile\b/;
+function preparationCommandEvidence(check: PipelinePreparationCheck | undefined, error: unknown):
+  DesktopPipelinePreparationEvidence | undefined {
+  if (!check) return;
+  if (error instanceof CommandExitError) {
+    const code = error.exitCode;
+    const exitCode = code !== null && Number.isInteger(code) && code >= 1 && code <= 255 ? code : undefined;
+    // Reuse only the total, closed failure classifier. No source text or
+    // subprocess-supplied coordinates are retained for later diagnosis.
+    const stderr = Buffer.from(error.stderr.slice(-16_384), "utf8").subarray(-16_384);
+    const analysed = pipelineInfoResultFromCommand({
+      exitCode: exitCode ?? null, signal: null, stdout: Buffer.alloc(0), stderr,
+    }, []);
+    const diagnostic = analysed.diagnostic;
+    const reportedReason = unsupportedProfileOption.test(stderr.toString("utf8")) ? "unsupported_profile_option" :
+      diagnostic && diagnostic.code !== "command_error" ? diagnostic.code : undefined;
+    return {
+      check, result: "exited", ...(exitCode !== undefined && { exitCode }),
+      ...(reportedReason && { reportedReason }),
+      ...(diagnostic?.hint && { hint: diagnostic.hint }),
+    };
+  }
+  if (error instanceof CommandSpawnError) return {check, result: "spawn-failed"};
+  if (error instanceof CommandOutputLimitError) return {check, result: "invalid-output"};
+}
+function parsePreparationOutput<T>(
+  { check, invocation }: PipelinePreparationObservation, parse: () => T,
+): T {
+  try {
+    return parse();
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    throw new GogaCommandFailure(error.message, { check, result: "invalid-output" }, invocation);
+  }
+}
+
+/** In-process boundary; IPC must explicitly project only these safe fields. */
+export class PipelineLaunchDiagnosticError extends Error {
+  constructor(
+    message: string,
+    readonly diagnosticRef: DesktopDiagnosticErrorRef,
+    readonly scope?: ScopeRef,
+  ) {
+    super(message);
+  }
+}
+
+interface PipelineLaunchDiagnostic {
+  generation: symbol;
+  attempt?: DesktopDiagnosticAttempt;
+  id?: string;
+  scope?: ScopeRef;
+  owner?: DesktopDiagnosticOwner;
+  phase: DesktopDiagnosticPhase;
+  progressed?: boolean;
+  startupError?: DesktopDiagnosticErrorCode;
+  notStarted?: boolean;
+}
 export class HostService extends EventEmitter {
+  private readonly diagnostics?: DesktopDiagnosticsJournal;
+  private readonly pipelineLaunchDiagnostics = new Map<string, PipelineLaunchDiagnostic>();
+  private readonly pipelineLaunchFailures = new WeakMap<Run, DesktopDiagnosticErrorRef>();
+  private readonly runExecutionDiagnostics = new WeakMap<Run, DesktopDiagnosticAttempt>();
+  private readonly runExecutionFailures = new WeakMap<Run, DesktopDiagnosticErrorRef>();
+  private readonly navigation: NavigationBindings;
+  private readonly kotlinVisits: KotlinVisits;
+  private readonly navigationResources: string;
+  private readonly navigationInstalled: boolean;
   private overviewSchemaIssued = new Map<string, number>();
   private overviewSchemas = new Map<
     string,
@@ -494,6 +690,8 @@ export class HostService extends EventEmitter {
   private readonly demonstrationActive?: (projectId:string, contextId?:string)=>boolean;
   private readonly demoAdmissions = new Map<symbol,ScopeRef>();
   constructor(options: {
+    navigationResources?: string;
+    navigationInstalled?: boolean;
     demonstrationActive?: (projectId:string, contextId?:string)=>boolean;
     home?: string;
     dataDir: string;
@@ -506,8 +704,15 @@ export class HostService extends EventEmitter {
     fileClipboard?: FileClipboard;
     showItemInFolder?: (absolutePath: string) => void;
     recovery?: RunRecoveryManager;
+    diagnostics?: DesktopDiagnosticsJournal;
   }) {
     super();
+    this.navigationInstalled = options.navigationInstalled ?? true;
+    this.navigation = new NavigationBindings(new NavigationController());
+    this.navigationResources = options.navigationResources ??
+      path.resolve("dist-electron", "navigation-runtimes", process.arch);
+    this.kotlinVisits = new KotlinVisits(this.navigationResources, resolveKotlinSource);
+    this.diagnostics = options.diagnostics;
     this.home = options.home ?? homedir();
     this.demonstrationActive = options.demonstrationActive;
     this.nativeGitJournal = new NativeGitJournal({
@@ -756,7 +961,11 @@ export class HostService extends EventEmitter {
           for (const entry of document.value.env)
             if (entry.value)
               message = message.split(entry.value).join(tr("host.hidden"));
-          throw preserveGitMergeCleanupError(error, message);
+          // Keep the host-issued reference without bypassing this boundary's
+          // redaction of the separate renderer-facing message.
+          if (error instanceof PipelineLaunchDiagnosticError)
+            throw new PipelineLaunchDiagnosticError(message, error.diagnosticRef, error.scope);
+          throw preserveDesktopFailure(error, preserveGitMergeCleanupError(error, message));
         }
       },
     );
@@ -776,15 +985,22 @@ export class HostService extends EventEmitter {
     const doc = this.context.getStore();
     if (!doc || doc.projectId !== p.id)
       throw new Error(tr("host.noProjectSettingsSnapshot"));
-    const value = doc.document.value;
-    if (this.bindings.has(p)) assertContextEnvironment(value.env);
+    return this.configuredInvocation(doc.document.value, this.bindings.has(p));
+  }
+  private async configuredInvocation(value: ProjectSettings, topic: boolean) {
+    if (topic) assertContextEnvironment(value.env);
     return {
       executable: value.executable === "goga" ? this.goga : value.executable,
       env: await gogaEnvironment(value.env, this.shellPath),
       value,
     };
   }
-  private async cmd(project: Project, args: string[], git = false) {
+  private async cmd(
+    project: Project,
+    args: string[],
+    git = false,
+    preparation?: PipelinePreparationObservation,
+  ) {
     this.check();
     if (this.binding(project)) await this.assertEffectiveRoot(project);
     if (git)
@@ -792,22 +1008,22 @@ export class HostService extends EventEmitter {
         .stdout;
     await this.assertSettings(project.id);
     const call = await this.invocation(project);
+    const cwd = this.root(project);
+    const invocation = preparation && this.diagnostics
+      ? pipelinePreparationInvocation(preparation.check, args, call.value, call.env) : undefined;
     try {
-      return (
-        await this.runner.command(
-          call.executable,
-          args,
-          this.root(project),
-          call.env,
-        )
-      ).stdout;
+      const output = await this.runner.command(call.executable, args, cwd, call.env);
+      if (preparation && invocation) preparation.invocation = invocation;
+      return output.stdout;
     } catch (error) {
       // Errors from arbitrary executable output/argv never cross the host boundary.
       if (
-        error instanceof CommandExitError && /No such option:\s*--profile\b/.test(error.stderr)
+        error instanceof CommandExitError && unsupportedProfileOption.test(error.stderr)
       )
-        throw new Error(
+        throw new GogaCommandFailure(
           tr("host.thisVersionOfGogaDoesNotSupportProfileTheSelected"),
+          preparationCommandEvidence(preparation?.check, error),
+          invocation,
         );
       assertReadActive();
       if (error instanceof RunnerShutdownError) throw error;
@@ -826,7 +1042,11 @@ export class HostService extends EventEmitter {
                 ? tr("host.couldNotStartPermissionToExecuteTheFileWasDenied")
                 : tr("host.couldNotStartCheckTheExecutableAndItsInterpreter")
             : tr("host.failedCheckTheExecutablePathAndProjectConfigurationEnvironmentValues");
-      throw new Error(tr("host.commandLabelReason", { label: label, reason: reason }));
+      throw new GogaCommandFailure(
+        tr("host.commandLabelReason", { label, reason }),
+        preparationCommandEvidence(preparation?.check, error),
+        invocation,
+      );
     }
   }
   private async profiles(p: Project) {
@@ -843,6 +1063,147 @@ export class HostService extends EventEmitter {
       .map(([name, source]) => ({ name, source }));
   }
   /** Catalog identity only: no shell resolution, launch environment or automatic clone creation. */
+  async assistantArchiveSource(input:ScopeRef|null):Promise<{owner:string|null;label:string}>{
+    this.check();
+    if(input===null)return {owner:await this.assistantOwner(null),label:tr("assistantHost.generalOwner")};
+    const ref=this.parseScope(input),project=(await this.state.listProjects()).find(p=>p.id===scopeProjectId(ref));
+    if(!project)return {owner:null,label:""};
+    const name=project.name.replace(/[/\\\x00-\x1f\x7f]/g," ").slice(0,96);
+    if(typeof ref==="string")return {owner:await this.assistantOwner(ref),label:name};
+    const live=await this.clones.assistantArchiveRef(ref);
+    return {owner:live?await this.assistantOwner(live):null,label:name+" · "+ref.year+" · "+ref.topic.slice(0,96)};
+  }
+  private async assistantWorkspace(input: ScopeRef) {
+    const ref = this.parseScope(input);
+    const { project, incarnation } = await this.state.assistantRegistration(
+      scopeProjectId(ref),
+    );
+    const canonical = await realpath(project.path);
+    const st = await lstat(project.path, { bigint: true });
+    if (canonical !== project.path || !st.isDirectory())
+      throw Error(tr("host.invalidProjectFolder"));
+    const identity = ["local", project.id, incarnation, st.dev.toString(), st.ino.toString()];
+    if (typeof ref === "string")
+      return {
+        owner: JSON.stringify([...identity, "primary"]),
+        workdir: { path: canonical, dev: st.dev, ino: st.ino },
+      };
+    const copied = await this.clones.assistantWorkspace(ref, canonical);
+    return {
+      owner: JSON.stringify([...identity, "topic", ref.contextId, copied.nonce]),
+      workdir: copied.workdir,
+    };
+  }
+  async assistantOwner(input: ScopeRef | null): Promise<string> {
+    this.check();
+    return input === null
+      ? JSON.stringify(["local", "general"])
+      : (await this.assistantWorkspace(input)).owner;
+  }
+  private async diagnosticOwner(scope: ScopeRef) {
+    if (!this.diagnostics) return undefined;
+    try {
+      return desktopDiagnosticOwner(scope, await this.assistantOwner(scope));
+    } catch {
+      // Exact workspace binding is optional for diagnostics, never for writes.
+      return undefined;
+    }
+  }
+  /** Never resolve a lost topic to its primary repository. No Git or copy. */
+  async assistantWorkingDirectory(
+    scope: ScopeRef,
+    expectedOwner: string,
+  ): Promise<AssistantWorkingDirectory> {
+    this.check();
+    const workspace = await this.assistantWorkspace(scope);
+    if (workspace.owner !== expectedOwner)
+      throw Error(tr("assistantHost.changed"));
+    return workspace.workdir;
+  }
+  private async verifyAssistantProjectWorkspace(
+    scope: ScopeRef, owner: string, expected: AssistantWorkingDirectory, signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    const actual = await this.assistantWorkingDirectory(scope, owner);
+    if (actual.path !== expected.path || actual.dev !== expected.dev || actual.ino !== expected.ino)
+      throw Error(tr("assistantHost.changed"));
+    signal.throwIfAborted();
+  }
+  /** Mask explicitly marked project values in assistant reads without preparing
+   * an environment or executing a login shell. Never expose this over IPC. */
+  async assistantProjectSecretValues(
+    scope: ScopeRef, owner: string, expected: AssistantWorkingDirectory, signal: AbortSignal,
+  ): Promise<readonly string[]> {
+    await this.verifyAssistantProjectWorkspace(scope, owner, expected, signal);
+    const projectId = scopeProjectId(scope);
+    const settings = await this.state.read(projectId);
+    await this.verifyAssistantProjectWorkspace(scope, owner, expected, signal);
+    if ((await this.state.read(projectId)).version !== settings.version)
+      throw Error(tr("assistantHost.changed"));
+    signal.throwIfAborted();
+    return Object.freeze([...new Set(settings.value.env.flatMap(({ value, secret }) =>
+      secret && value ? [value] : []))]);
+  }
+  /** A fresh, Main-only launch snapshot. The OpenCode session still binds its
+   * actual cwd separately; a missing Goga binary must not disable ordinary Bash. */
+  async assistantProjectShell(
+    scope: ScopeRef,
+    owner: string,
+    expected: AssistantWorkingDirectory,
+    signal: AbortSignal,
+    /** Main-only deferred approval baseline; never return project values. */
+    observeSettings?: (version: string) => void,
+  ): Promise<OpenCodeProjectShell> {
+    const checkWorkspace = () => this.verifyAssistantProjectWorkspace(scope, owner, expected, signal);
+    await checkWorkspace();
+    const projectId = scopeProjectId(scope);
+    const settings = await this.state.read(projectId);
+    const call = await withReadScope(signal, () =>
+      this.configuredInvocation(settings.value, typeof scope !== "string"));
+    // Match Desktop's application HOME and PATH fallback for this child.
+    // Do not import any other ambient variables or account credentials.
+    const searchPath = call.env.PATH ?? process.env.PATH ?? "/usr/bin:/bin";
+    const rows: [string, string][] = [["HOME", this.home], ["PATH", searchPath]];
+    for (const [name, value] of Object.entries(call.env))
+      if (value !== undefined && !name.startsWith("GD_")) rows.push([name, value]);
+    const env = Object.fromEntries(rows);
+    const secrets = [...new Set(settings.value.env.flatMap(({ key, value, secret }) =>
+      secret && value && Object.hasOwn(env, key) && env[key] === value ? [value] : []))];
+    const executable = await this.resolveAssistantGogaBinary(call.executable, searchPath, expected.path, signal);
+    if (executable) env.GD_GOGA_BIN = executable;
+    if (Object.entries(env).reduce((size, [key, value]) => {
+      const bytes = Buffer.byteLength(value);
+      if (bytes > 64 * 1024 || value.includes("\0")) throw Error(tr("host.invalidProjectSettings"));
+      return size + Buffer.byteLength(key) + bytes;
+    }, 0) > 128 * 1024)
+      throw Error(tr("host.invalidProjectSettings"));
+    await checkWorkspace();
+    if ((await this.state.read(projectId)).version !== settings.version)
+      throw Error(tr("host.projectSettingsChangedThePreviewIsStaleRefreshBeforeLaunching"));
+    signal.throwIfAborted();
+    observeSettings?.(settings.version);
+    return Object.freeze({ env: Object.freeze(env), secrets: Object.freeze(secrets) });
+  }
+  private async resolveAssistantGogaBinary(executable: string, searchPath: string, cwd: string, signal: AbortSignal) {
+    const candidates = path.isAbsolute(executable) ? [executable]
+      : executable.includes(path.sep) ? [`${cwd}/${executable}`]
+      : searchPath.split(path.delimiter).map(dir => {
+        const base = path.isAbsolute(dir) ? dir : dir ? `${cwd}/${dir}` : cwd;
+        return `${base}/${executable}`;
+      });
+    for (const candidate of candidates) {
+      signal.throwIfAborted();
+      try {
+        if (!(await stat(candidate)).isFile()) continue;
+        await access(candidate, constants.X_OK);
+        // Preserve the executable's basename for launchers that dispatch on
+        // argv[0]. Resolve only parent components if normalization is required.
+        if (path.normalize(candidate) === candidate) return candidate;
+        return path.join(await realpath(path.dirname(candidate)), path.basename(candidate));
+      } catch { /* No executable here; follow the launch PATH order. */ }
+    }
+    return undefined;
+  }
   async resolveTerminalOwner(scope: ScopeRef): Promise<TerminalContext> {
     this.check();
     const parsed = this.parseScope(scope);
@@ -1059,6 +1420,98 @@ export class HostService extends EventEmitter {
       return action(project);
     });
   }
+  private navigationOwner(scope: ScopeRef) {
+    return typeof scope === "string"
+      ? JSON.stringify([scope])
+      : JSON.stringify([scope.projectId, scope.contextId, scope.revision]);
+  }
+  private navigationSnapshot(scope: ScopeRef, lease: string) {
+    return this.overviewRead(scope, async (project) => {
+      const root = this.root(project);
+      const settingsVersion = this.context.getStore()!.document.version;
+      // Re-enter the authorized scope when a deferred launcher actually uses it.
+      const checked = <T>(action: (p: Project) => Promise<T>) =>
+        this.overviewRead(scope, async (p) => {
+          if (
+            this.root(p) !== root ||
+            this.context.getStore()!.document.version !== settingsVersion
+          )
+            throw Error("navigation-owner-changed");
+          if (this.binding(p)) await this.assertEffectiveRoot(p);
+          return action(p);
+        });
+      return {
+        root,
+        settingsVersion,
+        read: () => checked((p) => this.cmd(p, ["config", "language"])),
+        resolveKotlinFile: async (file: string, signal?: AbortSignal) =>
+          this.kotlinVisits.resolve(
+            lease, root, file,
+            await checked(async (p) => (await this.invocation(p)).env),
+            signal,
+          ),
+        releaseKotlin: () => this.kotlinVisits.release(lease),
+        launch: async (language: NavLanguage) =>
+          bundledNavigationLaunch(
+            this.navigationResources,
+            root,
+            language,
+            await checked(async (p) => (await this.invocation(p)).env),
+          ),
+      };
+    });
+  }
+  startOverviewNavigation(scope: ScopeRef, lease: string) {
+    if (!this.navigationInstalled)
+      return Promise.resolve({
+        kind: "unavailable" as const,
+        reason: "server-unavailable",
+      });
+    return this.navigation.start(this.navigationOwner(scope), lease, () =>
+      this.navigationSnapshot(scope, lease),
+    );
+  }
+  stopOverviewNavigation(lease?: string) {
+    return this.navigation.stop(lease);
+  }
+  async overviewDefinition(
+    scope: ScopeRef,
+    lease: string,
+    docs: NavDocument[],
+    file: string,
+    point: NavPoint,
+  ) {
+    const result = await this.navigation.definition(
+      this.navigationOwner(scope),
+      lease,
+      () => this.navigationSnapshot(scope, lease),
+      docs,
+      file,
+      point,
+    );
+    if (result.kind !== "found") return result;
+    // Navigating opens the usual Overview document; the existing reader remains
+    // authoritative for symlinks, hard links, binary data, size and owner.
+    return this.overviewRead(scope, async (project) => {
+      if (this.binding(project)) await this.assertEffectiveRoot(project);
+      const readable = new Map<string, boolean>();
+      for (const target of result.targets) {
+        if (!readable.has(target.path)) {
+          const ok = await overviewFiles
+            .readOverviewFile(this.root(project), target.path)
+            .then(
+              () => true,
+              () => false,
+            );
+          readable.set(target.path, ok);
+        }
+      }
+      const targets = result.targets.filter((t) => readable.get(t.path));
+      return targets.length
+        ? { kind: "found" as const, targets }
+        : { kind: "missing" as const, reason: "file-refused" };
+    });
+  }
   listOverviewDirectory(scope: ScopeRef, p: string) {
     return this.overviewRead(scope, (project) =>
       overviewFiles.listOverviewDirectory(this.root(project), p),
@@ -1073,6 +1526,163 @@ export class HostService extends EventEmitter {
     return this.overviewRead(scope, (project) =>
       overviewFiles.readOverviewFile(this.root(project), p),
     );
+  }
+  async assistantReadWorkspace(
+    scope: ScopeRef,
+    request: WorkspaceReadRequest,
+    signal: AbortSignal,
+    expected?: AssistantWorkingDirectory,
+    secrets: readonly string[] = [],
+  ) {
+    this.check();
+    signal.throwIfAborted();
+    // A file read needs the physical workspace owner, not a Git/launch
+    // snapshot. The assistant broker checks the live binding again before
+    // forwarding the result.
+    const { workdir } = await this.assistantWorkspace(scope);
+    signal.throwIfAborted();
+    if (expected && (
+      workdir.path !== expected.path ||
+      workdir.dev !== expected.dev ||
+      workdir.ino !== expected.ino
+    )) throw Error(tr("assistantHost.changed"));
+    return readAssistantWorkspace(workdir, request, signal, secrets);
+  }
+  /** A host-local fingerprint, never file contents, absolute paths or launch credentials. */
+  private async assistantPipelineInfoSnapshot(scope: ScopeRef, file: string, expected: AssistantWorkingDirectory, signal: AbortSignal) {
+    this.check();
+    signal.throwIfAborted();
+    const stem = assistantPipelineStem(file);
+    const workspace = await this.assistantWorkspace(scope).catch(() => { throw new AssistantInfoError("changed"); });
+    if (workspace.workdir.path !== expected.path || workspace.workdir.dev !== expected.dev || workspace.workdir.ino !== expected.ino)
+      throw new AssistantInfoError("changed");
+    const doc = await readOptionalSourceFile(expected.path, file, expected).then(doc => {
+      if (doc.exists) assertAssistantUnredactedText(file, doc.text);
+      return doc;
+    }).catch(() => { throw new AssistantInfoError("file_unavailable"); });
+    const settings = await this.state.read(scopeProjectId(scope)).catch(() => { throw new AssistantInfoError("unavailable"); });
+    signal.throwIfAborted();
+    return { stem, owner: workspace.owner, settings, identity: doc.version,
+      version: doc.exists ? createHash("sha256").update(doc.text, "utf8").digest("hex") : "missing" };
+  }
+  async assistantPipelineInfoBaseline(scope: ScopeRef, file: string, expected: AssistantWorkingDirectory, signal: AbortSignal) {
+    const { version, settings } = await this.assistantPipelineInfoSnapshot(scope, file, expected, signal);
+    return { version, settingsVersion: settings.version };
+  }
+  async assistantPipelineInfo(scope: ScopeRef, file: string, expected: AssistantWorkingDirectory, signal: AbortSignal,
+    expectedVersion: string, expectedSettingsVersion: string, launch?: "bash"): Promise<PipelineInfoResult> {
+    signal.throwIfAborted();
+    if (!/^[0-9a-f]{64}$/.test(expectedVersion) || !expectedSettingsVersion)
+      return { exitCode: null, reason: "invalid_request" };
+    const deadline = AbortSignal.timeout(120_000), active = AbortSignal.any([signal, deadline]);
+    const snapshot = () => this.assistantPipelineInfoSnapshot(scope, file, expected, active);
+    try {
+      const before = await snapshot();
+      const verify = (current: typeof before) => {
+        if (current.version === "missing") throw new AssistantInfoError("file_unavailable");
+        if (current.version !== expectedVersion || current.settings.version !== expectedSettingsVersion ||
+          current.identity !== before.identity || current.owner !== before.owner) throw new AssistantInfoError("changed");
+      };
+      verify(before);
+      if (!this.runner.commandBytes) throw new AssistantInfoError("unavailable");
+      const invocation = await withReadScope(active, () => this.configuredInvocation(before.settings.value, typeof scope !== "string"));
+      verify(await snapshot());
+      const command = launch === "bash"
+        ? assistantPipelineBashInvocation(invocation.executable, before.stem, invocation.env)
+        : { executable: invocation.executable, args: ["pipeline", before.stem, "--info"], env: invocation.env };
+      const result = await withReadScope(active, () => this.runner.commandBytes!({
+        ...command, cwd: expected.path, maxOutputBytes: 256 * 1024,
+      }));
+      verify(await snapshot());
+      const privateEnvironment = Object.fromEntries([
+        ...Object.entries(process.env).filter((entry): entry is [string, string] =>
+          !!entry[1] && /token|secret|pass(?:word|wd)|key|auth|credential|cookie/i.test(entry[0])),
+        ...before.settings.value.env.map(({ key, value }) => [key, value]),
+      ]);
+      return pipelineInfoResultFromCommand(result, protectedAssistantEnvValues(privateEnvironment));
+    } catch (error) {
+      signal.throwIfAborted();
+      const reason = deadline.aborted ? "timeout" : error instanceof AssistantInfoError ? error.reason :
+        error instanceof ByteCommandError && error.reason === "timeout" ? "timeout" :
+        error instanceof ByteCommandError && error.reason === "output-limit" ? "output_limit" : "unavailable";
+      return { exitCode: null, reason };
+    }
+  }
+  /** Assistant-only reads bind the same physical owner as workspace reads.
+   * Neither a Git rename nor a lost topic can expand the admitted workspace. */
+  private async scopedAssistantGit<T>(
+    scope: ScopeRef,
+    signal: AbortSignal,
+    expected: AssistantWorkingDirectory | undefined,
+    read: (reader: GitWorkspaceReader, workspace: AssistantWorkingDirectory) => Promise<T>,
+  ): Promise<T> {
+    const deny = () => Error(tr("assistantHost.changed"));
+    const sameDirectory = (a: AssistantWorkingDirectory, b: AssistantWorkingDirectory) =>
+      a.path === b.path && a.dev === b.dev && a.ino === b.ino;
+    // The session can cancel earlier; the normal Git read budget is a hard cap.
+    return withReadScope(AbortSignal.any([signal, AbortSignal.timeout(30_000)]), async () => {
+      try {
+        this.check();
+        assertReadActive();
+        const first = await this.assistantWorkspace(scope);
+        if (expected && !sameDirectory(expected, first.workdir)) throw deny();
+        const verify = async () => {
+          this.check();
+          assertReadActive();
+          const current = await this.assistantWorkspace(scope);
+          if (current.owner !== first.owner ||
+              !sameDirectory(current.workdir, first.workdir)) throw deny();
+          assertReadActive();
+        };
+        const reader = new GitWorkspaceReader({
+          scope,
+          root: first.workdir.path,
+          verify,
+          git: (args) => withNativeGitPolicy("local-read", async () => {
+            assertReadActive();
+            return (await this.runner.command("git", args, first.workdir.path, {
+              HOME: this.home,
+            })).stdout;
+          }),
+        });
+        await verify();
+        const result = await read(reader, first.workdir);
+        await verify();
+        return result;
+      } catch {
+        // Diagnostics can contain private Git names or absolute worktree paths.
+        throw deny();
+      }
+    });
+  }
+  assistantGitStatus(
+    scope: ScopeRef, signal: AbortSignal, expected?: AssistantWorkingDirectory,
+  ): Promise<AssistantGitStatus> {
+    return this.scopedAssistantGit(scope, signal, expected, async (reader, workspace) => {
+      if (typeof scope === "string" &&
+          !(await lstat(path.join(workspace.path, ".git")).catch((error) => {
+            if (error.code === "ENOENT") return null;
+            throw error;
+          }))) {
+        // Genuine absence only; never let Git discover a containing repository.
+        return { repository: "missing", branch: null, files: [], truncated: false };
+      }
+      return readAssistantGitStatus(reader);
+    });
+  }
+  assistantGitDiff(
+    scope: ScopeRef, file: string, signal: AbortSignal, expected?: AssistantWorkingDirectory,
+    secrets: readonly string[] = [],
+  ) {
+    return this.scopedAssistantGit(scope, signal, expected, (reader, workspace) =>
+      readAssistantGitDiff(reader, workspace, file, secrets));
+  }
+  /** Internal permission preflight; do not provide this as a Git tool/IPC. */
+  assistantVerifyEditableGitPath(
+    scope: ScopeRef, file: string, signal: AbortSignal, expected?: AssistantWorkingDirectory,
+  ): Promise<void> {
+    return this.scopedAssistantGit(scope, signal, expected, (reader, workspace) =>
+      verifyAssistantEditableGitPath(reader, workspace, file));
   }
   // A running payload is not a file lock. Overview writes retain exact-owner,
   // settings and path/version guards without requiring an idle process context.
@@ -1103,6 +1713,135 @@ export class HostService extends EventEmitter {
   saveOverviewFile(scope: ScopeRef, p: string, text: string, version: string) {
     return this.overviewWrite(scope, (root, guard) =>
       overviewFiles.saveOverviewFile(root, p, text, version, guard),
+    );
+  }
+  assistantReplaceWorkspace(
+    scope: ScopeRef,
+    request: WorkspaceReplaceRequest | NativeWorkspaceReplacement,
+    workdir: AssistantWorkingDirectory,
+    approve: WorkspaceReplaceGrant,
+    signal: AbortSignal,
+    verify: () => Promise<void>,
+    expectedVersion?: string,
+    assertPublication?: () => void,
+  ) {
+    const selected = this.parseScope(scope);
+    const expected = { ...workdir };
+    let owner: string | undefined;
+    const assertCurrent = async () => {
+      this.assertLaunchAllowed();
+      signal.throwIfAborted();
+      await verify();
+      const live = await this.assistantWorkspace(selected);
+      if (
+        (owner !== undefined && live.owner !== owner) ||
+        live.workdir.path !== expected.path ||
+        live.workdir.dev !== expected.dev ||
+        live.workdir.ino !== expected.ino
+      )
+        throw Error(tr("assistantHost.changed"));
+      owner ??= live.owner;
+      signal.throwIfAborted();
+    };
+    // Do not hold the project write lock while waiting for human approval.
+    return replaceAssistantWorkspace(
+      expected,
+      request,
+      approve,
+      assertCurrent,
+      (relative, text, version) =>
+        this.overviewWrite(selected, (root, guard) => {
+          if (root !== expected.path) throw Error(tr("assistantHost.changed"));
+          const epoch = this.catalogEpoch;
+          return overviewFiles.saveOverviewFile(
+            root,
+            relative,
+            text,
+            version,
+            async () => {
+              await guard();
+              await assertCurrent();
+            },
+            {
+              expectedRoot: expected,
+              beforePublish: () => {
+                signal.throwIfAborted();
+                this.assertLaunchAllowed();
+                this.assertCatalog(epoch);
+                assertPublication?.();
+              },
+            },
+          );
+        }),
+      expectedVersion,
+    );
+  }
+  async assistantCreatePipeline(
+    scope: ScopeRef,
+    name: string,
+    text: string,
+    workdir: AssistantWorkingDirectory,
+    signal: AbortSignal,
+    verify: () => Promise<void>,
+  ): Promise<{ path: string; created: true }> {
+    if (!isCreatedProjectPipelinePath(".goga/pipelines/" + name + ".yml")) throw Error(tr("assistantHost.invalid"));
+    return this.assistantCreateWorkspaceFile(scope, ".goga/pipelines/" + name + ".yml", text, workdir, signal, verify);
+  }
+  async assistantCreateWorkspaceFile(
+    scope: ScopeRef, relative: string, text: string, workdir: AssistantWorkingDirectory,
+    signal: AbortSignal, verify: () => Promise<void>, assertPublication?: () => void,
+  ): Promise<{ path: string; created: true }> {
+    const { target } = workspaceCreateRequest({ path: relative, text });
+    const selected = this.parseScope(scope);
+    const projectId = scopeProjectId(selected);
+    const expected = { ...workdir };
+    // The caller has finished approval before taking these write locks.
+    return this.operation(() =>
+      this.exclusive(projectId, async () => {
+        const epoch = this.catalogEpoch;
+        let owner: string | undefined;
+        const beforePublish = () => {
+          this.assertLaunchAllowed();
+          this.assertCatalog(epoch);
+          signal.throwIfAborted();
+        };
+        const guard = async () => {
+          beforePublish();
+          // The assistant's turn/owner check is a read and cannot take the
+          // project lock. Capture the actual workspace owner, not just its path.
+          await verify();
+          const live = await this.assistantWorkspace(selected);
+          if (
+            (owner !== undefined && live.owner !== owner) ||
+            live.workdir.path !== expected.path ||
+            live.workdir.dev !== expected.dev ||
+            live.workdir.ino !== expected.ino
+          )
+            throw Error(tr("assistantHost.changed"));
+          owner ??= live.owner;
+          beforePublish();
+        };
+        await guard();
+        const saved = await createAssistantWorkspaceDocument(
+          expected.path,
+          target,
+          text,
+          guard,
+          {
+            expectedRoot: expected,
+            allowParentCreation: !assertPublication,
+            beforePublish() {
+              beforePublish();
+              assertPublication?.();
+            },
+          },
+        );
+        this.documentSaveRevisions.set(
+          projectId,
+          (this.documentSaveRevisions.get(projectId) ?? 0) + 1,
+        );
+        return { path: saved.relativePath, created: true };
+      }),
     );
   }
   createOverviewEntry(
@@ -1287,9 +2026,15 @@ export class HostService extends EventEmitter {
         tr("host.confirmationIsStaleOrAlreadyUsedRefreshTheListAnd2"),
     });
     if (!pending) return notDone();
+    const diagnosticGeneration = this.diagnostics?.generation;
+    const nativeTrash = this.trashItem;
+    const observeTrash = diagnosticGeneration !== undefined && pending.prepared.request.kind === "trash" && nativeTrash;
+    let diagnosticOwner: string | undefined;
+    let nativeFailure: { error: unknown } | undefined;
     let observed: OverviewFileActionResult | undefined;
+    let confirmed: OverviewFileActionResult;
     try {
-      return await this.overviewWrite(pending.scope, async (root, guard) => {
+      confirmed = await this.overviewWrite(pending.scope, async (root, guard) => {
         const verify = async () => {
           await guard();
           if (
@@ -1300,8 +2045,20 @@ export class HostService extends EventEmitter {
           )
             throw Error(tr("host.previewIsStale"));
         };
+        if (observeTrash) {
+          diagnosticOwner = await this.assistantOwner(pending.scope).catch(() => undefined);
+        }
         await verify();
-        observed = await pending.prepared.perform(verify, this.trashItem);
+        observed = await pending.prepared.perform(verify,
+          observeTrash && diagnosticOwner && nativeTrash
+            ? async file => {
+                try { await nativeTrash(file); }
+                catch (error) {
+                  nativeFailure = { error };
+                  throw error; // The original mutation code still verifies the filesystem.
+                }
+              }
+            : nativeTrash);
         return observed;
       });
     } catch {
@@ -1314,6 +2071,14 @@ export class HostService extends EventEmitter {
           }
         : notDone();
     }
+    if (nativeFailure && diagnosticOwner && diagnosticGeneration !== undefined &&
+        (confirmed.status === "partial" || confirmed.status === "not-done")) {
+      const ref = await this.recordDesktopFailure(pending.scope, "executeOverviewFileAction.trash",
+        nativeFailure.error, undefined, confirmed.status === "partial" ? "partial" : "failed",
+        diagnosticGeneration, diagnosticOwner).catch(() => undefined);
+      if (ref) return { ...confirmed, diagnosticRef: ref };
+    }
+    return confirmed;
   }
   revealOverviewEntry(scope: ScopeRef, p: string): Promise<void> {
     return this.overviewRead(scope, async (project) => {
@@ -1326,6 +2091,7 @@ export class HostService extends EventEmitter {
     });
   }
   async readOverviewSchema(scope: ScopeRef) {
+    this.navigation.invalidate(this.navigationOwner(scope));
     let key = "",
       issued = 0;
     const data = await this.overviewRead(scope, async (project) => {
@@ -2281,6 +3047,51 @@ export class HostService extends EventEmitter {
       );
     return record;
   }
+  async resolveTopicConflictContext(input: TopicContextRef): Promise<{
+    record: WorktreeRecord;
+    operation: "merge" | "rebase";
+  }> {
+    const scope = topicContextRefSchema.parse(input);
+    return this.gitWorkspaceRead(scope, async (reader, _context, admission) => {
+      const { operation } = await reader.snapshot();
+      if (!admission || (operation !== "merge" && operation !== "rebase") ||
+          (operation === "rebase" && !admission.operationBinding))
+        throw Error(tr("host.theGitOwnerOrOperationChangedOpenChangesAgain"));
+      // Display this exact revision without enabling ordinary project writes.
+      const record = operation === "rebase"
+        ? { ...admission.record, state: "conflict" as const, reason: "branch" as const }
+        : admission.record;
+      return {record, operation};
+    });
+  }
+  async copyTopicContextPath(input: TopicContextRef): Promise<void> {
+    this.check();
+    const ref = topicContextRefSchema.parse(input);
+    const clipboard = this.fileClipboard;
+    if (!clipboard?.writeText)
+      throw Error(tr("host.textClipboardUnavailable"));
+    // Reading the copy's identity must not reconcile the registry or take a
+    // lifecycle lock. A conflict binding is not a ready topic working copy.
+    const { record, operationBinding } = await this.clones.resolveGitRead(ref);
+    if (
+      operationBinding ||
+      record.storageKind !== "clone" ||
+      record.ownership !== "managed" ||
+      record.state !== "ready" ||
+      !path.isAbsolute(record.path)
+    )
+      throw Error(tr("host.theCloneIsUnavailableOrDoesNotBelongToThe"));
+    const project = (await this.listProjects()).find(
+      (p) => p.id === ref.projectId,
+    );
+    if (!project || record.projectPath !== (await realpath(project.path)))
+      throw Error(
+        tr("host.theOriginalProjectFolderChangedSelectTheContextAgain"),
+      );
+    await this.clones.assertNativeOperationOwnerRecord(record);
+    this.check();
+    await clipboard.writeText(record.path);
+  }
   async listTopicContexts(id: string): Promise<WorktreeRecord[]> {
     this.check();
     const project = await this.project(id);
@@ -2356,6 +3167,7 @@ export class HostService extends EventEmitter {
     read: (
       reader: GitWorkspaceReader,
       context: GitConflictContext,
+      admission?: Awaited<ReturnType<CloneManager["resolveGitRead"]>>,
     ) => Promise<T>,
   ): Promise<T> {
     const owner = this.parseScope(scope);
@@ -2483,7 +3295,7 @@ export class HostService extends EventEmitter {
               binding?.gitCommonDir,
             ]),
             snapshot: () => reader.snapshot(),
-          });
+          }, admission);
           await verify();
           assertReadActive();
           return result;
@@ -2493,6 +3305,7 @@ export class HostService extends EventEmitter {
           for (const entry of document.value.env)
             if (entry.value)
               message = message.split(entry.value).join(tr("host.hidden"));
+          if (error instanceof GitWorkspaceChangedError) throw new GitWorkspaceChangedError(message);
           throw Error(message);
         }
       }),
@@ -2575,6 +3388,17 @@ export class HostService extends EventEmitter {
     return this.gitWorkspaceRead(request.scope, (reader) =>
       reader.diff(request),
     );
+  }
+  async readGitDiffBatch(input: GitDiffBatchRequest): Promise<GitWorkspaceDiff[]> {
+    const request = gitDiffBatchRequestSchema.parse(input);
+    return this.gitWorkspaceRead(request.scope, (reader) =>
+      reader.diffBatch(request),
+    );
+  }
+  /** Host-only assistant tool; no renderer command-line or index selector. */
+  async assistantStagedDiff(input: GitDiffRequest): Promise<GitWorkspaceDiff>{
+    const checked=gitDiffRequestSchema.parse(input);
+    return this.gitWorkspaceRead(checked.scope,reader=>reader.diff(checked,true));
   }
   async readGitConflict(
     input: GitConflictReadRequest,
@@ -3239,10 +4063,10 @@ export class HostService extends EventEmitter {
       gitConflictSaveRequestSchema.parse(input),
     );
   }
-  async executeGitConflictSave(input: string) {
+  async executeGitConflictSave(input: string, beforePublication?: () => void) {
     this.assertLaunchAllowed();
     const token = gitConflictSaveTokenSchema.parse(input);
-    return this.operation(() => this.gitConflictActions.execute(token));
+    return this.operation(() => this.gitConflictActions.execute(token, beforePublication));
   }
   async prepareGitRebaseOperation(input: GitRebaseOperationRequest) {
     return this.gitNativeSequence.prepareRebase(
@@ -3397,6 +4221,26 @@ export class HostService extends EventEmitter {
       throw error;
     }
   }
+  private async readTopicConflict(scope: TopicContextRef): Promise<TopicRepositoryConflict | undefined> {
+    const snapshot = await this.readGitWorkspace(scope);
+    const { operation } = snapshot;
+    if (operation !== "merge" && operation !== "rebase") return;
+    const paths = snapshot.files.filter(file => file.kind === "conflict").map(file => file.path);
+    if (paths.length) return {scope, operation, paths};
+  }
+  private async leaveTopicConflict(
+    scope: TopicContextRef,
+    start: TopicIntegration,
+    verify: () => Promise<void>,
+  ) {
+    return new NativeGitSequence({
+      context: (owner, action) => this.gitNativeSequenceContext(owner, action, false, true),
+    }).leaveIfConflicting(scope, start, async () => {
+      if (this.contextActive(scope.contextId))
+        throw Error(tr("host.aRunInThisCopyMustFinishBeforeReceivingCommits"));
+      await verify();
+    });
+  }
   async prepareGitUpdateHandoff(input: GitUpdateHandoffRequest) {
     return this.gitUpdateHandoff.prepare(
       gitUpdateHandoffRequestSchema.parse(input),
@@ -3451,6 +4295,7 @@ export class HostService extends EventEmitter {
     expectedOid: string,
     action: () => Promise<void>,
     diagnostic: (message: string) => void,
+    restore?: (status: "succeeded" | "failed") => void,
   ): Promise<void> {
     const root = await realpath(project.path);
     let original: string | undefined;
@@ -3537,8 +4382,10 @@ export class HostService extends EventEmitter {
         diagnostic(tr("host.returningTheOriginalProjectToBranchOriginal", { original: original! }));
         try {
           await switchTo(original!, true);
+          restore?.("succeeded");
           diagnostic(tr("host.originalBranchOriginalRestored", { original: original! }));
         } catch (error) {
+          restore?.("failed");
           throw Error(
             [
               tr("host.couldNotReturnToTheOriginalBranchOriginalNoChanges", { original: original! }),
@@ -3562,14 +4409,78 @@ export class HostService extends EventEmitter {
     return this.operation(() =>
       this.exclusive(request.projectId, async () => {
         let secrets: string[] = [];
+        const diagnosticGeneration = this.diagnostics?.generation;
+        let attempt: DesktopDiagnosticAttempt | undefined;
+        let topicOwner: DesktopDiagnosticOwner | undefined;
+        let projectOwner: DesktopDiagnosticOwner | undefined;
+        let phase: DesktopDiagnosticPhase = "prepare";
+        let progress = false;
+        let failure: Extract<
+          RepositoryActionObservation, { outcome: "partial" | "failed" | "unconfirmed" }
+        > | undefined;
+        const observe = (fact: RepositoryActionObservation) => {
+          if (!attempt) return;
+          if (fact.outcome === "succeeded" || fact.outcome === "stage-failed") {
+            progress ||= fact.outcome === "succeeded" && fact.progress;
+            const owner = fact.target === "topic" ? topicOwner : projectOwner;
+            if (owner) this.diagnostics?.stage(attempt, {
+              owner, phase: fact.phase, outcome: fact.outcome === "stage-failed" ? "failed" : "succeeded",
+            });
+          } else if (fact.outcome === "started") phase = fact.phase;
+          else failure = fact;
+        };
+        const complete = (
+          result: RepositoryActionResult,
+          handoff?: GitUpdateHandoffCandidate,
+        ): RepositoryActionResult => {
+          if (!attempt) return result;
+          try {
+            if (failure && !("recorded" in failure && failure.recorded)) {
+              const owner = failure.target === "topic" ? topicOwner : projectOwner;
+              if (owner) this.diagnostics?.stage(attempt, {
+                owner, phase: failure.phase, outcome: handoff ? "unconfirmed" : failure.outcome,
+              });
+            }
+            const errorCode = failure && "errorCode" in failure
+              ? failure.errorCode
+              : failure?.outcome === "unconfirmed" ? "not-confirmed" : "operation-failed";
+            const outcome = result.status === "success" ? "succeeded"
+              : handoff || (failure?.outcome === "unconfirmed" && !progress) ? "unconfirmed"
+              : progress || failure?.outcome === "partial" ? "partial" : "failed";
+            const fact: Parameters<DesktopDiagnosticsJournal["finish"]>[1] =
+              outcome === "succeeded" ? { phase, outcome }
+              : outcome === "unconfirmed" ? { phase, outcome }
+              : { phase, outcome, errorCode };
+            const diagnosticRef = this.diagnostics?.finish(attempt, fact);
+            return diagnosticRef ? { ...result, diagnosticRef } : result;
+          } catch {
+            return result;
+          }
+        };
         try {
           this.check();
-          return await this.snapshot(
+          const result = await this.snapshot(
             request.context ?? request.projectId,
             async () => {
               const scoped = await this.project(
                 request.context ?? request.projectId,
               );
+              const binding = this.binding(scoped);
+              if (this.diagnostics && (binding || request.action !== "update-base")) {
+                if (binding) topicOwner = await this.diagnosticOwner(worktreeContextRef(binding));
+                projectOwner = await this.diagnosticOwner(scoped.id);
+                const owner = binding ? topicOwner : projectOwner;
+                if (owner) {
+                  try {
+                    attempt = this.diagnostics.begin({
+                      owner,
+                      ...(binding && projectOwner ? { relatedOwner: projectOwner } : {}),
+                      operationKey: `repo.${request.action}`,
+                      origin: "user",
+                    }, diagnosticGeneration);
+                  } catch { /* Logging cannot affect repository preparation. */ }
+                }
+              }
               const call = await this.invocation(scoped);
               secrets = call.value.env
                 .map((entry) => entry.value)
@@ -3588,6 +4499,7 @@ export class HostService extends EventEmitter {
               };
               const repositorySnapshot = this.context.getStore()!;
               const actions = new RepositoryActions({
+                observe,
                 project: async () => {
                   this.check();
                   const project = (await this.listProjects()).find(
@@ -3598,17 +4510,19 @@ export class HostService extends EventEmitter {
                 },
                 resolve: (ref) => this.resolveTopicContext(ref),
                 inventory: () => this.clones.list(request.projectId),
+                readTopicConflicts: ref => this.readTopicConflict(ref),
+                leaveTopicConflict: (ref, start, verifySource) =>
+                  this.leaveTopicConflict(ref, start, verifySource),
                 mergeTopic: (ref, source, verifySource) =>
                   withNativeGitCompletion(() =>
                     this.gitNativeSequenceContext(
                       ref,
                       async (context) => {
-                        if (
-                          this.contextActive(ref.contextId) ||
-                          this.terminalDeletionBlocked(ref)
-                        )
+                        // Terminals are independent clients, not owners of a
+                        // sync. The native merge verifies actual Git/file state.
+                        if (this.contextActive(ref.contextId))
                           throw Error(
-                            tr("host.stopTheRunAndActiveTerminalCommandsInTheTopic"),
+                            tr("host.aRunInThisCopyMustFinishBeforeReceivingCommits"),
                           );
                         const engine = new NativeGitSequence({
                           context: async (_scope, action) => action(context),
@@ -3624,7 +4538,7 @@ export class HostService extends EventEmitter {
                       true,
                     ),
                   ),
-                sync: (project, ref, onDiagnostic) =>
+                sync: (project, ref, onDiagnostic, expectedSourceOid) =>
                   this.sync.request(
                     project,
                     ref,
@@ -3632,6 +4546,7 @@ export class HostService extends EventEmitter {
                     undefined,
                     false,
                     onDiagnostic,
+                    expectedSourceOid,
                   ),
                 verify: async () => {
                   this.check();
@@ -3669,6 +4584,7 @@ export class HostService extends EventEmitter {
                   expectedOid,
                   action,
                   diagnostic,
+                  restore,
                 ) =>
                   this.withOriginalTopicBranch(
                     scoped,
@@ -3676,6 +4592,7 @@ export class HostService extends EventEmitter {
                     expectedOid,
                     action,
                     diagnostic,
+                    restore,
                   ),
                 gogaOriginal: async (args) => {
                   this.check();
@@ -3700,8 +4617,9 @@ export class HostService extends EventEmitter {
             },
             false,
           );
+          return complete(result, result.handoff);
         } catch (error) {
-          return repositoryActionFailure(request, error, "", secrets);
+          return complete(repositoryActionFailure(request, error, "", secrets));
         }
       }),
     );
@@ -5274,6 +6192,145 @@ export class HostService extends EventEmitter {
       ),
     );
   }
+  private async preflightCardTopic(
+    scope: TopicContextRef,
+    request: TopicOperationRequest,
+    context: TopicsContext,
+    proof: { base?: BaseSnapshot; publication?: PublicationSnapshot },
+  ): Promise<TopicRepositoryConflict | undefined> {
+    if (!["update", "publish", "propagate"].includes(request.action)) return;
+    try {
+      await context.git(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]);
+      const previous = await this.readTopicConflict(scope);
+      if (previous) return previous;
+      throw Error(tr("host.topicOperationAlreadyOpen"));
+    } catch (error) {
+      if (!(error instanceof CommandExitError) || error.exitCode !== 1) throw error;
+    }
+    const parseOid = (raw: string) => z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/).parse(raw.trim());
+    const head = parseOid(await context.git(["rev-parse", "--verify", "HEAD^{commit}"]));
+    const ancestor = async (a: string, b: string) => {
+      try { await context.git(["merge-base", "--is-ancestor", a, b]); return true; }
+      catch (error) {
+        if (error instanceof CommandExitError && error.exitCode === 1) return false;
+        throw error;
+      }
+    };
+    const configDoc = request.action === "publish" ? undefined
+      : parseDocument(await context.goga(["config", "topics"]), { uniqueKeys: true });
+    if (configDoc?.errors.length) throw Error(tr("host.invalidEffectiveTopicsConfiguration"));
+    const config = z.object({
+      update: z.object({strategy:z.string().nullish()}).nullish(),
+      propagate: z.object({strategy:z.enum(["merge", "ff", "squash"]).nullish()}).nullish(),
+    }).parse(configDoc?.toJS({maxAliasCount:10}) ?? {});
+    const configuredStrategy = gitUpdateStrategySchema.safeParse(config.update?.strategy ?? "merge");
+    const mergeOrRebase = request.action === "update" && configuredStrategy.success &&
+      configuredStrategy.data.endsWith("rebase") ? "rebase" : "merge";
+    let backend: "merge" | "apply" = "merge";
+    if (mergeOrRebase === "rebase") {
+      try { backend = z.enum(["merge", "apply"]).parse((await context.git(["config", "--get", "rebase.backend"])).trim()); }
+      catch (error) {
+        if (!(error instanceof CommandExitError) || error.exitCode !== 1) throw error;
+      }
+    }
+    // The card path uses an already approved external origin; unlike the header
+    // path it must not fetch/publish through the original local checkout.
+    const pins: [ref: string, oid: string][] = [];
+    const captureOrigin = async (branch: string, push: boolean) => {
+      const ref = `refs/heads/${branch}`;
+      await context.git(["check-ref-format", ref]);
+      const readURL = async (forPush: boolean) => {
+        const url = (await context.git(["remote", "get-url", ...(forPush ? ["--push"] : []), "--all", "origin"])).trim();
+        if (!url || /[\x00-\x20\x7f]/.test(url) || url.startsWith("-") || url.includes("::"))
+          throw Error(tr("host.topicConflictCheckNotConfirmed"));
+        return url;
+      };
+      const fetchEndpoint = await readURL(false);
+      const endpoint = push ? await readURL(true) : fetchEndpoint;
+      const isNamed = endpoint === fetchEndpoint;
+      const remote = isNamed ? "origin" : endpoint;
+      let source: string;
+      try {
+        const rows = (await context.git(["ls-remote", "--refs", "--exit-code", "--", remote, ref]))
+          .trim().split("\n").map(line => line.split("\t"));
+        if (rows.length !== 1 || rows[0][1] !== ref) throw Error(tr("host.topicConflictCheckNotConfirmed"));
+        source = parseOid(rows[0][0]);
+      } catch (error) {
+        if (error instanceof CommandExitError && error.exitCode === 2) return;
+        throw error;
+      }
+      const captured = `refs/desktop/repository-actions/${randomUUID()}`;
+      await context.git(["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+        "--refmap=", "--", remote, `${ref}:${captured}`]);
+      const fetched = parseOid(await context.git(["rev-parse", "--verify", `${captured}^{commit}`]));
+      pins.push([captured, fetched]);
+      if (source !== fetched) throw Error(tr("host.topicConflictCheckNotConfirmed"));
+      const verify = async () => {
+        if (endpoint !== await readURL(push) ||
+            fetchEndpoint !== await readURL(false) ||
+            source !== parseOid(await context.git(["rev-parse", "--verify", `${captured}^{commit}`])))
+          throw Error(tr("host.topicConflictCheckNotConfirmed"));
+      };
+      await verify();
+      return { source, verify };
+    };
+    const check = async (source: string, operation: "merge" | "rebase", verify: () => Promise<void>) => {
+      const guard = async () => {
+        if (head !== parseOid(await context.git(["rev-parse", "--verify", "HEAD^{commit}"])))
+          throw Error(tr("host.topicConflictCheckNotConfirmed"));
+        await verify();
+      };
+      await guard();
+      if (await ancestor(source, head) || await ancestor(head, source)) return;
+      const result = await this.leaveTopicConflict(scope, operation === "merge"
+        ? { operation, source } : { operation, source, backend }, guard);
+      if (result.outcome === "clean") { await guard(); return; }
+      if (result.outcome === "conflicts") return {scope, operation, paths:result.conflicts};
+      throw Error(tr("host.topicConflictCheckNotConfirmed"));
+    };
+    try {
+      if (request.action === "update" && proof.base && configuredStrategy.success) {
+        const base = proof.base;
+        const result = await check(base.sourceOid, mergeOrRebase, async () => {
+          if (base.sourceOid !== parseOid(await context.git(["rev-parse", "--verify", `${base.cloneRef}^{commit}`])))
+            throw Error(tr("host.topicConflictCheckNotConfirmed"));
+        });
+        if (result) return result;
+      }
+      if (request.action === "publish" || request.action === "update" && request.publish) {
+        const upstream = await captureOrigin(scope.branch, true);
+        if (upstream) {
+          const result = await check(upstream.source, "merge", upstream.verify);
+          if (result) return result;
+          if (request.action === "publish" && !(await ancestor(upstream.source, head)))
+            throw Error(tr("host.topicPublicationRequiresRemoteUpdate"));
+        }
+      }
+      if (request.action === "propagate" && proof.publication?.baseRef && proof.publication.base) {
+        const branch = proof.publication.baseRef;
+        const base = proof.publication.base;
+        const upstream = await captureOrigin(branch, false);
+        let source = base.sourceOid;
+        if (upstream && upstream.source !== source) {
+          if (await ancestor(source, upstream.source)) source = upstream.source;
+          else if (!(await ancestor(upstream.source, source))) {
+            if (await ancestor(source, head) && await ancestor(upstream.source, head)) return;
+            throw Error(tr("host.topicConflictBaseDiverged"));
+          }
+        }
+        if (config.propagate?.strategy !== "ff") return await check(source, "merge", async () => {
+          await upstream?.verify();
+          if (base.sourceOid !== parseOid(await context.git(["rev-parse", "--verify", `refs/heads/${branch}^{commit}`])))
+            throw Error(tr("host.topicConflictCheckNotConfirmed"));
+        });
+      }
+    } finally {
+      for (const [ref, oid] of pins) {
+        try { await context.git(["update-ref", "--no-deref", "-d", ref, oid]); }
+        catch { /* Do not replace the preflight result or delete a changed ref. */ }
+      }
+    }
+  }
   async executeTopicOperation(token: string) {
     const scope = this.topicDomain.scopeForToken(token);
     const id = scopeProjectId(scope);
@@ -5318,6 +6375,14 @@ export class HostService extends EventEmitter {
                 await this.exchange.verifyPublication(proof.publication);
             };
             await verify();
+            if (typeof scope !== "string" && proof) {
+              context.beforeCommands = async request => {
+                // Ticket resolution rereads the board; recheck the approved
+                // origin/base again before authorizing any native Git write.
+                await verify();
+                return this.preflightCardTopic(scope, request, context, proof);
+              };
+            }
             const invoke = context.goga;
             context.goga = async (args, stdin) => {
               if (
@@ -5500,6 +6565,7 @@ export class HostService extends EventEmitter {
     const parsed = buildRequestSchema.safeParse(input);
     if (!parsed.success) throw new Error(tr("host.invalidBuildRequest"));
     const request = structuredClone(parsed.data);
+    const diagnosticGeneration = this.diagnostics?.generation;
     this.validateRepeatRequest(request);
     validateBuildOptions(request.options);
     if (request.context && request.context.projectId !== request.projectId)
@@ -5516,7 +6582,7 @@ export class HostService extends EventEmitter {
             const previous = this.locks.get(key) ?? Promise.resolve();
             const next = previous
               .catch(() => {})
-              .then(() => this.prepareBuild(p, key, request));
+              .then(() => this.prepareBuild(p, key, request, diagnosticGeneration));
             this.locks.set(key, next);
             try {
               return await next;
@@ -5533,6 +6599,7 @@ export class HostService extends EventEmitter {
     p: Project,
     key: string,
     request: BuildRequest,
+    diagnosticGeneration?: symbol,
   ): Promise<Run> {
     this.assertLaunchAllowed();
     this.check();
@@ -5651,12 +6718,17 @@ export class HostService extends EventEmitter {
         : {}),
     });
     let child: ChildProcessWithoutNullStreams;
+    let diagnostic: DesktopDiagnosticAttempt | undefined;
     try {
       await this.validateBinding(p);
       this.localRunAdmissions.add(run);
       this.addActiveRun(key, run.id);
       this.runList.push(run);
       await this.persistRuns();
+      diagnostic = await this.beginScopedDiagnostic(
+        this.runDiagnosticScope(run), "run.build.launch", "user", run.id, diagnosticGeneration,
+      );
+      if (diagnostic) this.runExecutionDiagnostics.set(run, diagnostic);
       child = await this.startRun(
         run,
         p,
@@ -5669,10 +6741,21 @@ export class HostService extends EventEmitter {
       this.removeActiveRun(key, run.id);
       run.status = "failed";
       run.endedAt = new Date().toISOString();
+      this.runExecutionDiagnostics.delete(run);
+      const shutdown = this.shutdownAdmission;
+      const diagnosticRef = this.finishScopedDiagnostic(diagnostic, shutdown
+        ? { phase: "spawn", outcome: "unconfirmed" }
+        : { phase: "spawn", outcome: "failed", errorCode: "start-failed" });
+      const message = tr("host.couldNotStartTheBuildCheckTheExecutableAndEnvironment");
+      if (diagnosticRef) {
+        run.failureReason = { kind: "build-spawn" };
+        run.error = runFailureMessage(run.failureReason);
+        this.runExecutionFailures.set(run, diagnosticRef);
+      }
       if (this.runList.includes(run)) await this.persistRuns().catch(() => {});
-      throw new Error(
-        tr("host.couldNotStartTheBuildCheckTheExecutableAndEnvironment"),
-      );
+      if (diagnosticRef)
+        throw new PipelineLaunchDiagnosticError(message, diagnosticRef, this.runDiagnosticScope(run));
+      throw new Error(message);
     }
     const secrets = [
       ...configuredSecrets,
@@ -5840,9 +6923,11 @@ export class HostService extends EventEmitter {
   async discover(id: ScopeRef, options?: LaunchDiscoveryOptions): Promise<Discovery> {
     if (options?.forLaunchForm === true) {
       const scope = this.parseScope(id);
+      const diagnosticGeneration = this.diagnostics?.generation;
       const {result, hint} = await this.formSnapshot(scope, undefined, "discover", async (project, _, year) => {
         const snapshot = this.context.getStore()!;
-        const { discovery: result, members } = await this.discoverWithSettings(scope, project, year);
+        const { discovery: result, members } = await this.discoverWithSettings(scope, project, year)
+          .catch(error => this.failPipelinePreparation(scope, diagnosticGeneration, "catalog", error));
         const hint: FormRead = {
           members,
           projectPath: project.path, binding: snapshot.binding, epoch: snapshot.catalogEpoch,
@@ -5910,8 +6995,9 @@ export class HostService extends EventEmitter {
     const pinned = formProject && this.binding(formProject);
     const repository = await this.hasProjectGit(p);
     const relatedReads: Promise<unknown>[] = [];
+    const preparation: PipelinePreparationObservation = { check: "catalog" };
     const reads = [
-      this.cmd(p, ["pipeline", "--list", "--info"]),
+      this.cmd(p, ["pipeline", "--list", "--info"], false, preparation),
       this.launchChoices(p, repository, pinned, relatedReads, year),
       this.config(p),
       this.names(path.join(this.root(p), ".goga/workflows")),
@@ -5944,7 +7030,7 @@ export class HostService extends EventEmitter {
         profile: (await this.invocation(p)).value.profile,
         executable: (await this.invocation(p)).executable,
       },
-      pipelines: parseCatalog(catalog),
+      pipelines: parsePreparationOutput(preparation, () => parseCatalog(catalog)),
       topics: choices.topics,
       branches: choices.branches,
       currentBranch: choices.currentBranch,
@@ -6030,6 +7116,7 @@ export class HostService extends EventEmitter {
   private async compose(
     p: Project,
     r: PipelineRequest,
+    beforeInfo?: () => Promise<void>,
   ): Promise<Omit<Preview, "token">> {
     let workflow: string | null = null;
     if (r.workflow !== "none") {
@@ -6043,7 +7130,7 @@ export class HostService extends EventEmitter {
             : null
           : workflowName(r.workflow);
       if (workflow && !names.includes(workflow))
-        throw new Error(tr("host.workflowNotFoundInThisProject"));
+        throw new PipelineCompositionValidation(tr("host.workflowNotFoundInThisProject"));
     }
     const explicit =
       r.profile ||
@@ -6056,7 +7143,7 @@ export class HostService extends EventEmitter {
       explicit &&
       !(await this.profiles(p)).some((x) => x.name === explicit)
     )
-      throw new Error(
+      throw new PipelineCompositionValidation(
         tr("host.theSelectedProfileIsMissingRefreshTheProfileList"),
       );
     let profile = workflow
@@ -6068,33 +7155,68 @@ export class HostService extends EventEmitter {
       );
       profile = peekWorkflowProfile(text ?? "");
     }
+    await beforeInfo?.();
+    const preparation: PipelinePreparationObservation = { check: "composition" };
     const output = await this.cmd(
       p,
       pipelineArgs({ ...r, profile: explicit }, true),
+      false,
+      preparation,
     );
-    return { stages: parseCard(output), workflow, profile };
+    return { stages: parsePreparationOutput(preparation, () => parseCard(output)), workflow, profile };
+  }
+  /** Background inspection is not a submitted launch. Record only an actual
+   * preparation failure, independent of any later Run or Assistant session. */
+  private async failPipelinePreparation(
+    scope: ScopeRef,
+    generation: symbol | undefined,
+    check: PipelinePreparationCheck,
+    error: unknown,
+  ): Promise<never> {
+    if (!generation || readSignal()?.aborted || error instanceof RunnerShutdownError ||
+        error instanceof PipelineCompositionValidation) throw error;
+    const attempt = await this.beginScopedDiagnostic(scope, "run.pipeline.prepare", "background", undefined, generation);
+    if (readSignal()?.aborted) throw error;
+    const observed = error instanceof GogaCommandFailure ? error.preparation : undefined;
+    const invocation = error instanceof GogaCommandFailure && observed?.check === check ? error.invocation : undefined;
+    const pipelinePreparation: DesktopPipelinePreparationEvidence =
+      observed?.check === check ? observed : { check, result: "other-failure" };
+    const ref = this.finishScopedDiagnostic(attempt, {
+      phase: "prepare", outcome: "failed",
+      errorCode: pipelinePreparation.result === "exited" ? "command-failed" :
+        pipelinePreparation.result === "spawn-failed" ? "start-failed" : "operation-failed",
+      pipelinePreparation,
+      ...(invocation && { invocation }),
+    });
+    if (ref && error instanceof Error) throw new PipelineLaunchDiagnosticError(error.message, ref, scope);
+    throw error;
   }
   async preview(request: PipelinePreviewRequest): Promise<Preview> {
+    const scope = this.parseScope(request?.context ?? request?.projectId);
+    const diagnosticGeneration = this.diagnostics?.generation;
     if (request?.formReadId) {
-      const scope = this.parseScope(request.context ?? request.projectId);
       const hint = this.formReads.claim(request.formReadId, scope, "preview");
-      return this.formSnapshot(scope, hint, "preview", project => this.previewWithSettings(request, project));
+      return this.formSnapshot(scope, hint, "preview", project => this.previewWithSettings(request, scope, diagnosticGeneration, project));
     }
-    return this.snapshot(request?.context ?? request?.projectId, () =>
-      this.previewWithSettings(request),
+    return this.snapshot(scope, () =>
+      this.previewWithSettings(request, scope, diagnosticGeneration),
     );
   }
   private async previewWithSettings(
     request: PipelineRequest,
+    scope: ScopeRef,
+    diagnosticGeneration: symbol | undefined,
     formProject?: Project,
   ): Promise<Preview> {
     const r = this.normalize(request),
       p = formProject ?? await this.project(r.projectId);
     const epoch = this.context.getStore()!.catalogEpoch;
     this.assertCatalog(epoch);
-    const before = await this.fingerprint(p, !!formProject);
-    const composed = await this.compose(p, r);
-    if (before !== (await this.fingerprint(p, !!formProject)))
+    const failure = (error: unknown) => this.failPipelinePreparation(scope, diagnosticGeneration, "composition", error);
+    const before = await this.fingerprint(p, !!formProject).catch(failure);
+    const composed = await this.compose(p, r).catch(failure);
+    const after = await this.fingerprint(p, !!formProject).catch(failure);
+    if (before !== after)
       throw new Error(
         tr("host.definitionsChangedDuringPreviewRefreshThePreview"),
       );
@@ -6104,7 +7226,11 @@ export class HostService extends EventEmitter {
   }
   private publicRun(run: Run): Run {
     const { process: _private, ...visible } = run;
-    return structuredClone(visible);
+    return structuredClone({ ...visible, ...this.runFailureFields(run) });
+  }
+  private runFailureFields(run: Run): Pick<Run, "diagnosticRef"> {
+    const ref = this.runExecutionFailures.get(run) ?? this.pipelineLaunchFailures.get(run);
+    return ref ? { diagnosticRef: ref.errorRef } : {};
   }
   hasRun(id: string): boolean {
     return this.runList.some((run) => run.id === id);
@@ -6114,7 +7240,10 @@ export class HostService extends EventEmitter {
   }
   /** Navigation, dashboards and notifications observe lifecycle, not raw journal content. */
   runCatalog(): Run[] {
-    return this.runList.map(({ process: _private, output: _output, ...row }) => structuredClone(row));
+    return this.runList.map(run => {
+      const { process: _private, output: _output, ...row } = run;
+      return structuredClone({ ...row, ...this.runFailureFields(run) });
+    });
   }
   private publishRunOutput(run: Run, output: RunOutput, end: number) {
     run.output = output;
@@ -6309,18 +7438,251 @@ export class HostService extends EventEmitter {
       ? this.key(p)
       : "local-folder:" + (await realpath(this.root(p)));
   }
+  private async beginPipelineDiagnostic(
+    diagnostic: PipelineLaunchDiagnostic | undefined,
+    project: Project,
+  ) {
+    if (!diagnostic || diagnostic.attempt || !this.diagnostics) return;
+    const binding = this.binding(project);
+    const scope = binding ? worktreeContextRef(binding) : project.id;
+    const owner = await this.diagnosticOwner(scope);
+    if (!owner) return;
+    try {
+      const id = randomUUID();
+      diagnostic.attempt = this.diagnostics.begin({
+        owner, operationKey: "run.pipeline.launch", origin: "user", attemptId: id,
+      }, diagnostic.generation);
+      if (diagnostic.attempt) {
+        diagnostic.id = id;
+        diagnostic.scope = scope;
+        diagnostic.owner = owner;
+      }
+    } catch { /* A diagnostic failure must never block launch. */ }
+  }
+
+  private pipelineDiagnosticStage(
+    diagnostic: PipelineLaunchDiagnostic,
+    phase: DesktopDiagnosticPhase,
+    progressed = false,
+  ) {
+    diagnostic.progressed ||= progressed;
+    try { this.diagnostics?.stage(diagnostic.attempt, { phase, outcome: "succeeded" }); } catch {
+      // A diagnostic failure must never change launch or recovery.
+    }
+  }
+
+  private finishPipelineDiagnostic(
+    diagnostic: PipelineLaunchDiagnostic,
+    outcome: "succeeded" | "failed" | "partial" | "unconfirmed",
+    errorCode?: DesktopDiagnosticErrorCode,
+  ) {
+    try {
+      const { phase } = diagnostic;
+      const fact: Parameters<DesktopDiagnosticsJournal["finish"]>[1] =
+        outcome === "succeeded" ? { phase, outcome }
+        : outcome === "unconfirmed" ? { phase, outcome }
+        : { phase, outcome, errorCode: errorCode ?? "operation-failed" as const };
+      return this.diagnostics?.finish(diagnostic.attempt, fact);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private finishRunLaunchDiagnostic(run: Run, status: "running" | "failed" | "stopped") {
+    const diagnostic = this.pipelineLaunchDiagnostics.get(run.id);
+    if (!diagnostic) return;
+    this.pipelineLaunchDiagnostics.delete(run.id);
+    if (status === "running") {
+      this.finishPipelineDiagnostic(diagnostic, "succeeded");
+      if (diagnostic.owner) {
+        try {
+          const execution = this.diagnostics?.begin({
+            owner: diagnostic.owner,
+            operationKey: "run.pipeline.execute",
+            origin: "background",
+          }, diagnostic.generation);
+          if (execution) this.runExecutionDiagnostics.set(run, execution);
+        } catch { /* Diagnostics never affect the live run. */ }
+      }
+    } else if (status === "stopped") {
+      this.finishPipelineDiagnostic(diagnostic, "unconfirmed");
+    } else {
+      const ref = this.finishPipelineDiagnostic(
+        diagnostic,
+        diagnostic.progressed ? "partial" : "failed",
+        diagnostic.startupError ?? "dashboard-not-opened",
+      );
+      if (ref) this.pipelineLaunchFailures.set(run, ref);
+    }
+  }
+
+  /** Main-only live lookup: the regular run history does not store diagnostic metadata. */
+  pipelineLaunchFailure(runId: string): DesktopDiagnosticErrorRef | undefined {
+    const run = this.runList.find((candidate) => candidate.id === runId);
+    return run ? this.pipelineLaunchFailures.get(run) : undefined;
+  }
+
+  private runDiagnosticScope({ context, projectId }: Run): ScopeRef {
+    if (!context) return projectId;
+    const { path: _path, repositoryKey: _key, ...scope } = context;
+    return scope;
+  }
+
+  private async beginScopedDiagnostic(
+    scope: ScopeRef,
+    operationKey: DesktopDiagnosticOperation,
+    origin: "user" | "background",
+    attemptId?: string,
+    generation = this.diagnostics?.generation,
+  ) {
+    const journal = this.diagnostics;
+    if (!journal || generation !== journal.generation) return;
+    try {
+      const owner = await this.diagnosticOwner(scope);
+      if (owner) return journal.begin({ owner, operationKey, origin, attemptId }, generation);
+    } catch { /* Diagnostics never affect the operation. */ }
+  }
+
+  private finishScopedDiagnostic(
+    attempt: DesktopDiagnosticAttempt | undefined,
+    fact: Parameters<DesktopDiagnosticsJournal["finish"]>[1],
+  ) {
+    try { return this.diagnostics?.finish(attempt, fact); }
+    catch { return undefined; }
+  }
+
+  desktopDiagnosticGeneration(): symbol | undefined {
+    return this.diagnostics?.generation;
+  }
+
+  /** Already admitted Main request or an observed native/business failure.
+   * The renderer cannot supply a raw error, reason or method to this boundary. */
+  async recordDesktopFailure(
+    scope: ScopeRef | null, method: string, error: unknown, target?: string,
+    outcome: "failed" | "partial" = "failed", generation = this.diagnostics?.generation,
+    expectedOwner?: string,
+  ): Promise<string | undefined> {
+    const journal = this.diagnostics;
+    if (!journal || generation !== journal.generation || readSignal()?.aborted ||
+        !desktopDiagnosticRequestMethodSchema.safeParse(method).success) return;
+    try {
+      const observedFailure = observeDesktopFailure(error);
+      if (!observedFailure) return;
+      await journal.ready();
+      const identity = await this.assistantOwner(scope);
+      const owner = desktopDiagnosticOwner(scope,identity);
+      if (!owner || (expectedOwner !== undefined && identity !== expectedOwner) ||
+          journal.generation !== generation || readSignal()?.aborted) return;
+      const candidate = target === undefined ? undefined : desktopDiagnosticTargetSchema.safeParse(target);
+      const secret = candidate?.success && (hasKnownAssistantCredential(candidate.data) ||
+        protectedAssistantEnvValues(Object.fromEntries(Object.entries(process.env)
+          .filter((row): row is [string,string] => typeof row[1] === "string")))
+          .some(value => value && candidate.data.includes(value)));
+      const command = observedDesktopCommand(error);
+      const attempt = journal.begin({
+        owner, operationKey:"desktop.request", origin:method.startsWith("execute") ? "user" : "background",
+      },generation);
+      return journal.finish(attempt,{
+        phase:"execute",outcome,errorCode:"operation-failed", observedFailure,
+        invocation:{kind:"request",method,...(candidate?.success && !secret && {target:candidate.data}),
+          ...(command && {command})},
+      })?.errorRef;
+    } catch {
+      // Receiving a usable diagnostic must never change the failed operation.
+      return;
+    }
+  }
+
+  async verifyDesktopFailure(scope: ScopeRef | null, ref: string): Promise<boolean> {
+    const journal = this.diagnostics;
+    if (!journal) return false;
+    try {
+      await journal.ready();
+      return journal.canDiagnose(desktopDiagnosticOwner(scope,await this.assistantOwner(scope)),ref);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Used only from trusted Main producers, never called from renderer input directly. */
+  beginDashboardDiagnostic(
+    scope: ScopeRef,
+    operation: "run.dashboard.attach" | "run.dashboard.load" | "run.dashboard.refresh" | "run.dashboard.restore",
+    origin: "user" | "background" = "user",
+  ) {
+    return this.beginScopedDiagnostic(scope, operation, origin);
+  }
+
+  beginRunDashboardDiagnostic(id: string, operation: "run.dashboard.restore" | "run.dashboard.refresh") {
+    const run = this.runList.find(candidate => candidate.id === id);
+    if (!run || run.status !== "running" || run.kind === "build" ||
+        run.recovery === "unverified" || this.stopFlights.has(id) || this.shutdownAdmission)
+      return Promise.resolve(undefined);
+    const admitted = operation === "run.dashboard.restore"
+      ? run.dashboardRecoveryVersion === 1 && !!this.recovery && !!run.process
+      : !!run.url;
+    return admitted
+      ? this.beginDashboardDiagnostic(this.runDiagnosticScope(run), operation)
+      : Promise.resolve(undefined);
+  }
+
+  finishDashboardDiagnostic(
+    attempt: DesktopDiagnosticAttempt | undefined,
+    outcome: "succeeded" | "failed" | "unconfirmed",
+    invocation?: DesktopDiagnosticInvocation,
+  ) {
+    return this.finishScopedDiagnostic(attempt, outcome === "failed"
+      ? { phase: "dashboard", outcome, errorCode: "dashboard-load-failed", ...(invocation && {invocation}) }
+      : { phase: "dashboard", outcome, ...(invocation && {invocation}) });
+  }
+
+  private async recordedPipelineLaunch(
+    perform: (diagnostic?: PipelineLaunchDiagnostic) => Promise<Run>,
+  ): Promise<Run> {
+    if (!this.diagnostics) return perform();
+    const diagnostic: PipelineLaunchDiagnostic = {
+      generation: this.diagnostics.generation, phase: "prepare",
+    };
+    try {
+      return await perform(diagnostic);
+    } catch (error) {
+      if (!diagnostic.attempt) throw error;
+      if (diagnostic.notStarted && !diagnostic.progressed) {
+        this.finishPipelineDiagnostic(diagnostic, "unconfirmed");
+        throw error;
+      }
+      if (diagnostic.id) this.pipelineLaunchDiagnostics.delete(diagnostic.id);
+      const ref = this.finishPipelineDiagnostic(
+        diagnostic,
+        diagnostic.progressed ? "partial" : "failed",
+        diagnostic.phase === "spawn" ? "start-failed" : "operation-failed",
+      );
+      if (ref) {
+        const run = this.runList.find((candidate) => candidate.id === diagnostic.id);
+        if (run) this.pipelineLaunchFailures.set(run, ref);
+        // The settings boundary has already sanitized the user-facing error.
+        throw new PipelineLaunchDiagnosticError(
+          error instanceof Error ? error.message : tr("host.theGogaOperationFailed"),
+          ref,
+          diagnostic.scope,
+        );
+      }
+      throw error;
+    }
+  }
+
   async launch(request: LaunchRequest): Promise<Run> {
     this.assertLaunchAllowed();
     if (request?.update !== undefined && typeof request.update !== "boolean")
       throw new Error(tr("host.invalidUpdateOption"));
     return this.operation(() =>
-      this.exclusive(request?.projectId, () =>
+      this.exclusive(request?.projectId, () => this.recordedPipelineLaunch((diagnostic) =>
         this.snapshot(
           request?.context ?? request?.projectId,
-          () => this.launchWithSettings(request),
+          () => this.launchWithSettings(request, undefined, diagnostic),
           false,
         ),
-      ),
+      )),
     );
   }
   /** Repeat choices, not a cached launch request or a second launch implementation. */
@@ -6341,7 +7703,8 @@ export class HostService extends EventEmitter {
         revision: source.context.revision,
       } : undefined;
       const scope = context ?? source.projectId;
-      return this.operation(() => this.exclusive(source.projectId, () => this.snapshot(scope, async () => {
+      return this.operation(() => this.exclusive(source.projectId, () => this.recordedPipelineLaunch((diagnostic) =>
+        this.snapshot(scope, async () => {
         this.assertLaunchAllowed();
         if (!this.runList.includes(source)) throw Error(tr("host.theOriginalRunWasAlreadyClosed"));
         if (["starting", "running"].includes(source.status) || source.recovery === "unverified" || this.children.has(id) || this.stopFlights.has(id))
@@ -6359,15 +7722,19 @@ export class HostService extends EventEmitter {
           topic: source.topic ? { mode: "existing", topic: source.topic, branch: source.branch } : { mode: "none" },
           task: "",
           confirmEmptyTask: false,
-        }, source.taskSnapshot?.year);
-      }, false)));
+        }, source.taskSnapshot?.year, diagnostic);
+      }, false))));
     }).finally(() => {
       if (this.pipelineRepeatFlights.get(id) === operation) this.pipelineRepeatFlights.delete(id);
     });
     this.pipelineRepeatFlights.set(id, operation);
     return operation;
   }
-  private async launchWithSettings(request: LaunchRequest, taskYear?: string): Promise<Run> {
+  private async launchWithSettings(
+    request: LaunchRequest,
+    taskYear?: string,
+    diagnostic?: PipelineLaunchDiagnostic,
+  ): Promise<Run> {
     this.assertLaunchAllowed();
     assertEnvironmentTransport(this.context.getStore()!.document.value.env);
     if (typeof request?.clean !== "boolean")
@@ -6406,7 +7773,7 @@ export class HostService extends EventEmitter {
     const previous = this.locks.get(key) ?? Promise.resolve();
     const next = previous
       .catch(() => {})
-      .then(() => this.prepare(p, key, r, request, taskYear));
+      .then(() => this.prepare(p, key, r, request, taskYear, diagnostic));
     this.locks.set(key, next);
     try {
       return await next;
@@ -6419,6 +7786,7 @@ export class HostService extends EventEmitter {
     primary: Project,
     pipeline: PipelineRequest,
     request: LaunchRequest,
+    diagnostic?: PipelineLaunchDiagnostic,
   ): Promise<Run> {
     if (request.topic.mode !== "new" || this.binding(primary))
       throw Error(tr("host.createNewTopicsFromTheOriginalProject"));
@@ -6438,6 +7806,10 @@ export class HostService extends EventEmitter {
       year: String(new Date().getFullYear()),
       branch: request.topic.name,
       baseRef: base,
+    }).catch(async (error: unknown) => {
+      // No clone was returned as ready; never infer topic ownership from the name.
+      await this.beginPipelineDiagnostic(diagnostic, primary);
+      throw error;
     });
     try {
       await this.assertSettings(primary.id);
@@ -6446,6 +7818,8 @@ export class HostService extends EventEmitter {
         context,
         async () => {
           const scoped = { ...pipeline, context };
+          await this.beginPipelineDiagnostic(diagnostic, this.context.getStore()!.scopedProject);
+          if (diagnostic?.attempt) this.pipelineDiagnosticStage(diagnostic, "prepare", true);
           const task = await this.readTopicTaskWithSettings(
             {
               projectId: primary.id,
@@ -6466,7 +7840,7 @@ export class HostService extends EventEmitter {
             expectedBranch: owner.branch,
             confirmBranchSwitch: false,
             taskVersion: task.version,
-          });
+          }, undefined, diagnostic);
         },
         false,
       );
@@ -6482,6 +7856,7 @@ export class HostService extends EventEmitter {
     r: PipelineRequest,
     request: LaunchRequest,
     taskYear?: string,
+    diagnostic?: PipelineLaunchDiagnostic,
   ): Promise<Run> {
     this.check();
     this.assertRunAdmission(p, key, "pipeline");
@@ -6636,7 +8011,7 @@ export class HostService extends EventEmitter {
         this.check();
         await assertBranch(current);
         await this.assertSettings(p.id);
-        return this.launchNewTopicInClone(p, r, request);
+        return this.launchNewTopicInClone(p, r, request, diagnostic);
       } else if (selection.mode === "none") {
         // Primary checkout only: no topic lookup, task write, clone or checkout.
         branch = current;
@@ -6691,21 +8066,27 @@ export class HostService extends EventEmitter {
             );
           await assertBranch(current);
           await this.assertSettings(p.id);
+          await this.beginPipelineDiagnostic(diagnostic, p);
           await this.cmd(
             p,
             ["switch", "--no-overwrite-ignore", "--", branch],
             true,
           );
           mutated = true;
+          if (diagnostic?.attempt) this.pipelineDiagnosticStage(diagnostic, "prepare", true);
         }
       }
       this.check();
       await assertBranch(branch);
       // Preview is presentation only. Compose the chosen command against the
       // current checkout rather than comparing it to a cached admission token.
-      const composed = await this.compose(p, r);
-      if (!composed.stages.length)
+      const composed = await this.compose(
+        p, r, diagnostic ? () => this.beginPipelineDiagnostic(diagnostic, p) : undefined,
+      );
+      if (!composed.stages.length) {
+        if (diagnostic) diagnostic.notStarted = true;
         throw Error(tr("host.cannotLaunchWithNoStagesSelected"));
+      }
       this.check();
       await assertBranch(branch);
       if (
@@ -6739,6 +8120,7 @@ export class HostService extends EventEmitter {
           throw error;
         }
         mutated = true;
+        if (diagnostic?.attempt) this.pipelineDiagnosticStage(diagnostic, "prepare", true);
         const written = await readWorkingTask(this.root(p), taskSnapshot.path);
         if (!written.exists || written.text !== request.task)
           throw Error(
@@ -6772,7 +8154,7 @@ export class HostService extends EventEmitter {
       const effective =
         r.profile || (r.profileMode === "auto" ? "" : invocation.value.profile);
       const run: Run = {
-        id: randomUUID(),
+        id: diagnostic?.id ?? randomUUID(),
         ...(this.binding(p)
           ? {
               context: {
@@ -6809,12 +8191,14 @@ export class HostService extends EventEmitter {
           branch,
         };
       await this.validateBinding(p);
+      if (diagnostic?.attempt) this.pipelineDiagnosticStage(diagnostic, "prepare");
       this.localRunAdmissions.add(run);
       this.addActiveRun(key, run.id);
       this.runList.push(run);
       let child: ChildProcessWithoutNullStreams;
       try {
         await this.persistRuns();
+        if (diagnostic) diagnostic.phase = "spawn";
         child = await this.startRun(
           run,
           p,
@@ -6853,6 +8237,12 @@ export class HostService extends EventEmitter {
       const output = captureRunOutput(child, secrets, (snapshot,end) =>
         this.publishRunOutput(run,snapshot,end),
       );
+      if (diagnostic?.attempt) {
+        // A recovered supervisor is acknowledged before its payload is admitted.
+        // Neither this return nor IPC resolution proves that Goga started.
+        diagnostic.phase = "startup";
+        this.pipelineLaunchDiagnostics.set(run.id, diagnostic);
+      }
       const cancelWatch = watchDashboard(child, {
         timeoutMs: null, // One host deadline also covers actual embedded browser load.
         onReady: (url) => {
@@ -6862,6 +8252,10 @@ export class HostService extends EventEmitter {
             this.stopFlights.has(run.id)
           )
             return;
+          if (diagnostic?.attempt) {
+            this.pipelineDiagnosticStage(diagnostic, "startup", true);
+            diagnostic.phase = "dashboard";
+          }
           run.url = url;
           this.emitRuns();
         },
@@ -6882,6 +8276,12 @@ export class HostService extends EventEmitter {
             ).catch(() => {});
         },
         onFailure: (error) => {
+          // A direct child that was never assigned a PID failed before spawn.
+          // A supervisor PID is not proof about the payload.
+          if (diagnostic?.phase === "startup" && !run.process && child.pid === undefined) {
+            diagnostic.phase = "spawn";
+            diagnostic.startupError = "start-failed";
+          }
           void this.terminateOwned(run.id, "failed", error.message).catch(
             () => {},
           );
@@ -7240,13 +8640,27 @@ export class HostService extends EventEmitter {
     entry.timer = null;
     run.dashboardOpened = true;
     run.status = "running";
+    this.finishRunLaunchDiagnostic(run, "running");
     this.emitRuns();
     return true;
   }
-  async dashboardFailed(id: string, error: string): Promise<void> {
+  async dashboardFailed(id: string, error: string): Promise<DesktopDiagnosticErrorRef | undefined> {
     const run = this.runList.find((r) => r.id === id);
-    if (run?.status === "starting" && !run.dashboardOpened)
-      await this.terminateOwned(id, "failed", error);
+    if (!run || run.kind === "build" || !run.url || run.error || this.stopFlights.has(id)) return;
+    if (run.status === "starting" && !run.dashboardOpened) {
+      const diagnostic = this.pipelineLaunchDiagnostics.get(id);
+      // Native load failure only classifies the stage once endpoint readiness is confirmed.
+      if (diagnostic?.phase === "dashboard")
+        diagnostic.startupError = "dashboard-load-failed";
+      // A separate failure stopping the child must not hide the native load error.
+      await this.terminateOwned(id, "failed", error).catch(() => {});
+      return this.pipelineLaunchFailures.get(run);
+    }
+    if (run.status !== "running" || run.recovery === "unverified" || this.shutdownAdmission) return;
+    const attempt = await this.beginDashboardDiagnostic(this.runDiagnosticScope(run), "run.dashboard.load", "background");
+    const stillRunning = this.runList.includes(run) && run.status === "running" && !this.stopFlights.has(id) &&
+      !this.shutdownAdmission;
+    return this.finishDashboardDiagnostic(attempt, stillRunning ? "failed" : "unconfirmed");
   }
   private expireStartup(id: string) {
     const run = this.runList.find((r) => r.id === id);
@@ -7325,6 +8739,22 @@ export class HostService extends EventEmitter {
       return;
     }
     const run = this.runList.find((r) => r.id === id)!;
+    if (status === "failed" || status === "stopped") {
+      const diagnostic = this.pipelineLaunchDiagnostics.get(id);
+      if (diagnostic && failureReason?.kind === "dashboard-timeout")
+        diagnostic.startupError = "dashboard-timeout";
+      this.finishRunLaunchDiagnostic(run, status);
+    }
+    const execution = this.runExecutionDiagnostics.get(run);
+    this.runExecutionDiagnostics.delete(run);
+    if (execution) {
+      const spawnFailure = failureReason?.kind === "build-spawn";
+      const phase = spawnFailure ? "spawn" : "execute";
+      const ref = this.finishScopedDiagnostic(execution, status === "failed"
+        ? { phase, outcome: "failed", errorCode: spawnFailure ? "start-failed" : "command-failed" }
+        : { phase, outcome: status === "exited" ? "succeeded" : "unconfirmed" });
+      if (ref) this.runExecutionFailures.set(run, ref);
+    }
     const safe = (value: string) => {
       let text = stripVTControlCharacters(value);
       for (const secret of [...entry.secrets].sort(
@@ -7518,6 +8948,7 @@ export class HostService extends EventEmitter {
               entry.child.unref();
               this.children.delete(run.id);
             }
+            this.finishRunLaunchDiagnostic(run, "stopped");
             run.recovery = "confirmed";
             this.detachedRuns.add(run.id);
           }
@@ -7571,6 +9002,7 @@ export class HostService extends EventEmitter {
       flight.controller.abort();
     this.disposed = true;
     try {
+      await this.navigation.dispose();
       await this.projectCreation.dispose();
       await this.runner.dispose?.();
       clearInterval(this.recoveryPoll);
@@ -7582,6 +9014,7 @@ export class HostService extends EventEmitter {
   }
   async dispose(): Promise<void> {
     this.disposed = true;
+    await this.navigation.dispose();
     await this.projectCreation.dispose();
     clearInterval(this.recoveryPoll);
     for (const flight of this.dashboardFlights.values())

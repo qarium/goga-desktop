@@ -25,6 +25,7 @@ it("exposes only narrow terminal capabilities and removable subscriptions withou
   expect(Object.keys(state.api).sort()).toEqual(
     [
       "ack",
+      "excerpt",
       "fault",
       "input",
       "link",
