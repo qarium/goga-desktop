@@ -10,6 +10,10 @@ on:
         required: true
         type: string
         default: v0.1.51
+      native_opencode_candidate:
+        description: "Build and test the native OpenCode candidate on Apple Silicon (never publish)"
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -61,12 +65,14 @@ jobs:
           - arch: x64
             runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    # Cold packaging builds gopls; both released backends then exercise F12 from the mounted DMG.
+    timeout-minutes: 40
     env:
       EXPECTED_ARCH: ${{ matrix.arch }}
       GOGA_RELEASE_REPORT_DIR: ${{ github.workspace }}/work/release-report
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
       GOGA_TOPIC_READONLY_CLI: /nonexistent/disabled
+      GOGA_BUILD_NATIVE_OPENCODE: ${{ github.event_name == 'workflow_dispatch' && inputs.native_opencode_candidate && matrix.arch == 'arm64' && '1' || '0' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -114,17 +120,24 @@ jobs:
       - name: Install locked dependencies
         run: node scripts/release-step.mjs install
       - run: npm run release:version
+      - name: Prepare pinned native OpenCode candidate
+        if: env.GOGA_BUILD_NATIVE_OPENCODE == '1'
+        run: node scripts/prepare-opencode-native.mjs
       - name: Build native application
         run: node scripts/release-step.mjs build
       - name: Package only this native architecture, without publishing
         run: node scripts/release-step.mjs package
-      - name: Verify mounted DMG, signature, native runtime, versions and isolated UI
+      - name: Verify mounted DMG, signature, native runtime and Python/Go navigation in the isolated UI
+        shell: bash
         run: |
+          # The synthetic Go module needs a project SDK, not a preinstalled gopls.
+          NAVIGATION_GO_BINARY="$(command -v go)" || { echo "Missing Go SDK for the navigation fixture" >&2; exit 1; }
+          export NAVIGATION_GO_BINARY
           VERSION="$(node scripts/release-version.mjs --check)"
           node scripts/verify-dmg.mjs "release/Goga-Desktop-$VERSION-$EXPECTED_ARCH.dmg" "$EXPECTED_ARCH" --ui
           mkdir -p work/release-artifact
           cp "release/Goga-Desktop-$VERSION-$EXPECTED_ARCH.dmg" work/release-artifact/
-        timeout-minutes: 4
+        timeout-minutes: 10
       - name: Upload release diagnostics
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

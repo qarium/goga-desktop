@@ -3,6 +3,8 @@ import { FailureHelp } from "./assistant/FailureHelp";
 import { HintButton } from "./ActionHint";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
+import { topicNameError } from "../shared/topic-name";
+import { applyTopicNameInput } from "./topic-name-input";
 import { Trash2 } from "lucide-react";
 import { TopicsRemovalDialog } from "./TopicsRemovalDialog";
 import { LayoutGrid, List } from "lucide-react";
@@ -1029,6 +1031,8 @@ function TopicCreate({
   );
   const [done, setDone] = useState(false);
   const operation = useTopicOperation(key, onChanged, onBusy);
+  const nameHintId = useId();
+  const nameError = topicNameError(draft.branch);
   const taskHintId = useId();
   const taskMissing = !draft.task.trim();
   function edit(patch: Partial<TopicCreateDraft>) {
@@ -1052,7 +1056,7 @@ function TopicCreate({
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (taskMissing) return;
+              if (nameError || taskMissing) return;
               void operation.prepare({
                 projectId: project.id,
                 year: board.year,
@@ -1070,10 +1074,14 @@ function TopicCreate({
                   autoComplete="off"
                   placeholder="feature/my-topic"
                   value={draft.branch}
-                  onChange={(e) => edit({ branch: e.target.value })}
+                  aria-invalid={!!draft.branch && !!nameError}
+                  aria-describedby={nameHintId}
+                  onChange={(e) => applyTopicNameInput(e.currentTarget, branch => edit({ branch }))}
                 />
               </label>
-              <p className="hint">{tr("topics.theTopicNameWillBeDerivedFromThe")}</p>
+              <p className="hint" id={nameHintId}>
+                {tr(draft.branch && nameError ? nameError : "topics.theTopicNameWillBeDerivedFromThe")}
+              </p>
               <label>{tr("topics.task")}<textarea
                   rows={5}
                   required
@@ -1119,7 +1127,7 @@ function TopicCreate({
               </p>
               <div className="form-actions">
                 <button type="button" onClick={onClose}>{tr("launch.cancel")}</button>
-                <button type="submit" className="primary" disabled={taskMissing}>
+                <button type="submit" className="primary" disabled={!!nameError || taskMissing}>
                   {operation.busy ? tr("topics.checking") : tr("topics.continue")}
                 </button>
               </div>

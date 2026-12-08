@@ -108,6 +108,7 @@
     "tests/assistant-live-answer.test.ts",
     "tests/assistant-claude-custom-broker.test.ts",
     "tests/assistant-claude-native-output.test.ts",
+    "tests/assistant-claude-native-workspace.test.ts",
     "tests/assistant-claude-native-web-fetch-messages.test.ts",
     "tests/assistant-claude-native-web-fetch.test.ts",
     "tests/assistant-claude-native-web-qualification.test.ts",

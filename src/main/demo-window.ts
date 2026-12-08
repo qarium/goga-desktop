@@ -54,7 +54,12 @@ export function createWindowDemonstrations(
         return execute({ action: op.op, showId, tabId: op.tabId });
       if (op.op === "reload") return execute({ action: "reload", showId });
       if (op.op === "navigate")
-        return execute({ action: "navigate", showId, url: op.url });
+        return execute({
+          action: "navigate",
+          showId,
+          url: op.url,
+          ...(op.newTab ? { newTab: true } : {}),
+        });
       throw Error(t("native.demoBadCommand"));
     },
   });

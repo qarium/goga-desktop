@@ -13,7 +13,7 @@ import {
 } from "../shared/dashboard-viewport";
 import {
   overviewDirectorySchema,
-  overviewPathSchema,
+  overviewPathSchema, overviewPageVersionSchema, overviewOffsetSchema, overviewPageAnchorSchema, overviewSearchQuerySchema, overviewSearchDirectionSchema,
   overviewTextSchema,
   overviewVersionSchema,
   overviewKindSchema,
@@ -662,6 +662,7 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
     const input = topicContextRefSchema.parse(ref);
     return readCall(input, () => d.service.resolveTopicConflictContext(input));
   });
+  handle("copy-project-path", (projectId) => d.service.copyProjectPath(id.parse(projectId)));
   handle("copy-topic-context-path", (ref) =>
     d.service.copyTopicContextPath(topicContextRefSchema.parse(ref)),
   );
@@ -1059,6 +1060,18 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
     const input = scopeRefSchema.parse(scope);
     const relativePath = overviewPathSchema.parse(p);
     return readCall(input, () => d.service.readOverviewFile(input, relativePath), relativePath);
+  });
+  handleRead("readOverviewPage", (scope, p, v, start, side) => {
+    const input = scopeRefSchema.parse(scope);
+    const file = overviewPathSchema.parse(p), version = overviewPageVersionSchema.parse(v);
+    const offset = overviewOffsetSchema.parse(start), anchor = overviewPageAnchorSchema.parse(side);
+    return readCall(input, () => d.service.readOverviewPage(input, file, version, offset, anchor), file);
+  });
+  handleRead("searchOverviewFile", (scope, p, v, q, from, dir) => {
+    const input = scopeRefSchema.parse(scope);
+    const file = overviewPathSchema.parse(p), version = overviewPageVersionSchema.parse(v);
+    const query = overviewSearchQuerySchema.parse(q), offset = overviewOffsetSchema.parse(from), direction = overviewSearchDirectionSchema.parse(dir);
+    return readCall(input, () => d.service.searchOverviewFile(input, file, version, query, offset, direction), file);
   });
   handle("save-overview-file", (scope, p, text, version) =>
     d.service.saveOverviewFile(

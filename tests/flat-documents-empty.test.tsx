@@ -140,6 +140,26 @@ describe.each(["pipeline", "workflow", "profile"] as const)(
         expect(container.querySelector(".yaml-code-editor")).not.toBeNull(),
       );
     });
+    it("closes only the editor and reopens the unsaved file from the catalog", async () => {
+      const f = setup();
+      f.list.mockResolvedValue([file]);
+      const { container } = f.show();
+      const row = await screen.findByRole("button", { name: `Файл ${file.path}` });
+      fireEvent.click(row);
+      const close = await screen.findByRole("button", { name: `Закрыть файл ${file.path}` });
+      act(() => f.store.edit(source, "# local edit\n"));
+      fireEvent.click(close);
+      expect(screen.getByRole("heading", { name: choose })).toBeTruthy();
+      expect(row.getAttribute("aria-pressed")).toBe("false");
+      await waitFor(() => expect(document.activeElement).toBe(row));
+      expect(container.querySelector(".yaml-code-editor")).toBeNull();
+      fireEvent.click(row);
+      await waitFor(() =>
+        expect(container.querySelector(".yaml-code-editor")?.shadowRoot?.textContent).toContain("# local edit"),
+      );
+      expect(f.read).toHaveBeenCalledTimes(1);
+      expect(f.save).not.toHaveBeenCalled();
+    });
     it("keeps one empty card with the creation form then switches to a memory draft before Save", async () => {
       const f = setup(),
         { container } = f.show();

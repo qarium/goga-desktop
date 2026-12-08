@@ -55,9 +55,9 @@ it("keeps a compact project header with Runs and Launch actions and settings in 
   expect(
     within(header).queryByRole("button", { name: "Настройки" }),
   ).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
-  expect(await screen.findByRole("heading", { name: "Проект" })).toBeTruthy();
-  const home = screen.getByRole("button", { name: "Проект" });
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
+  expect(await screen.findByRole("heading", { name: "Настройки проекта" })).toBeTruthy();
+  const home = screen.getByRole("button", { name: "Настройки проекта" });
   home.focus();
   expect(document.activeElement).toBe(home);
   expect(

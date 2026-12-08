@@ -83,6 +83,32 @@ export class Demonstrations {
           : s.browser?.tabSnapshot()),
       }));
   }
+  async assistantEndpointResolution(scope: ScopeRef) {
+    const key = demoScopeKey(scope);
+    const show = [...this.activeShows.values()].find(s => s.key === key && !s.closing);
+    // Never identify a neighboring show or transfer control. Describe only
+    // the availability of the exact working copy requested by the turn.
+    if (!show || this.shutdown.signal.aborted) return { unavailable: "not-open" } as const;
+    const unavailable = () => {
+      if (this.shutdown.signal.aborted || this.activeShows.get(show.id) !== show || show.closing)
+        return "not-open" as const;
+      if (!show.published) return "starting" as const;
+      if (!show.browser?.alive()) return "not-open" as const;
+      const { slotId, phase } = this.broker.state();
+      if (slotId !== show.id) return "port-not-assigned" as const;
+      if (phase === "connected" || phase === "connecting") return "in-use" as const;
+      if (phase !== "armed") return "starting" as const;
+    };
+    const before = unavailable();
+    if (before) return { unavailable: before } as const;
+    const address = await this.broker.assistantEndpoint(show.id);
+    const after = unavailable();
+    if (after || !address) return { unavailable: after ?? "unavailable" } as const;
+    return { address } as const;
+  }
+  async assistantEndpoint(scope: ScopeRef) {
+    return (await this.assistantEndpointResolution(scope)).address;
+  }
   async showState(id: string): Promise<DemoState["shows"][number] | null> {
     const s = this.activeShows.get(id);
     if (!s?.published || s.closing || !s.browser) return null;
@@ -279,7 +305,7 @@ export class Demonstrations {
             return;
           // Dispatch under the generation guard, then wait outside the ownership queue.
           case "navigate":
-            return { s, p: navigation.navigate(cmd.url) };
+            return { s, p: navigation.navigate(cmd.url, cmd.newTab) };
           case "reload":
             return { s, p: s.browser.reload() };
           case "tab-create":

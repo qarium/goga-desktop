@@ -1,4 +1,5 @@
 {
+  "largeFileReadOnly": "Read-only: file exceeds 1 MiB",
   "contract": "Contract",
   "closeContract": "Close contract",
   "previousContract": "Previous contract",
@@ -181,5 +182,19 @@
   "navigationLanguageFallback": "Project navigation does not support this language. Looking only in this file.",
   "navigationCandidates": "Definitions in this workspace",
   "navigationMissing": "No definition was found in this workspace.",
-  "navigationCannotOpen": "Could not open the requested location."
+  "navigationCannotOpen": "Could not open the requested location.",
+  "pagedStart": "Start of file",
+  "pagedPrev": "Previous part",
+  "pagedNext": "Next part",
+  "pagedEnd": "End of file",
+  "pagedBytes": "{start}–{end} of {total} bytes",
+  "pagedPreview": "Large file preview",
+  "pagedFind": "Find in entire file",
+  "pagedFindHint": "Find exact text in the whole file (case-sensitive)",
+  "pagedPrevMatch": "Previous match",
+  "pagedNextMatch": "Next match",
+  "pagedSearching": "Searching the file…",
+  "pagedNoMatch": "No matches in this file.",
+  "pagedWrapped": "Wrapped to the other end of the file.",
+  "pagedSearchStalled": "File search could not advance. Reload the file and try again."
 }

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   createVerificationRoot,
   validateMetadata,
+  verifyPackagedNavigation,
   withMountedDmg,
 } from "../verify-dmg.mjs";
 const correct = {
@@ -250,4 +251,38 @@ test("timed-out normal detach reserves time for forced detach within the cleanup
     cleanup("hdiutil", ["detach", "-force", "/tmp/synthetic-mount"]),
     /deadline/,
   );
+});
+
+const navigationReceipts = {
+  python: ["use.py", "module.py", "deliver"],
+  golang: ["main.go", "lib/exports.go", "Deliver"],
+};
+function navigationResult(language) {
+  const [source, target, selected] = navigationReceipts[language];
+  return { language, arch: "arm64", packaged: true, back: source, realF12: source + " → " + target,
+    selected, configReads: 1, sourceFilesUnchanged: true };
+}
+
+test("mounted app must resolve both the Python and Go definition in another file", async () => {
+  const app = "/tmp/mount/Goga Desktop.app", calls = [];
+  const receipts = await verifyPackagedNavigation(app, "arm64", "/tmp/disposable", async (exe, args, options) => {
+    calls.push(args.at(-1));
+    assert.equal(exe, process.execPath);
+    assert.ok(args[0].endsWith("/overview-navigation-packaged.mjs"));
+    assert.equal(args[1], app);
+    assert.equal(options.env.HOME, "/tmp/disposable/home");
+    assert.ok(!Object.hasOwn(options.env, "GOGA_BUILD_NAVIGATION"));
+    return { stdout: JSON.stringify(navigationResult(args.at(-1))) };
+  });
+  assert.deepEqual(calls, ["python", "golang"]);
+  assert.deepEqual(receipts.map(receipt => receipt.realF12), ["use.py → module.py", "main.go → lib/exports.go"]);
+});
+
+test("mounted app verification cannot pass with a Go same-file fallback", async () => {
+  await assert.rejects(verifyPackagedNavigation("/tmp/mount/Goga Desktop.app", "arm64", "/tmp/disposable",
+    async (_exe, args) => {
+      const result = navigationResult(args.at(-1));
+      if (result.language === "golang") result.realF12 = "main.go → main.go";
+      return { stdout: JSON.stringify(result) };
+    }), /golang/);
 });

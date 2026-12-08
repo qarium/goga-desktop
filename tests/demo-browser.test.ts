@@ -397,6 +397,19 @@ it("publishes only the session-bound tab catalog, sanitizes addresses and reject
   }
   f.catalogs.set("show-secret-a", { tabs: [], activeTabId: null });
   expect(await status(a)).toMatchObject({ tabs: [], activeTabId: null });
+  for (const invalid of [
+    { op: "navigate", url: "https://fixture.invalid/", newTab: false },
+    { op: "navigate", url: a.url.href, newTab: true },
+    { op: "navigate", url: "file:///tmp/", newTab: true },
+  ])
+    expect((await send(invalid)).status).toBe(400);
+  const firstVisit = {
+    op: "navigate",
+    url: "https://fixture.invalid/",
+    newTab: true,
+  };
+  expect((await send(firstVisit)).status).toBe(204);
+  expect(f.control).toHaveBeenLastCalledWith("show-secret-a", firstVisit);
   expect((await send({ op: "tab-create" })).status).toBe(204);
 });
 
@@ -510,16 +523,39 @@ it("renders safe selectable and closable tabs above the address and follows agen
   address.value = "https://fixture.invalid/draft-for-a";
   address.dispatchEvent(new Event("input", { bubbles: true }));
   state = { url: null, tabs: [], activeTabId: null };
+  fakeFetch.mockClear();
   await poll!();
   expect(document.querySelectorAll('[role="tab"]')).toHaveLength(0);
+  expect(document.querySelector<HTMLButtonElement>("#reload")!.disabled).toBe(
+    true,
+  );
+  expect(document.querySelector<HTMLImageElement>("#frame")!.hidden).toBe(true);
+  const empty = document.querySelector<HTMLElement>("#empty")!;
+  expect(empty.hidden).toBe(false);
+  expect(empty.textContent).toBe(
+    "Нет открытых вкладок. Введите адрес или откройте вкладку.",
+  );
+  expect(fakeFetch.mock.calls.some(([request]) => request === "next")).toBe(
+    false,
+  );
   expect(
     document.querySelector<HTMLButtonElement>('[aria-label="Новая вкладка"]')!
       .disabled,
   ).toBe(false);
   expect(address.value).toBe("");
+  address.value = "https://fixture.invalid/first-page";
+  document.querySelector("form")!.dispatchEvent(
+    new Event("submit", { bubbles: true, cancelable: true }),
+  );
+  await vi.waitFor(() =>
+    expect(commands).toContainEqual({
+      op: "navigate", url: "https://fixture.invalid/first-page", newTab: true,
+    }),
+  );
   state = { url: "https://fixture.invalid/legacy" };
   await poll!();
   expect(address.value).toBe("https://fixture.invalid/legacy");
+  expect(empty.hidden).toBe(true);
 });
 
 it("discards an old streamed image when the active tab changes during decode", async () => {
@@ -598,6 +634,7 @@ it("uses the chosen interface language on first paint and sends only new viewer 
   const next = await status("en");
   expect(next.ui.language).toBe("ru");
   expect(next.ui.viewerReload).toBe("Обновить страницу");
+  expect(next.ui.viewerNoTabs).toBe("Нет открытых вкладок. Введите адрес или откройте вкладку.");
   expect(next.url).toBe("http://fixture.invalid/one");
   expect(f.control).not.toHaveBeenCalled();
 });

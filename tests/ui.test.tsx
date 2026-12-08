@@ -419,8 +419,8 @@ async function tabsFixture() {
   });
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
-  await screen.findByRole("heading", { name: "Проект" });
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
+  await screen.findByRole("heading", { name: "Настройки проекта" });
   act(() => {
     for (const item of list) focusRun(item.id);
   });
@@ -449,7 +449,7 @@ it("close buttons are separate accessible controls, select neighbour then empty 
   fireEvent.click(
     screen.getByRole("button", { name: "Закрыть вкладку c · topic" }),
   );
-  expect(await screen.findByRole("heading", { name: "Проект" })).toBeTruthy();
+  expect(await screen.findByRole("heading", { name: "Настройки проекта" })).toBeTruthy();
 });
 it("closing a nonselected tab preserves selection and an in-progress launch form", async () => {
   const { list, publish } = await tabsFixture();

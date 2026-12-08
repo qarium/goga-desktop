@@ -215,3 +215,14 @@ it("starts with every folder collapsed while keeping root files and README avail
       .getAttribute("aria-expanded"),
   ).toBe("false");
 });
+
+it("closes the initial README without losing its catalog and can reopen it", async () => {
+  open();
+  await screen.findByRole("heading", { name: "Спецификации" });
+  fireEvent.click(screen.getByRole("button", { name: "Закрыть файл .goga/usages/README.md" }));
+  await screen.findByText("Выберите Markdown-файл");
+  const row = screen.getByRole("treeitem", { name: "Файл README.md" });
+  expect(row.getAttribute("aria-selected")).toBe("false");
+  fireEvent.click(row);
+  await screen.findByRole("heading", { name: "Спецификации" });
+});

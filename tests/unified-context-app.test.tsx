@@ -201,7 +201,7 @@ afterEach(cleanup);
 async function mount() {
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   await screen.findByTestId("settings");
   await waitFor(() => expect(api.listTopicContexts).toHaveBeenCalled());
 }
@@ -273,7 +273,7 @@ it.each(["primary", "same revision", "refreshed revision", "different path"] as 
   },
 );
 
-it.each(["Обзор", "Проект", "Терминал", "Топики"])(
+it.each(["Проект", "Настройки проекта", "Терминал", "Топики"])(
   "keeps %s selected through primary, A, B and primary topic transitions",
   async (label) => {
     api.terminal = terminalFixture();
@@ -292,7 +292,7 @@ it.each(["Обзор", "Проект", "Терминал", "Топики"])(
           .getByRole("button", { name: label })
           .getAttribute("aria-pressed"),
       ).toBe("true");
-      if (label === "Обзор") {
+      if (label === "Проект") {
         const scope =
           topic === "Без топика"
             ? "p"
@@ -309,7 +309,7 @@ it.each(["Обзор", "Проект", "Терминал", "Топики"])(
             .closest("[hidden]"),
         ).toBeNull();
       }
-      if (label === "Проект") {
+      if (label === "Настройки проекта") {
         const expected =
           topic === "Без топика"
             ? null
@@ -329,7 +329,7 @@ it.each(["Обзор", "Проект", "Терминал", "Топики"])(
   },
 );
 function settings() {
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
 }
 function launch(kind: string) {
   fireEvent.click(screen.getByRole("button", { name: "Запустить" }));
@@ -483,7 +483,7 @@ it("keeps Without topic usable even without clone APIs or a readable topic catal
   api.readTopicBoard.mockRejectedValue(Error("Catalog unavailable"));
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   await screen.findByTestId("settings");
   fireEvent.click(screen.getByRole("button", { name: "Без топика" }));
   expect(screen.getByRole("row", { name: /^Без топика / })).toBeTruthy();
@@ -795,7 +795,7 @@ it.each(["primary", "clone"])(
     expect(repeat.disabled).toBe(true);
   },
 );
-it("keeps Terminal between Project and Topics, follows selector context without affecting run tabs", async () => {
+it("keeps Terminal between Settings and Topics, follows selector context without affecting run tabs", async () => {
   api.terminal = terminalFixture();
   await mount();
   const nav = screen.getByRole("tablist", { name: "Разделы проекта" });
@@ -804,8 +804,8 @@ it("keeps Terminal between Project and Topics, follows selector context without 
       .getAllByRole("button")
       .slice(0, 4)
       .map((b) => b.textContent),
-  ).toEqual(["Обзор", "Проект", "Терминал", "Топики"]);
-  for (const label of ["Обзор", "Проект", "Терминал", "Топики"]) {
+  ).toEqual(["Проект", "Настройки", "Терминал", "Топики"]);
+  for (const label of ["Проект", "Настройки проекта", "Терминал", "Топики"]) {
     expect(
       within(nav)
         .getByRole("button", { name: label })
@@ -867,7 +867,7 @@ it("returns to each project section instead of resetting to Project", async () =
   ).toHaveLength(1);
   api.terminal.request.mockClear();
   fireEvent.click(screen.getByRole("button", { name: "Other" }));
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   await screen.findByTestId("settings");
   fireEvent.click(screen.getByRole("button", { name: "Fixture" }));
   await waitFor(() =>
@@ -923,7 +923,7 @@ it("restores the same topics table and filter while return-time catalog reads ar
   fireEvent.change(filter, { target: { value: "alpha" } });
   const table = screen.getByRole("table");
   fireEvent.click(screen.getByRole("button", { name: "Other" }));
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   await screen.findByTestId("settings");
   api.readTopicBoard.mockImplementation(() => new Promise(() => {}));
   api.readTopicTable.mockImplementation(() => new Promise(() => {}));
@@ -1299,7 +1299,7 @@ it("automatically loads a healthy topic after a schema failure and refreshes the
     return [];
   });
   await mount();
-  fireEvent.click(screen.getByRole("button", { name: "Обзор" }));
+  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
   await choose("alpha");
   await screen.findByText(failure);
   expect(api.readOverviewSchema).toHaveBeenCalledWith(scopeRef(ownerA));
@@ -1914,7 +1914,7 @@ it("keeps repository feedback after all header icons when navigating between sec
   fireEvent.click(screen.getByRole("button", { name: "Топики" }));
   await screen.findByRole("heading", { name: "Топики" });
   expect(screen.getByRole("status", { name: /Публикация…/ })).toBe(status);
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   await screen.findByTestId("settings");
   expect(screen.getByRole("status", { name: /Публикация…/ })).toBe(status);
   await act(async () => finish({ projectId: "p", contextId: ownerA.contextId, action: "publish", status: "success", log: "done" }));

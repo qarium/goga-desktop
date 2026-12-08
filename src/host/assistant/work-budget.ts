@@ -8,3 +8,7 @@ export const assistantQuestionMcpTimeoutMs = 10 * 60_000;
 export const assistantQuestionWaitMs = assistantQuestionMcpTimeoutMs - 60_000;
 
 export const assistantProbeMs = 30_000;
+
+/** Live approval must present the whole Claude request. This is not the
+ * smaller, display-only budget for command previews in persisted Tools. */
+export const nativeClaudeApprovalDetailBytes = 192 * 1024;

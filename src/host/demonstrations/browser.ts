@@ -248,26 +248,27 @@ async function launch(
       },
       control,
     );
+    const bindDisplay = async (initialId: string | null) => {
+      display = await createPageDisplay(pipe, initialId, () => {
+        // Only a browser/display failure revokes the show, never zero tabs.
+        pageLost = true;
+        if (!closing && !ended) onExit();
+      });
+      return display;
+    };
     // The host owns download policy. Never allow a controlled browser to write
     // downloads into the real Downloads directory or a client-selected path.
     const selected = await within(
       (async () => {
         await pipe.command("Browser.setDownloadBehavior", { behavior: "deny" });
         await pipe.command("Browser.getVersion");
+        if (embedded) return bindDisplay(null);
         while (!ended && !closing) {
           const { targetInfos } = await pipe.command("Target.getTargets");
           const page = targetInfos.find(
             (p) => p.type === "page" && p.url.startsWith("data:text/html"),
           );
-          if (page) {
-            display = await createPageDisplay(pipe, page.targetId, () => {
-              // The display replaces lost tabs itself. Only an unrecoverable
-              // browser/display failure revokes this whole show's ownership.
-              pageLost = true;
-              if (!closing && !ended) onExit();
-            });
-            return display;
-          }
+          if (page) return bindDisplay(page.targetId);
           await new Promise((r) => setTimeout(r, 50));
         }
         throw Error(t("hostTerminal.browserClosed"));

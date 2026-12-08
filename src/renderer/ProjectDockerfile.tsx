@@ -121,7 +121,7 @@ export function ProjectDockerfile({
     >
       {error && (
         <>
-          <p role="alert">{error}<FailureHelp owner={scope} diagnosticOperation="file.read" action="Dockerfile" error={error}/></p>
+          <p className="error" role="alert">{error}<FailureHelp owner={scope} diagnosticOperation="file.read" action="Dockerfile" error={error}/></p>
           <button onClick={() => setAttempt((value) => value + 1)}>{msg("project.retryLoading")}</button>
         </>
       )}
@@ -142,7 +142,7 @@ export function ProjectDockerfile({
       )}
       {active && (
         <SettingsDocument
-          store={store}
+          key={active.relativePath}          store={store}
           source={sourceFor(active)}
           path={active.relativePath}
           title={msg("project.image")}

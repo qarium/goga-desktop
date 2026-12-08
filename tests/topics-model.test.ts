@@ -1,3 +1,4 @@
+import { normalizeTopicNameInput, topicNameError } from "../src/shared/topic-name";
 import { expect, it } from "vitest";
 import {
   filterTopicRows,
@@ -108,4 +109,21 @@ it("remote switches projection and placements ignore board filters and include k
     "main",
     "origin/feature/a",
   ]);
+});
+
+it("only converts whitespace while typing a topic branch; a draft is not a slug", () => {
+  expect(normalizeTopicNameInput("Feature/API 1.2_Ветка\u00a0test")).toBe("Feature/API-1.2_Ветка-test");
+  expect(normalizeTopicNameInput("fix ")).toBe("fix-");
+  expect(normalizeTopicNameInput("fix--one")).toBe("fix--one");
+});
+
+it("validates new topic names without rejecting supported Git spellings", () => {
+  for (const name of ["feature/API_v2.1", "v2/проверка", "foo./bar", "release+1", "fix--one"])
+    expect(topicNameError(name), name).toBeNull();
+  for (const name of ["", "-bad", "HEAD", "retry@{1}", "foo..bar", ".hidden/x", "x/.hidden",
+    "foo/", "x//y", "x.lock/y", "x.", "test^1", "x[y", "x:y", "not a branch", "bad\u00a0space",
+    "проверка", "A".repeat(181)])
+    expect(topicNameError(name), name).not.toBeNull();
+  expect(topicNameError("a".repeat(81), 80)).not.toBeNull();
+  expect(topicNameError("a".repeat(81), 120)).toBeNull();
 });

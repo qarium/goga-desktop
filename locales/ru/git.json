@@ -415,7 +415,7 @@
   "conflicts2": "Конфликты · {conflicts}",
   "changes2": "Изменения",
   "workingDirectoryChanges": "Изменения рабочей папки",
-  "gitIsNotInitializedFilesAndTheEditorAreAvailable": "Git не инициализирован. Файлы и редактор доступны в Обзоре.",
+  "gitIsNotInitializedFilesAndTheEditorAreAvailable": "Git не инициализирован. Файлы и редактор доступны на вкладке «Проект».",
   "couldNotRefreshTheNumberOfChangesIsUnknownOpen": "Не удалось обновить данные. Количество изменений неизвестно. Откройте раздел для диагностики.",
   "changedFilesConflictsTheCountUpdatesAutomatically": "Изменённых файлов: {changedFiles}. Конфликтов: {conflicts}. Счётчик обновляется автоматически.",
   "checkingChangesYouCanOpenTheSectionWithoutWaitingFor": "Проверяем изменения. Раздел можно открыть, не дожидаясь счётчика.",

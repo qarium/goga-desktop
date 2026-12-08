@@ -3,6 +3,11 @@ import { execFileSync } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { createServer, type IncomingMessage } from "node:http";
+import { once } from "node:events";
+import { createRequire } from "node:module";
+import type { Duplex } from "node:stream";
+import type { AssistantDemoAccess } from "../src/host/assistant/demo-access";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import { expect, it, vi } from "vitest";
 import { composeOpenCodeAssistant } from "../src/host/assistant/opencode-main-composition";
@@ -484,6 +489,155 @@ run("actual stock SDK edits, runs Bash and interrupts a pending approval without
     await replacementRuntime?.close();
     await runtime?.close();
     await rm(root, { recursive: true, force: true });
+  }
+}, 100_000);
+
+run("approved stock Bash receives only the live demo endpoint without persisting it in prompts", async () => {
+  const seal = process.env.GOGA_OPENCODE_SDK_FIXTURE_SHA;
+  assert.match(seal ?? "", /^[a-f0-9]{64}$/);
+  const root = await realpath(await mkdtemp("/private/tmp/goga-oc-demo-shell-"));
+  const lifetime = new AbortController();
+  let runtime: Awaited<ReturnType<typeof stageOpenCodeSDKRuntime>> | undefined;
+  let composition: ReturnType<typeof composeOpenCodeAssistant> | undefined;
+  let requests = 0, available = true;
+  const live = process.env.GOGA_OPENCODE_SDK_REAL_DEMO_ACCESS;
+  const fixturePath = "/devtools/browser/" + randomBytes(24).toString("hex");
+  const server = createServer((_request, response) => response.writeHead(404).end());
+  type FixtureSocket = {
+    once(event: "message", handler: (message: Buffer) => void): void;
+    send(message: string): void;
+    terminate(): void;
+  };
+  const { WebSocketServer } = createRequire(import.meta.url)("ws") as {
+    WebSocketServer: new (options: { noServer: true }) => {
+      readonly clients: Set<FixtureSocket>;
+      handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer, ready: (peer: FixtureSocket) => void): void;
+      close(): void;
+    };
+  };
+  const sockets = new WebSocketServer({ noServer: true });
+  server.on("upgrade", (request, socket, head) => {
+    if (request.url !== fixturePath) { socket.destroy(); return; }
+    sockets.handleUpgrade(request, socket, head, peer => {
+      peer.once("message", message => {
+        const { id, method } = JSON.parse(message.toString());
+        assert.equal(method, "Browser.getVersion");
+        requests++;
+        peer.send(JSON.stringify({ id, result: { product: "fixture-demo-browser" } }));
+      });
+    });
+  });
+  const first = "Inspect the synthetic CDP browser.";
+  const next = "Check whether the demonstration has stopped.";
+  const inspect = live
+    ? 'const { chromium } = require(process.env.GD_PLAYWRIGHT_CORE);' +
+      'chromium.connectOverCDP(process.env.GD_DEMO_CDP).then(async browser => {' +
+      'const [context] = browser.contexts();' +
+      'if (browser.contexts().length !== 1 || context.pages().length !== 0) process.exit(3);' +
+      'const page = await context.newPage();' +
+      'await page.goto("data:text/html,%3Ctitle%3EOpenCode%20Demo%20Fixture%3C/title%3E");' +
+      'if (await page.title() !== "OpenCode Demo Fixture") process.exit(4);' +
+      'await page.close(); await browser.close(); console.log("demo reached"); });'
+    : 'const socket = new WebSocket(process.env.GD_DEMO_CDP);' +
+      'socket.addEventListener("open", () => socket.send(JSON.stringify({id:1,method:"Browser.getVersion"})));' +
+      'socket.addEventListener("message", event => {' +
+      'if (JSON.parse(event.data).result.product !== "fixture-demo-browser") process.exit(3);' +
+      'socket.close(); console.log("demo reached"); });';
+  const command = 'ELECTRON_RUN_AS_NODE=1 "$GD_PLAYWRIGHT_NODE" -e ' +
+    "'if (!process.env.GD_PLAYWRIGHT_CORE) process.exit(2);" +
+    'console.error(new URL(process.env.GD_DEMO_CDP).pathname.split("/").at(-1));' + inspect + "'";
+  const absent = 'test -z "${GD_DEMO_CDP:-}${GD_PLAYWRIGHT_CORE:-}${GD_PLAYWRIGHT_NODE:-}" && printf "demo unavailable"';
+  const sse = scriptedSse(), modelErrors: unknown[] = [];
+  try {
+    const cwd = path.join(root, "project"), home = path.join(root, "profile");
+    await Promise.all([mkdir(cwd), mkdir(home)]);
+    const { dev, ino } = await lstat(cwd,{bigint:true});
+    let access: AssistantDemoAccess;
+    if (live) {
+      const info = await lstat(live);
+      assert.ok(info.isFile() && (info.mode & 0o077) === 0 && info.uid === process.getuid?.());
+      access = JSON.parse(await readFile(live,"utf8"));
+    } else {
+      server.listen(0, "127.0.0.1");
+      await once(server,"listening");
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== "string");
+      access = {
+        port: addr.port, endpoint: "ws://127.0.0.1:" + addr.port + fixturePath,
+        playwright: path.join(root, "bundled-playwright"), node: await realpath(process.execPath),
+      };
+    }
+    const credential = new URL(access.endpoint).pathname.split("/").at(-1)!;
+    runtime = await stageOpenCodeSDKRuntime({
+      resources: await realpath(resources!), expectedManifestSha256: seal!, signal: lifetime.signal,
+    });
+    const inference: typeof fetch = async (_url, init) => {
+      try {
+        const body = String(init?.body ?? ""), { input } = JSON.parse(body);
+        if (!body.includes("additional_tools") || !body.includes('"name":"shell"')) return sse("Fixture title");
+        const latest = body.includes(next) ? "stopped" : "live";
+        const system = input.filter((item: {role?: string}) => item.role === "developer")
+          .map((item: unknown) => JSON.stringify(item)).join("\n");
+        assert.equal(system.split("## Desktop demonstration").length - 1, latest === "live" ? 1 : 0);
+        assert.ok(!body.includes(credential) && !body.includes(new URL(access.endpoint).host) &&
+          !body.includes(access.playwright) && !body.includes(access.node));
+        const result = input.find((item: {type?: string; call_id?: string}) =>
+          item.type === "function_call_output" && item.call_id === "call_" + latest);
+        if (!result) return sse(tool("shell", latest, { command: latest === "live" ? command : absent, timeout: 10_000 }));
+        assert.ok(JSON.stringify(result).includes(latest === "live" ? "demo reached" : "demo unavailable"));
+        if (latest === "live") assert.match(JSON.stringify(result), /\[redacted\]/);
+        return sse("Verified " + latest + " demonstration.");
+      } catch (error) { modelErrors.push(error); throw error; }
+    };
+    composition = composeOpenCodeAssistant(testLegacy(), {
+      home, crypto: testCrypto(), nativeModes: true, select: () => false,
+      async owner() { throw Error("Unexpected projected route"); },
+      async accessToken() { return syntheticToken; },
+      async start() { throw Error("Unexpected projected route"); },
+      async demoAccess(ref) { assert.deepEqual(ref, scope); return available ? access : undefined; },
+      direct: {
+        select: () => true,
+        async bind() { return { owner: "demo-fixture", workdir: { path: cwd, dev, ino }, async checkOwner() {} }; },
+        async projectShell() {
+          // User-controlled launch variables may not spoof a Desktop capability.
+          return { env: {
+            GD_DEMO_CDP: "http://127.0.0.1:1",
+            GD_PLAYWRIGHT_CORE: "/forged/playwright", GD_PLAYWRIGHT_NODE: "/forged/node",
+          }, secrets: [] };
+        },
+        start: (input, signal) => startDirectOpenCodeSDKChat({ ...input, inference, prepare: runtime!.prepare }, signal),
+      },
+    });
+    const api = composition.assistant, chat = await api.open(scope, connection.id);
+    for (const [question, expected, invoked] of [
+      [first,"Verified live demonstration.",command],
+      [next,"Verified stopped demonstration.",absent],
+    ] as const) {
+      const pending = api.send(chat.handle, chat.generation, prompt(question));
+      void pending.catch(() => {});
+      const item = await ballot(api, chat.handle, chat.generation, "stock_exec", () => modelErrors);
+      expect(item.detail).toContain(invoked);
+      expect(item.detail).not.toContain(access.endpoint);
+      await api.decide(chat.handle, chat.generation, item.id, true);
+      const done = await pending;
+      expect(modelErrors.map(String)).toEqual([]);
+      expect(done.messages.at(-1)?.text).toBe(expected);
+      expect(JSON.stringify(done)).not.toContain(access.endpoint);
+      available = false;
+    }
+    if (!live) expect(requests).toBe(1);
+  } finally {
+    try { await composition?.dispose(); }
+    finally {
+      lifetime.abort();
+      try { await runtime?.close(); }
+      finally {
+        for (const peer of sockets.clients) peer.terminate();
+        sockets.close();
+        if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+        await rm(root,{recursive:true,force:true});
+      }
+    }
   }
 }, 100_000);
 

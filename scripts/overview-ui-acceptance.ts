@@ -76,7 +76,7 @@ void app.whenReady().then(async () => {
         );
       await win.loadFile(path.resolve("dist/index.html"));
       const overviewStarted = Date.now();
-      await click(button("Обзор"));
+      await click("[...document.querySelectorAll('.project-page .tabs > button')].find(b=>b.getClientRects().length && b.textContent.trim() === 'Проект')");
       await wait(
         () => js('document.querySelectorAll(".react-flow__node").length>1'),
         "schema nodes",

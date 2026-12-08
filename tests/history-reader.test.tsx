@@ -68,6 +68,25 @@ function Fixture({
     </main>
   );
 }
+it("shows compact named toolbar icons with a hint and a distinct collapse state", () => {
+  render(<Fixture />);
+  const top = screen.getByRole("button", { name: "Наверх" });
+  const expand = screen.getByRole("button", { name: "Развернуть документ" });
+  for (const action of [top, expand]) {
+    expect(action.textContent).toBe("");
+    expect(action.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+  }
+  fireEvent.mouseEnter(top);
+  expect(screen.getByRole("tooltip").textContent).toBe("Наверх");
+  expect(top.getAttribute("aria-describedby")).toBe(screen.getByRole("tooltip").id);
+
+  const iconBefore = expand.querySelector("svg")!.innerHTML;
+  fireEvent.click(expand);
+  const collapse = screen.getByRole("button", { name: "Свернуть документ" });
+  expect(collapse.getAttribute("aria-expanded")).toBe("true");
+  expect(collapse.textContent).toBe("");
+  expect(collapse.querySelector('svg[aria-hidden="true"]')!.innerHTML).not.toBe(iconBefore);
+});
 it("expands within main-area without replacing document DOM and returns focus on Escape", () => {
   render(<Fixture />);
   const text = screen.getByText("Текст документа");

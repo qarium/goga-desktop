@@ -1223,3 +1223,118 @@ it("reserves input space for the clear icon and keeps compact wrapping and keybo
     /\.cm-overview-search button:focus-visible[^{}]*\{[^}]*outline:/,
   );
 });
+
+it("seeks directly to EOF and searches the whole log, including matches beyond the open page", async () => {
+  const { PagedOverviewFile } = await import("../src/renderer/overview/PagedOverviewFile");
+  const locale = getLocale();
+  setLocale("en");
+  try {
+    const size = 35_000_000;
+    const path = "logs/pytest.log";
+    const last = { start: size - 4, end: size, size, text: "END\n" };
+    const hit = { start: 15_000_000, end: 15_000_004 };
+    const read = vi.fn(async (_scope, _path, _version, offset) => offset === size ? last
+      : offset === hit.start - 4096 ? { start: offset, end: hit.end + 2, size, text: "🔵".repeat(1024) + "🔴\r\n" }
+        : { start: 0, end: 4, size, text: "head" });
+    const search = vi.fn()
+      .mockResolvedValueOnce({resumeFrom:1_000_000}).mockResolvedValueOnce(hit)
+      .mockResolvedValueOnce({resumeFrom:32_000_000}).mockResolvedValueOnce(null).mockResolvedValueOnce(hit)
+      .mockResolvedValueOnce({resumeFrom:16_000_000}).mockResolvedValueOnce(null);
+    const api = { readOverviewPage: read, searchOverviewFile: search } as unknown as import("../src/shared/bridge").DesktopAPI;
+    const ui = render(<PagedOverviewFile api={api} scope="project" path={path} version="v1" size={size} />);
+    await ui.findByText("head");
+    fireEvent.click(ui.getByRole("button", { name: "End of file" }));
+    await ui.findByText("END");
+    expect(read.mock.calls.map(args => args.slice(3))).toEqual([[0,"start"],[size,"end"]]);
+    const input = ui.getByRole("searchbox", { name: "Find in entire file" });
+    fireEvent.change(input, {target:{value:"🔴"}});
+    expect(search).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, {key:"Enter"});
+    await waitFor(() => expect(ui.container.querySelector("mark")?.textContent).toBe("🔴"));
+    expect(search).toHaveBeenCalledWith("project", path, "v1", "🔴", 0, "forward");
+    fireEvent.click(ui.getByRole("button", { name: "Next match" }));
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(5));
+    expect(search.mock.calls.map(args => args.slice(-2))).toEqual([[0,"forward"],[1_000_000,"forward"],
+      [hit.start+1,"forward"],[32_000_000,"forward"],[0,"forward"]]);
+    fireEvent.change(input, {target:{value:"not found"}});
+    fireEvent.keyDown(input, {key:"Enter",shiftKey:true});
+    await ui.findByText("No matches in this file.");
+    expect(search.mock.calls.slice(-2).map(args => args.slice(-2))).toEqual([[size,"backward"],[16_000_000,"backward"]]);
+    expect(ui.container.querySelector("[contenteditable=true]")).toBeNull();
+  } finally { setLocale(locale); }
+});
+
+it("cancels an obsolete paged read and never renders stale text in another topic", async () => {
+  const { PagedOverviewFile } = await import("../src/renderer/overview/PagedOverviewFile");
+  let finish!: (value: unknown) => void;
+  const readRequest = vi.fn((_id:string, _method:string, args: unknown[]) => args[0] === "a"
+    ? new Promise(r => {finish = r;})
+    : Promise.resolve({start:0,end:3,size:50000000,text:"new"}));
+  const cancelRead = vi.fn(async () => {});
+  const props = { api: {readRequest,cancelRead} as unknown as import("../src/shared/bridge").DesktopAPI,
+    size:50000000,path:"logs/pytest.log",version:"v1" };
+  const ui = render(<PagedOverviewFile {...props} scope="a" />);
+  await waitFor(() => expect(readRequest).toHaveBeenCalledTimes(1));
+  ui.rerender(<PagedOverviewFile {...props} scope="b" />);
+  await ui.findByText("new");
+  expect(cancelRead).toHaveBeenCalledWith(readRequest.mock.calls[0][0]);
+  await act(async () => finish({start:0,end:3,size:50000000,text:"old"}));
+  expect(ui.queryByText("old")).toBeNull();
+});
+
+it("pages using the returned byte boundaries and keeps the last readable part on a reload error", async () => {
+  const { PagedOverviewFile } = await import("../src/renderer/overview/PagedOverviewFile");
+  const locale = getLocale();
+  setLocale("en");
+  try {
+    const size = 60_000_000;
+    const first = {start:0,end:8,size,text:"ёжик"};
+    const second = {start:8,end:13,size,text:"!🌳"};
+    const read = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(second).mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new Error("Error invoking remote method 'goga:read-request': Error: File changed. Reload it."));
+    const props = {api:{readOverviewPage:read} as unknown as import("../src/shared/bridge").DesktopAPI,
+      scope:"p",path:"лог",size,version:"v"};
+    const ui = render(<PagedOverviewFile {...props}/>);
+    await ui.findByText("ёжик");
+    fireEvent.click(ui.getByRole("button", {name:"Next part"}));
+    await ui.findByText("!🌳");
+    fireEvent.click(ui.getByRole("button", {name:"Previous part"}));
+    await ui.findByText("ёжик");
+    fireEvent.keyDown(ui.getByLabelText("лог"), {key:"End"});
+    expect((await ui.findByRole("alert")).textContent).toBe("File changed. Reload it.");
+    expect(read.mock.calls.map(args=>args.slice(3))).toEqual([[0,"start"],[8,"start"],[8,"end"],[size,"end"]]);
+    expect(ui.getByText("ёжик")).toBeTruthy();
+  } finally { setLocale(locale); }
+});
+
+it("rejects a stalled search cursor and cancels an in-flight continuation without asking for the next block", async () => {
+  const { PagedOverviewFile } = await import("../src/renderer/overview/PagedOverviewFile");
+  const locale = getLocale();
+  setLocale("en");
+  try {
+    const size = 60_000_000;
+    let finish!: (value: unknown) => void;
+    const search = vi.fn().mockResolvedValueOnce({resumeFrom:0}).mockResolvedValueOnce({resumeFrom:16_000_000})
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const readRequest = vi.fn((id:string, method:string, args: unknown[]) => method === "searchOverviewFile"
+      ? search(id, args)
+      : Promise.resolve({start:0,end:4,size,text:"head"}));
+    const cancelRead = vi.fn(async () => {});
+    const api = {readRequest,cancelRead} as unknown as import("../src/shared/bridge").DesktopAPI;
+    const ui = render(<PagedOverviewFile api={api} scope="p" path="logs/pytest.log" version="v1" size={size}/>);
+    await ui.findByText("head");
+    const input = ui.getByRole("searchbox");
+    fireEvent.change(input, {target:{value:"needle"}});
+    fireEvent.keyDown(input, {key:"Enter"});
+    expect((await ui.findByRole("alert")).textContent).toBe("File search could not advance. Reload the file and try again.");
+    expect(search).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(input, {key:"Enter"});
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(3));
+    fireEvent.click(ui.getByRole("button", {name:"Cancel"}));
+    expect(cancelRead).toHaveBeenCalledWith(search.mock.calls[2][0]);
+    await act(async () => finish({resumeFrom:32_000_000}));
+    expect(search).toHaveBeenCalledTimes(3);
+    expect(ui.queryByRole("alert")).toBeNull();
+    expect(ui.getByText("head")).toBeTruthy();
+  } finally { setLocale(locale); }
+});

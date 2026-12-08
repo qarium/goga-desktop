@@ -12,6 +12,7 @@ import { createProjectNavigation } from "./navigation/project";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -55,6 +56,7 @@ import {
 } from "../HistoryScrollPane";
 import "../ProjectHistory.css";
 import { OverviewEditor, type OverviewEditorCommands, type OverviewEditorProps } from "./OverviewEditor";
+import { PagedOverviewFile, type PagedOverviewCommands } from "./PagedOverviewFile";
 import type { YamlEditorMemory } from "../YamlEditor";
 import type { NavigationPresentation } from "./navigation/types";
 import { resolveNavigationLanguage } from "./languages";
@@ -84,7 +86,7 @@ function LiveEditor({
       {...props}
       value={text}
       onChange={(value) => store.edit(props.path, value)}
-      canEdit={() => !store.isPublicationLocked(props.path)}
+      canEdit={() => !props.readOnly && !store.isPublicationLocked(props.path)}
       onSave={() => void store.save(props.path)}
     />
   );
@@ -179,13 +181,16 @@ export function ProjectOverview({
   const state = useSyncExternalStore(store.subscribe, store.getPresentation);
   const active = useViewActive();
   const filePaneRef = useRef<HTMLElement>(null);
+  const fileTabs = useRef<HTMLDivElement>(null);
   const searchAnchor = useRef<string | null>(null);
   useEffect(() => {
     searchAnchor.current = null;
   }, [JSON.stringify(scope)]);
   const editorCommands = useRef<OverviewEditorCommands>(null);
+  const pagedCommands = useRef<PagedOverviewCommands>(null);
   const graphSnapshot = useRef<(()=>{cells:string[];edges:{from:string;to:string}[];partial:boolean})|null>(null);
-  const assistantReady=active&&JSON.stringify(scope)===JSON.stringify(store.sessionScope());
+  const scopeReady = JSON.stringify(scope) === JSON.stringify(store.sessionScope());
+  const assistantReady = active && scopeReady;
   const [graphScope, setGraphScope] = useState(projectScope),
     [treeScope, setTreeScope] = useState(""),
     [selection, setSelection] = useState<string | null>(null),
@@ -220,6 +225,16 @@ export function ProjectOverview({
       setSelectedPaths([path]);
     });
   }, [sessions, retainedViewKey, store]);
+  // The strip, not the enclosing workspace, scrolls when a file opens or activates.
+  useLayoutEffect(() => {
+    const strip = fileTabs.current;
+    const tab = strip?.querySelector(".ov-tab-active");
+    if (!active || !strip || !tab) return;
+    const bounds = strip.getBoundingClientRect();
+    const item = tab.getBoundingClientRect();
+    if (item.left < bounds.left) strip.scrollLeft += item.left - bounds.left;
+    else if (item.right > bounds.right) strip.scrollLeft += item.right - bounds.right;
+  }, [active, state.active, full, width, treeWidth, contractWidth]);
   const [history, setHistory] = useState<string[]>([]),
     [historyIndex, setHistoryIndex] = useState(-1);
   const [creation, setCreation] = useState<{
@@ -271,14 +286,14 @@ export function ProjectOverview({
       ? navigationReport?.presentation
       : null;
   const navigationSupported =
-    !!state.active && resolveNavigationLanguage(state.active) !== null;
+    !!state.active && !file?.readOnly && resolveNavigationLanguage(state.active) !== null;
   // A fullscreen document cannot outlive the last open file. All close paths
   // (clean, save, discard and close-all) must restore navigation automatically.
   useEffect(() => {
     if (full === "file" && !file) setFull(null);
   }, [full, file]);
   const isMarkdown =
-    !!state.active && /\.(?:md|markdown|mdown|mkd|mkdn)$/i.test(state.active);
+    !!state.active && !file?.paged && /\.(?:md|markdown|mdown|mkd|mkdn)$/i.test(state.active);
   const preview = isMarkdown && previews.has(state.active!);
   useEffect(() => {
     setPreviews((current) =>
@@ -1115,7 +1130,7 @@ export function ProjectOverview({
               )}
             <section className="ov-document">
               <header className="ov-tabs">
-                <div role="tablist" aria-label={msg("overview.openFiles")}>
+                <div ref={fileTabs} role="tablist" aria-label={msg("overview.openFiles")}>
                   {state.order.map((p) => (
                     <div
                       key={p}
@@ -1133,7 +1148,7 @@ export function ProjectOverview({
                         title={p}
                       >
                         <FileCode2 size={14} />
-                        {basename(p)}
+                        <span className="ov-tab-label">{basename(p)}</span>
                         {dirty.includes(p) && <i className="ov-dirty" />}
                       </button>
                       <IconButton
@@ -1208,7 +1223,7 @@ export function ProjectOverview({
                         selected=!!quote.trim();
                         if(selected||(!stockContext&&snap.files[path].text.length>0&&snap.files[path].text.length<=16_000))
                           fragments=captureMarkdown(path,snap.files[path].text,quote);
-                      }else {
+                      }else if (!file.paged) {
                         const editor=editorCommands.current?.readAssistantState();
                         selected=!!editor?.selection.ranges.some(range=>!range.empty);
                         if(selected||(!stockContext&&editor&&editor.doc.length>0&&editor.doc.length<=16_000))
@@ -1241,14 +1256,14 @@ export function ProjectOverview({
                     label={msg("overview.findInFile")}
                     hint={msg("overview.findInFileCtrlFF")}
                     disabled={!active || preview || file.busy}
-                    onClick={() => editorCommands.current?.find()}
+                    onClick={() => (file.paged ? pagedCommands : editorCommands).current?.find()}
                   >
                     <Search size={15} />
                   </IconButton>
                   <IconButton
                     label={msg("overview.replaceInFile")}
                     hint={msg("overview.replaceInFileCtrlRF")}
-                    disabled={!active || preview || file.busy}
+                    disabled={!active || preview || file.busy || file.readOnly}
                     onClick={() => editorCommands.current?.replace()}
                   >
                     <Replace size={15} />
@@ -1273,7 +1288,7 @@ export function ProjectOverview({
                     className="ov-labeled-action"
                     label={msg("overview.save")}
                     disabled={
-                      file.busy ||
+                      file.busy || file.readOnly ||
                       !file.exists ||
                       !dirty.includes(state.active!)
                     }
@@ -1290,12 +1305,23 @@ export function ProjectOverview({
                     <FailureHelp {...file.failureSource} error={file.error}/>}
                 </div>
               )}
-              {(file.changedExternally ||
+              {!file.paged && (file.changedExternally ||
                 (file.error && dirty.includes(state.active!))) && (
                 <div className="ov-notice">{msg("overview.fileChangedOnDiskYourDraftWasKept")}<button onClick={() => startCreate("file", state.active!)}>{msg("overview.saveACopy")}</button>
                 </div>
               )}
-              {preview ? (
+              {file.paged ? (
+                <PagedOverviewFile
+                  key={JSON.stringify([scope, state.active, file.paged.version])}
+                  api={api}
+                  scope={scope}
+                  path={state.active!}
+                  version={file.paged.version}
+                  size={file.paged.size}
+                  active={visibleWorkspace && scopeReady && !file.error}
+                  commands={pagedCommands}
+                />
+              ) : preview ? (
                 <HistoryScrollPane
                   key={state.active}
                   className="ov-markdown-preview"
@@ -1318,7 +1344,8 @@ export function ProjectOverview({
                   store={store}
                   key={state.active}
                   path={state.active!}
-                  readOnly={file.busy}
+                  largePreview={file.readOnly}
+                  readOnly={file.busy || file.readOnly}
                   memory={file.memory}
                   commands={editorCommands}
                   active={active}
@@ -1328,7 +1355,7 @@ export function ProjectOverview({
               )}
               <footer className="ov-status">
                 <span className="ov-save-status">
-                  {dirty.includes(state.active!) ? msg("overview.notSaved") : msg("overview.saved")}{" "}
+                  {file.readOnly ? msg("overview.largeFileReadOnly") : dirty.includes(state.active!) ? msg("overview.notSaved") : msg("overview.saved")}{" "}
                   · {state.active?.split(".").at(-1)}
                 </span>
                 {navigationMessage && (

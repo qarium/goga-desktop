@@ -1,9 +1,15 @@
 # Native navigation qualification
 
-**This is a build-time experiment, not five-language release approval.** Normal packaging neither downloads nor includes navigation servers. A developer can stage an isolated native build with Node 24:
+Standard macOS packaging stages **Python and Go** on the native builder. Desktop
+does not install servers on the user's computer at first use. The package hook
+rejects missing servers, a wrong architecture, and a stage sealed for another
+profile. Release verification runs F12 in both languages from the mounted DMG.
+The additional languages below are opt-in, not a five-language release claim.
+
+Using Node 24 on the target architecture:
 
 ```sh
-npm run navigation:stage
+npm run navigation:stage  # standard: Python + Go
 # Build an experimental local package (no release/publish).
 GOGA_BUILD_NAVIGATION=1 npm run package -- --arm64  # use --x64 on an Intel Mac
 # Exercise the four redistributable backends in the opt-in build.
@@ -11,7 +17,7 @@ NAVIGATION_APP="/absolute/path/to/Goga Desktop.app" npm run navigation:qualify -
 NAVIGATION_APP="/absolute/path/to/Goga Desktop.app" npm run navigation:qualify -- --drafts golang javascript python swift
 ```
 
-Build separately on **native** macOS arm64 and x64. The selected builder Xcode must provide Swift 5.9.2 (15.2 was tested); no Apple compiler, SDK or toolchain framework is installed by the script or distributed with the app. Select the developer directory with `DEVELOPER_DIR` if needed. Staging uses the local Go 1.26.0 SDK or downloads the hashed official build toolchain into a disposable directory. Staging, not the application, contacts the upstream sources. The package hook verifies the target, entire staged tree and inputs before copying; the two executables are signed and verified in the final bundle.
+Build separately on **native** macOS arm64 and x64. Only for the extended candidate, the selected builder Xcode must provide Swift 5.9.2 (15.2 was tested); no Apple compiler, SDK or toolchain framework is installed by the script or distributed with the app. Select the developer directory with `DEVELOPER_DIR` if needed. Staging uses the local Go 1.26.0 SDK or downloads the hashed official build toolchain into a disposable directory. Staging, not the application, contacts the upstream sources. The package hook verifies the target, entire staged tree and inputs before copying; the two executables are signed and verified in the final bundle.
 
 ## Candidate decisions
 

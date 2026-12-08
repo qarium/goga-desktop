@@ -494,14 +494,17 @@
   align-items: center;
   border-right: 1px solid #28394f;
   border-top: 2px solid transparent;
+  flex: none;
   min-width: 0;
-  max-width: 230px;
+  max-width: min(230px, 100%);
 }
 .ov-tab-active {
   border-top-color: #20d4bf;
   background: #182c40;
 }
 .ov-tab > [role="tab"] {
+  flex: 1 1 auto;
+  min-width: 0;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -509,6 +512,14 @@
   white-space: nowrap;
   padding: 10px;
   color: #c6d8eb;
+}
+.ov-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ov-tab > [role="tab"] > svg {
+  flex: none;
 }
 .ov-tab .ov-icon {
   width: 22px;

@@ -1,6 +1,9 @@
 import { z } from "zod";
+import { gitFilePathSchema } from "../../shared/git-workspace";
 import { assistantWebUrl, displayableWebText } from "./assistant-web-scope";
 import {
+  CLAUDE_FILE_ACTIVITY_REASONS,
+  isAssistantActivitySkillId,
   isAssistantPipelineCreateFailure,
   isAssistantSkillId,
   type AssistantToolActivity,
@@ -55,6 +58,12 @@ const trackedNames = new Set<string>([
   "skill",
 ]);
 
+// Projection only; this list cannot change the runtime's tool catalogue.
+const nativeClaudeActivityNames = new Set([
+  "bash", "file.edit", "read", "glob", "grep",
+  "web_search", "web_fetch", "skill",
+]);
+
 const safePath = z.string().refine((value) => isAssistantWorkspacePath(value));
 const readPath = z
   .string()
@@ -74,9 +83,21 @@ const shellReceipt = z.strictObject({
   truncated: z.literal(true).optional(),
 });
 
+const nativeBashReceipt = shellReceipt.omit({ stdout: true, stderr: true, exitCode: true })
+  .extend({ command: shellReceipt.shape.command.optional(), output: z.string().max(8192),
+    exitCode: shellReceipt.shape.exitCode.optional() })
+  .refine(r => r.command !== undefined || r.output.length > 0 || r.exitCode !== undefined);
+
 /** Only accept the structured receipts issued by the Desktop executor.
  * The legacy audit log owns all other captured diagnostics. */
 const receiptSchema = z.discriminatedUnion("operation", [
+  z.strictObject({
+    operation: z.literal("file.edit"),
+    tool: z.enum(["Edit","Write"]).optional(),
+    path: gitFilePathSchema.refine(p => !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\\]/u.test(p)).optional(),
+    reason: z.enum(CLAUDE_FILE_ACTIVITY_REASONS).optional(),
+    completed: z.literal(true).optional(),
+  }).refine(r => (r.reason !== undefined) !== (r.completed === true)),
   z.strictObject({
     operation: z.literal("web_search"), query: webText(500),
     sources: z.array(webSource).max(5).optional(), reason: webReason.optional(),
@@ -131,7 +152,7 @@ export function verifiedReceipt(receipt: string, name: string): boolean {
   if (typeof receipt !== "string" || receipt.length > (name === "bash" ? 49_152 : 13_000)) return false;
   try {
     const value = JSON.parse(receipt);
-    if (name === "bash" && shellReceipt.safeParse(value).success)
+    if (name === "bash" && (shellReceipt.safeParse(value).success || nativeBashReceipt.safeParse(value).success))
       return Buffer.byteLength(receipt) <= 49_152;
     if (receipt.length > 13_000) return false;
     if ((name === "bash_check" || name === "bash") && value?.operation === name && value.check === "pipeline-info") {
@@ -174,6 +195,7 @@ type TerminalState = Exclude<AssistantToolActivity["state"], "running">;
 type ActiveTool = {
   id: number;
   record(receipt: string): void;
+  nativeArgument(value: string): void;
   complete(result: unknown): void;
   finish(state: TerminalState, pipelineCreateFailure?: unknown): void;
   failRead(error: unknown): void;
@@ -188,8 +210,15 @@ export class AssistantToolLedger {
   constructor(private readonly onChange: () => void) {}
 
   start(name: string, argument?: string): ActiveTool | undefined {
-    if (this.closed || this.rows.length >= assistantToolCallLimit || !trackedNames.has(name))
-      return undefined;
+    return trackedNames.has(name) ? this.add(name, argument, false) : undefined;
+  }
+
+  startNative(name: string, argument?: string): ActiveTool | undefined {
+    return nativeClaudeActivityNames.has(name) ? this.add(name, argument, true) : undefined;
+  }
+
+  private add(name: string, argument: string | undefined, native: boolean): ActiveTool | undefined {
+    if (this.closed || this.rows.length >= assistantToolCallLimit) return;
     const row: AssistantToolActivity = {
       id: this.rows.length + 1,
       name,
@@ -197,7 +226,9 @@ export class AssistantToolLedger {
       ...((name === "web_search" || name === "web_fetch") && argument && argument.length <= 1800 &&
         displayableWebText(argument) && { argument }),
       ...(readToolNames.has(name) && argument && { argument }),
-      ...(name === "skill" && isAssistantSkillId(argument) && { argument }),
+      ...(name === "skill" && (native ? isAssistantActivitySkillId(argument) : isAssistantSkillId(argument)) && { argument }),
+      ...(native && ["bash", "file.edit", "read", "glob", "grep"].includes(name) &&
+        argument && { argument }),
     };
     this.rows.push(row);
     this.notify();
@@ -215,6 +246,12 @@ export class AssistantToolLedger {
     };
     return {
       id: row.id,
+      nativeArgument: (value) => {
+        if (!native || this.closed || row.state !== "running" || row.argument !== undefined ||
+            !value || (name === "skill" && !isAssistantActivitySkillId(value))) return;
+        row.argument = value;
+        this.notify();
+      },
       record: (receipt) => {
         if (
           this.closed ||

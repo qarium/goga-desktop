@@ -147,6 +147,17 @@ export type AssistantToolState = "running" | "completed" | "failed" | "cancelled
 export function isAssistantSkillId(value: unknown): value is string {
   return typeof value === "string" && value.length <= 64 && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(value);
 }
+/** Activity may also carry the plugin-qualified skill ID reported by Claude. */
+export function isAssistantActivitySkillId(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 129) return false;
+  const ids = value.split(":");
+  return ids.length <= 2 && ids.every(isAssistantSkillId);
+}
+export const CLAUDE_FILE_ACTIVITY_REASONS = [
+  "outside-workspace", "review-unavailable", "not-approved", "invalid-input",
+  "file-unread", "operation-failed", "review-changed",
+] as const;
+export type ClaudeFileActivityReason = typeof CLAUDE_FILE_ACTIVITY_REASONS[number];
 export const ASSISTANT_WORKSPACE_TOOL_NAMES = ["read", "glob", "grep"] as const;
 export type AssistantWorkspaceToolName = (typeof ASSISTANT_WORKSPACE_TOOL_NAMES)[number];
 export function isAssistantWorkspaceToolName(value: unknown): value is AssistantWorkspaceToolName {
@@ -277,6 +288,8 @@ export interface AssistantPermission {
   detail: string;
   /** Presentation only: identifies a qualified native shell detail. */
   bashPreview?: "command" | "pipeline-info";
+  /** Presentation only: a unified diff from a stock Claude Code edit. */
+  nativePatch?: true;
   path?: string;
   /** Host-prepared follow-up included in the same write approval. */
   check?: "pipeline-info";

@@ -4,6 +4,8 @@ export const READ_BUDGETS = {
   listOverviewDirectory: 30000,
   searchOverviewFiles: 30000,
   readOverviewFile: 30000,
+  readOverviewPage: 30000,
+  searchOverviewFile: 300000,
   prepareOverviewFileAction: 30000,
   readOverviewSchema: 120000,
   readOverviewContract: 120000,

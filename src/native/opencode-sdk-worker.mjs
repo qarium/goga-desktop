@@ -45,6 +45,20 @@ const invalid = () => Error("OpenCode worker operation unavailable");
 const options = (signal) => ({ signal });
 const guarded = (callback) => Promise.resolve().then(callback).catch(fail);
 
+const demoEnvNames = ["GD_DEMO_CDP", "GD_PLAYWRIGHT_CORE", "GD_PLAYWRIGHT_NODE"];
+function validDemo(value) {
+  if (!hasKeys(value, ["env", "instructions"]) ||
+      !hasKeys(value.env, demoEnvNames) || Object.keys(value.env).length !== demoEnvNames.length ||
+      !bytes(value.instructions, 4096) || !value.instructions.trim() ||
+      !bytes(value.env.GD_DEMO_CDP, 128)) return false;
+  const port = /^ws:\/\/127\.0\.0\.1:([1-9]\d{3,4})\/devtools\/browser\/[a-f0-9]{48}$/
+    .exec(value.env.GD_DEMO_CDP)?.[1];
+  const absolutePath = text => bytes(text, 4096) && path.isAbsolute(text) &&
+    path.normalize(text) === text && !/[\x00-\x1f\x7f]/.test(text);
+  return !!port && Number(port) >= 1024 && Number(port) <= 65535 &&
+    absolutePath(value.env.GD_PLAYWRIGHT_CORE) && absolutePath(value.env.GD_PLAYWRIGHT_NODE) &&
+    !Object.values(value.env).some(text => value.instructions.includes(text));
+}
 function validProjectShell(value) {
   if (!hasKeys(value, ["env", "secrets"]) || !object(value.env) || !Array.isArray(value.secrets)) return false;
   const entries = Object.entries(value.env);
@@ -138,11 +152,17 @@ function outputRedactor(values) {
   });
 }
 
-function projectShellOverride({ env, secrets }, planShell) {
+function projectShellOverride({ env, secrets }, planShell, demoEnv) {
   // Decorate the SDK process adapter, not the tool. The stock Shell tool
   // still resolves cwd, asks for approval, owns stop/exit, and stores output.
   // No project variable is present in the process, plugin, or approval env.
-  const redact = secrets.length ? outputRedactor(secrets) : undefined;
+  // Failed CDP clients may echo either their HTTP endpoint or the WebSocket
+  // host. Keep the private runtime coordinates out of Tools and model input.
+  const demoURL = demoEnv && new URL(demoEnv.GD_DEMO_CDP);
+  const protectedValues = demoURL
+    ? [...secrets, ...Object.values(demoEnv), demoURL.host, demoURL.pathname, demoURL.pathname.split("/").at(-1)]
+    : secrets;
+  const redact = protectedValues.length ? outputRedactor(protectedValues) : undefined;
   const node = EmbeddedShell.node;
   const decorate = service => ({
     ...service,
@@ -158,6 +178,9 @@ function projectShellOverride({ env, secrets }, planShell) {
           PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
           ...env,
         };
+        // Process/project variables cannot invent or outlive a Desktop capability.
+        for (const key of demoEnvNames) delete childEnv[key];
+        if (demoEnv) Object.assign(childEnv, demoEnv);
         for (const key of ["TERM", "OPENCODE_TERMINAL", "AGENT", "OPENCODE", "AI_AGENT", "OPENCODE_SESSION_ID"])
           if (!Object.hasOwn(childEnv, key) && original?.[key] !== undefined) childEnv[key] = original[key];
         if (planShell) {
@@ -259,7 +282,7 @@ function directToolCatalog({ skills, questions, plan, exa, web, applicationDiagn
   };
 }
 
-function directInteractionInstructions({ questions, plan, planShell, auto, skills, projectShell, applicationDiagnostics }) {
+function directInteractionInstructions({ questions, plan, planShell, auto, skills, projectShell, applicationDiagnostics, demo }) {
   const base = `You are the Goga Desktop assistant. Help with the user's task in the
 current project or topic. Reply in the user's language unless they ask
 for another language.
@@ -308,7 +331,7 @@ unverified or blocked.`;
       'If goga schema reports AST or CODEMANIFEST errors, use `"$GD_GOGA_BIN" lint` in the current project or topic as a separate check, when the configured executable is available and the active mode permits it. Lint reports validation errors and their source paths, but a clean result does not prove schema generation succeeds. Lint can invoke project configuration hooks; respect the normal approval policy.',
     ] : []),
   ].join(" ") : "";
-  return [base, questionPolicy, operation, shell, routing,
+  return [base, questionPolicy, operation, shell, routing, demo?.instructions,
     applicationDiagnostics ? "This chat is not associated with a project or topic. It has no access to files, commands, projects or web tools." : ""].filter(Boolean).join("\n\n");
 }
 
@@ -513,7 +536,7 @@ function toolConfig(input, shell, search) {
   };
 }
 
-async function createDirectSdk({ plugins, ...options }, shell, skills, projectShell, planShell) {
+async function createDirectSdk({ plugins, ...options }, shell, skills, projectShell, planShell, demoEnv) {
   // The 2.4.1 convenience Promise constructor discards Embed options.
   // Use the scoped public Effect SDK so stock Shell uses the foreground
   // runner instead of a detached persistent daemon.
@@ -521,11 +544,11 @@ async function createDirectSdk({ plugins, ...options }, shell, skills, projectSh
   const close = () => Effect.runPromise(Scope.close(scope, Exit.void));
   let sdk;
   try {
-    const shellEnvironment = projectShell ?? (planShell
+    const shellEnvironment = projectShell ?? ((planShell || demoEnv)
       ? { env: { PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin" }, secrets: [] } : undefined);
     const overrides = [
       ...(shell ? [noPersistentShell] : []),
-      ...(shellEnvironment ? [projectShellOverride(shellEnvironment,planShell)] : []),
+      ...(shellEnvironment ? [projectShellOverride(shellEnvironment,planShell,demoEnv)] : []),
       // Embed's plain config does not propagate system/global exclusion.
       ...(skills ? [EmbeddedConfig.node.replace(EmbeddedConfig.configured({
         ...options.config, project:false, system:false, global:false, claude:false,
@@ -576,7 +599,7 @@ async function quiet(signal = lifetime.signal) {
     throw invalid();
 }
 async function start(input) {
-  if (started || !hasKeys(input, ["type", "model", "resumeSessionId", "selectedFile", "workspaceTools", "questions", "plan", "planShell", "pipelineInfo", "contextWindowTokens", "shell", "exa", "web", "direct", "auto", "skills", "projectShell", "applicationDiagnostics"]) ||
+  if (started || !hasKeys(input, ["type", "model", "resumeSessionId", "selectedFile", "workspaceTools", "questions", "plan", "planShell", "pipelineInfo", "contextWindowTokens", "shell", "exa", "web", "direct", "auto", "skills", "projectShell", "applicationDiagnostics", "demo"]) ||
       typeof input.model !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(input.model) ||
       [input.shell, input.exa, input.web].some(v => typeof v !== "boolean") ||
       (input.planShell !== undefined && (input.planShell !== true || !input.direct || !input.plan ||
@@ -593,6 +616,7 @@ async function start(input) {
       (input.applicationDiagnostics !== undefined && (input.applicationDiagnostics !== true ||
         !input.direct || !input.plan || input.shell || input.exa || input.web ||
         input.questions || input.auto || input.projectShell || input.skills || input.selectedFile || input.workspaceTools)) ||
+      (input.demo !== undefined && (!input.direct || !input.shell || input.plan || input.applicationDiagnostics || !validDemo(input.demo))) ||
       (input.projectShell !== undefined && (!input.direct || !input.shell || (input.plan && !input.planShell) || !validProjectShell(input.projectShell))) ||
       [input.workspaceTools,input.questions,input.plan,input.direct].some(v => v !== undefined && v !== true)) throw invalid();
   started = true;
@@ -646,7 +670,7 @@ async function start(input) {
     config: { directory: home, project: false, claude: false, content: JSON.stringify(toolConfig(input, shell, search)) },
     log: { level: "fatal", emit() {} }, fetch: brokerFetch,
   };
-  sdk = input.direct ? await createDirectSdk(sdkOptions, shell, input.skills, input.projectShell, input.planShell)
+  sdk = input.direct ? await createDirectSdk(sdkOptions, shell, input.skills, input.projectShell, input.planShell, input.demo?.env)
     : await OpenCode.create(sdkOptions, shell ? { overrides: [noPersistentShell] } : undefined);
   session = input.resumeSessionId
     ? await sdk.sessions.get({ sessionID: input.resumeSessionId }, options(lifetime.signal))

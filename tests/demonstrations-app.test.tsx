@@ -111,7 +111,7 @@ it("starts only from the native launch menu; selecting a topic never borrows the
   await launch();
   expect(api.demoExecute).toHaveBeenCalledWith({ action: "open", scope: "p" });
   expect(tab()?.getAttribute("aria-selected")).toBe("true");
-  fireEvent.click(screen.getByRole("button", { name: "Обзор" }));
+  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
   openMenu();
   fireEvent.click(
     await screen.findByRole("menuitem", { name: /^Открыть демонстрацию/ }),
@@ -132,7 +132,7 @@ it("starts only from the native launch menu; selecting a topic never borrows the
   });
   expect(cmd.scope.contextId).toBeTruthy();
   expect(cmd.scope.revision).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Обзор" }));
+  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
   const close = () =>
     screen.getByRole("button", { name: "Закрыть вкладку Демонстрация" });
   fireEvent.click(close());
@@ -149,7 +149,7 @@ it("starts only from the native launch menu; selecting a topic never borrows the
   });
   expect(shows.map((s) => s.scope)).toEqual(["p"]);
   expect(
-    screen.getByRole("button", { name: "Обзор" }).getAttribute("aria-pressed"),
+    screen.getByRole("button", { name: "Проект" }).getAttribute("aria-pressed"),
   ).toBe("true");
 });
 

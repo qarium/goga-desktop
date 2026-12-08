@@ -184,7 +184,7 @@ export function retainedExecutionButton() {
 
 export async function openPrototypeDocuments() {
   await selectPrototypeOwner();
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   // Project now retains its chosen subtab across owners. This helper promises
   // launch settings, so select that section rather than relying on a remount.
   const tabs = await screen.findByRole("navigation", { name: "Разделы настроек проекта" });

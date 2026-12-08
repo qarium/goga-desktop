@@ -175,10 +175,10 @@ async function openBuild() {
 async function mount() {
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   await screen.findByLabelText("Исполняемый файл");
   act(() => focusRun("b"));
-  click("Проект");
+  click("Настройки проекта");
 }
 
 const project = { id: "p", name: "Alpha", path: "/fixture/a" };
@@ -408,7 +408,7 @@ it("App navigation through Project, Topics, launch, runs and settings does not r
     api.buildContext.mock.calls.length,
     api.readBuildPlan.mock.calls.length,
   ];
-  for (const section of ["Проект", "Топики", "launch", "run", "settings"]) {
+  for (const section of ["Настройки проекта", "Топики", "launch", "run", "settings"]) {
     if (section === "launch") {
       await openPrototypeLaunch();
       await screen.findByRole("textbox", { name: "Что нужно сделать?" });
@@ -427,9 +427,9 @@ it("App navigation through Project, Topics, launch, runs and settings does not r
       api.readBuildPlan.mock.calls.length,
     ]).toEqual(counts);
   }
-  click("Проект");
+  click("Настройки проекта");
   expect(
-    screen.getByRole("heading", { name: "Проект", level: 2 }),
+    screen.getByRole("heading", { name: "Настройки проекта", level: 2 }),
   ).toBeTruthy();
   expect(screen.queryByRole("heading", { name: "Главная" })).toBeNull();
 });

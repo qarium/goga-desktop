@@ -74,7 +74,7 @@ afterEach(cleanup);
 async function open() {
   render(<App />);
   await openFirstProject();
-  await screen.findByRole("button", { name: "Проект" });
+  await screen.findByRole("button", { name: "Настройки проекта" });
   await act(async () => focusRun("source"));
   await screen.findByText("Synthetic original output");
 }
@@ -126,14 +126,14 @@ it("does not hijack another section when a late repeat result arrives", async ()
   );
   await open();
   fireEvent.click(screen.getByRole("button", { name: "Повторить запуск" }));
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   await screen.findByLabelText("Исполняемый файл");
   await act(async () =>
     resolve({ ...source, id: "new-run", status: "starting" }),
   );
   expect(screen.getByLabelText("Исполняемый файл")).toBeTruthy();
   expect(
-    screen.getByRole("button", { name: "Проект" }).getAttribute("aria-pressed"),
+    screen.getByRole("button", { name: "Настройки проекта" }).getAttribute("aria-pressed"),
   ).toBe("true");
   expect(
     screen

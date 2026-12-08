@@ -52,6 +52,7 @@ export declare function createAgentBroker(options: {
   state(): State;
   arm(showId: string, port: number): Promise<State>;
   handoff(from: string, to: string): Promise<State>;
+  assistantEndpoint(showId: string): Promise<Readonly<{ endpoint: string; port: number }> | undefined>;
   release(showId: string): Promise<void>;
   close(): Promise<void>;
 };

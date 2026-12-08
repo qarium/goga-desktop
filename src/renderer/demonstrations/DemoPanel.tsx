@@ -323,6 +323,7 @@ export function DemoPanel({
   }
   if (!show || !snap) return null;
   const disabled = !!busy || !!failure;
+  const noPage = show.activeTabId === null && show.tabs?.length === 0;
   const status =
     phase === "connected"
       ? t("general.agentConnected")
@@ -399,7 +400,12 @@ export function DemoPanel({
       onCopyError={error => error === null
         ? notify({ text: "", bad: false })
         : notifyFailure(demoError(error), "demo.url.copy")}
-      go={(url) => act({ action: "navigate", showId, url })}
+      go={(url) => act({
+        action: "navigate",
+        showId,
+        url,
+        ...(noPage ? { newTab: true } : {}),
+      })}
     />
   );
   const tabs = (
@@ -413,7 +419,13 @@ export function DemoPanel({
       create={() => void act({ action: "tab-create", showId })}
     />
   );
-  const frame = (
+  const frame = noPage ? (
+    <div className="demo-frame-area">
+      <div className="demo-frame-wait demo-frame-empty" role="status">
+        {t("general.demoNoOpenTabs")}
+      </div>
+    </div>
+  ) : (
     <DemoFrame
       showId={showId}
       tabId={show.activeTabId}
@@ -431,7 +443,7 @@ export function DemoPanel({
           className="demo-tool"
           aria-label={t("general.reloadPage")}
           hint={t("general.reloadPageUnsavedInputMayBeLost")}
-          disabled={disabled}
+          disabled={disabled || noPage}
           onClick={() => void act({ action: "reload", showId })}
         >
           <RefreshCw size={14} aria-hidden />
@@ -509,7 +521,9 @@ export function DemoPanel({
               : t("general.portAvailableConnectItToAllowAnAgentTo")
             : phase === "waiting"
               ? t("general.theFirstClientOnThisPortWillGainControl")
-              : t("general.dragToSelectTextUseCCtrlCTo"))}
+              : noPage
+                ? ""
+                : t("general.dragToSelectTextUseCCtrlCTo"))}
       {notice.operation && !failure && <FailureHelp owner={show.scope} action={trAssist("assistantErrors.demo")}
         error={notice.text} diagnosticOperation={notice.operation} occurrenceId={notice.occurrenceId}/>}
       {failure && <FailureHelp owner={null} action={trAssist("assistantErrors.demoCatalog")}

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, test } from "vitest";
+import { AssistantApprovalCard } from "../src/renderer/assistant/AssistantApprovalCard";
 import { ToolActivity } from "../src/renderer/assistant/ToolReceipt";
 import { setLocale } from "../src/shared/i18n";
 
@@ -123,6 +124,47 @@ test("counts a native skill load alongside Bash and shows its live status withou
   }
 });
 
+test("shows the name of a qualified native skill, never its instructions", () => {
+  setLocale("en");
+  const panel = render(<ToolActivity activity={[{id:1,name:"skill",state:"completed",
+    argument:"sample:design",receipt:"DO NOT SHOW SKILL TEXT"}]} />);
+  const tools = within(panel.container).getByText("Tools · 1").closest("details")!;
+  tools.open = true;
+  fireEvent(tools, new Event("toggle"));
+  expect(within(tools).getByText("Skill: sample:design")).toBeTruthy();
+  expect(panel.container.textContent).not.toContain("DO NOT SHOW");
+});
+
+test.each([
+  ["outside-workspace","diagram.html","File name","This file is outside the current project or topic. Desktop did not offer it for approval."],
+  ["not-approved","docs/diagram.html","Path","The write was not approved."],
+  ["review-changed","src/workflow.yml","Path","The file changed before the edit could be applied."],
+])("shows the actual native file tool and safe target when a write fails: %s", (reason,path,field,message) => {
+  setLocale("en");
+  const panel=render(<ToolActivity activity={[{id:1,name:"file.edit",state:"failed",receipt:JSON.stringify({
+    operation:"file.edit", tool:"Write", path, reason, content:"DO NOT SHOW FILE BYTES"
+  })}]} />);
+  const tools=within(panel.container).getByText("Tools · 1").closest("details")!;
+  tools.open=true; fireEvent(tools,new Event("toggle"));
+  const row=within(tools).getByRole("listitem");
+  const call=row.querySelector("details")!;
+  call.open=true; fireEvent(call,new Event("toggle"));
+  for (const label of ["Write",field,path,message]) expect(within(row).getByText(label)).toBeTruthy();
+  expect(row.textContent).not.toContain("DO NOT SHOW");
+  expect(row.textContent).not.toContain("No result was recorded.");
+});
+
+test("never renders a native file payload as a raw receipt", () => {
+  setLocale("en");
+  const panel=render(<ToolActivity activity={[{id:1,name:"file.edit",state:"failed",receipt:"DO NOT SHOW RAW DATA"}]} />);
+  const tools=within(panel.container).getByText("Tools · 1").closest("details")!;
+  tools.open=true; fireEvent(tools,new Event("toggle"));
+  const row=within(tools).getByRole("listitem");
+  const call=row.querySelector("details")!;
+  call.open=true; fireEvent(call,new Event("toggle"));
+  expect(row.textContent).not.toContain("DO NOT SHOW");
+});
+
 test("does not display an invalid skill id or output from a malformed skill activity", () => {
   setLocale("en");
   const panel = render(<ToolActivity activity={[{
@@ -152,9 +194,9 @@ test("counts and expands native workspace reads and searches without exposing re
   fireEvent(tools, new Event("toggle"));
   const rows = within(tools).getAllByRole("listitem");
   const checks = [
-    [read, "Read file", "Completed", "Path"],
-    [glob, "Find files", "Running", "Pattern"],
-    [grep, "Search workspace", "Failed", "Query"],
+    [read, "Read", "Completed", "Path"],
+    [glob, "Glob", "Running", "Pattern"],
+    [grep, "Grep", "Failed", "Query"],
   ] as const;
   checks.forEach(([entry, title, status, label], index) => {
     const row = rows[index];
@@ -174,8 +216,29 @@ test("counts and expands native workspace reads and searches without exposing re
   expect(within(panel.container).getByText("Tools · 3")).toBeTruthy();
   try {
     act(() => setLocale("ru"));
-    expect(within(rows[1]).getByText("Поиск файлов")).toBeTruthy();
+    expect(within(rows[1]).getByText("Glob")).toBeTruthy();
     expect(within(rows[1]).getByText("Шаблон")).toBeTruthy();
+  } finally {
+    act(() => setLocale("en"));
+  }
+});
+
+test("distinguishes native Grep from a saved Desktop workspace search in either locale", () => {
+  setLocale("en");
+  const panel = render(<ToolActivity activity={[
+    { id: 1, name: "grep", argument: "needle", state: "completed" },
+    { id: 2, name: "workspace_search", argument: "needle", state: "completed" },
+  ]} />);
+  const tools = within(panel.container).getByText("Tools · 2").closest("details")!;
+  tools.open = true;
+  fireEvent(tools, new Event("toggle"));
+  const [native, desktop] = within(tools).getAllByRole("listitem");
+  expect(within(native).getByText("Grep")).toBeTruthy();
+  expect(within(desktop).getByText("Search workspace")).toBeTruthy();
+  try {
+    act(() => setLocale("ru"));
+    expect(within(native).getByText("Grep")).toBeTruthy();
+    expect(within(desktop).getByText("Поиск по проекту")).toBeTruthy();
   } finally {
     act(() => setLocale("en"));
   }
@@ -242,6 +305,64 @@ test.each([
   expect(!!content.queryByText("Only part of the output is shown.")).toBe(truncated);
   expect(content.queryByText(/ignored private metadata|No result was recorded/)).toBeNull();
 });
+
+test.each([
+  [{ output: "Native Bash denied the requested network permission." }, "Native Bash denied the requested network permission."],
+  [{ exitCode: 13 }, "13"],
+] as const)("shows the available Bash result without inventing a missing command (%j)", (outcome, shown) => {
+  const row = expandFailedBash(JSON.stringify({
+    operation: "bash", workingDirectory: "/fixture/topic", ...outcome, unknownField: "private metadata",
+  }));
+  expect(row.getByText("/fixture/topic")).toBeTruthy();
+  expect(row.getByText(shown)).toBeTruthy();
+  expect(row.queryByText("Command")).toBeNull();
+  expect(row.queryByText("No result was recorded.")).toBeNull();
+  expect(Boolean(row.queryByText("Exit code"))).toBe("exitCode" in outcome);
+  expect(row.queryByText(/private metadata/)).toBeNull();
+});
+
+test("shows the exact 17,675-byte native Bash script before a decision, including its last line", () => {
+  setLocale("en");
+  const start = "node <<'NODE'\n// ", end = "\nconsole.log('fixture tail');\nNODE";
+  const command = start + "x".repeat(17_675 - start.length - end.length) + end;
+  const decisions: boolean[] = [];
+  const { container } = render(<AssistantApprovalCard
+    scopeLabel="Fixture topic" title="Bash" bashPreview="stock" stockPatch={false}
+    busy={false} approveDisabled={false} decide={allow => decisions.push(allow)}
+    permission={{ id: "fixture", label: "bash", mutates: true,
+      detail: 'Working directory: "/fixture/topic"\n\n' + command }}
+  />);
+  const card = within(container);
+  const preview = card.getByRole("region", { name: "Bash command with line numbers" });
+  expect(preview.querySelector("code")?.textContent).toBe(command);
+  expect(decisions).toEqual([]);
+  fireEvent.click(card.getByRole("button", { name: "Approve" }));
+  expect(decisions).toEqual([true]);
+});
+
+test.each([
+  '{"unverified":"raw tool data"}',
+  '{"operation":"bash","output":{"unverified":"raw tool data"}}',
+  '{"operation":"bash","output":"raw tool data"',
+  JSON.stringify({ operation: "bash", output: "raw tool data".repeat(1024) }),
+])("does not render malformed or oversized raw Bash data", (receipt) => {
+  const row = expandFailedBash(receipt);
+  expect(row.getByText("No result was recorded.")).toBeTruthy();
+  expect(row.queryByText(/raw tool data/)).toBeNull();
+});
+
+function expandFailedBash(receipt: string) {
+  setLocale("en");
+  const panel = render(<ToolActivity activity={[{ id: 1, name: "bash", state: "failed", receipt }]} />);
+  const list = within(panel.container).getByText("Tools · 1").closest("details")!;
+  list.open = true;
+  fireEvent(list, new Event("toggle"));
+  const row = within(list).getByRole("listitem");
+  const details = row.querySelector("details")!;
+  details.open = true;
+  fireEvent(details, new Event("toggle"));
+  return within(row);
+}
 
 test("shows known inputs and safe outcomes for Desktop workspace tools", () => {
   setLocale("en");

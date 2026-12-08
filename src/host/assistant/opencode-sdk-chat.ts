@@ -17,6 +17,7 @@ import type { PreparedOpenCodeSDKWorker } from "./opencode-sdk-launcher";
 import { createOpenCodeSdkShell } from "./opencode-sdk-shell";
 import { connectOpenCodeSdkWorker } from "./opencode-sdk-transport";
 import { createOpenCodeWorkspacePatchControls } from "./opencode-workspace-patch";
+import { assistantDemoEnvironment, assistantDemoInstructions } from "./demo-access";
 import { stageOpenCodeWorkspace } from "./opencode-workspace-projection";
 import { maxNativeProfileBytes } from "./opencode-vault";
 import { isAssistantWorkspacePath, safeWorkspaceToolArgument } from "./workspace-reader";
@@ -115,7 +116,7 @@ const retiredDiagnosticsOptions = (input: Options) =>
 
 /** Bind the stock SDK to the existing Desktop chat, review, model, and transcript owners. */
 export async function startOpenCodeSDKChat(input: Options, parent: AbortSignal): Promise<OpenCodeRuntimeWorker> {
-  if (input.directWorkspace !== undefined || input.projectShell !== undefined ||
+  if (input.directWorkspace !== undefined || input.projectShell !== undefined || input.demoAccess !== undefined ||
       input.applicationDiagnostics !== undefined || retiredDiagnosticsOptions(input)) throw workspaceIssue();
   return startSdkWorker(input,parent);
 }
@@ -125,7 +126,9 @@ export async function startOpenCodeSDKChat(input: Options, parent: AbortSignal):
 export async function startDirectOpenCodeSDKChat(input: Options, parent: AbortSignal): Promise<OpenCodeRuntimeWorker> {
   if (!input.directWorkspace || input.workspace !== undefined || input.projectedFile !== undefined ||
       input.shellForProjection !== undefined || input.pipelineInfo !== undefined ||
-      (input.plan && input.auto) || retiredDiagnosticsOptions(input) ||
+      (input.plan && input.auto) ||
+      (input.demoAccess && (input.plan || input.applicationDiagnostics)) ||
+      retiredDiagnosticsOptions(input) ||
       (input.applicationDiagnostics && (input.plan !== true || input.questions || input.auto || input.projectShell)))
     throw workspaceIssue();
   return startSdkWorker(input,parent,Object.freeze({...input.directWorkspace}));
@@ -289,6 +292,10 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
       ...(direct && {direct:true as const}),
       ...(planShell && {planShell:true as const}),
       ...(direct && !input.applicationDiagnostics && input.projectShell && {projectShell:input.projectShell}),
+      ...(input.demoAccess && {demo: {
+        env: assistantDemoEnvironment(input.demoAccess),
+        instructions: assistantDemoInstructions(input.demoAccess),
+      }}),
       ...(direct && input.auto === true && {auto:true as const}),
       ...(input.applicationDiagnostics && {applicationDiagnostics:true as const}),
       ...(!input.applicationDiagnostics && skills && {skills:skills.map(({relatedSources: _relatedSources,...entry}) => entry)}),

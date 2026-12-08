@@ -164,6 +164,7 @@ test("automatic CI is ARM-only; full Intel is manual and cannot gate a release",
     "remaining-tests",
     "git-compatibility",
     "check",
+    "claude-packaged-contract",
   ]);
   assert.equal(arm.jobs.complete.if, "always()");
   const gate = arm.jobs.complete.steps[0];
@@ -172,6 +173,48 @@ test("automatic CI is ARM-only; full Intel is manual and cannot gate a release",
   assert.match(gate.run, /exit\(1\)/);
   assert.ok(!JSON.stringify(arm).includes("macos-15-intel"));
 });
+test("both ordinary Claude routes gate the same normal Apple Silicon app build", async () => {
+  const { jobs } = await load("ci");
+  const contract = jobs["claude-packaged-contract"];
+  assert.equal(contract["runs-on"], "macos-15");
+  assert.equal(contract.if, undefined, "Contract must also run on pull requests");
+  assert.notEqual(contract["continue-on-error"], true);
+  assert.ok(jobs.complete.needs.includes("claude-packaged-contract"));
+  for (const script of ["electron-builder --mac dir", "node scripts/smoke-claude-contract.mjs"]) {
+    const step = contract.steps.find(step => step.run?.includes(script));
+    assert.ok(step, script);
+    assert.equal(step.if, undefined, "Neither required phase may be skipped");
+    assert.notEqual(step["continue-on-error"], true);
+  }
+  const commands = contract.steps.map(step => step.run ?? "").join("\n");
+  assert.match(commands, /electron-builder --mac dir --arm64 --publish never/);
+  assert.match(commands, /Goga Desktop\.app/);
+  assert.match(commands, /\/usr\/bin\/codesign --verify --deep --strict/);
+  assert.match(commands, /node scripts\/smoke-claude-contract\.mjs "\$APP"/);
+  assert.doesNotMatch(JSON.stringify(contract), /GOGA_CLAUDE_NATIVE_PARITY|GOGA_ASSISTANT_SECONDARY_FIXTURE|continue-on-error/);
+});
+
+test("ordinary PR app stages the release navigation profile and exercises cross-file UI before CI succeeds", async () => {
+  const { jobs } = await load("ci");
+  const job = jobs["claude-packaged-contract"];
+  assert.ok(jobs.complete.needs.includes("claude-packaged-contract"));
+  assert.equal(job.env.GOGA_BUILD_NAVIGATION, undefined);
+  assert.ok(job["timeout-minutes"] >= 35);
+  const stage = job.steps.findIndex(s => s.run === "npm run navigation:stage");
+  const pack = job.steps.findIndex(s => s.run?.includes("electron-builder --mac dir"));
+  const verify = job.steps.findIndex(s => s.run?.includes("overview-navigation-packaged.mjs"));
+  assert.ok(stage >= 0 && stage < pack && pack < verify, "stage production defaults, then verify the bundle that was built");
+  const smoke = job.steps[verify];
+  assert.equal(smoke.shell, "bash");
+  assert.match(smoke.run, /command -v go/);
+  assert.match(smoke.run, /overview-navigation-packaged\.mjs "\$APP" python/);
+  assert.match(smoke.run, /overview-navigation-packaged\.mjs "\$APP" golang/);
+  for (const i of [stage, pack, verify]) {
+    assert.equal(job.steps[i].if, undefined);
+    assert.equal(job.steps[i]["continue-on-error"], undefined);
+  }
+});
+
 test("domain matrix covers eight areas and complete numbered subgroups", async () => {
   const w = await load("ci"),
     j = w.jobs.tests;
@@ -362,13 +405,23 @@ test("both native releases use only bounded packaged viability smoke, with no re
     /npm (?:test|run (?:test:release|typecheck))|vitest|--shard/,
   );
   assert.equal(w.jobs.build.env.GOGA_TEST_PROFILE, undefined);
-  assert.equal(w.jobs.build["timeout-minutes"], 15);
+  assert.equal(w.jobs.build["timeout-minutes"], 40);
   for (const phase of ["install", "build", "package"])
     assert.ok(commands.includes("node scripts/release-step.mjs " + phase));
   const smoke = steps.find((s) => (s.run ?? "").includes("verify-dmg.mjs"));
   assert.equal(smoke.if, undefined);
-  assert.equal(smoke["timeout-minutes"], 4);
-  assert.match(smoke.run, /--ui/);
+  assert.equal(smoke["timeout-minutes"], 10);
+  assert.equal(smoke.shell, "bash"); // explicit errexit/pipefail before copying an artifact
+  assert.equal(smoke["continue-on-error"], undefined);
+  assert.equal(w.jobs.build["continue-on-error"], undefined);
+  assert.equal(w.jobs.build.env.GOGA_BUILD_NAVIGATION, undefined, "qualify the default installer, not the extended developer candidate");
+  assert.match(smoke.run, /command -v go/);
+  assert.match(smoke.run, /node scripts\/verify-dmg\.mjs "release\/Goga-Desktop-\$VERSION-\$EXPECTED_ARCH\.dmg" "\$EXPECTED_ARCH" --ui\s*\n/);
+  assert.ok(smoke.run.indexOf("verify-dmg.mjs") < smoke.run.indexOf("cp "));
+  const dmgUpload = steps.find(s => s.uses?.startsWith("actions/upload-artifact@") && s.with.name === "dmg-${{ matrix.arch }}");
+  assert.ok(dmgUpload && steps.indexOf(dmgUpload) > steps.indexOf(smoke));
+  assert.equal(dmgUpload.if, undefined, "only verified DMGs may reach publish");
+  assert.equal(dmgUpload.with["if-no-files-found"], "error");
   const diagnostics = steps.find(
     (s) => s.name === "Upload release diagnostics",
   );
@@ -436,6 +489,11 @@ test("manual release validation cannot publish and still requires exact-commit C
   const w = await load("release");
   assert.equal(w.on.workflow_dispatch.inputs.validation_tag.required, true);
   assert.equal(w.on.workflow_dispatch.inputs.validation_tag.type, "string");
+  assert.equal(w.on.workflow_dispatch.inputs.native_opencode_candidate.default, false);
+  assert.equal(w.jobs.build.env.GOGA_BUILD_NATIVE_OPENCODE,
+    "${{ github.event_name == 'workflow_dispatch' && inputs.native_opencode_candidate && matrix.arch == 'arm64' && '1' || '0' }}");
+  const native = w.jobs.build.steps.find(s => s.run === "node scripts/prepare-opencode-native.mjs");
+  assert.equal(native?.if, "env.GOGA_BUILD_NATIVE_OPENCODE == '1'");
   assert.equal(w.env.RELEASE_TAG, "${{ github.event_name == 'workflow_dispatch' && inputs.validation_tag || github.ref_name }}");
   assert.equal(w.jobs.publish.if, "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}");
   assert.equal(w.jobs.build.needs, "verify-ci");

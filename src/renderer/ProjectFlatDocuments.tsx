@@ -9,7 +9,7 @@ import type { TopicContextRef } from "../shared/worktrees";
 import { contextRef } from "./topic-context";
 import { useReadScope } from "./read-request";
 import { LoadingBoundary } from "./LoadingBoundary";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { ProjectWorkflow } from "../shared/project-documents";
 import type { Project } from "../shared/types";
 import { documentScopeId, type SettingsDocuments } from "./settings-documents";
@@ -36,6 +36,7 @@ export function ProjectFlatDocuments({
   const scopeKey = documentScopeId(scope);
   const pipeline = kind === "pipeline";
   const profile = kind === "profile";
+  const selectedRow = useRef<HTMLButtonElement>(null);
   const folder = `.goga/${kind}s`;
   const selection = profile
     ? store.projectProfileState
@@ -332,6 +333,7 @@ export function ProjectFlatDocuments({
                       type="button"
                       className={`file-row ${selectedPath === file.path ? "selected" : ""}`}
                       aria-label={msg("project.file2", { path: String(file.path) })}
+                      ref={selectedPath === file.path ? selectedRow : undefined}
                       aria-pressed={selectedPath === file.path}
                       disabled={!file.editable && !hasLoadedDraft(file)}
                       hint={file.reason}
@@ -355,6 +357,11 @@ export function ProjectFlatDocuments({
           </div>
           {state.selected && (selected?.editable || selectedDraft) ? (
             <SettingsDocument
+              onClose={() => {
+                const row = selectedRow.current;
+                update(scope, { selected: "" });
+                queueMicrotask(() => row?.focus());
+              }}
               assistantCreate={profile && helpFor===helpKey(state.selected)?()=>setHelpFor(""):undefined}
               store={store}
               source={{

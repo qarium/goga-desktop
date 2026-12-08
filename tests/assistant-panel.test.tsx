@@ -4860,7 +4860,7 @@ it.each(["demo", "отчёт"])("opens independent compact Bash and web rows wit
   const tools = expandTools(screen.getByText("Tools · 3"));
   const [bashRow, searchRow, fetchRow] = within(tools).getAllByRole("listitem");
   expect([bashRow, searchRow, fetchRow].map((row) => row.querySelector("summary")!.textContent))
-    .toEqual(["bashCompleted", "web_searchCompleted", "web_fetchCompleted"]);
+    .toEqual(["BashCompleted", "web_searchCompleted", "web_fetchCompleted"]);
   expect(within(tools).queryByText("ACP terminal support")).toBeNull();
   expect(within(tools).queryByText(command)).toBeNull();
   expect(within(tools).queryByText(sourceUrl)).toBeNull();
@@ -5016,7 +5016,7 @@ it("shows separate Bash executions around the saved repair in chronological orde
   ]} />);
   const rows = within(expandTools(screen.getByText("Tools · 4"))).getAllByRole("listitem");
   const summary = rows.map((row) => row.querySelector("summary")!.textContent);
-  expect(summary).toEqual(["bashFailed", "Prepare action for reviewCompleted", "Edit fileCompleted", "bashCompleted"]);
+  expect(summary).toEqual(["BashFailed", "Prepare action for reviewCompleted", "Edit fileCompleted", "BashCompleted"]);
   for (const row of [rows[0], rows[3]]) {
     fireEvent.click(row.querySelector("summary")!);
     expect(await within(row).findByText("goga pipeline repair --info")).toBeTruthy();

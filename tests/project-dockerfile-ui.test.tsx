@@ -49,6 +49,23 @@ beforeEach(() => {
   window.goga = api;
 });
 afterEach(cleanup);
+it("uses a styled loading error with a separate retry action in Image", async () => {
+  api.resolveProjectDockerfile.mockRejectedValueOnce(Error("Metadata unavailable"));
+  render(
+    <ProjectDocuments project={project} tab="image" store={createSettingsDocuments()} />,
+  );
+
+  const error = await screen.findByRole("alert");
+  const retry = screen.getByRole("button", { name: "Повторить загрузку" });
+  expect(error.textContent).toBe("Metadata unavailable");
+  expect(error.classList.contains("error")).toBe(true);
+  expect(error.contains(retry)).toBe(false);
+
+  fireEvent.click(retry);
+  await screen.findByText(/подключить вручную/i);
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
 it("resolves only active image tab and creates raw plain text only on Save with manual configuration notice", async () => {
   const store = createSettingsDocuments();
   const rendered = render(
@@ -502,3 +519,21 @@ it("only grants quiet metadata feedback to an uninterrupted series of saves in t
     store.onlyDocumentSavesSince(project.id, store.projectRevision(project.id)),
   ).toBe(false);
 });
+
+it.each([["config", ".goga/config.yml"], ["image", ".goga/Dockerfile"]])(
+  "keeps the only file in %s open without a close action and retains its draft across tabs",
+  async (tab, path) => {
+    api.readProjectDocument.mockResolvedValue({ relativePath: path, exists: true, text: "", version: "v" });
+    const store = createSettingsDocuments();
+    const pane = (name: string) => <ProjectDocuments project={project} tab={name} store={store} />;
+    const ui = render(pane(tab));
+    await waitFor(() => expect(view()).not.toBeNull());
+    expect(screen.queryByRole("button", { name: `Закрыть файл ${path}` })).toBeNull();
+    act(() => view()!.dispatch({ changes: { from: 0, insert: "kept draft" } }));
+    ui.rerender(pane("launch"));
+    ui.rerender(pane(tab));
+    await waitFor(() => expect(view()?.state.doc.toString()).toBe("kept draft"));
+    expect(screen.queryByRole("button", { name: `Закрыть файл ${path}` })).toBeNull();
+    expect(api.saveProjectDocument).not.toHaveBeenCalled();
+  },
+);

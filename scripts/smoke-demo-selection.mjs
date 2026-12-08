@@ -78,6 +78,11 @@ try {
   for (const d of [localBin, userData, hostTmp, path.join(home, ".goga")])
     await fs.mkdir(d, { recursive: true, mode: 0o700 });
   await fs.writeFile(path.join(home, ".goga/config.yml"), "{}\n");
+  // Scope the Russian smoke locators to this disposable Desktop profile.
+  await fs.writeFile(
+    path.join(userData, "interface-language.json"),
+    JSON.stringify({ language: "ru" }),
+  );
   const projects = [];
   for (const [id, name] of [
     ["fixture-a", "Demo Acceptance A"],
@@ -206,7 +211,10 @@ esac
   const a = await currentShow();
   assert.equal(a.engine, engine);
   agent = await chromium.connectOverCDP("http://127.0.0.1:" + port);
-  const source = agent.contexts()[0].pages()[0];
+  const context = agent.contexts()[0];
+  assert.equal(context.pages().length, engine === "embedded" ? 0 : 1);
+  const source =
+    engine === "embedded" ? await context.newPage() : context.pages()[0];
   assert.equal(
     await source.evaluate(() => navigator.userAgent.includes("Electron/")),
     engine === "embedded",

@@ -101,7 +101,7 @@ afterEach(cleanup);
 async function open() {
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   await screen.findByText("Fixture settings");
 }
 function repositoryDisabled() {
@@ -149,7 +149,7 @@ it("a late result refreshes the issuing scope, not the newly active project", as
   await open();
   const changed = fixture.props.get("p").onChanged;
   fireEvent.click(screen.getByRole("button", { name: "Beta" }));
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   await screen.findByText("Fixture settings");
   const revision = fixture.props.get("q").revision;
   await act(async () => changed("p", topic));

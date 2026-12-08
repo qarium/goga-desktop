@@ -820,6 +820,45 @@ it("does not steal focus back from an outside control when the native layer clos
   }
 });
 
+it("preserves free-text spaces when the topic picker is search-only", async () => {
+  const user = userEvent.setup();
+  mount();
+  open();
+  const search = screen.getByRole("combobox") as HTMLInputElement;
+  await user.type(search, "alpha feature/");
+  expect(search.value).toBe("alpha feature/");
+  expect(screen.getByRole("row", { name: /^alpha / })).toBeTruthy();
+});
+
+it("uses the normalized topic name for quick creation without a task", async () => {
+  const user = userEvent.setup();
+  const branch = "feature/fix-file-navigation";
+  const create = vi.fn(async () => record(branch, { branch }));
+  Object.assign(api, {
+    readTopicBoard: vi.fn(async () => ({ ...board, baseRef: "main" })),
+    createTopicContext: create,
+  });
+  mount({ onCreated: vi.fn() });
+  open();
+  const search = screen.getByRole("combobox") as HTMLInputElement;
+  await user.type(search, "feature/fix ");
+  expect(search.value).toBe("feature/fix-");
+  await user.paste("file navigation");
+  expect(search.value).toBe(branch);
+  const start = screen.getByRole("button", {
+    name: `Создать «${branch}» и подготовить конвейер`,
+  });
+  await user.click(start);
+  await waitFor(() =>
+    expect(create).toHaveBeenCalledExactlyOnceWith({
+      projectId: "p",
+      year: "2026",
+      baseRef: "main",
+      branch,
+    }),
+  );
+});
+
 it("loads the configured base only on explicit creation from a lightweight catalog", async () => {
   const pending = deferred<TopicBoardSnapshot>();
   const read = vi.fn(() => pending.promise),

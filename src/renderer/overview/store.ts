@@ -70,7 +70,7 @@ export interface OverviewState {
 type FilePresentation = Pick<
   OverviewFileState,
   "busy" | "error" | "failureSource" | "changedExternally" | "memory" | "dirtyOrigin"
-> & { dirty: boolean; exists: boolean };
+> & { dirty: boolean; exists: boolean; readOnly: boolean; paged?: { size: number; version: string } };
 type OverviewPresentation = Omit<OverviewState, "files"> & {
   files: Record<string, FilePresentation>;
 };
@@ -84,8 +84,6 @@ interface FileRuntime {
   trashed?: boolean;
   tail: Promise<unknown>;
 }
-const message = (error: unknown) =>
-  error instanceof Error ? error.message : String(error);
 function fileFailure(owner: ScopeRef, diagnosticOperation: DesktopDiagnosticOperation, action: string, error?: unknown): FailureSource {
   const scope = error instanceof DesktopOperationError ? error.scope : undefined;
   const matches = scope === owner || (scope != null && typeof scope === "object" && typeof owner === "object" &&
@@ -169,12 +167,15 @@ export function createOverviewStore(
     !disposed && files.get(path) === runtime;
   function presentFile(file: OverviewFileState, previous?: FilePresentation): FilePresentation {
     const { busy, error, failureSource, changedExternally, memory, dirtyOrigin } = file;
-    const exists = file.document.exists, isDirty = dirty(file);
-    if (previous && previous.busy === busy && previous.error === error && previous.failureSource === failureSource &&
+    const exists = file.document.exists, isDirty = dirty(file), readOnly = file.document.readOnly === true;
+    const paged = file.document.paged;
+    if (previous && previous.paged?.size === paged?.size && (!paged || previous.paged?.version === file.document.version) &&
+      previous.busy === busy && previous.error === error && previous.failureSource === failureSource &&
       previous.changedExternally === changedExternally && previous.memory === memory &&
-      previous.dirtyOrigin === dirtyOrigin && previous.exists === exists && previous.dirty === isDirty)
+      previous.dirtyOrigin === dirtyOrigin && previous.exists === exists && previous.dirty === isDirty && previous.readOnly === readOnly)
       return previous;
-    return { busy, error, failureSource, changedExternally, memory, dirtyOrigin, exists, dirty: isDirty };
+    return { busy, error, failureSource, changedExternally, memory, dirtyOrigin, exists, dirty: isDirty, readOnly,
+      ...(paged && {paged: {size: paged.size, version: file.document.version}}) };
   }
   const notify = () => { for (const listener of listeners) listener(); };
   const publish = (patch: Partial<OverviewState>) => {
@@ -289,7 +290,7 @@ export function createOverviewStore(
           publish({
             directoryErrors: {
               ...state.directoryErrors,
-              [path]: message(error),
+              [path]: preparationErrorMessage(error),
             },
             directoryFailures: { ...state.directoryFailures, [path]: fileFailure(issuedOwner, "file.read", path || ".", error) },
           });
@@ -359,9 +360,9 @@ export function createOverviewStore(
           ) {
             runtime.available = false;
             updateFile(path, runtime, {
-              error: message(error),
+              error: preparationErrorMessage(error),
               failureSource: fileFailure(issuedOwner, "file.read", path, error),
-              changedExternally: true,
+              changedExternally: before.document.exists || dirty(state.files[path]),
             });
           }
           return "failed";
@@ -504,7 +505,7 @@ export function createOverviewStore(
       await changed(path);
       return !disposed;
     } catch (error) {
-      if (inScope(requestEpoch)) publish({ creationError: message(error),
+      if (inScope(requestEpoch)) publish({ creationError: preparationErrorMessage(error),
         creationFailure: fileFailure(issuedOwner, operation, path) });
       return false;
     } finally {
@@ -572,7 +573,7 @@ export function createOverviewStore(
     navigationDocuments(languageForPath: (path: string) => string | null) {
       return state.order.flatMap(path => {
         const runtime = files.get(path), file = state.files[path], languageId = languageForPath(path);
-        if (!runtime?.available || !file.document.exists || !languageId ||
+        if (!runtime?.available || !file.document.exists || file.document.readOnly || !languageId ||
           (dirty(file) && file.dirtyOrigin && !sameOverviewOwner(owner, file.dirtyOrigin))) return [];
         return [{ path, languageId, version: runtime.navigationVersion, text: file.text }];
       });
@@ -590,14 +591,14 @@ export function createOverviewStore(
       const runtime = files.get(path);
       if (runtime) {
         const file = state.files[path];
-        if (!runtime.available || runtime.pending || !file.document.exists ||
+        if (!runtime.available || runtime.pending || !file.document.exists || file.document.paged ||
           (dirty(file) && file.dirtyOrigin && !sameOverviewOwner(owner, file.dirtyOrigin)) ||
           !beforeReveal(file.text, file.document.version)) return false;
         if (state.active !== path) publish({ active: path });
       } else {
         try {
           const document = await api.readOverviewFile(owner, path);
-          if (!admissible() || files.has(path) || !document.exists || document.relativePath !== path ||
+          if (!admissible() || files.has(path) || !document.exists || document.paged || document.relativePath !== path ||
             !beforeReveal(document.text, document.version)) return false;
           addFile(path, document);
         } catch { return false; }
@@ -623,7 +624,7 @@ export function createOverviewStore(
         publish({ active: path });
     },
     edit(path: string, text: string) {
-      if (isPublicationLocked(path)) return;
+      if (state.files[path]?.document.readOnly || isPublicationLocked(path)) return;
       const runtime = files.get(path);
       if (!disposed && runtime) {
         runtime.edits++;
@@ -652,7 +653,8 @@ export function createOverviewStore(
             throw Error(
               msg("overview.theFileChangedDuringVerificationYourEditsRemainInThe"),
             );
-          const identical = disk.exists && disk.text === checked.text;
+          // A paged document contains metadata, not an empty file.
+          const identical = disk.exists && !disk.paged && disk.text === checked.text;
           if (
             (!identical &&
               (adopt || disk.version !== checked.document.version)) ||
@@ -678,6 +680,7 @@ export function createOverviewStore(
       return result;
     },
     async save(path: string, confirmedText?: string): Promise<boolean> {
+      if (state.files[path]?.document.readOnly) return false;
       const release = beginEditorMutation(owner, [path]);
       if (!release) return false;
       try {
@@ -903,7 +906,10 @@ export function createOverviewStore(
           delete next[p];
           next[target] = {
             ...file,
-            document,
+            // A metadata-only read cannot supply a new baseline for an editable draft.
+            document: document.paged && dirty(file)
+              ? { ...file.document, relativePath: target }
+              : document,
             text: dirty(file)
               ? file.text
               : document.exists
@@ -993,6 +999,7 @@ export function createOverviewStore(
       if (!release) return false;
       try {
         return await withFile(path, false, async (runtime) => {
+          if (state.files[path].document.paged) return false;
           const text = state.files[path].text;
           const created = await create(destination, "file", text, "file.copy");
           if (!created && current(path, runtime))

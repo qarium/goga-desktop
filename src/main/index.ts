@@ -3,12 +3,11 @@ import {ChatGPTSignIn} from "../host/assistant/siwc";
 import {TerminalPrivateFile,PrivateFileError} from "../host/terminal-private-file";
 import {lstat,realpath} from "node:fs/promises";
 import {randomUUID} from "node:crypto";
-import {AssistantDomain} from "../host/assistant/domain";
+import { createDesktopAssistant } from "./assistant-composition";
 import {createPrivateClaudeInstaller,importPrivateClaude} from "../host/assistant/private-claude";
 import {createClaudeNativeAccounts} from "../host/assistant/claude-native-accounts";
-import {ManagedACP} from "../host/assistant/transport";
-import {assistantExecutor} from "../host/assistant/tools";
-import { createDeferredActionExecutor } from "../host/assistant/deferred-actions";
+import type { AssistantDemoResolution } from "../host/assistant/demo-access";
+import type { ScopeRef } from "../shared/context";
 import { resolvePackagedOpenCodeGuestAssets } from "../host/assistant/opencode-bundle-assets";
 import { desktopOpenCodeChatGPTQualified, mountOpenCodeChatGPT } from "./opencode-chatgpt";
 import { desktopNativeOpenCodeDirect, desktopNativeOpenCodeManifestSHA } from "./opencode-native-build-seal";
@@ -53,7 +52,7 @@ import { prepareRendererAssets } from "./renderer-assets";
 import { handleDesktopStartupFailure } from "./desktop-state-startup";
 import { installApplicationIcon } from "./app-icon";
 import { NotificationCenter } from "../host/notifications/store";
-import { DesktopDiagnosticsJournal, createDesktopDiagnosticReports, createDesktopDiagnosticsFilePersistence, createFocusedDesktopDiagnosticReader } from "../host/desktop-diagnostics";
+import { DesktopDiagnosticsJournal, createDesktopDiagnosticReports, createDesktopDiagnosticsFilePersistence } from "../host/desktop-diagnostics";
 import {desktopDiagnosticsArgument,type DesktopDiagnosticOperation} from "../shared/desktop-diagnostics";
 import { NotificationMonitor } from "./notification-monitor";
 import { NotificationDelivery } from "./notification-delivery";
@@ -170,6 +169,21 @@ if (!app.requestSingleInstanceLock()) {
       refreshMenu();
       const settings = new SettingsStore(os.homedir());
       const demos = new Demonstrations({settingsFile:path.join(app.getPath("userData"),"demonstrations.json")});
+      const playwright = app.isPackaged
+        ? path.join(process.resourcesPath, "assistant-runtimes", "playwright-core", "index.js")
+        : path.join(app.getAppPath(), "node_modules", "playwright-core", "index.js");
+      const resolveDemo = async (scope: ScopeRef): Promise<AssistantDemoResolution> => {
+        // No automatic installation, show launch, or use of a project-supplied
+        // browser client. Missing application resources disable this capability.
+        if (!(await lstat(playwright).catch(() => undefined))?.isFile()) return { unavailable: "client-missing" };
+        const result = await demos.assistantEndpointResolution(scope);
+        if (!result.address) return { unavailable: result.unavailable };
+        return Object.freeze({ ...result.address, playwright, node: process.execPath });
+      };
+      const demoAccess = async (scope: ScopeRef) => {
+        const result = await resolveDemo(scope);
+        return "unavailable" in result ? undefined : result;
+      };
       const assistantHome = os.homedir();
       const assistantCrypto = createTerminalPresetCrypto(safeStorage);
       const diagnostics = diagnosticsSupported
@@ -354,56 +368,18 @@ if (!app.requestSingleInstanceLock()) {
           }),
         },
       }):undefined;
-      const assistant = new AssistantDomain(
-        assistantHome,
-        assistantCrypto,
-        (scope) => service.assistantOwner(scope),
-        new ManagedACP(
-          app.isPackaged
-            ? path.join(process.resourcesPath, "assistant-runtimes", "qwen")
-            : path.join(app.getAppPath(), "node_modules", "@qwen-code", "qwen-code"),
-          process.execPath,
-          privateRuntimeRoot,
-          undefined,
-          process.platform === "darwin" && process.arch === "x64" && app.runningUnderARM64Translation,
-          chatGPT,
-          undefined, undefined,
-          nativeClaude,
-          process.env.GOGA_CLAUDE_NATIVE_PARITY === "1"
-            ? path.join(await realpath(app.getPath("userData")), "claude-session-workspaces")
-            : undefined,
-          browserSupported
-            ? path.join(await realpath(app.getPath("userData")), "claude-custom-session-workspaces")
-            : undefined,
-        ),
-        assistantExecutor(service),
-        (scope) => service.assistantArchiveSource(scope),
-        chatGPT,
-        browserSupported ? {
-          // Inspect presence without decrypting: a saved account can exist on
-          // its own, before any Codex connection has been created.
-          hasSaved: async () => {
-            for (const name of ["assistant-connections.json", "assistant-chatgpt.json"]) {
-              try {
-                await lstat(path.join(assistantHome, ".goga", "desktop", name));
-                return true;
-              } catch (e) {
-                if ((e as NodeJS.ErrnoException).code !== "ENOENT") return true;
-              }
-            }
-            return false;
-          },
-        } : undefined,
-        (scope, owner) => service.assistantWorkingDirectory(scope, owner),
-        undefined,
-        createDeferredActionExecutor(service),
-        diagnostics && createFocusedDesktopDiagnosticReader(diagnostics),
-        (id) => nativeClaude.has(id),
-        (scope, owner, workdir, signal) => service.assistantProjectSecretValues(scope, owner, workdir, signal),
-      );
+      const assistant = await createDesktopAssistant({
+        home: assistantHome, userData: app.getPath("userData"),
+        appPath: app.getAppPath(), resourcesPath: process.resourcesPath,
+        packaged: app.isPackaged, executable: process.execPath,
+        translatedIntelBuild: app.runningUnderARM64Translation,
+        privateRuntimeRoot, service, crypto: assistantCrypto, nativeClaude, chatGPT,
+        diagnostics, demoAccess: resolveDemo,
+      });
       const nativeChatGPT = openCodeRuntime && chatGPT ? mountOpenCodeChatGPT({
         ipc: ipcMain, window: win, shellURL, legacy: assistant, home: assistantHome,
         crypto: assistantCrypto, service, runtime: openCodeRuntime, account: chatGPT, diagnostics,
+        demoAccess,
         ...(diagnostics && {diagnosticsWorkspace:path.join(await realpath(app.getPath("userData")),"diagnostics-workspace")}),
       }) : undefined;
       win.once("closed", () => {

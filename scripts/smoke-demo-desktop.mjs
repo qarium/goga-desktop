@@ -73,6 +73,11 @@ try {
   for (const d of [localBin, userData, hostTmp, path.join(home, ".goga")])
     await fs.mkdir(d, { recursive: true, mode: 0o700 });
   await fs.writeFile(path.join(home, ".goga/config.yml"), "{}\n");
+  // Scope the Russian smoke locators to this disposable Desktop profile.
+  await fs.writeFile(
+    path.join(userData, "interface-language.json"),
+    JSON.stringify({ language: "ru" }),
+  );
   const projects = [];
   for (const [id, name] of [
     ["fixture-a", "Demo Acceptance A"],
@@ -378,8 +383,20 @@ esac
   const a = (await query()).shows[0];
   assert.equal(a.scope, projects[0].id);
   assert.equal(a.engine, "embedded");
+  assert.deepEqual(a.tabs, []);
+  assert.equal(a.activeTabId, null);
+  assert.equal(a.url, null);
   const agent = await chromium.connectOverCDP("http://127.0.0.1:" + port),
-    page = agent.contexts()[0].pages()[0];
+    context = agent.contexts()[0];
+  assert.equal(context.pages().length, 0);
+  phase = "address opens the first page";
+  await url().fill(origin + "/a");
+  const [page] = await Promise.all([
+    context.waitForEvent("page", { timeout: 10000 }),
+    url().press("Enter"),
+  ]);
+  await page.waitForURL(origin + "/a");
+  assert.equal(context.pages().length, 1);
   assert.equal(
     await page.evaluate(() => navigator.userAgent.includes("Electron/")),
     true,
@@ -387,9 +404,6 @@ esac
   );
   assert.equal(await page.evaluate(() => typeof window.goga), "undefined");
   phase = "address actions";
-  await url().fill(origin + "/a");
-  await url().press("Enter");
-  await page.waitForURL(origin + "/a");
   await page.locator("textarea").fill("A draft");
   const marker = await page.evaluate(() => performance.timeOrigin);
   await page.evaluate(() => history.pushState({}, "", "#agent"));
@@ -634,6 +648,14 @@ esac
   const st = await query(),
     b = st.shows.find((s) => s.scope === projects[1].id);
   assert(b);
+  if (b.engine === "embedded") {
+    assert.deepEqual(b.tabs, []);
+    await btn("Создать вкладку").click();
+    await until(async () => {
+      const s = (await query()).shows.find((show) => show.showId === b.showId);
+      return s?.tabs.length === 1 && s.activeTabId === s.tabs[0].tabId;
+    });
+  }
   await compactToolbar();
   assert.equal(st.access.owner, a.showId);
   const foreignId = (await query()).shows.find((s) => s.showId === a.showId)
@@ -725,6 +747,13 @@ esac
   phase = "closing last browser tab keeps show alive";
   await btn("Подключить порт к этому показу").click();
   await until(async () => (await query()).access.owner === a.showId);
+  const returnAgent = await chromium.connectOverCDP(
+    "http://127.0.0.1:" + port,
+    { noDefaults: true, timeout: 9000 },
+  );
+  assert.equal(returnAgent.contexts()[0].pages().length, 1);
+  const accessBeforeLast = (await query()).access;
+  assert.ok(accessBeforeLast.connectionId);
   await pagesBar()
     .getByRole("button", {
       name: "Закрыть вкладку: Первая страница",
@@ -733,12 +762,18 @@ esac
     .click();
   await until(async () => {
     const s = (await query()).shows.find((s) => s.showId === a.showId);
-    return (
-      s?.tabs.length === 1 && s.activeTabId !== firstTabId && s.url === null
-    );
+    return s?.tabs.length === 0 && s.activeTabId === null && s.url === null;
   });
   assert.equal((await query()).access.owner, a.showId);
+  assert.equal(
+    (await query()).access.connectionId,
+    accessBeforeLast.connectionId,
+  );
+  assert.equal(returnAgent.isConnected(), true);
+  await until(() => returnAgent.contexts()[0].pages().length === 0);
   await until(async () => (await url().inputValue()) === "");
+  assert.equal(await pagesBar().getByRole("tab").count(), 0);
+  assert.equal(await btn("Создать вкладку").isEnabled(), true);
   await stop();
   assert.equal((await query()).shows.length, 0);
   await fs.writeFile(
@@ -746,7 +781,7 @@ esac
     JSON.stringify(geometry, null, 2),
   );
   console.log(
-    "OK: компактный toolbar42px normal/fullscreen на920/1280/1600px,6вкладок с горизонтальной прокруткой без пересечений; все действия, порт/handoff, сброс URL-черновика, изоляция чужого tabId, last blank и stop.",
+    "OK: компактный toolbar42px normal/fullscreen на920/1280/1600px,6вкладок с горизонтальной прокруткой без пересечений; все действия, порт/handoff, сброс URL-черновика, изоляция чужого tabId, last tab → zero и stop.",
   );
 } catch (e) {
   if (panel) {

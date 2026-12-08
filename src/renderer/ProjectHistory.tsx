@@ -300,6 +300,7 @@ export function HistoryArtifacts({
   const scrollPositions = useRef<HistoryScrollPositions>(new Map());
   const files = tree.data ?? [];
   const current = selection[key];
+  const selectedFileButton = useRef<HTMLButtonElement>(null);
   const file = files.find(
     (item) => item.kind === "file" && item.path === current,
   );
@@ -384,6 +385,7 @@ export function HistoryArtifacts({
                     className={`file-row ${file?.path === item.path ? "selected" : ""}`}
                     aria-label={msg("project.file2", { path: String(item.path) })}
                     aria-pressed={file?.path === item.path}
+                    ref={file?.path === item.path ? selectedFileButton : undefined}
                     onClick={() => choose(item.path)}
                   >
                     <span className="file-mark" aria-hidden="true" />
@@ -430,6 +432,14 @@ export function HistoryArtifacts({
             {file ? (
               <HistoryDocument
                 failureSource={{owner:scope,action:relative}}
+                closeFile={{
+                  path: relative,
+                  onClose: () => {
+                    selectedFileButton.current?.focus({ preventScroll: true });
+                    setSelection((old) => ({ ...old, [key]: "" }));
+                    setLinkError(null);
+                  },
+                }}
                 identity={JSON.stringify([key, "document", file.path])}
                 positions={scrollPositions.current}
                 active={active}

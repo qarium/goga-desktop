@@ -1,3 +1,4 @@
+import { CloseDocumentButton } from "./CloseDocumentButton";
 import { DocumentHelp } from "./assistant/ProjectDocumentHelp";
 import { FailureHelp } from "./assistant/FailureHelp";
 import { HintButton } from "./ActionHint";
@@ -40,6 +41,7 @@ export function SettingsDocument({
   saveDisabled = false,
   postSaveRefresh = false,
   assistantCreate,
+  onClose,
 }: {
   store: SettingsDocuments;
   source: DocumentSource;
@@ -49,6 +51,7 @@ export function SettingsDocument({
   saveDisabled?: boolean;
   postSaveRefresh?: boolean;
   assistantCreate?: () => void;
+  onClose?: () => void;
 }) {
   useLocale();
   const dockerfile =
@@ -276,6 +279,9 @@ export function SettingsDocument({
                   <Maximize2 size={16} aria-hidden />
                 )}
               </HintButton>
+              {onClose && (
+                <CloseDocumentButton path={path} onClose={onClose} disabled={draft.busy || !!draft.deletion} />
+              )}
             </div>
           ) : (
             format

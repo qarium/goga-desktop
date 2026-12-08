@@ -50,6 +50,50 @@ test("unverified archive bytes are never extracted", async () => {
   );
 });
 
+test("downloads the pinned HTTPS archive with bounded retries and does not publish a failed transfer or checksum", async (t) => {
+  const { fetchArchive } = await import("../navigation/stage.mjs");
+  const { createHash } = await import("node:crypto");
+  const { readdir } = await import("node:fs/promises");
+  const bytes = Buffer.from("pinned archive");
+  const url = "https://registry.npmjs.org/example/-/example.tgz";
+  const integrity =
+    "sha512-" + createHash("sha512").update(bytes).digest("base64");
+  const cache = await temp(t, "nav-download-");
+  const file = path.join(cache, "cache.tgz");
+  await assert.rejects(
+    fetchArchive(url, file, integrity, async (cmd, args) => {
+      assert.equal(cmd, "/usr/bin/curl");
+      for (const flag of [
+        "--fail",
+        "--retry",
+        "--retry-all-errors",
+        "--retry-max-time",
+        "--max-time",
+        "--proto",
+        "--proto-redir",
+      ])
+        assert.ok(args.includes(flag));
+      assert.equal(args.at(-1), url);
+      assert.equal(args[args.indexOf("--proto-redir") + 1], "=https");
+      await writeFile(args[args.indexOf("--output") + 1], "partial");
+      throw Error("interrupted");
+    }),
+    /interrupted/,
+  );
+  assert.deepEqual(await readdir(cache), []);
+  await assert.rejects(
+    fetchArchive(url, file, integrity, async (_cmd, args) =>
+      writeFile(args[args.indexOf("--output") + 1], "corrupt"),
+    ),
+    /integrity/,
+  );
+  assert.deepEqual(await readdir(cache), []);
+  await fetchArchive(url, file, integrity, async (_cmd, args) =>
+    writeFile(args[args.indexOf("--output") + 1], bytes),
+  );
+  assert.deepEqual(await readFile(file), bytes);
+});
+
 test("packaging refuses missing or unqualified language trees before copying to the bundle", async (t) => {
   const { assertDistributable } = await import("../navigation/package.mjs");
   const { mkdir } = await import("node:fs/promises");
@@ -59,15 +103,76 @@ test("packaging refuses missing or unqualified language trees before copying to 
   await assert.rejects(assertDistributable(dir), /unqualified|kotlin/i);
 });
 
-test("normal packaging skips navigation provisioning unless opted in", async () => {
-  const { execFileSync } = await import("node:child_process");
-  const env = { ...process.env, GOGA_BUILD_NAVIGATION: "" };
-  const out = execFileSync(
-    process.execPath,
-    [path.join(root, "scripts/navigation/stage.mjs"), "--if-enabled"],
-    { env, encoding: "utf8", timeout: 5000 },
+test("ordinary packaging stages only Python and Go without opting into a candidate", async () => {
+  const { navigationProfile, navigationLanguages } =
+    await import("../navigation/package.mjs");
+  for (const env of [
+    {},
+    { GOGA_BUILD_NAVIGATION: "" },
+    { GOGA_BUILD_NAVIGATION: "0" },
+  ]) {
+    assert.equal(navigationProfile(env), "standard");
+    assert.deepEqual(navigationLanguages(navigationProfile(env)), [
+      "python",
+      "golang",
+    ]);
+  }
+  assert.deepEqual(
+    navigationLanguages(navigationProfile({ GOGA_BUILD_NAVIGATION: "1" })),
+    ["python", "golang", "javascript", "swift"],
   );
-  assert.match(out, /skip/i);
+  assert.throws(() => navigationLanguages("standrad"), /profile/i);
+});
+
+test("a staged profile must contain its exact servers and notices, and another profile cannot package it", async (t) => {
+  const { mkdir, cp } = await import("node:fs/promises");
+  const {
+    copyNavigation,
+    stageRoot,
+    navigationLanguages,
+    assertDistributable,
+  } = await import("../navigation/package.mjs");
+  const { sealStage } = await import("../navigation/stage.mjs");
+  const project = await temp(t, "nav-profile-");
+  const arch = "arm64",
+    staged = stageRoot(project, arch);
+  await mkdir(path.dirname(staged), { recursive: true });
+  const { servers } = JSON.parse(
+    await readFile(path.join(root, "scripts/navigation/servers.lock.json")),
+  );
+  async function fake(dir, names) {
+    for (const name of names) {
+      const row = servers[name];
+      for (const f of [row.entry, ...(row.required ?? [])]) {
+        await mkdir(path.dirname(path.join(dir, f)), { recursive: true });
+        await writeFile(path.join(dir, f), "fixture");
+      }
+    }
+  }
+  const narrow = path.join(project, "narrow"),
+    wide = path.join(project, "wide");
+  await fake(narrow, navigationLanguages("standard"));
+  await assertDistributable(narrow, "standard");
+  await assert.rejects(assertDistributable(narrow, "extended"), /missing/i);
+  await cp(narrow, wide, { recursive: true });
+  await fake(wide, ["javascript", "swift"]);
+  await assert.rejects(assertDistributable(wide, "standard"), /language/i);
+  await sealStage(narrow, staged, arch, "standard");
+  await assert.rejects(
+    copyNavigation(project, project, arch, "extended"),
+    /stale|profile/i,
+  );
+  await sealStage(wide, staged, arch, "extended");
+  await assert.rejects(
+    copyNavigation(project, project, arch, "standard"),
+    /stale|profile/i,
+  );
+  await rm(path.join(staged, "python/pyright/LICENSE.txt"));
+  await assert.rejects(assertDistributable(staged, "extended"));
+  await assert.rejects(
+    copyNavigation(project, project, arch, "extended"),
+    /stale|corrupt/i,
+  );
 });
 
 test("local-only Kotlin candidates cannot enter normal, CI or distributable builds", async () => {

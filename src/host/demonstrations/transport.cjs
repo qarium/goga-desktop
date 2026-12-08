@@ -324,9 +324,62 @@ function createPipeTarget(child, onLost, control) {
         void done.then(() => accepted.delete(done));
       });
     let active = true;
+    const dialogPages = new Map(); // subscribed agent session -> exact window
+    const pageDomainWork = new Map();
+    const canControlDialogs =
+      typeof control?.setPageDialogControl === "function";
+    let pendingPageDomain = 0;
+    function setDialogPage(targetId, enabled) {
+      const work = control
+        .setPageDialogControl(targetId, enabled)
+        .catch((error) => {
+          lost();
+          throw error;
+        });
+      track(work);
+      return work;
+    }
+    function addDialogSession(id, targetId) {
+      if (dialogPages.has(id)) return;
+      const subscribed = [...dialogPages.values()].includes(targetId);
+      dialogPages.set(id, targetId);
+      if (!subscribed) return setDialogPage(targetId, true);
+    }
+    function removeDialogSession(id) {
+      const targetId = dialogPages.get(id);
+      if (!dialogPages.delete(id)) return;
+      if (![...dialogPages.values()].includes(targetId))
+        return setDialogPage(targetId, false);
+    }
+    function changePageDomain(method, params, sid, reply, fail) {
+      // A client can pipeline enable/disable on the same CDP session. Arm only
+      // after Chromium has accepted enable, and acknowledge it after the helper
+      // is ready. Other CDP commands and events retain their original wire order.
+      if (pendingPageDomain >= 512)
+        return fail(reject("Too many pending commands"));
+      pendingPageDomain++;
+      const work = (pageDomainWork.get(sid) || Promise.resolve())
+        .then(async () => {
+          if (!active || !parents.has(sid)) throw reject("Unknown session");
+          if (method === "Page.disable") await removeDialogSession(sid);
+          if (!active || !parents.has(sid)) throw reject("Unknown session");
+          const result = await command(method, params, sid);
+          const targetId = pages.get(sid);
+          if (method === "Page.enable" && active && parents.has(sid) && targetId)
+            await addDialogSession(sid, targetId);
+          if (active) reply(result);
+        })
+        .catch(fail)
+        .finally(() => {
+          pendingPageDomain--;
+          if (pageDomainWork.get(sid) === work) pageDomainWork.delete(sid);
+        });
+      pageDomainWork.set(sid, work);
+    }
     function forget(id) {
       if (!parents.delete(id)) return;
       pages.delete(id);
+      void removeDialogSession(id)?.catch(() => {});
       for (const [childId, parentId] of parents)
         if (parentId === id) forget(childId);
     }
@@ -415,6 +468,20 @@ function createPipeTarget(child, onLost, control) {
             (method === "Target.attachToTarget" && params.flatten !== true)
           )
             throw reject("Command unavailable in this lease");
+          if (
+            canControlDialogs &&
+            pages.has(sid) &&
+            (method === "Page.enable" || method === "Page.disable")
+          ) {
+            changePageDomain(
+              method,
+              params,
+              sid,
+              (result) => send({ id, result, sessionId }),
+              fail,
+            );
+            return;
+          }
           request(
             method,
             params,
@@ -489,16 +556,26 @@ function createPipeTarget(child, onLost, control) {
         active = false;
         bus.off("event", received);
         bus.off("lost", onLoss);
+        const dialogTargets = new Set(dialogPages.values());
+        dialogPages.clear();
         parents.clear();
         pages.clear();
 
-        // Never close/reload the page or browser during handoff.
-        void command("Target.detachFromTarget", { sessionId: root }).catch(
-          () => {},
-        );
+        // Never close/reload the page or browser during handoff. Revoke at the
+        // page first: Chromium's host preview may still have Page enabled.
+        const detach = () =>
+          command("Target.detachFromTarget", { sessionId: root }).catch(
+            () => {},
+          );
         if (control) {
           let timer;
           const work = async () => {
+            if (dialogTargets.size > 0) {
+              await Promise.all(
+                [...dialogTargets].map((id) => setDialogPage(id, false)),
+              );
+              await detach();
+            } else void detach();
             await Promise.all([...accepted]);
             // The entire helper queue has drained for this lease. Only
             // contexts explicitly requested to die on detach are disposable.
@@ -526,13 +603,15 @@ function createPipeTarget(child, onLost, control) {
           leaseFence = Promise.all([leaseFence, drained]).then(() => {});
           return leaseFence;
         }
+        void detach();
       },
     };
   });
   return target;
 }
 
-// The fixed loopback port is the only listener; all upstream communication is over private FDs.
+// Both the manual and private assistant entry points share one active lease
+// and a browser-scoped upstream session over private FDs.
 const WS_PATH = "/devtools/browser";
 const stale = () =>
   Object.assign(Error(t("hostTerminal.requestStale")), {
@@ -622,10 +701,24 @@ function createAgentBroker({ resolveUpstream, attachTimeoutMs = 10000 } = {}) {
     else if (code) refuse(c.socket, code);
     else c.socket.destroy();
   }
+  function revokeAssistantEndpoint(l) {
+    const gateway = l.assistantGateway;
+    l.assistantGateway = undefined;
+    if (!gateway) return;
+    return gateway.ready.catch(() => {}).then(() => {
+      const { server } = gateway;
+      if (!server.listening) return;
+      return new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections();
+      });
+    });
+  }
   function retire(l, code = 0) {
     if (l.dead) return l.stopped;
     l.dead = true;
     if (l.client) drop(l, l.client, code);
+    const assistantClosed = revokeAssistantEndpoint(l);
     // A release can arrive during listen(host) DNS resolution; wait for that
     // specific server's bind before closing it, even if we never became armed.
     l.stopped = (async () => {
@@ -635,6 +728,8 @@ function createAgentBroker({ resolveUpstream, attachTimeoutMs = 10000 } = {}) {
         l.server.closeAllConnections();
         await done;
       }
+      await assistantClosed;
+      await l.drain;
       if (current === l) current = null;
     })();
     return l.stopped;
@@ -671,14 +766,22 @@ function createAgentBroker({ resolveUpstream, attachTimeoutMs = 10000 } = {}) {
       "application/json",
     );
   }
-  function incoming(l, req, socket, head) {
+  function incoming(l, req, socket, head, gateway) {
     // Install a listener even on rejected upgrades: a peer may reset before a refusal flushes.
     let c;
     socket.on("error", () => {
       if (c) drop(l, c);
     });
-    if (!alive(l) || !allowed(req, l.port)) return refuse(socket, 403);
-    if (req.url !== WS_PATH) return refuse(socket, 404);
+    if (
+      gateway &&
+      (l.assistantGateway !== gateway ||
+        !gateway.port ||
+        req.headers.host !== "127.0.0.1:" + gateway.port)
+    )
+      return refuse(socket, 403);
+    if (!alive(l) || !allowed(req, gateway?.port ?? l.port))
+      return refuse(socket, 403);
+    if (req.url !== (gateway?.route ?? WS_PATH)) return refuse(socket, 404);
     if (
       req.method !== "GET" ||
       req.headers.upgrade?.toLowerCase() !== "websocket" ||
@@ -806,32 +909,83 @@ function createAgentBroker({ resolveUpstream, attachTimeoutMs = 10000 } = {}) {
     });
     if (!c.ws) throw stale();
   }
+  async function assistantEndpoint(slotId) {
+    const l = current;
+    const available = () =>
+      l && alive(l) && l.slotId === slotId && l.phase === "armed" && !l.client;
+    if (!available()) return;
+    if (!l.assistantGateway) {
+      // A distinct listener is necessary: sandboxed workers are granted this
+      // port only, never the manual, reusable CDP port. Require an unguessable
+      // WS path as well because other local processes can enumerate listeners.
+      const server = http.createServer((_req, res) => {
+        res.writeHead(404, { Connection: "close" });
+        res.end();
+      });
+      server.maxConnections = 16;
+      server.headersTimeout = 10000;
+      const gateway = {
+        server,
+        route: WS_PATH + "/" + randomBytes(24).toString("hex"),
+        port: 0,
+        ready: undefined,
+      };
+      server.on("connect", (_req, socket) => {
+        socket.on("error", () => {});
+        refuse(socket, 403);
+      });
+      server.on("upgrade", (req, socket, head) =>
+        incoming(l, req, socket, head, gateway),
+      );
+      l.assistantGateway = gateway;
+      gateway.ready = new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen({ host: "127.0.0.1", port: 0, exclusive: true }, () => {
+          server.removeListener("error", reject);
+          gateway.port = server.address().port;
+          resolve();
+        });
+      });
+    }
+    const gateway = l.assistantGateway;
+    try {
+      await gateway.ready;
+    } catch {
+      if (l.assistantGateway === gateway) l.assistantGateway = undefined;
+      return;
+    }
+    if (!available() || l.assistantGateway !== gateway) return;
+    return Object.freeze({
+      endpoint: "ws://127.0.0.1:" + gateway.port + gateway.route,
+      port: gateway.port,
+    });
+  }
   async function handoff(fromSlotId, toSlotId) {
     const l = current;
     if (!l || !alive(l) || l.phase !== "armed" || l.slotId !== fromSlotId)
       throw stale();
     if (typeof toSlotId !== "string" || !toSlotId)
       throw TypeError(t("hostTerminal.contextMissing"));
+    l.phase = "arming";
     if (l.client) drop(l, l.client, 410);
     // Forget pre-handoff HTTP keepalives/partial handshakes as well. Keep the
     // listening socket bound throughout so another process cannot steal the port.
     l.server.closeAllConnections();
-    if (l.drain) {
-      // Reject new handshakes during explicit transfer. On an ordinary
-      // disconnect openPipe's own fence waits before exposing another root.
-      l.phase = "arming";
-      await l.drain;
-      if (!alive(l)) throw stale();
-      l.phase = "armed";
-      l.drain = null;
-    }
+    // Reject new handshakes during explicit transfer. On an ordinary
+    // disconnect openPipe's own fence waits before exposing another root.
+    await revokeAssistantEndpoint(l);
+    await l.drain;
+    if (!alive(l)) throw stale();
+    l.drain = null;
     l.slotId = toSlotId;
+    l.phase = "armed";
     return state();
   }
   return {
     state,
     arm,
     handoff,
+    assistantEndpoint,
     release: async (slotId) => {
       if (current?.slotId === slotId) await retire(current, 410);
     },

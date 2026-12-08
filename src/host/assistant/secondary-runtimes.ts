@@ -2,6 +2,7 @@ import { flatAssistantToolName } from "./tool-names";
 import { isAssistantEnvironmentName } from "../../shared/assistant-environment";
 import { snapshotPrivateClaude } from "./private-claude";
 import { claudeNativeAccountEnvironment, type ClaudeNativeAccountContext } from "./claude-native-account";
+import { prepareClaudeNativeWorkspace, type ClaudeNativeShellHost, type ClaudeNativeWorkspaceLaunch } from "./claude-native-workspace";
 import type { createToolServer } from "./tool-server";
 import { claudeNativeWebQualificationTools } from "./claude-native-web-qualification";
 import { isAutomaticAssistantMutation } from "./execution-policy";
@@ -16,6 +17,7 @@ import { createReadStream } from "node:fs";
 import { lstat, realpath, mkdir, writeFile } from "node:fs/promises";
 import { createServer, type AddressInfo } from "node:net";
 import path from "node:path";
+import { userInfo } from "node:os";
 import { t } from "../../shared/i18n";
 import {
   ASSISTANT_CODEX_REASONING_EFFORTS,
@@ -62,17 +64,18 @@ type Recipe = {
 
 /** Account login and inference stay within the unmodified native Claude
  * binaries. No model relay or credential values enter the Goga process. The
- * adapter runs in a private scratch cwd with stock tools and settings disabled;
- * the only optional tools are the already scoped Desktop broker. */
+ * disposable account catalog runs without tools. A qualified workspace launch
+ * gives the adapter its own native tools with mandatory shell protections. */
 export async function prepareNativeClaudeAccount(
   privateRoot: string,
-  paths: { root: string; tmp: string; scratch: string },
+  paths: { root: string; tmp: string; scratch: string; shellHost?: ClaudeNativeShellHost },
   account: ClaudeNativeAccountContext,
   guidance: string,
   signal: AbortSignal,
   catalog = false,
   liveTools = false,
   persistSession = true,
+  stock?: ClaudeNativeWorkspaceLaunch,
 ): Promise<Omit<Recipe, "profile">> {
   if (process.platform !== "darwin" || process.arch !== "arm64" ||
       paths.tmp !== path.join(paths.root, "tmp") ||
@@ -81,7 +84,11 @@ export async function prepareNativeClaudeAccount(
   signal.throwIfAborted();
   const runtime = await snapshotPrivateClaude(privateRoot, paths.root, signal);
   signal.throwIfAborted();
-  if (runtime.kind !== "standalone") throw unavailable();
+  if (runtime.kind !== "standalone" || (stock && (catalog || !paths.shellHost))) throw unavailable();
+  const workspace = stock && await prepareClaudeNativeWorkspace(
+    stock, account, paths.root, paths.shellHost!, path.dirname(privateRoot),
+  );
+  signal.throwIfAborted();
   return {
     executable: runtime.entry,
     args: [],
@@ -95,6 +102,7 @@ export async function prepareNativeClaudeAccount(
       API_FORCE_IDLE_TIMEOUT: "0",
       ENABLE_TOOL_SEARCH: "false",
       ...(liveTools && { MCP_TOOL_TIMEOUT: String(adapterCompatibilityTimeoutMs) }),
+      ...workspace?.env,
     },
     sessionOverrides: {
       _meta: {
@@ -110,6 +118,7 @@ export async function prepareNativeClaudeAccount(
             // settings, hooks, model prompts, tools, or MCP servers. Managed
             // administrator policy still belongs to the native runtime.
             ...(catalog && { settings: { disableAllHooks: true } }),
+            ...workspace?.options,
             ...((catalog || !persistSession) && { persistSession: false }),
             thinking: { type: "disabled" },
             maxTurns: assistantModelRoundLimit,
@@ -245,7 +254,9 @@ async function availablePort() {
 /** Approved, verified runtime bytes only. No shell, PATH lookup, global
  * binary, installer or account file is ever used. An authorized cwd permits
  * identifying the directory, not reading its files. */
-export async function prepareSecondary(i: SecondaryInputs): Promise<Recipe> {
+export function prepareSecondary(i: SecondaryInputs): Promise<Recipe>;
+export function prepareSecondary(i: SecondaryInputs, stock: ClaudeNativeWorkspaceLaunch | undefined): Promise<Recipe | Omit<Recipe, "profile">>;
+export async function prepareSecondary(i: SecondaryInputs, stock?: ClaudeNativeWorkspaceLaunch): Promise<Recipe | Omit<Recipe, "profile">> {
   if (
     process.platform !== "darwin" ||
     process.arch !== "arm64" ||
@@ -265,6 +276,9 @@ export async function prepareSecondary(i: SecondaryInputs): Promise<Recipe> {
   if (i.toolPort !== undefined) port(i.toolPort);
   const broker = i.toolBroker;
   const nativeWeb = i.claudeNativeWeb;
+  if (stock && (agent !== "claude" || i.probe || !i.importedClaudeRoot || !i.claudeConfigDir ||
+      i.workspaceCwd !== stock.workdir.path || i.tools.length || i.toolPort !== undefined ||
+      broker || i.claudeWorkspaceBroker)) throw unavailable();
   if (nativeWeb && (agent !== "claude" || i.probe || !i.importedClaudeRoot ||
       (i.toolPort !== undefined) !== !!broker || (i.claudeWorkspaceBroker && !broker) ||
       nativeWeb.port === i.port || nativeWeb.port === i.toolPort)) throw unavailable();
@@ -299,7 +313,7 @@ export async function prepareSecondary(i: SecondaryInputs): Promise<Recipe> {
   if (i.signal?.aborted) throw unavailable();
   const imported =
     agent === "claude" && i.importedClaudeRoot
-      ? nativeWeb
+      ? nativeWeb || stock
         ? await snapshotPrivateClaude(i.importedClaudeRoot, i.root, i.signal, { standaloneOnly: true })
         : await snapshotPrivateClaude(i.importedClaudeRoot, i.root, i.signal)
       : null;
@@ -329,10 +343,14 @@ export async function prepareSecondary(i: SecondaryInputs): Promise<Recipe> {
     NO_PROXY: "127.0.0.1,localhost",
   };
   for (const [k, value] of Object.entries(i.env))
-    if (isAssistantEnvironmentName(k) && !Object.hasOwn(env, k) &&
+    if (!stock && isAssistantEnvironmentName(k) && !Object.hasOwn(env, k) &&
         (!standalone || !/^BUN(?:_|$)/i.test(k))) env[k] = value;
   if (agent === "claude") {
     const [entry, bin] = executables;
+    const user = stock && userInfo();
+    const workspace = stock && user && await prepareClaudeNativeWorkspace(stock, {
+      home: user.homedir, username: user.username, configDirectory: i.claudeConfigDir!,
+    }, i.root, undefined, path.dirname(i.importedClaudeRoot!));
     if (nativeWeb) {
       if (!standalone || nativeWeb.publicCAPath !== path.join(i.home,"native-web-ca.pem") ||
           await realpath(nativeWeb.publicCAPath) !== nativeWeb.publicCAPath)
@@ -389,16 +407,24 @@ export async function prepareSecondary(i: SecondaryInputs): Promise<Recipe> {
     return {
       executable: standalone ? entry : i.executable,
       args: standalone ? [] : [entry],
-      profile: policy(i, modules, [standalone ? entry : i.executable, bin]),
-      env,
+      // The vendor installs its own macOS sandbox on each native Bash call.
+      // Applying the old MCP-worker seatbelt first prevents that sandbox from
+      // starting at all. Keep every non-workspace route unchanged.
+      ...(workspace ? {} : { profile: policy(i, modules, [standalone ? entry : i.executable, bin]) }),
+      env: { ...env, ...(workspace && { CFFIXED_USER_HOME:i.home, ...workspace.env }) },
       sessionOverrides: {
         _meta: {
           systemPrompt: i.guidance,
           claudeCode: {
             options: {
-              tools: nativeWeb ? [...claudeNativeWebQualificationTools] : [],
+              ...workspace?.options,
+              tools: [...(workspace?.options.tools ?? []), ...(nativeWeb ? claudeNativeWebQualificationTools : [])],
               ...(nativeWeb && {
-                settings:{permissions:{defaultMode:"default",ask:[...claudeNativeWebQualificationTools]}},
+                settings:{ ...workspace?.options.settings, permissions:{
+                  ...workspace?.options.settings.permissions,
+                  defaultMode:stock?.plan ? "plan" : "default",
+                  ask:[...(workspace?.options.settings.permissions.ask ?? []), ...claudeNativeWebQualificationTools],
+                }},
               }),
               settingSources: [],
               strictMcpConfig: true,

@@ -274,7 +274,7 @@ it("starts the display table when entering a project and reuses both the pending
   const topics = () =>
     fireEvent.click(screen.getByRole("button", { name: "Топики" }));
   const overview = () =>
-    fireEvent.click(screen.getByRole("button", { name: "Обзор" }));
+    fireEvent.click(screen.getByRole("button", { name: "Проект" }));
   topics();
   overview();
   topics();

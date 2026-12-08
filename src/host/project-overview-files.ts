@@ -110,6 +110,7 @@ export async function searchOverviewFiles(
   await visit(relative, 0);
   return result;
 }
+export { readOverviewPreview, readOverviewPage, searchOverviewFile } from "./project-documents";
 export const readOverviewFile = readSourceFile;
 export const saveOverviewFile = saveSourceFile;
 export async function createOverviewEntry(

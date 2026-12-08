@@ -4,7 +4,6 @@ import { t } from "../shared/i18n";
 import type { Project } from "../shared/types";
 import {
   topicContextRefSchema,
-  type TopicContextRef,
   type WorktreeRecord,
 } from "../shared/worktrees";
 import { RunActionButton } from "./RunActionButton";
@@ -21,7 +20,7 @@ export function WorkspacePath({
   onError(error: unknown): void;
 }) {
   const { full, display } = workspacePath(project, owner);
-  const copyable =
+  const topicCopyable =
     owner &&
     owner.projectId === project?.id &&
     owner.storageKind === "clone" &&
@@ -34,9 +33,14 @@ export function WorkspacePath({
     !!full &&
     topicContextRefSchema.safeParse(contextRef(owner)).success &&
     typeof window.goga?.copyTopicContextPath === "function";
+  const copy = topicCopyable
+    ? () => window.goga.copyTopicContextPath(contextRef(owner))
+    : !owner && project && full && typeof window.goga?.copyProjectPath === "function"
+      ? () => window.goga.copyProjectPath(project.id)
+      : undefined;
   return (
     <div
-      className={`workspace-path${copyable ? " workspace-path-copyable" : ""}`}
+      className={`workspace-path${copy ? " workspace-path-copyable" : ""}`}
     >
       <span
         className="workspace-path-text"
@@ -45,10 +49,10 @@ export function WorkspacePath({
       >
         {display}
       </span>
-      {copyable && (
+      {copy && (
         <CopyPath
-          key={contextRequestKey(owner)}
-          context={contextRef(owner)}
+          key={owner ? contextRequestKey(owner) : JSON.stringify(["primary", project?.id, full])}
+          onCopy={copy}
           onError={onError}
         />
       )}
@@ -57,10 +61,10 @@ export function WorkspacePath({
 }
 
 function CopyPath({
-  context,
+  onCopy,
   onError,
 }: {
-  context: TopicContextRef;
+  onCopy(): Promise<void>;
   onError(error: unknown): void;
 }) {
   const [copied, setCopied] = useState(false);
@@ -83,7 +87,7 @@ function CopyPath({
     setCopied(false);
     clearTimeout(timer.current);
     try {
-      await window.goga.copyTopicContextPath(context);
+      await onCopy();
       if (!alive.current) return;
       setCopied(true);
       timer.current = setTimeout(() => setCopied(false), 1800);

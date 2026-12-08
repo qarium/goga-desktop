@@ -477,7 +477,7 @@ it("does not restore a stale viewed-run acknowledgement after navigating away", 
   await openFirstProject();
   fireEvent.click(await screen.findByRole("tab", { name: /editor/ }));
   await waitFor(() => expect(api.selectRun).toHaveBeenLastCalledWith("r"));
-  fireEvent.click(screen.getByRole("button", { name: "Обзор" }));
+  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
   await act(async () => release());
   expect(api.setNotificationView).not.toHaveBeenCalledWith("r");
   expect(api.setNotificationView).toHaveBeenLastCalledWith(null);

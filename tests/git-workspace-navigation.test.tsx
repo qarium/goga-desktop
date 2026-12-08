@@ -101,7 +101,7 @@ const click = (name: string | RegExp) =>
 it("opens changes in place, does not add a main tab, and restores the exact project draft", async () => {
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   fireEvent.change(await screen.findByLabelText("Fixture draft"), {
     target: { value: "not saved" },
   });
@@ -122,7 +122,7 @@ it("opens changes in place, does not add a main tab, and restores the exact proj
 it("retains terminal screen and context-specific Git selection across projects", async () => {
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   await screen.findByLabelText("Fixture draft");
   click("Терминал");
   fireEvent.change(screen.getByLabelText("Fixture terminal"), {
@@ -140,7 +140,7 @@ it("retains terminal screen and context-specific Git selection across projects",
     ),
   );
   click("Beta");
-  click("Проект");
+  click("Настройки проекта");
   await screen.findByLabelText("Fixture draft");
   click(/^Изменения/);
   click(
@@ -170,7 +170,7 @@ it("retains terminal screen and context-specific Git selection across projects",
 it("preserves busy navigation guards even for the read-only changes view", async () => {
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   fireEvent.change(await screen.findByLabelText("Fixture draft"), {
     target: { value: "busy" },
   });

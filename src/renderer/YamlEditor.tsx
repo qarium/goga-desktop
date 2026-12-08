@@ -48,17 +48,21 @@ import "./YamlEditor.css";
 
 // Keep source bytes, but expose each CRLF as one editable line boundary.
 // The CR is hidden, while cursor/deletion commands treat both bytes as atomic.
-function crlfRanges(doc: Text) {
-  const hidden: Range<Decoration>[] = [];
-  const atomic: Range<Decoration>[] = [];
-  let offset = 0;
-  for (const line of doc.iterLines()) {
-    const end = offset + line.length;
-    if (end < doc.length && line.endsWith("\r")) {
-      hidden.push(Decoration.replace({}).range(end - 1, end));
-      atomic.push(Decoration.mark({}).range(end - 1, end + 1));
+const hiddenCR = Decoration.replace({});
+const atomicCRLF = Decoration.mark({});
+function crlfRanges(doc: Text, ranges: readonly { from: number; to: number }[] = [{ from: 0, to: doc.length }]) {
+  const hidden: Range<Decoration>[] = [], atomic: Range<Decoration>[] = [];
+  for (const { from, to } of ranges) {
+    const start = doc.lineAt(from);
+    let pos = start.from;
+    for (const line of doc.iterLines(start.number, doc.lineAt(to).number + 1)) {
+      const end = pos + line.length;
+      if (end > from && end <= to && end < doc.length && line.endsWith("\r")) {
+        hidden.push(hiddenCR.range(end - 1, end));
+        atomic.push(atomicCRLF.range(end - 1, end + 1));
+      }
+      pos = end + 1;
     }
-    offset = end + 1;
   }
   return { hidden: Decoration.set(hidden), atomic: Decoration.set(atomic) };
 }
@@ -70,6 +74,30 @@ const crlf = StateField.define({
     EditorView.decorations.from(field, (ranges) => ranges.hidden),
     EditorView.atomicRanges.of((view) => view.state.field(field).atomic),
   ],
+});
+// A preview never edits line boundaries. Keep the source and selection offsets
+// exact, but only allocate decorations for lines CodeMirror actually displays.
+function previewLineBreaks(view: EditorView) {
+  const { doc, selection: { main } } = view.state;
+  const ranges = [...view.visibleRanges];
+  // CodeMirror also mounts the main selection’s endpoint lines off screen.
+  // Include only their line ends, not the intervening (possibly huge) range.
+  for (const pos of [main.anchor, main.head]) {
+    const end = doc.lineAt(pos).to;
+    if (end > 0 && end < doc.length && !ranges.some(r => r.from < end && end <= r.to))
+      ranges.push({ from: end - 1, to: end });
+  }
+  return crlfRanges(doc, ranges.sort((a, b) => a.from - b.from));
+}
+const previewCrlf = ViewPlugin.define(view => ({
+  ranges: previewLineBreaks(view),
+  update(update: ViewUpdate) {
+    if (update.docChanged || update.viewportChanged || update.selectionSet)
+      this.ranges = previewLineBreaks(update.view);
+  },
+}), {
+  decorations: value => value.ranges.hidden,
+  provide: plugin => EditorView.atomicRanges.of(view => view.plugin(plugin)?.ranges.atomic ?? Decoration.none),
 });
 const crlfSelection = EditorState.transactionFilter.of((transaction) => {
   // Line-end commands (and programmatic selections) bypass atomicRanges.
@@ -324,6 +352,7 @@ export interface YamlEditorProps {
   value: string;
   onChange: (text: string) => void;
   readOnly?: boolean;
+  largePreview?: boolean;
   /** Synchronous local store admission; controlled value updates still pass. */
   canEdit?: () => boolean;
   plainText?: boolean;
@@ -344,6 +373,7 @@ export function YamlEditor({
   value,
   onChange,
   readOnly = false,
+  largePreview = false,
   canEdit,
   plainText = false,
   language = "yaml",
@@ -363,6 +393,7 @@ export function YamlEditor({
   const initial = useRef({ value, readOnly });
   const extra = useRef(new Compartment());
   const editable = useRef(new Compartment());
+  const lineBreaks = useRef(new Compartment());
   callback.current = onChange;
 
   useEffect(() => {
@@ -376,7 +407,7 @@ export function YamlEditor({
       // input. Never serialize/format YAML or silently normalize its bytes.
       EditorState.lineSeparator.of("\n"),
       lineNumbers(),
-      crlf,
+      lineBreaks.current.of(largePreview ? previewCrlf : crlf),
       crlfSelection,
       ...(plainText
         ? []
@@ -449,6 +480,10 @@ export function YamlEditor({
       view.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    view.current?.dispatch({ effects: lineBreaks.current.reconfigure(largePreview ? previewCrlf : crlf) });
+  }, [largePreview]);
 
   useEffect(() => {
     const editor = view.current;

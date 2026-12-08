@@ -409,6 +409,6 @@ it("keeps existing opening available in the app menu and opens a created project
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(await screen.findByRole("button", { name: "fresh" })).toBeTruthy();
   expect(
-    screen.getByRole("button", { name: "Обзор" }).getAttribute("aria-pressed"),
+    screen.getByRole("button", { name: "Проект" }).getAttribute("aria-pressed"),
   ).toBe("true");
 });

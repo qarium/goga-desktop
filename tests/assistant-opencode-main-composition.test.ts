@@ -103,6 +103,41 @@ it("refreshes the project shell on each direct turn, including protected Plan, w
   }),
 );
 
+it("passes only the current scoped CDP capability into a fresh direct worker, never into the user's prompt", async () =>
+  fixture(async ({ home, legacy, owner, accessToken, start, prompt, restored }) => {
+    const workdir = { path: home + "/workspace", dev: 1n, ino: 5n };
+    const access = (port: number) => ({
+      endpoint: "ws://127.0.0.1:" + port + "/devtools/browser/" + "c".repeat(48),
+      port, playwright: "/fixture/playwright", node: "/fixture/node",
+    });
+    const demoAccess = vi.fn<(scope: ScopeRef) => Promise<ReturnType<typeof access> | undefined>>()
+      .mockResolvedValueOnce(access(45311)).mockResolvedValueOnce(access(45312)).mockResolvedValueOnce(undefined);
+    const app = composeOpenCodeAssistant(legacy, {
+      home, crypto: { seal: (text) => text, open: (text) => text }, owner, accessToken, start,
+      select: () => false, nativeModes: true, demoAccess,
+      direct: {
+        bind: async () => ({ owner: "bound-project", workdir, checkOwner: async () => {} }),
+        select: () => true, start,
+      },
+    });
+    try {
+      const opened = await app.assistant.open(topic, "codex");
+      expect(demoAccess).not.toHaveBeenCalled();
+      for (const operationMode of [undefined, "plan", "auto", undefined] as const) {
+        await app.assistant.send(opened.handle, opened.generation, {
+          ...send("Check the current demonstration"), ...(operationMode && { operationMode }),
+        });
+      }
+      expect(demoAccess.mock.calls).toEqual([[topic], [topic], [topic]]);
+      expect(start.mock.calls.map(([input]) => input.demoAccess)).toEqual([
+        access(45311), undefined, access(45312), undefined,
+      ]);
+      expect(restored.slice(1).map(state => state?.sessionId)).toEqual([sessionId, sessionId, sessionId]);
+      expect(JSON.stringify(prompt.mock.calls.map(([blocks]) => blocks))).not.toMatch(/45311|45312|GD_DEMO_CDP/);
+    } finally { await app.dispose(); }
+  }),
+);
+
 it("returns durable attachment badges through the same router as the Desktop panel", async () =>
   fixture(async ({ home, legacy, owner, accessToken, start, prompt }) => {
     const workdir = { path: home + "/workspace", dev: 1n, ino: 5n };

@@ -233,3 +233,89 @@ it("flushes current-text versions on edit, reload, rename, trash and close, neve
   expect(docs()).toEqual([]);
   expect(api.saveOverviewFile).not.toHaveBeenCalled();
 });
+
+it("only previews large Overview files, including after switching tabs and refreshing", async () => {
+  const {store,api} = setup();
+  const name = "logs/pytest.log";
+  const document = {relativePath:name,text:"disk log",version:"large",exists:true};
+  api.readOverviewFile.mockImplementationOnce(async () => ({...document,readOnly:true}));
+  await store.open(name);
+  await store.open("main.go");
+  store.activate(name);
+  store.edit(name,"new content");
+  expect(store.getSnapshot().files[name].text).toBe("disk log");
+  expect(await store.save(name)).toBe(false);
+  expect(api.saveOverviewFile).not.toHaveBeenCalled();
+  expect(store.navigationDocuments(() => "python").map(d => d.path)).not.toContain(name);
+  await store.refreshFile(name, false);
+  store.edit(name,"now editable");
+  expect(store.getSnapshot().files[name].text).toBe("now editable");
+});
+
+it("keeps the host preview error without Electron details or a nonexistent draft on initial open", async () => {
+  const {store,api} = setup();
+  api.readOverviewFile.mockRejectedValueOnce(Error("Error invoking remote method 'goga:read-request': Error: Not a UTF-8 text file"));
+  await store.open("logs/pytest.log");
+  const file = store.getSnapshot().files["logs/pytest.log"];
+  expect(file.error).toBe("Not a UTF-8 text file");
+  expect(file.changedExternally).toBeFalsy();
+  expect(file.failureSource?.diagnosticOperation).toBe("file.read");
+});
+
+function pageMetadata(version: string) {
+  return { relativePath: "pytest.log", text: "", version, exists: true,
+    readOnly: true, paged: { size: 25 * 1024 * 1024 } };
+}
+
+it("publishes a new paged file version even when its byte count does not change", async () => {
+  const { api, store } = setup();
+  api.readOverviewFile.mockResolvedValueOnce(pageMetadata("first"));
+  await store.open("pytest.log");
+  const previous = store.getPresentation().files["pytest.log"];
+  expect(previous.paged).toEqual({ version: "first", size: 25 * 1024 * 1024 });
+  api.readOverviewFile.mockResolvedValueOnce(pageMetadata("next"));
+  await store.refreshFile("pytest.log");
+  expect(store.getPresentation().files["pytest.log"].paged).toEqual({ ...previous.paged, version: "next" });
+  store.edit("pytest.log", "overwritten");
+  expect(store.getSnapshot().files["pytest.log"].text).toBe("");
+  expect(await store.saveCopy("pytest.log", "empty-copy.log")).toBe(false);
+  expect(api.createOverviewEntry).not.toHaveBeenCalled();
+});
+
+it("does not hand a paged file's empty placeholder to code navigation", async () => {
+  const { api, store } = setup();
+  const beforeReveal = vi.fn(() => true);
+  await store.open("source.ts");
+  api.readOverviewFile.mockResolvedValueOnce(pageMetadata("large"));
+  expect(await store.revealNavigationFile("pytest.log", () => true, beforeReveal)).toBe(false);
+  expect(store.getSnapshot().active).toBe("source.ts");
+  api.readOverviewFile.mockResolvedValueOnce(pageMetadata("large"));
+  await store.open("pytest.log");
+  store.activate("source.ts");
+  expect(await store.revealNavigationFile("pytest.log", () => true, beforeReveal)).toBe(false);
+  expect(beforeReveal).not.toHaveBeenCalled();
+  expect(store.getSnapshot().active).toBe("source.ts");
+});
+
+it("preserves a draft if the on-disk file grows into a paged file, even for an empty draft", async () => {
+  const { api, store } = setup();
+  await store.open("pytest.log");
+  store.edit("pytest.log", "");
+  api.readOverviewFile.mockResolvedValue(pageMetadata("large"));
+  await store.refreshAll();
+  expect(store.getPresentation().files["pytest.log"]).toMatchObject({ changedExternally: true, dirty: true, readOnly: false });
+  await expect(store.verifyDiskForLeave("pytest.log", true)).rejects.toThrow();
+  expect(store.getPresentation().files["pytest.log"].dirty).toBe(true);
+  expect(api.saveOverviewFile).not.toHaveBeenCalled();
+});
+
+it("keeps a draft editable after rename if the disk version now opens in pages", async () => {
+  const { api, store } = setup();
+  await store.open("pytest.log");
+  store.edit("pytest.log", "my draft");
+  api.readOverviewFile.mockResolvedValue({ ...pageMetadata("large"), relativePath: "out.log" });
+  await store.applyFileAction("rename", ["pytest.log"], "out.log");
+  expect(store.getSnapshot().files["out.log"].text).toBe("my draft");
+  expect(store.getPresentation().files["out.log"]).toMatchObject({ dirty: true, readOnly: false, changedExternally: true });
+  expect(api.saveOverviewFile).not.toHaveBeenCalled();
+});

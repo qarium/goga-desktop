@@ -122,7 +122,7 @@ afterEach(cleanup);
 async function openRun() {
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   await screen.findByLabelText("Исполняемый файл");
   await act(async () => focusRun("old-run"));
   await screen.findByText("Synthetic old output");

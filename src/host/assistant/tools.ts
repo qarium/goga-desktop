@@ -318,7 +318,7 @@ export function assistantExecutor(
             if (exitCode !== null) observeLocalCheck?.({ path: file, check, exitCode, version });
             return { path: file, check, exitCode, output };
           }
-          const before = await service.readOverviewFile(scope, file);
+          const before = await service.readOverviewFile(scope, file, "document");
           if (!before.exists) throw deny();
           assertAssistantUnredactedText(file, before.text);
           await requireLive();

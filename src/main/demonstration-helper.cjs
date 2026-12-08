@@ -1,11 +1,11 @@
-const { getLocale, isSupportedLocale, setLocale, t } = require("../shared/i18n.ts");
+const { isSupportedLocale, setLocale } = require("../shared/i18n.ts");
 // This process contains *only* untrusted demonstration pages. No Goga host,
 // privileged preload, Node inspector, Desktop window or per-user registry.
 const { app, BrowserWindow, session, Menu } = require("electron");
 const { randomUUID } = require("node:crypto");
 const { createInterface } = require("node:readline");
 const { resolve, join } = require("node:path");
-const { startPage } = require("../host/demonstrations/start-page.cjs");
+const { installDialogDelegate } = require("./demonstration-dialogs.cjs");
 const profile = join(process.env.HOME || "", "profile");
 if (
   !process.env.HOME ||
@@ -31,6 +31,7 @@ app.on("select-client-certificate", (e, _wc, _url, _list, respond) => {
   respond();
 });
 const pages = new Map();
+const dialogDelegates = new WeakMap();
 const contexts = new Map();
 const maxPages = 128;
 let defaultContextId;
@@ -71,6 +72,8 @@ const prefs = (ses) => ({
   offscreen: { deviceScaleFactor: 2 },
 });
 app.on("web-contents-created", (_event, wc) => {
+  const setDialogControl = installDialogDelegate(wc, process.versions.electron);
+  if (setDialogControl) dialogDelegates.set(wc, setDialogControl);
   wc.on("will-attach-webview", (e) => e.preventDefault());
   wc.on("will-frame-navigate", (e) => {
     if (!safeURL(e.url)) e.preventDefault();
@@ -134,6 +137,17 @@ function byContext(id) {
 }
 async function handle(method, p) {
   switch (method) {
+    case "GogaDesktop.setPageDialogControl": {
+      validParams(p, ["targetId", "enabled"]);
+      if (typeof p.targetId !== "string" || typeof p.enabled !== "boolean")
+        throw Error("GOGA_DEMO_HELPER:helperParams");
+      // A target can close between Page.enable and the host message. This
+      // never creates a page or arms anything outside this helper process.
+      const win = pages.get(p.targetId);
+      if (win && !win.isDestroyed())
+        dialogDelegates.get(win.webContents)?.(p.enabled);
+      return {};
+    }
     case "Browser.setDownloadBehavior":
       // Parent acknowledges only the deny policy. Enforced on all sessions here.
       if (p.behavior !== "deny")
@@ -262,18 +276,20 @@ app
   .then(async () => {
     Menu.setApplicationMenu(null);
     secure(session.defaultSession);
-    const initial = newWindow(session.defaultSession);
-    const initialDebugger = initial.webContents.debugger;
-    initialDebugger.attach("1.3");
+    // Learn Chromium's default context ID without publishing a startup tab.
+    // The parent waits for the private RPC parser below before leasing CDP.
+    const probe = probeFor(session.defaultSession);
+    const debuggerSession = probe.webContents.debugger;
     try {
-      const { targetInfo } = await initialDebugger.sendCommand(
+      debuggerSession.attach("1.3");
+      const { targetInfo } = await debuggerSession.sendCommand(
         "Target.getTargetInfo",
       );
       defaultContextId = targetInfo.browserContextId;
     } finally {
-      initialDebugger.detach();
+      if (debuggerSession.isAttached()) debuggerSession.detach();
+      probe.destroy();
     }
-    await initial.loadURL(startPage(getLocale(), t("hostTerminal.startPageTitle"), t("hostTerminal.startPageHint")));
     const parser = createInterface({ input: process.stdin });
     let tail = Promise.resolve();
     parser.on("line", (line) => {

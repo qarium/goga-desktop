@@ -81,10 +81,11 @@ it("passes only narrow context refs to owner-scoped readers and lifecycle writes
 it("copies a worktree path only from the top-level shell with a strict topic reference", async () => {
   const handlers = new Map<string, Function>();
   const copyTopicContextPath = vi.fn(async (_ref: typeof ref) => {});
+  const copyProjectPath = vi.fn(async (_id: string) => {});
   registerIPC(
     { handle: (name: string, fn: Function) => handlers.set(name, fn) } as any,
     {
-      service: { copyTopicContextPath },
+      service: { copyTopicContextPath, copyProjectPath },
       window: { webContents: { id: 1 } },
       shellURL: "file:///app/index.html",
     } as any,
@@ -104,6 +105,14 @@ it("copies a worktree path only from the top-level shell with a strict topic ref
   expect(copyTopicContextPath).not.toHaveBeenCalled();
   await expect(copy!(event, ref)).resolves.toBeUndefined();
   expect(copyTopicContextPath).toHaveBeenCalledExactlyOnceWith(ref);
+  const primary = handlers.get("goga:copy-project-path")!;
+  expect(primary).toBeTypeOf("function");
+  for (const invalid of [ref, { id: "p", path: "/target" }, ""])
+    expect(() => primary(event, invalid)).toThrow();
+  expect(() => primary({ ...event, sender: { id: 2 } }, "p")).toThrow();
+  expect(copyProjectPath).not.toHaveBeenCalled();
+  await expect(primary(event, "p")).resolves.toBeUndefined();
+  expect(copyProjectPath).toHaveBeenCalledExactlyOnceWith("p");
 });
 
 it("accepts a form read id only in read requests; never as launch authority", async () => {

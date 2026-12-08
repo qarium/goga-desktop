@@ -9,6 +9,7 @@ import { hasKnownAssistantCredential } from "./redaction";
 import { createNativeOpenCodeReplies, desktopErrorBlockPrefix, type NativeOpenCodeContext } from "./opencode-native-replies";
 import { createAssistantReplyRouter, openCodeChatGPTPrincipal, savedOpenCodeChatGPT, type SavedChatGPT } from "./opencode-reply-routing";
 import { createOpenCodeVault, openCodeStorageKey } from "./opencode-vault";
+import type { AssistantDemoAccess } from "./demo-access";
 
 type TopicOwner = { owner: string; checkOwner(): Promise<void> };
 const catalogueWaitMs = 1_500;
@@ -32,6 +33,7 @@ interface OpenCodeComposition {
   owner(scope: TopicContextRef): Promise<TopicOwner>;
   accessToken(account: string, signal: AbortSignal): Promise<string>;
   accountLinked?(account: string): Promise<boolean>;
+  demoAccess?(scope: ScopeRef): Promise<AssistantDemoAccess | undefined>;
   /** Only an explicitly qualified, bundled build may provide admission. */
   select(scope: TopicContextRef, profile: Readonly<SavedChatGPT>): boolean | Promise<boolean>;
   topicTools?(scope: TopicContextRef, signal: AbortSignal): Promise<Pick<OpenCodeRuntimeInput, "pipelineInfo">>;
@@ -230,8 +232,16 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
           tools.projectShell = await direct.projectShell(scope, context.owner, workdir, signal);
           await owner();
         }
+        // The binding, not the selected Desktop pane, determines the show.
+        // This worker is renewed even when it resumes an existing session ID.
+        let demoAccess: AssistantDemoAccess | undefined;
+        if (input.demoAccess && chosen.workspace.kind === "direct" && chosen.workspace.scope !== null && !turnOptions?.plan) {
+          demoAccess = await input.demoAccess(chosen.workspace.scope);
+          await owner();
+        }
         const worker = await start({
           ...tools,
+          ...(demoAccess && { demoAccess }),
           owner,
           model: chosen.model,
           ...(contextWindowTokens !== undefined && { contextWindowTokens }),

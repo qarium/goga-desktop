@@ -245,14 +245,4 @@
   .specifications-view .history-detail {
     grid-template-columns: 200px minmax(0, 1fr);
   }
-  .specifications-view .history-document-head {
-    padding-right: 0;
-    padding-bottom: 38px;
-  }
-  .specifications-view .history-scroll-toolbar {
-    top: 36px;
-  }
-  .specifications-view .history-reader-expanded .history-scroll-toolbar {
-    top: 0 !important;
-  }
 }

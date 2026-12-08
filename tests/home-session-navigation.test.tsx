@@ -175,7 +175,7 @@ function editor() {
 async function dirtyConfig() {
   await openProject("Alpha");
   await selectPrototypeOwner();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   const nav = await screen.findByRole("navigation", {
     name: "Разделы настроек проекта",
   });
@@ -421,7 +421,7 @@ it("remembers only a successful Project save, autosaves the next edits, and can 
     );
   await dirtyConfig();
   const toOverview = () =>
-    fireEvent.click(screen.getByRole("button", { name: "Обзор" }));
+    fireEvent.click(screen.getByRole("button", { name: "Проект" }));
   toOverview();
   const first = await leaveDialog();
   expect(
@@ -461,7 +461,7 @@ it("remembers only a successful Project save, autosaves the next edits, and can 
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(localStorage.getItem("goga.desktop.autoSaveOnLeave.v1")).toBe("true");
   async function editConfig(next: string) {
-    fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+    fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
     await screen.findByRole("navigation", { name: "Разделы настроек проекта" });
     const view = await waitFor(() => {
       const v = editor();
@@ -568,7 +568,7 @@ it("keeps multiple Overview file drafts on file selection and skip, then include
       }),
     );
   }
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   const dialog = await leaveDialog();
   expect(
     within(dialog)
@@ -597,7 +597,7 @@ it("keeps multiple Overview file drafts on file selection and skip, then include
   ).toEqual(["one.txt", "two.txt"]);
   expect(api.discover).toHaveBeenCalledTimes(before);
   fireEvent.click(within(prompt).getByRole("button", { name: "Остаться" }));
-  fireEvent.click(screen.getByRole("button", { name: "Обзор" }));
+  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
   await waitFor(() =>
     expect(editor()?.state.doc.toString()).toBe("draft: two.txt"),
   );

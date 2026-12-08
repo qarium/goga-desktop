@@ -264,6 +264,46 @@ jobs:
     needs:
       - check
     if: ${{ !cancelled() }}
+  claude-packaged-contract:
+    runs-on: macos-15
+    # Reuse the same signed app: cold gopls provisioning adds up to ten minutes.
+    timeout-minutes: 35
+    env:
+      EXPECTED_ARCH: arm64
+      GOGA_TOPIC_READONLY_CLI: /nonexistent/disabled
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24"
+          cache: npm
+      - name: Assert native runner architecture
+        run: |
+          test "$(uname -m)" = arm64
+          node -e 'if (process.platform !== "darwin" || process.arch !== "arm64") process.exit(1)'
+      - run: npm ci
+      - run: npm run build
+      - run: npm run assistant:stage
+      - run: npm run navigation:stage
+      - name: Build the normal Apple Silicon app bundle
+        run: |
+          npm exec -- electron-builder --mac dir --arm64 --publish never "--config.directories.output=$RUNNER_TEMP/goga-claude-contract"
+      - name: Require native tools on both ordinary packaged Claude routes
+        run: |
+          APP="$RUNNER_TEMP/goga-claude-contract/mac-arm64/Goga Desktop.app"
+          /usr/bin/codesign --verify --deep --strict "$APP"
+          node scripts/smoke-claude-contract.mjs "$APP"
+      - name: Check Python and Go cross-file navigation in the same normal app
+        shell: bash
+        run: |
+          APP="$RUNNER_TEMP/goga-claude-contract/mac-arm64/Goga Desktop.app"
+          NAVIGATION_GO_BINARY="$(command -v go)" || { echo "Missing Go SDK for the navigation fixture" >&2; exit 1; }
+          export NAVIGATION_GO_BINARY
+          node scripts/overview-navigation-packaged.mjs "$APP" python
+          node scripts/overview-navigation-packaged.mjs "$APP" golang
   complete:
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -273,6 +313,7 @@ jobs:
       - remaining-tests
       - git-compatibility
       - check
+      - claude-packaged-contract
     if: always()
     steps:
       - name: Require every domain, compatibility group and build

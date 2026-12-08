@@ -459,7 +459,7 @@ it.each(["current-header", "selector", "board"])(
   async (entry) => {
     render(<App />);
     await openFirstProject();
-    fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
     await screen.findByLabelText("Исполняемый файл");
     await waitFor(() => expect(api.listTopicContexts).toHaveBeenCalled());
     if (entry === "selector" || entry === "current-header") {

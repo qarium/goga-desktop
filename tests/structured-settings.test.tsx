@@ -131,7 +131,7 @@ it("separates personal tabs, retains drafts through profile creation and reads o
 async function projectTools() {
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   await screen.findByRole("textbox", { name: "Исполняемый файл" });
   fireEvent.click(screen.getByRole("button", { name: "Инструменты" }));
   await screen.findByRole("combobox", { name: "Инструмент" });
@@ -190,7 +190,7 @@ it("lists actual tools with all folders collapsed and retains full-path drafts a
   fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
   fireEvent.click(await screen.findByRole("button", { name: "Без сохранения" }));
   fireEvent.click(screen.getByRole("button", { name: "← Назад" }));
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   fireEvent.click(screen.getByRole("button", { name: "Инструменты" }));
   await screen.findByRole("combobox", { name: "Инструмент" });
   expect(
@@ -431,7 +431,7 @@ it("retains failed save A and its version while selecting B, blocking App naviga
       .disabled,
   ).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "Запустить" }));
-  expect(screen.getByRole("heading", { name: "Проект" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Настройки проекта" })).toBeTruthy();
   expect(
     (screen.getByRole("button", { name: "Настройки" }) as HTMLButtonElement)
       .disabled,
@@ -544,7 +544,7 @@ it("retains rejected environment input errors across inner tabs", async () => {
   });
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   const value = await screen.findByLabelText("Значение 1");
   fireEvent.paste(value, { clipboardData: { getData: () => "bad\nvalue" } });
   expect(screen.getByRole("alert")).toBeTruthy();

@@ -73,6 +73,8 @@ export type OpenCodeSdkStart = {
   direct?: true;
   /** Private start frame only; never passed to the worker process environment or model. */
   projectShell?: OpenCodeProjectShell;
+  /** Main-owned private startup data; the environment is only for stock Shell. */
+  demo?: Readonly<{ env: Readonly<Record<string, string>>; instructions: string }>;
   selectedFile?: string;
   workspaceTools?: true;
   questions?: true;

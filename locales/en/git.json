@@ -415,7 +415,7 @@
   "conflicts2": "Conflicts · {conflicts}",
   "changes2": "Changes",
   "workingDirectoryChanges": "Working directory changes",
-  "gitIsNotInitializedFilesAndTheEditorAreAvailable": "Git is not initialized. Files and the editor are available in Overview.",
+  "gitIsNotInitializedFilesAndTheEditorAreAvailable": "Git is not initialized. Files and the editor are available in the Project tab.",
   "couldNotRefreshTheNumberOfChangesIsUnknownOpen": "Could not refresh. The number of changes is unknown. Open this section for details.",
   "changedFilesConflictsTheCountUpdatesAutomatically": "Changed files: {changedFiles}. Conflicts: {conflicts}. The count updates automatically.",
   "checkingChangesYouCanOpenTheSectionWithoutWaitingFor": "Checking changes. You can open the section without waiting for the count.",

@@ -3,7 +3,8 @@ import { ChevronRight } from "lucide-react";
 import {
   isAssistantCatalogDocumentName,
   isAssistantPipelineCreateFailure,
-  isAssistantSkillId,
+  isAssistantActivitySkillId,
+  type ClaudeFileActivityReason,
   isAssistantWorkspaceToolArgument,
   isAssistantWorkspaceReadFailure,
   isAssistantWorkspaceToolName,
@@ -16,6 +17,7 @@ import { useLocale } from "../useLocale";
 
 const operationLabels = {
   "file.create": "assistant.interactionCreateFile",
+  "file.edit": "assistant.interactionEditFile",
   patch: "assistant.interactionEditFile",
   workspace_list: "assistant.toolListWorkspace",
   workspace_find: "assistant.toolFindWorkspace",
@@ -31,10 +33,12 @@ const operationLabels = {
   bash_check: "assistant.toolBashCheck",
 } as const;
 
-const workspaceToolLabels = {
-  read: ["assistant.toolReadWorkspace", "assistant.toolPath"],
-  glob: ["assistant.toolFindWorkspace", "assistant.toolPattern"],
-  grep: ["assistant.toolSearchWorkspace", "assistant.toolQuery"],
+// The harness names are identifiers. Keep them distinct from the localized
+// descriptions of older Desktop operations in saved conversations.
+const nativeWorkspaceTools = {
+  read: { name: "Read", argumentLabel: "assistant.toolPath" },
+  glob: { name: "Glob", argumentLabel: "assistant.toolPattern" },
+  grep: { name: "Grep", argumentLabel: "assistant.toolQuery" },
 } as const;
 
 const patchToolReasons = {
@@ -180,8 +184,8 @@ function activityRows(
 type Receipt = NonNullable<ReturnType<typeof decode>>;
 type Field = { label: string; value: string };
 
-function text(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
+function text(value: unknown, max = Infinity): string | undefined {
+  return typeof value === "string" && value.length > 0 && value.length <= max ? value : undefined;
 }
 
 function pipelineInfo(row: Receipt) {
@@ -235,11 +239,6 @@ function ToolDetails({ fields, result, state }: {
 const exitCode = (value: unknown): string | undefined =>
   typeof value === "number" && Number.isSafeInteger(value) ? String(value) : value === null ? "—" : undefined;
 
-function bashCommandReceipt(row?: Receipt): Receipt | undefined {
-  return row?.operation === "bash" && row.check === undefined && text(row.command)
-    ? row : undefined;
-}
-
 function BashOutput({ label, output }: { label: string; output: string }) {
   return <div>
     <span className="assistant-tool-hint">{label}</span>
@@ -262,20 +261,24 @@ function StructuredToolDetails({ name, item, row, state }: {
     const info = name === "shell" && row?.operation === "pipeline_info" ? row
       : name === "bash" && receipt?.check === "pipeline-info" ? receipt
       : undefined;
-    const shellResult = bashCommandReceipt(row);
-    const command = text(shellResult?.command) ?? item.argument ?? commandFromPipelinePath(info?.path);
-    const directory = text(shellResult?.workingDirectory);
+    // Native Bash may return a failure without reporting the command. Render
+    // the fields that actually arrived; a missing input must not hide output.
+    const shellResult = row?.operation === "bash" && row.check === undefined ? row : undefined;
+    const command = text(shellResult?.command, 16_384) ?? text(item.argument, 16_384) ?? commandFromPipelinePath(info?.path);
+    const directory = text(shellResult?.workingDirectory, 4_096);
     if (directory) fields.push({ label: t("assistant.bashWorkingDirectory"), value: directory });
     if (command) fields.push({ label: t("assistant.toolCommand"), value: command });
     if (shellResult) {
       const code = exitCode(shellResult.exitCode);
-      const stdout = text(shellResult.stdout);
-      const stderr = text(shellResult.stderr);
-      if (code !== undefined || stdout || stderr || shellResult.truncated === true)
+      const stdout = text(shellResult.stdout, 16_384);
+      const stderr = text(shellResult.stderr, 16_384);
+      const output = text(shellResult.output, 8_192);
+      if (code !== undefined || stdout || stderr || output || shellResult.truncated === true)
         result = <>
           {code !== undefined && <Fields fields={[{ label: t("assistant.toolExitCode"), value: code }]} />}
           {stdout && <BashOutput label={t("assistant.toolStandardOutput")} output={stdout} />}
           {stderr && <BashOutput label={t("assistant.toolStandardError")} output={stderr} />}
+          {output && <pre className="assistant-tool-log" tabIndex={0}>{output}</pre>}
           {shellResult.truncated === true && <p>{t("assistant.partialReceipt")}</p>}
         </>;
     } else if (name === "shell" && !info) {
@@ -326,6 +329,33 @@ function StructuredToolDetails({ name, item, row, state }: {
   return <ToolDetails fields={fields} result={result} state={state} />;
 }
 
+// Native edit receipts describe an operation; they never contain a file preview.
+// Accept only the documented result and path fields. Never dump raw SDK payloads.
+const fileResultMessages = {
+  "outside-workspace": "assistant.nativeFileOutsideWorkspace",
+  "review-unavailable": "assistant.nativeFileReviewUnavailable",
+  "review-changed": "assistant.nativeFileReviewChanged",
+  "not-approved": "assistant.nativeFileNotApproved",
+  "invalid-input": "assistant.nativeFileInvalidInput",
+  "file-unread": "assistant.nativeFileUnread",
+  "operation-failed": "assistant.nativeFileFailed",
+} as const satisfies Record<ClaudeFileActivityReason,string>;
+
+function NativeFileDetails({item,row,state}:{item: Item; row?: Receipt; state?: Item["state"]}) {
+  const receipt = row?.operation === "file.edit" ? row : undefined;
+  const reason = receipt?.reason;
+  const outside = reason === "outside-workspace";
+  const safePath = (v:unknown):v is string => isOverviewPath(v) && !/[\p{Cf}\p{Cs}\uFFFD]/u.test(v)
+    && (!outside || !v.includes("/"));
+  const path = safePath(receipt?.path) ? receipt.path : safePath(item.argument) ? item.argument : undefined;
+  const message = typeof reason === "string" && Object.hasOwn(fileResultMessages,reason)
+    ? t(fileResultMessages[reason as ClaudeFileActivityReason])
+    : receipt?.completed === true && state === "completed" ? t("assistant.nativeFileCompleted") : undefined;
+  return <ToolDetails state={state}
+    fields={path ? [{label:t(outside ? "assistant.nativeFileName" : "assistant.toolPath"),value:path}] : []}
+    result={message && <span className="assistant-tool-hint">{message}</span>} />;
+}
+
 function LegacyToolDetails({ item, row, state, name, info, created }: {
   item: Item;
   row?: Receipt;
@@ -334,6 +364,7 @@ function LegacyToolDetails({ item, row, state, name, info, created }: {
   info?: ReturnType<typeof pipelineInfo>;
   created?: string;
 }) {
+  if (name === "file.edit") return <NativeFileDetails item={item} row={row} state={state} />;
   if (name === "patch") {
     const reason = state === "failed" && row?.operation === "patch" &&
       typeof row.reason === "string" && Object.hasOwn(patchToolReasons, row.reason)
@@ -413,7 +444,7 @@ function ToolActivityItem({ item }: { item: Item }) {
   // A skill load deliberately has no expandable output. Only its validated
   // identifier and lifecycle state belong in the chat, never its instructions.
   if (name === "skill") {
-    const label = isAssistantSkillId(item.argument)
+    const label = isAssistantActivitySkillId(item.argument)
       ? t("assistant.toolNamedSkill", { name: item.argument })
       : t("assistant.toolSkill");
     return <li className="assistant-tool-item">
@@ -426,10 +457,11 @@ function ToolActivityItem({ item }: { item: Item }) {
   const legacyInfo = row?.operation === "bash_check" && row.check === "pipeline-info" ? pipelineInfo(row) : undefined;
   const modernInfo = row?.operation === "bash" && row.check === "pipeline-info" ? pipelineInfo(row) : undefined;
   const nativeInfo = name === "shell" && row?.operation === "pipeline_info" ? pipelineInfo(row) : undefined;
-  const label = workspaceTool ? t(workspaceToolLabels[workspaceTool][0])
+  const label = workspaceTool ? nativeWorkspaceTools[workspaceTool].name
+    : name === "file.edit" && row?.operation === name && (row.tool === "Edit" || row.tool === "Write") ? row.tool
     : legacyInfo ? t("assistant.checkSavedPipeline")
     : name === "read_desktop_diagnostics" ? t("assistant.toolDiagnostics")
-    : (name === "shell" || (name === "bash" && bashCommandReceipt(row))) ? t("assistant.toolNativeBash") :
+    : (name === "shell" || name === "bash") ? t("assistant.toolNativeBash") :
     name && Object.hasOwn(operationLabels, name)
       ? t(operationLabels[name as keyof typeof operationLabels])
       : name || t("assistant.receipt");
@@ -454,7 +486,7 @@ function ToolActivityItem({ item }: { item: Item }) {
         {open && (workspaceTool
           ? <div className="assistant-tool-details">
               {argument === undefined ? <p>{t("assistant.toolNoInput")}</p> : (
-                <Fields fields={[{ label: t(workspaceToolLabels[workspaceTool][1]), value: argument }]} />
+                <Fields fields={[{ label: t(nativeWorkspaceTools[workspaceTool].argumentLabel), value: argument }]} />
               )}
             </div>
           : structured

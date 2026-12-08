@@ -377,7 +377,7 @@ it("late launch completion cannot erase newer text or close a reopened editor", 
     screen.getByRole("button", { name: "Сохранить и запустить" }),
   );
   await waitFor(() => expect(api.launch).toHaveBeenCalled());
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   await openPrototypeLaunch();
   await waitFor(() => expect(edit().value).toBe("submitted"));
   fireEvent.change(edit(), { target: { value: "newer draft" } });
@@ -385,7 +385,7 @@ it("late launch completion cannot erase newer text or close a reopened editor", 
     finish({ id: "late", projectId: p.id, status: "exited" }),
   );
   expect(edit().value).toBe("newer draft");
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   await openPrototypeLaunch();
   await waitFor(() => expect(edit().value).toBe("newer draft"));
 });
@@ -399,7 +399,7 @@ it("reopening a pending unchanged launch retains its loader and replaces only it
   const task = edit();
   fireEvent.click(executionButton());
   await waitFor(() => expect(api.launch).toHaveBeenCalled());
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   await openPrototypeLaunch();
   expect(
     screen.getByRole("status", { name: "Подготавливаем запуск…" }),

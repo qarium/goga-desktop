@@ -1,5 +1,6 @@
 import { t as tr } from "../shared/i18n";
 import path from "node:path";
+import { normalizeTopicBranch as normalize, topicNameError } from "../shared/topic-name";
 import { setTimeout as delay } from "node:timers/promises";
 import { lstat, open, readlink, readdir } from "node:fs/promises";
 import { constants } from "node:fs";
@@ -70,13 +71,7 @@ export interface TopicsContext {
     operation: TopicOperationRequest["action"],
   ) => Promise<void>;
 }
-export const normalizeTopicBranch = (name: string) =>
-  name
-    .toLowerCase()
-    .replace(/[^\x00-\x7f]/g, "")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
-const normalize = normalizeTopicBranch;
+export { normalize as normalizeTopicBranch };
 const short = (name: string) => name.slice(name.indexOf("/") + 1);
 function localDeletionBase(refs: TopicRef[], topics: string[], configured: string) {
   const candidates = refs.filter(
@@ -695,10 +690,11 @@ export class TopicsDomain {
       if (!r.branch) throw Error(tr("host.enterABranchName"));
       // The picker creates a working copy through createTopicContext, not this form operation.
       if (!r.task?.trim()) throw Error(tr("host.aTaskIsRequiredToCreateATopic"));
+      const nameError = topicNameError(r.branch);
+      if (nameError) throw Error(tr(nameError));
       await d.git(["check-ref-format", "--branch", r.branch]);
       await d.assertBranchesAvailable?.([r.branch], r.action);
       const slug = normalize(r.branch);
-      if (!slug) throw Error(tr("host.theBranchNameDoesNotFormAValidTopic2"));
       if (
         s.refs.some(
           (ref) => normalize(ref.remote ? short(ref.name) : ref.name) === slug,

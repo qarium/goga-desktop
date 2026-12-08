@@ -46,16 +46,27 @@ export async function lockDigest() {
     h.update(await readFile(new URL(name, import.meta.url)));
   return h.digest("hex");
 }
-export async function assertDistributable(dir) {
+/** Base installer guarantee, independent of developer-only qualification targets. */
+export function navigationProfile(env = process.env) {
+  return env.GOGA_BUILD_NAVIGATION === "1" ? "extended" : "standard";
+}
+export function navigationLanguages(profile) {
+  if (profile === "standard") return ["python", "golang"];
+  if (profile === "extended")
+    return ["python", "golang", "javascript", "swift"];
+  throw Error("Unknown navigation profile");
+}
+export async function assertDistributable(dir, profile = navigationProfile()) {
   const { servers } = JSON.parse(
     await readFile(new URL("servers.lock.json", import.meta.url), "utf8"),
   );
+  const selected = navigationLanguages(profile);
   const names = await readdir(dir);
   for (const key of names)
-    if (!servers[key] || servers[key].excluded)
+    if (!selected.includes(key) || !servers[key] || servers[key].excluded)
       throw Error("Unknown or unqualified language: " + key);
-  for (const [key, row] of Object.entries(servers)) {
-    if (row.excluded) continue;
+  for (const key of selected) {
+    const row = servers[key];
     if (!names.includes(key)) throw Error("Missing language: " + key);
     const required = [row.entry, ...(row.required ?? [])];
     for (const file of required) {
@@ -64,17 +75,23 @@ export async function assertDistributable(dir) {
     }
   }
 }
-export async function copyNavigation(app, project, arch) {
+export async function copyNavigation(
+  app,
+  project,
+  arch,
+  profile = navigationProfile(),
+) {
   const root = stageRoot(project, arch);
   const seal = JSON.parse(await readFile(root + ".json", "utf8"));
   if (
-    seal.schemaVersion !== 1 ||
+    seal.schemaVersion !== 2 ||
+    seal.profile !== profile ||
     seal.arch !== arch ||
     seal.inputs !== (await lockDigest()) ||
     seal.sha256 !== (await treeDigest(root))
   )
     throw Error("Stale or corrupt navigation staging; re-run navigation:stage");
-  await assertDistributable(root);
+  await assertDistributable(root, profile);
   const dest = path.join(app, "Contents/Resources/navigation-runtimes");
   await cp(root, dest, { recursive: true, force: false, errorOnExist: true });
   if ((await treeDigest(dest)) !== seal.sha256)

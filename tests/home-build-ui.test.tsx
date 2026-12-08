@@ -56,17 +56,20 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
-it("keeps existing Project editors after Overview and before Topics, without duplicate project heading", async () => {
+it("opens project files and project settings from distinct labeled and illustrated sections", async () => {
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
-  expect(await screen.findByRole("heading", { name: "Проект" })).toBeTruthy();
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
+  expect(await screen.findByRole("heading", { name: "Настройки проекта" })).toBeTruthy();
   const tabs = screen.getByRole("tablist", { name: "Разделы проекта" });
   expect(
     within(tabs)
       .getAllByRole("button")
       .map((x) => x.textContent),
-  ).toEqual(["Обзор", "Проект", "Топики"]);
+  ).toEqual(["Проект", "Настройки", "Топики"]);
+  expect(within(tabs).getByRole("button", { name: "Проект" }).querySelector("svg.lucide-folder-open")).toBeTruthy();
+  expect(within(tabs).getByRole("button", { name: "Настройки проекта" }).querySelector("svg.lucide-settings")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Настройки" }).closest(".project-page")).toBeNull();
   for (const button of within(tabs).getAllByRole("button")) {
     expect(button.querySelector('svg[aria-hidden="true"]')).toBeTruthy();
   }
@@ -78,7 +81,7 @@ it("keeps existing Project editors after Overview and before Topics, without dup
 it("guards dirty Home edits before opening another project section", async () => {
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   fireEvent.change(await screen.findByLabelText("Исполняемый файл"), {
     target: { value: "/changed" },
   });
@@ -134,11 +137,11 @@ it("build run shows live output without Dashboard budget and can repeat independ
 it("enters the first project through Overview without eagerly loading Project settings", async () => {
   render(<App />);
   await openFirstProject();
-  await screen.findByRole("button", { name: "Обзор" });
+  await screen.findByRole("button", { name: "Проект" });
   await waitFor(() =>
     expect(
       screen
-        .getByRole("button", { name: "Обзор" })
+        .getByRole("button", { name: "Проект" })
         .getAttribute("aria-pressed"),
     ).toBe("true"),
   );
@@ -162,19 +165,19 @@ it("enters unseen and added projects through Overview, but retains the last sect
   render(<App />);
   await openFirstProject();
   await screen.findByRole("button", { name: "Alpha" });
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   await screen.findByLabelText("Исполняемый файл");
   fireEvent.click(screen.getByRole("button", { name: "Beta" }));
   await waitFor(() =>
     expect(
       screen
-        .getByRole("button", { name: "Обзор" })
+        .getByRole("button", { name: "Проект" })
         .getAttribute("aria-pressed"),
     ).toBe("true"),
   );
   fireEvent.click(screen.getByRole("button", { name: "Alpha" }));
   expect(
-    screen.getByRole("button", { name: "Проект" }).getAttribute("aria-pressed"),
+    screen.getByRole("button", { name: "Настройки проекта" }).getAttribute("aria-pressed"),
   ).toBe("true");
   fireEvent.click(screen.getByRole("button", { name: "Добавить проект" }));
   fireEvent.click(await screen.findByRole("menuitem", { name: "Открыть существующий…" }));
@@ -182,7 +185,7 @@ it("enters unseen and added projects through Overview, but retains the last sect
   await waitFor(() =>
     expect(
       screen
-        .getByRole("button", { name: "Обзор" })
+        .getByRole("button", { name: "Проект" })
         .getAttribute("aria-pressed"),
     ).toBe("true"),
   );
@@ -196,7 +199,7 @@ it("enters unseen and added projects through Overview, but retains the last sect
   await waitFor(() =>
     expect(
       screen
-        .getByRole("button", { name: "Проект" })
+        .getByRole("button", { name: "Настройки проекта" })
         .getAttribute("aria-pressed"),
     ).toBe("true"),
   );

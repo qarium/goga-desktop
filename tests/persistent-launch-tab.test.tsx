@@ -178,8 +178,8 @@ async function mountReadyOwner() {
   );
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
-  await screen.findByRole("heading", { name: "Проект" });
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
+  await screen.findByRole("heading", { name: "Настройки проекта" });
   await waitFor(() => expect(resolveInventory).toBeTypeOf("function"));
   await act(async () => {
     resolveInventory(records);
@@ -192,12 +192,12 @@ async function mountReadyOwner() {
 }
 it("keeps a clickable launch tab and the same draft across Home, Topics and a run; repeated open has no duplicate", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   const input = await launch();
   fireEvent.change(input, { target: { value: "retained task" } });
   selectCatalog(screen.getByRole("combobox", { name: "Конвейер" }), "other");
   await screen.findByRole("textbox", { name: "Что нужно сделать?" });
-  click("Проект");
+  click("Настройки проекта");
   const tab = screen.getByRole("tab", { name: /^Новый конвейер · / });
   expect(tab.getAttribute("aria-selected")).toBe("false");
   fireEvent.click(tab);
@@ -224,7 +224,7 @@ it("keeps a clickable launch tab and the same draft across Home, Topics and a ru
 });
 it("both preparation tabs coexist, navigate by keyboard, and close independently", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   await launch();
   await openPrototypeLaunch("build");
   await screen.findByRole("textbox", { name: "План сборки" });
@@ -240,11 +240,11 @@ it("both preparation tabs coexist, navigate by keyboard, and close independently
   );
   click(/^Закрыть вкладку Новый конвейер · /);
   expect(screen.queryByRole("tab", { name: /^Новый конвейер · / })).toBeNull();
-  expect(await screen.findByRole("heading", { name: "Проект" })).toBeTruthy();
+  expect(await screen.findByRole("heading", { name: "Настройки проекта" })).toBeTruthy();
 });
 it("isolates full launch preparation values and DOM between projects", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   const alpha = await launch();
   fireEvent.change(alpha, { target: { value: "alpha task" } });
   selectCatalog(screen.getByRole("combobox", { name: "Конвейер" }), "other");
@@ -283,7 +283,7 @@ it("refreshes only the originating project's draft when a topic operation finish
     });
   }));
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   const alpha = await launch();
   fireEvent.change(alpha, { target: { value: "keep Alpha draft" } });
   click("Опубликовать топик");
@@ -307,9 +307,9 @@ it("refreshes only the originating project's draft when a topic operation finish
 
 it("closing an inactive launch tab respects the dirty Home settings guard", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   await launch();
-  click("Проект");
+  click("Настройки проекта");
   fireEvent.change(
     await screen.findByRole("textbox", { name: "Исполняемый файл" }),
     { target: { value: "changed" } },
@@ -330,7 +330,7 @@ it("closing an inactive launch tab respects the dirty Home settings guard", asyn
 });
 it("blocks closing while pending and closes the preparation after successful start", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   await launch();
   let finish!: (v: any) => void;
   api.launch = vi.fn(() => new Promise((r) => (finish = r)));
@@ -378,7 +378,7 @@ it("blocks closing while pending and closes the preparation after successful sta
 });
 it("a late launch from another project never steals the current preparation or draft", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   await launch();
   let finish!: (v: any) => void;
   api.launch = vi.fn(() => new Promise((r) => (finish = r)));
@@ -442,7 +442,7 @@ async function completePipeline(
 
 it("publishes into the originating tab after navigating to Topics without taking focus", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   await launch();
   let finish!: (value: any) => void;
   api.launch = vi.fn(
@@ -475,7 +475,7 @@ it("publishes into the originating tab after navigating to Topics without taking
 
 it("continues the captured exact-owner launch after navigation during checkout validation", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   await launch();
   let branch!: (value: string) => void, finish!: (value: any) => void;
   api.checkoutBranch.mockImplementationOnce(
@@ -505,7 +505,7 @@ it("continues the captured exact-owner launch after navigation during checkout v
 
 it("returns to the same preparation loader while its request is pending", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   await launch();
   let finish!: (value: any) => void;
   api.launch = vi.fn(
@@ -534,7 +534,7 @@ it("returns to the same preparation loader while its request is pending", async 
 
 it("keeps a late launch failure and its edited task in the original preparation", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   const task = await launch();
   fireEvent.change(task, { target: { value: "important original task" } });
   let fail!: (error: Error) => void;
@@ -564,7 +564,7 @@ it("keeps a late launch failure and its edited task in the original preparation"
 
 it("keeps the selected topic when another topic's pending launch succeeds", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   await launch();
   let finish!: (value: any) => void;
   api.launch = vi.fn(
@@ -637,7 +637,7 @@ it("replaces a successful no-topic preparation with its run instead of leaving t
 
 it("an early run event cannot leave the submitted preparation behind as a false stale draft", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   await launch();
   let finish!: (value: any) => void;
   api.launch = vi.fn(
@@ -791,7 +791,7 @@ it("does not reactivate a completed launch over a newer topic transition that is
     id === "p" ? [original, nextOwner] : otherProject,
   );
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   await launch();
   let finish!: (value: any) => void, verify!: (value: any) => void;
   api.launch = vi.fn(
@@ -833,7 +833,7 @@ it("does not reactivate a completed launch over a newer topic transition that is
 
 it("an explicit return to the originating preparation after topic navigation adopts its pending result", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   await launch();
   let finish!: (value: any) => void;
   api.launch = vi.fn(
@@ -956,7 +956,7 @@ it("keeps a background created-owner verification failure attached to its run, n
 
 it("defers only the originating result presentation while a topic card is open and resumes when it closes", async () => {
   await mountReadyOwner();
-  click("Проект");
+  click("Настройки проекта");
   await launch();
   let finish!: (value: any) => void;
   api.launch = vi.fn(

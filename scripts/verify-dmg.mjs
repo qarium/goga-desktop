@@ -1,3 +1,5 @@
+import { assertDistributable } from "./navigation/package.mjs";
+import { fixtures } from "./navigation/fixtures.mjs";
 import { smokeBudget } from "./smoke-budget.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -159,6 +161,34 @@ export async function runPackagedUI(
   assertReceipt(receipt, version, arch);
   return receipt;
 }
+// Drive the signed renderer from the mounted release, not an app or servers from the checkout.
+export async function verifyPackagedNavigation(app, arch, root, command) {
+  const script = fileURLToPath(new URL("./overview-navigation-packaged.mjs", import.meta.url));
+  const home = path.join(root, "home");
+  const env = {
+    PATH: process.env.PATH || "/usr/bin:/bin",
+    HOME: home, CFFIXED_USER_HOME: home, TMPDIR: await realpath(tmpdir()),
+    LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8",
+  };
+  if (process.env.NAVIGATION_GO_BINARY) {
+    assert.ok(path.isAbsolute(process.env.NAVIGATION_GO_BINARY), "Expected an absolute Go SDK path");
+    env.NAVIGATION_GO_BINARY = process.env.NAVIGATION_GO_BINARY;
+  }
+  const receipts = [];
+  for (const language of ["python", "golang"]) {
+    const fixture = fixtures.find(f => f.language === language);
+    const [, , target, , symbol] = fixture.queries.at(-1);
+    assert.notEqual(fixture.source, target, "The navigation fixture must cross a file boundary");
+    const { stdout } = await command(process.execPath, [script, app, language], { cwd: root, env });
+    const receipt = JSON.parse(stdout.trim());
+    for (const [field, value] of Object.entries({
+      arch, language, packaged: true, sourceFilesUnchanged: true, configReads: 1,
+      back: fixture.source, selected: symbol, realF12: fixture.source + " → " + target,
+    })) assert.equal(receipt[field], value, language + " navigation: " + field);
+    receipts.push(receipt);
+  }
+  return receipts;
+}
 const diagnosticNames = [
   "packaged-app-smoke.json",
   "dmg-verification.json",
@@ -222,7 +252,8 @@ export async function verifyDmg(
     nativeCandidate = process.env.GOGA_BUILD_NATIVE_OPENCODE === "1",
   } = {},
 ) {
-  const budget = smokeBudget(160000, { run });
+  // With the UI enabled, launch two additional offline editor fixtures (one per language).
+  const budget = smokeBudget(ui ? 400000 : 160000, { run });
   const command = budget.run;
   // Cleanup gets 20 seconds total, even after the shared work deadline expires.
   const cleanupCommand = createDmgCleanup();
@@ -262,6 +293,7 @@ export async function verifyDmg(
   delete env.ELECTRON_RUN_AS_NODE;
   const started = performance.now();
   let verified = false;
+  let navigation;
   try {
     const result = await withMountedDmg(
       path.resolve(dmg),
@@ -297,9 +329,31 @@ export async function verifyDmg(
             `Print :${key}`,
             path.join(contents, "Info.plist"),
           ]);
-        const runtimeScript = `const fs=require('node:fs'),p=require('node:path');const root=process.env.GOGA_VERIFY_ASAR;const pkg=require(p.join(root,'package.json'));const pty=require(p.join(root,'node_modules','node-pty'));if(typeof pty.spawn!=='function')throw Error('Packaged terminal addon unavailable');const assets=p.join(root,'dist','assets');const texts=fs.readdirSync(assets).filter(n=>n.endsWith('.js')).map(n=>fs.readFileSync(p.join(assets,n),'utf8'));console.log(JSON.stringify({terminalNativeLoaded:true,arch:process.arch,electron:process.versions.electron,version:pkg.version,rendererVersion:texts.some(t=>t.includes(JSON.stringify(pkg.version))),nativeOpenCodeSeal:fs.readFileSync(p.join(root,'dist-electron','index.cjs'),'utf8').match(/desktopNativeOpenCodeManifestSHA = "([a-f0-9]{64})"/)?.[1]}));`;
+        const runtimeScript = `
+          const fs=require('node:fs'),p=require('node:path');
+          const root=process.env.GOGA_VERIFY_ASAR;
+          const pkg=require(p.join(root,'package.json'));
+          const pty=require(p.join(root,'node_modules','node-pty'));
+          if(typeof pty.spawn!=='function')throw Error('Packaged terminal addon unavailable');
+          const playwright=process.env.GOGA_VERIFY_PLAYWRIGHT;
+          const playwrightEntry=p.join(playwright,'index.js');
+          const playwrightVersion=require(p.join(playwright,'package.json')).version;
+          if(!fs.lstatSync(playwrightEntry).isFile() ||
+             playwrightVersion!==pkg.dependencies['playwright-core'] ||
+             typeof require(playwrightEntry).chromium?.connectOverCDP!=='function')
+            throw Error('Packaged Playwright Core SDK unavailable');
+          if(fs.existsSync(p.join(root,'node_modules','playwright-core','index.js')))
+            throw Error('Unexpected duplicate Playwright Core SDK in ASAR');
+          const assets=p.join(root,'dist','assets');
+          const texts=fs.readdirSync(assets).filter(n=>n.endsWith('.js')).map(n=>fs.readFileSync(p.join(assets,n),'utf8'));
+          console.log(JSON.stringify({terminalNativeLoaded:true,playwrightVersion,arch:process.arch,electron:process.versions.electron,version:pkg.version,rendererVersion:texts.some(t=>t.includes(JSON.stringify(pkg.version))),nativeOpenCodeSeal:fs.readFileSync(p.join(root,'dist-electron','index.cjs'),'utf8').match(/desktopNativeOpenCodeManifestSHA = "([a-f0-9]{64})"/)?.[1]}));`;
         const runtime = await command(executable, ["-e", runtimeScript], {
-          env: { ...env, ELECTRON_RUN_AS_NODE: "1", GOGA_VERIFY_ASAR: asar },
+          env: {
+            ...env,
+            ELECTRON_RUN_AS_NODE: "1",
+            GOGA_VERIFY_ASAR: asar,
+            GOGA_VERIFY_PLAYWRIGHT: path.join(contents, "Resources", "assistant-runtimes", "playwright-core"),
+          },
           cwd: root,
         });
         const metadata = {
@@ -312,6 +366,7 @@ export async function verifyDmg(
           signature: signature.stderr + signature.stdout,
         };
         validateMetadata(metadata, tag, arch);
+        await assertDistributable(path.join(contents, "Resources", "navigation-runtimes"), "standard");
         if (nativeCandidate) {
           assert.equal(arch, "arm64");
           const runtimes = path.join(contents,"Resources/assistant-runtimes");
@@ -326,16 +381,20 @@ export async function verifyDmg(
             });
           }
         }
-        if (ui)
+        if (ui) {
           await runPackagedUI(executable, root, version, arch, asar, command);
+          navigation = await verifyPackagedNavigation(app, arch, root, command);
+        }
         budget.check();
         const result = {
           version,
           arch,
           adhoc: true,
           nativeRuntime: true,
+          playwrightCore: metadata.playwrightVersion,
           ...(nativeCandidate && { nativeOpenCodeSDK: true }),
           packagedUI: ui,
+          navigation,
           uiRuntime: ui
             ? "real packaged executable; production main/preload/renderer, Git, PTY and normal shutdown"
             : "not tested",
@@ -360,6 +419,7 @@ export async function verifyDmg(
             outcome: verified ? "passed" : "failed",
             elapsedMs: Math.ceil(performance.now() - started),
             packagedUI: ui,
+            navigation,
           }) + "\n",
           { mode: 0o600, flag: "wx" },
         );

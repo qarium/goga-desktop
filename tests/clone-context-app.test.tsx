@@ -247,7 +247,7 @@ async function mountContexts(
   ]);
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   await screen.findByLabelText("Исполняемый файл");
   await screen.findByRole("button", { name: "Выбрать другой топик" });
 }
@@ -294,11 +294,17 @@ it("keeps the Runs toolbar warning when a historical working copy is missing", a
   expect(api.ensureTopicContext).not.toHaveBeenCalled();
 });
 
-it("copies only the displayed topic working copy and confirms a successful write", async () => {
+it("copies the displayed original project without a topic, then only the displayed working copy", async () => {
+  api.copyProjectPath = vi.fn(async () => {});
   api.copyTopicContextPath = vi.fn(async () => {});
   await mountContexts();
-  expect(screen.queryByRole("button", { name: "Скопировать полный путь" })).toBeNull();
+  expect(document.querySelector(".workspace-path-text")?.getAttribute("title")).toBe("/fixture/a");
+  fireEvent.click(screen.getByRole("button", { name: "Скопировать полный путь" }));
+  expect(api.copyProjectPath).toHaveBeenCalledExactlyOnceWith("p");
+  expect(api.copyTopicContextPath).not.toHaveBeenCalled();
+  expect(await screen.findByText("Скопировано")).toBeTruthy();
   await chooseFeature();
+  expect(screen.queryByText("Скопировано")).toBeNull();
   expect(screen.getByTitle(contextB.path)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Скопировать полный путь" }));
   expect(api.copyTopicContextPath).toHaveBeenCalledExactlyOnceWith({
@@ -314,6 +320,7 @@ it("copies only the displayed topic working copy and confirms a successful write
 
 it("does not carry pending copy feedback into the original project", async () => {
   let finish!: () => void;
+  api.copyProjectPath = vi.fn(async () => {});
   api.copyTopicContextPath = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
   await mountContexts();
   await chooseFeature();
@@ -322,7 +329,8 @@ it("does not carry pending copy feedback into the original project", async () =>
   expect(copy.disabled).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "Выбрать другой топик" }));
   fireEvent.click(await screen.findByRole("row", { name: /^Без топика / }));
-  await waitFor(() => expect(screen.queryByRole("button", { name: "Скопировать полный путь" })).toBeNull());
+  await waitFor(() => expect(document.querySelector(".workspace-path-text")?.getAttribute("title")).toBe("/fixture/a"));
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Скопировать полный путь" }).disabled).toBe(false);
   await act(async () => finish());
   expect(screen.queryByText("Скопировано")).toBeNull();
   expect(document.querySelector(".workspace-path-text")?.getAttribute("title")).toBe("/fixture/a");

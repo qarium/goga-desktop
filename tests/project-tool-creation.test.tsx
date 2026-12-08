@@ -119,6 +119,21 @@ beforeEach(() => {
   window.goga = api;
 });
 afterEach(cleanup);
+it("closes only the editor and reopens a new tool file without reading or writing it", async () => {
+  await mount();
+  await create();
+  act(() => store.edit(source(), "# local edit\n"));
+  click("Закрыть файл .goga/tools/review/new.yaml");
+  expect(editor()).toBeNull();
+  const row = screen.getByRole("button", { name: "Файл new.yaml" });
+  expect(row.getAttribute("aria-pressed")).toBe("false");
+  await waitFor(() => expect(document.activeElement).toBe(row));
+  fireEvent.click(row);
+  await waitFor(() => expect(editor()?.state.doc.toString()).toBe("# local edit\n"));
+  expect(api.readProjectDocument).not.toHaveBeenCalled();
+  expect(api.saveProjectDocument).not.toHaveBeenCalled();
+  expect(api.deleteDocument).not.toHaveBeenCalled();
+});
 it.each(["review", "empty"])(
   "creates a blank memory-only YAML draft in %s and only Save writes exact source",
   async (tool) => {

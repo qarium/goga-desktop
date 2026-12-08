@@ -559,6 +559,14 @@ export function ProjectSpecifications({
             {selected ? (
               <HistoryDocument
                 failureSource={{owner:scope,action:".goga/usages/"+selected}}
+                closeFile={{
+                  path: `.goga/usages/${selected}`,
+                  onClose: () => {
+                    const tree = treeRoot.current;
+                    (tree?.querySelector<HTMLElement>('[aria-selected="true"]') ?? tree)?.focus({ preventScroll: true });
+                    update((state) => ({ ...state, selected: null, initialized: true }));
+                  },
+                }}
                 identity={`${ownerKey}:${selected}`}
                 active={active && panesVisible}
                 ready={active && !documentPending && !catalogPending}

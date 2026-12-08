@@ -1,6 +1,6 @@
 # Working with projects, topics, and runs
 
-A project is a local folder. In **No topic**, Desktop works in that original folder. A topic lets you work in a separate Git working copy. Before editing, launching, or transferring commits, check the project and topic in the header. If Desktop offers more than one working copy for the topic, select the one you intend to use.
+A project is a local folder. In **No topic**, Desktop works in that original folder. A topic lets you work in a separate Git working copy. Before editing, launching, or transferring commits, check the project and topic in the header. If Desktop offers more than one working copy for the topic, select the one you intend to use. Use the copy button beside the path to copy the full folder path for the current project or topic.
 
 ## Find and organize topics
 
@@ -29,17 +29,23 @@ Select the topics on the board or in the table, then choose **Delete selected to
 
 **Clear topics** is a separate operation: Goga determines which topics to clear from the year and base branch, not from the current selection. Desktop checks the corresponding working copies separately and preserves copies with local data.
 
+## View a large text file in Project
+
+Open a file from the **Project** file tree. Files up to and including 20 MiB open in full. For larger files, Desktop loads one part at a time. Use the end-of-file button to jump straight to the latest lines of a log. **Find in file** searches the whole file, not just the part on screen, and opens the part containing the match.
+
+Files larger than 1 MiB are read-only in Project, including when the file opens in full.
+
 ## Edit a project document
 
-The **Project** tab provides editors for project configuration and Goga documents. Use the actions in the editor header to:
+The project's **Settings** tab provides editors for project configuration and Goga documents. Use the actions in the editor header to:
 
 - **Rename** a workflow, pipeline, project profile, or tool YAML file without moving it to a different folder. Unsaved edits stay with the renamed file. Update references to the old name yourself.
 - **Reload from disk** to read changes made in another editor. If you have a draft, Desktop asks before replacing it.
 - **Expand document** to use the workspace for editing. Collapse it or press Esc to return without losing the selection or edit history.
 
-When you leave **Overview** or **Project** with unsaved edits, Desktop asks whether to save them. Switching files inside the same section does not prompt. Before switching workspaces or preparing a launch, Desktop checks both editors in the current project and topic. **Continue without saving** keeps the drafts in Desktop; the pipeline reads the files on disk.
+When you leave **Project** or **Settings** with unsaved edits, Desktop asks whether to save them. Switching files inside the same section does not prompt. Before switching workspaces or preparing a launch, Desktop checks both editors in the current project and topic. **Continue without saving** keeps the drafts in Desktop; the pipeline reads the files on disk.
 
-To save automatically on navigation, select **Don't ask again and save automatically**, then **Save and continue**. To restore the prompt, turn off **Autosave on navigation** under **Settings → General**. If the on-disk version conflicts with a draft, Desktop stops navigation rather than overwriting someone else's edits. Global settings and personal profiles still require an explicit action to open their contents.
+To save automatically on navigation, select **Don't ask again and save automatically**, then **Save and continue**. To restore the prompt, turn off **Autosave on navigation** in the app's **Settings → General**. If the on-disk version conflicts with a draft, Desktop stops navigation rather than overwriting someone else's edits. Global settings and personal profiles still require an explicit action to open their contents.
 
 ## Connect to an already running pipeline
 
@@ -51,4 +57,4 @@ Use **Reload dashboard**, F5, or ⌘R/Ctrl+R to reload a run's web panel without
 
 [Back to Goga Desktop](../README.md)
 
-See [Go to definition in Overview](code-navigation.md) for navigation shortcuts and project prerequisites.
+See [Go to definition in Project](code-navigation.md) for navigation shortcuts and project prerequisites.

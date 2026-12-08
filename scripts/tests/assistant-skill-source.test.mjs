@@ -19,7 +19,7 @@ const examples = (body) =>
 
 test("the canonical entries advertise the YAML dependency and only the native tools", () => {
   const registry = json("resources/assistant/skills/registry.json");
-  assert.deepEqual(registry.skills.map(({ id }) => id), ["goga-pipeline-yaml", "goga-pipeline-create", "goga-git-conflict-resolution"]);
+  assert.deepEqual(registry.skills.map(({ id }) => id), ["goga-pipeline-yaml", "goga-pipeline-create", "goga-git-conflict-resolution", "goga-demonstration"]);
   assert.deepEqual(registry.skills[0].dependencies, []);
   assert.equal(registry.skills[1].dependencies[0].id, "goga-pipeline-yaml");
   for (const { id } of registry.skills) {
@@ -34,7 +34,20 @@ test("the canonical skill catalog associates screens without changing task trigg
     ["goga-pipeline-yaml", ["pipeline-catalog", "pipeline-file"]],
     ["goga-pipeline-create", ["pipeline-catalog"]],
     ["goga-git-conflict-resolution", ["git-conflict"]],
+    ["goga-demonstration", undefined],
   ]);
+});
+
+test("the demonstration skill uses only the scoped address and the bundled Playwright client", () => {
+  const body = skill("goga-demonstration");
+  assert.match(body, /use the already available Shell or Bash/i);
+  assert.ok(body.includes('ELECTRON_RUN_AS_NODE=1 "$GD_PLAYWRIGHT_NODE"'));
+  assert.ok(body.includes("require(process.env.GD_PLAYWRIGHT_CORE).chromium"));
+  assert.match(body, /connectOverCDP\(process\.env\.GD_DEMO_CDP/);
+  assert.ok(body.includes("require(process.env.GD_PLAYWRIGHT_CONNECT).connectClaudeDemo()"));
+  assert.match(body, /If any is missing[\s\S]{0,180}do not guess a port/i);
+  assert.match(body, /Never print[\s\S]{0,90}\$GD_DEMO_CDP/);
+  assert.doesNotMatch(body, /https?:\/\/|wss?:\/\/|\b(?:npx|npm install)\b|\.launch\(/);
 });
 
 test("the conflict skill uses the actual Git operation and verifies the draft and index separately", () => {

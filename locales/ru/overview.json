@@ -1,4 +1,5 @@
 {
+  "largeFileReadOnly": "Только просмотр: файл больше 1 МиБ",
   "contract": "Контракт",
   "closeContract": "Закрыть контракт",
   "previousContract": "Предыдущий контракт",
@@ -181,5 +182,19 @@
   "navigationLanguageFallback": "Навигация по проекту не поддерживает этот язык. Поиск только в этом файле.",
   "navigationCandidates": "Определения в рабочей копии",
   "navigationMissing": "Определение в этой рабочей копии не найдено.",
-  "navigationCannotOpen": "Не удалось открыть указанное место."
+  "navigationCannotOpen": "Не удалось открыть указанное место.",
+  "pagedStart": "В начало файла",
+  "pagedPrev": "Предыдущая часть",
+  "pagedNext": "Следующая часть",
+  "pagedEnd": "В конец файла",
+  "pagedBytes": "{start}–{end} из {total} байт",
+  "pagedPreview": "Просмотр большого файла",
+  "pagedFind": "Найти во всём файле",
+  "pagedFindHint": "Поиск точного текста во всём файле с учётом регистра",
+  "pagedPrevMatch": "Предыдущее совпадение",
+  "pagedNextMatch": "Следующее совпадение",
+  "pagedSearching": "Идёт поиск по файлу…",
+  "pagedNoMatch": "В файле нет совпадений.",
+  "pagedWrapped": "Поиск продолжен с другого конца файла.",
+  "pagedSearchStalled": "Не удалось продолжить поиск. Перезагрузите файл и повторите поиск."
 }

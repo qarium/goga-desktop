@@ -3,8 +3,13 @@ import { assistantSystemPrompt } from "../src/host/assistant/system-prompt";
 import { ChatGPTSignInError } from "../src/host/assistant/siwc";
 import type { AssistantConnection } from "../src/shared/assistant";
 import path from "node:path";
+import { mkdir, link, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { PassThrough, Writable } from "node:stream";
-import { ClientSideConnection } from "@agentclientprotocol/sdk";
+import { ClientSideConnection, type RequestPermissionRequest } from "@agentclientprotocol/sdk";
+import { claudeNativeFileFailure, claudeNativeActivityArgument, claudeNativeActivityResult, claudeNativeConsentMode, claudeNativeElicitation, claudeNativeWorkspaceReview, prepareClaudeNativeEdit } from "../src/host/assistant/claude-native-acp-approval";
+import { claudeAcpToolNameKey } from "../src/host/assistant/private-stream";
+import { parsePatchReview } from "../src/renderer/assistant/patch-review";
 import { privateAcpStream } from "../src/host/assistant/private-stream";
 import {
   nativeClaudeModelStream, readClaudeNativeModelOptions, selectClaudeNativeModel,
@@ -210,6 +215,263 @@ it("uses the selected signed-in Claude account only for model discovery", async 
     await expect(runtime.listClaudeNativeModels("../outside", signal)).rejects.toThrow();
     expect(run).toHaveBeenCalledTimes(1);
   } finally { run.mockRestore(); }
+});
+
+it("routes an admitted Account workspace to stock Claude and never exposes the legacy MCP catalogue", async () => {
+  const accountId = "00000000-0000-4000-8000-000000000001";
+  const account = { assertConnected: vi.fn(async () => (
+    {home:"/Users/fixture",username:"fixture",configDirectory:"/fixture/account"}
+  )) };
+  const runtime = new ManagedACP("/unused","/unused","/private-runtime",undefined,false,undefined,
+    undefined,undefined,account,"/fixture/sessions",undefined,{executable:"/fixture/Electron",runner:"/fixture/stock-shell.cjs"});
+  vi.spyOn(runtime,"supportsClaudeStockWorkspace","get").mockReturnValue(true);
+  const run = vi.spyOn(runtime as unknown as {
+    run(p: AssistantConnection,s: AbortSignal,turn: {policy: {tools?: unknown;system: string};claudeStock: unknown}): Promise<string>;
+  },"run").mockResolvedValue("**Native Markdown**");
+  const workdir = {path:"/fixture/worktree",dev:1n,ino:2n};
+  const workspace = {workdir,plan:false,autonomous:false,env:{},secrets:[]};
+  const input = {question:"Check the current project",intent:"screen.help",attachments:[],
+    claudeNative:{workspace,assertCurrent:vi.fn(async () => {}),approve:vi.fn(async () => true),tool:vi.fn()}};
+  const broker = {list:[{name:"workspace_read",description:"Test legacy read",inputSchema:{}}],call:vi.fn()};
+  const interaction = {ask:vi.fn(async () => ({action:"decline" as const}))};
+  await expect(runtime.ask({...p,agent:"claude",auth:"claude-account",
+    endpoint:"",model:"",env:{},claudeNativeAccountId:accountId}, input, [], new AbortController().signal,
+    broker, workdir, interaction)).resolves.toBe("**Native Markdown**");
+  const turn = run.mock.calls[0][2];
+  expect(turn.policy.tools).toBeUndefined();
+  expect(turn.claudeStock).toBe(input.claudeNative);
+  expect(turn.policy.system).toContain("AskUserQuestion");
+  expect(turn.policy.system).toContain("Edit and Write only inside the current project or topic");
+  expect(turn.policy.system).toContain("does not mean the user rejected it");
+  expect(turn.policy.system).toContain("goga-desktop:<skill-id>");
+  expect(turn.policy.system).not.toContain("read_bundled_skill");
+  expect(turn.policy.system).not.toContain("workspace_read");
+  expect(turn.policy.system).not.toContain("return JSON");
+});
+
+it("keeps the actual native Plan mode and the same approval mode elsewhere", () => {
+  expect(claudeNativeConsentMode(true)).toBe("plan");
+  expect(claudeNativeConsentMode(false)).toBe("default");
+  expect(claudeNativeConsentMode(undefined)).toBe("default");
+});
+
+it("reviews the attested stock Bash call, never a forged, cross-session, background or unredacted action", () => {
+  const permission: RequestPermissionRequest = {sessionId:"session",options:[{kind:"allow_once",optionId:"allow-once",name:"Allow"}],
+    toolCall:{toolCallId:"fixture_bash",kind:"execute",status:"pending",
+      _meta:{[claudeAcpToolNameKey]:"Bash"},rawInput:{command:"git status --short",
+        description:"Read working tree"}}};
+  const check = (request = permission, plan = false, secret: string[] = []) =>
+    claudeNativeWorkspaceReview("session","/fixture/workspace",request,plan,secret);
+  expect(check()?.permission).toEqual({label:"bash",bashPreview:"command",mutates:true,
+    detail:'Working directory: "/fixture/workspace"\n\ngit status --short'});
+  expect(check(permission,true)?.permission?.mutates).toBe(false);
+  expect(check({...permission,sessionId:"another"})).toBeUndefined();
+  expect(check({...permission,toolCall:{...permission.toolCall,_meta:{toolName:"Bash"}}})).toBeUndefined();
+  expect(check({...permission,toolCall:{...permission.toolCall,rawInput:{command:"ls",run_in_background:true}}})).toBeUndefined();
+  expect(check({...permission,toolCall:{...permission.toolCall,rawInput:{command:"ls",dangerouslyDisableSandbox:true}}})).toBeUndefined();
+  expect(check(permission,false,["git status"])).toBeUndefined();
+});
+
+it("approves the complete native Bash script even when its Tools preview is bounded", () => {
+  const root = "/fixture/topic";
+  const command = ["# Пример", ...Array.from({length:245},(_,i) => `printf '%s\\n' '${i} ${"схема".repeat(9)}'`), "echo END_OF_SCRIPT"].join("\n");
+  expect(Buffer.byteLength(command)).toBeGreaterThan(16_384);
+  const request: RequestPermissionRequest = {sessionId:"s",options:[{kind:"allow_once",optionId:"allow",name:"Allow"}],
+    toolCall:{toolCallId:"fixture_long",kind:"execute",status:"pending",_meta:{[claudeAcpToolNameKey]:"Bash"},
+      rawInput:{command,description:"Render fixture diagram"}}};
+  const detail = "Working directory: " + JSON.stringify(root) + "\n\n" + command;
+  expect(claudeNativeWorkspaceReview("s",root,request,false,[])?.permission?.detail).toBe(detail);
+  const preview = claudeNativeActivityArgument("bash",root,{command},[]);
+  expect(preview).toBeTruthy();
+  expect(Buffer.byteLength(preview!)).toBeLessThanOrEqual(16_384);
+  expect(preview!.endsWith("…")).toBe(true);
+  expect(command.startsWith(preview!.slice(0,-1))).toBe(true);
+  expect(preview).not.toContain("�");
+  expect(claudeNativeWorkspaceReview("s",root,request,false,["END_OF_SCRIPT"])).toBeUndefined();
+  expect(claudeNativeActivityArgument("bash",root,{command:"echo fixture-secret"},["fixture-secret"])).toBe("echo [redacted]");
+});
+
+it("reviews and records visible emoji with joiners exactly, but refuses hidden characters in Bash", () => {
+  const root = "/fixture/topic";
+  const review = (command:string, failure: (reason:string)=>void) => claudeNativeWorkspaceReview("s",root,
+    {sessionId:"s",options:[{kind:"allow_once",optionId:"allow",name:"Allow"}],
+      toolCall:{toolCallId:"fixture_emoji",kind:"execute",status:"pending",_meta:{[claudeAcpToolNameKey]:"Bash"},rawInput:{command}}},
+    false,[],failure);
+  for (const emoji of ["🧑‍💼","👩🏽‍🔬","❤️‍🔥","🏳️‍🌈","👨‍👩‍👧‍👦"]) {
+    const command = `printf '%s' '${emoji}'`, failure=vi.fn();
+    expect(review(command,failure)?.permission?.detail).toBe('Working directory: "/fixture/topic"\n\n'+command);
+    expect(claudeNativeActivityArgument("bash",root,{command},[])).toBe(command);
+    expect(claudeNativeActivityResult(emoji,[])).toBe(emoji);
+    expect(failure).not.toHaveBeenCalled();
+  }
+  const atEdge = "#".repeat(16_374) + "👩🏽‍🔬" + "a".repeat(10);
+  expect(claudeNativeActivityArgument("bash",root,{command:atEdge},[])).toBe("#".repeat(16_374)+"…");
+  for (const hidden of ["\u200D","\u200B","\u202E","\u001B","\r"]) {
+    const command="echo "+hidden+"demo", failure=vi.fn();
+    expect(review(command,failure)).toBeUndefined();
+    expect(failure).toHaveBeenCalledExactlyOnceWith("bashReviewUnsafeText");
+  }
+});
+
+it("declines native Bash only when a full, exact approval exceeds the review budget", () => {
+  const root = "/fixture/topic", header = "Working directory: " + JSON.stringify(root) + "\n\n";
+  const command = "a".repeat(192*1024-Buffer.byteLength(header));
+  const request = (command:string): RequestPermissionRequest => ({sessionId:"s",options:[{kind:"allow_once",optionId:"allow",name:"Allow"}],
+    toolCall:{toolCallId:"fixture_boundary",kind:"execute",status:"pending",_meta:{[claudeAcpToolNameKey]:"Bash"},rawInput:{command}}});
+  const reason = vi.fn();
+  expect(claudeNativeWorkspaceReview("s",root,request(command),false,[],reason)?.permission?.detail).toBe(header+command);
+  expect(reason).not.toHaveBeenCalled();
+  expect(claudeNativeWorkspaceReview("s",root,request(command+"b"),false,[],reason)).toBeUndefined();
+  expect(reason).toHaveBeenCalledExactlyOnceWith("bashReviewTooLarge");
+});
+
+it("projects just the stock Claude skill name and attempted Write locator, never instructions or file text", () => {
+  const root = "/fixture/project";
+  const native = (name:string, input:unknown, protectedValues:string[] = []) =>
+    claudeNativeActivityArgument(name,root,input,protectedValues);
+  expect(native("skill",{skill:"goga-desktop:goga-demonstration",args:"private skill argument"})).toBe("goga-demonstration");
+  expect(native("skill",{skill:"other-plugin:doc-reader"})).toBe("other-plugin:doc-reader");
+  expect(native("skill",{skill:"other:../../private"})).toBeUndefined();
+  expect(native("skill",{skill:"goga-desktop:hidden-skill"},["hidden-skill"])).toBeUndefined();
+  expect(native("file.edit",{path:root+"/diagram.html",content:"HTML PRIVATE"})).toBe("diagram.html");
+  expect(native("file.edit",{file_path:"/private/tmp/synthetic/diagram.html",content:"HTML PRIVATE"})).toBe("diagram.html");
+  expect(native("file.edit",{file_path:"/private/tmp/synthetic/diagram.html"},["diagram"])).toBeUndefined();
+});
+
+it.each([
+  ["<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>", "file-unread"],
+  ["InputValidationError: private source", "invalid-input"],
+  ["Tool permission request failed: Error: Tool use aborted", "review-unavailable"],
+  ["Unexpected error quoting the private file", "operation-failed"],
+])("projects the native file failure category without persisting %s", (text, reason) => {
+  expect(claudeNativeFileFailure(text,undefined)).toBe(reason);
+  expect(claudeNativeFileFailure(undefined,[{type:"content",content:{type:"text",text}}])).toBe(reason);
+});
+
+it("attributes an external stock Write refusal to Desktop before any user approval", () => {
+  const raw={file_path:"/private/tmp/fixture-dir/diagram.html",content:"<svg>private</svg>"};
+  const request:RequestPermissionRequest = {sessionId:"s",options:[{name:"Allow",kind:"allow_once",optionId:"allow"}],
+    toolCall:{toolCallId:"new-file",kind:"edit",status:"pending",_meta:{[claudeAcpToolNameKey]:"Write"},
+    rawInput:raw,content:[{type:"diff",path:raw.file_path,oldText:null,newText:raw.content}]}};
+  const reason=vi.fn();
+  expect(claudeNativeWorkspaceReview("s","/fixture/project",request,false,[],reason)).toBeUndefined();
+  expect(reason).toHaveBeenCalledExactlyOnceWith("outside-workspace");
+  reason.mockClear();
+  expect(claudeNativeWorkspaceReview("unrelated","/fixture/project",request,false,[],reason)).toBeUndefined();
+  expect(reason).not.toHaveBeenCalled();
+});
+
+it("reviews the actual single-file stock Claude diff, denies Plan writes and refuses a foreign preview", () => {
+  const permission: RequestPermissionRequest = {sessionId:"session",options:[{kind:"allow_once",optionId:"allow-once",name:"Allow"}],
+    toolCall:{toolCallId:"fixture_edit",kind:"edit",status:"pending",_meta:{[claudeAcpToolNameKey]:"Edit"},
+      rawInput:{file_path:"/fixture/workspace/setup.yml",old_string:"old\n",new_string:"new\n",replace_all:false},
+      content:[{type:"diff",path:"/fixture/workspace/setup.yml",oldText:"old\n",newText:"new\n"}]}};
+  const check = (request = permission, plan=false) =>
+    claudeNativeWorkspaceReview("session","/fixture/workspace",request,plan,[]);
+  expect(check()?.edit).toEqual({kind:"edit",path:"setup.yml",oldText:"old\n",newText:"new\n",replaceAll:false});
+  expect(check({...permission,toolCall:{...permission.toolCall,
+    rawInput:{file_path:"/fixture/workspace/setup.yml",old_string:"old",new_string:"wrong"}}})).toBeUndefined();
+  expect(check(permission,true)).toBeUndefined();
+  expect(check({...permission,toolCall:{...permission.toolCall,content:[{
+    type:"diff",path:"/foreign/setup.yml",oldText:"old\n",newText:"new\n",
+  }]}})).toBeUndefined();
+});
+
+it("reviews a native Edit fragment against the whole saved file, and shows Write as overwrite when applicable", async () => {
+  const workspace = await mkdtemp(path.join(await realpath(tmpdir()), "goga-native-fragment-"));
+  const file = path.join(workspace, "notes.md");
+  try {
+    await writeFile(file, "Heading\nbefore\nFooter\n");
+    const edit = await prepareClaudeNativeEdit(workspace, {
+      kind: "edit", path: "notes.md", oldText: "before", newText: "after", replaceAll: false,
+    }, []);
+    expect(parsePatchReview(edit.permission.detail)?.files[0]).toMatchObject({ path: "notes.md", status: "modified" });
+    expect(edit.permission.detail).toContain("@@ -2,1 +2,1 @@\n-before\n+after");
+    await expect(edit.assertCurrent()).resolves.toBeUndefined();
+    const deletion = await prepareClaudeNativeEdit(workspace, {
+      kind: "edit", path: "notes.md", oldText: "before", newText: "", replaceAll: false,
+    }, []);
+    expect(deletion.permission.detail).toContain("@@ -2,1 +1,0 @@\n-before");
+    const write = await prepareClaudeNativeEdit(workspace, { kind: "write", path: "notes.md", newText: "Replacement\n" }, []);
+    expect(parsePatchReview(write.permission.detail)?.files[0].status).toBe("modified");
+    const create = await prepareClaudeNativeEdit(workspace, { kind: "write", path: "created.md", newText: "New\n" }, []);
+    expect(parsePatchReview(create.permission.detail)?.files[0].status).toBe("added");
+    await expect(prepareClaudeNativeEdit(workspace, { kind: "write", path: "notes.md", newText: "Safe" },
+      ["before"])).rejects.toThrow();
+    expect(await readFile(file, "utf8")).toBe("Heading\nbefore\nFooter\n");
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});
+
+it("binds native Approve to the physical file and exact on-disk base shown in the diff", async () => {
+  const sandbox = await mkdtemp(path.join(await realpath(tmpdir()), "goga-native-edit-"));
+  try {
+    const workspace = path.join(sandbox, "workspace");
+    const other = path.join(sandbox, "sibling");
+    await mkdir(path.join(workspace, "dir"), { recursive: true });
+    await mkdir(other);
+    await writeFile(path.join(workspace, "dir", "notes.md"), "visible\n");
+    await writeFile(path.join(other, "notes.md"), "visible\n");
+    const existing = { kind: "edit" as const, path: "dir/notes.md", oldText: "visible\n", newText: "changed\n", replaceAll:false };
+    const { assertCurrent: verify } = await prepareClaudeNativeEdit(workspace, existing, []);
+    await expect(verify()).resolves.toBeUndefined();
+    await expect(prepareClaudeNativeEdit(workspace, { ...existing, oldText: "stale\n" }, [])).rejects.toThrow();
+    await writeFile(path.join(workspace, "dir", "notes.md"), "another editor\n");
+    await expect(verify()).rejects.toThrow();
+
+    await symlink(other, path.join(workspace, "alias"));
+    await symlink(path.join(other, "notes.md"), path.join(workspace, "final.md"));
+    await link(path.join(other, "notes.md"), path.join(workspace, "hard.md"));
+    for (const file of ["alias/notes.md", "alias/missing.md", "final.md", "hard.md", "../sibling/notes.md"]) {
+      await expect(prepareClaudeNativeEdit(workspace, { ...existing, path: file }, [])).rejects.toThrow();
+    }
+    await expect(prepareClaudeNativeEdit(workspace, { kind: "write", path: "alias/missing.md", newText: "new" }, [])).rejects.toThrow();
+    expect(await readFile(path.join(other, "notes.md"), "utf8")).toBe("visible\n");
+  } finally { await rm(sandbox, { recursive: true, force: true }); }
+});
+
+it("requires a reviewed creation to still be new and in the same directory when approved", async () => {
+  const workspace = await mkdtemp(path.join(await realpath(tmpdir()), "goga-native-create-"));
+  try {
+    const folder = path.join(workspace, "drafts");
+    await mkdir(folder);
+    const request = { kind: "write" as const, path: "drafts/new.md", newText: "create" };
+    const { assertCurrent: verify } = await prepareClaudeNativeEdit(workspace, request, []);
+    await expect(verify()).resolves.toBeUndefined();
+    await rename(folder, path.join(workspace, "old"));
+    await mkdir(folder);
+    await expect(verify()).rejects.toThrow();
+    const { assertCurrent: verifyCreation } = await prepareClaudeNativeEdit(workspace, request, []);
+    await writeFile(path.join(folder, "new.md"), "created elsewhere");
+    await expect(verifyCreation()).rejects.toThrow();
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});
+
+it("shows only native ACP tool result text and redacts it before displaying it", () => {
+  const marker = "fixture-local-secret";
+  expect(claudeNativeActivityResult(`first\n${marker}\nExit code: 23`,[marker]))
+    .toBe("first\n[redacted]\nExit code: 23");
+  expect(claudeNativeActivityResult([{type:"content",content:{type:"text",text:"plain result"}}],[]))
+    .toBe("plain result");
+  expect(claudeNativeActivityResult({stdout:"not a declared ACP text payload",exitCode:23},[]))
+    .toBeUndefined();
+});
+
+it("uses Claude's native question form for labels, descriptions and the free-answer field", async () => {
+  const ask = vi.fn(async () => ({action:"accept" as const,text:"A separate answer"}));
+  const elicit = claudeNativeElicitation(ask,() => "session",["private-tool-token"]);
+  const message = {mode:"form",sessionId:"session",toolCallId:"question_approved",
+    requestedSchema:{type:"object",properties:{question_0:{type:"string",title:"What do you prefer?",
+      oneOf:[{const:"Green",title:"Green",description:"Keep it green"},{const:"Blue",title:"Blue"}]},
+      question_0_custom:{type:"string",title:"Your answer",description:"Free answer"}}}};
+  await expect(elicit(message)).resolves.toEqual({action:"accept",content:{question_0_custom:"A separate answer"}});
+  expect(ask).toHaveBeenCalledWith({prompt:"What do you prefer?",mode:"single",allowCustom:true,options:[
+    {id:"option-1",label:"Green",description:"Keep it green"},
+    {id:"option-2",label:"Blue"},
+  ]},undefined);
+  await expect(elicit(message)).rejects.toThrow();
+  await expect(elicit({...message,sessionId:"another"})).rejects.toThrow();
+  await expect(elicit({...message,toolCallId:"another",message:"private-tool-token"})).rejects.toThrow();
+  expect(ask).toHaveBeenCalledOnce();
 });
 
 it("lets the current Desktop policy decide approvals during a live Claude reply", () => {

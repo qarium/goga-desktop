@@ -45,6 +45,7 @@ import {
   type OverviewPasteDecision,
   type FileClipboard,
   type OverviewPasteResult,
+  type OverviewFile, type OverviewPageAnchor, type OverviewSearchDirection,
   type OverviewFileActionRequest,
   type OverviewFileActionResult,
 } from "../shared/project-overview";
@@ -392,12 +393,7 @@ import {
 import { TopicsDomain, readSelectedTopicDeletionSnapshot, readBranchChoices, type TopicsContext } from "./topics";
 import { assertTopicBranchesAvailable } from "./worktree-topic-guards";
 import { WorktreeManager } from "./worktrees";
-const slug = (name: string) =>
-  name
-    .toLowerCase()
-    .replace(/[^\x00-\x7f]/g, "")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
+import { normalizeTopicBranch as slug, topicNameError } from "../shared/topic-name";
 class AssistantInfoError extends Error {
   constructor(readonly reason: PipelineInfoReason) { super(reason); }
 }
@@ -1499,9 +1495,9 @@ export class HostService extends EventEmitter {
       for (const target of result.targets) {
         if (!readable.has(target.path)) {
           const ok = await overviewFiles
-            .readOverviewFile(this.root(project), target.path)
+            .readOverviewPreview(this.root(project), target.path)
             .then(
-              () => true,
+              document => !document.paged,
               () => false,
             );
           readable.set(target.path, ok);
@@ -1523,10 +1519,15 @@ export class HostService extends EventEmitter {
       overviewFiles.searchOverviewFiles(this.root(project), p, query),
     );
   }
-  readOverviewFile(scope: ScopeRef, p: string) {
-    return this.overviewRead(scope, (project) =>
-      overviewFiles.readOverviewFile(this.root(project), p),
-    );
+  readOverviewFile(scope: ScopeRef, p: string, purpose: "preview" | "document" = "preview"): Promise<OverviewFile> {
+    const read = purpose === "preview" ? overviewFiles.readOverviewPreview : overviewFiles.readOverviewFile;
+    return this.overviewRead(scope, (project) => read(this.root(project), p));
+  }
+  readOverviewPage(scope: ScopeRef, p: string, version: string, offset: number, anchor: OverviewPageAnchor) {
+    return this.overviewRead(scope, project => overviewFiles.readOverviewPage(this.root(project), p, version, offset, anchor, readSignal()));
+  }
+  searchOverviewFile(scope: ScopeRef, p: string, version: string, query: string, from: number, direction: OverviewSearchDirection) {
+    return this.overviewRead(scope, project => overviewFiles.searchOverviewFile(this.root(project), p, version, query, from, direction, readSignal()));
   }
   async assistantReadWorkspace(
     scope: ScopeRef,
@@ -3064,6 +3065,17 @@ export class HostService extends EventEmitter {
         : admission.record;
       return {record, operation};
     });
+  }
+  async copyProjectPath(projectId: string): Promise<void> {
+    this.check();
+    const clipboard = this.fileClipboard;
+    if (!clipboard?.writeText) throw Error(tr("host.textClipboardUnavailable"));
+    // Copy the registered path shown in the header, independent of Git or a topic binding.
+    const project = (await this.listProjects()).find(p => p.id === projectId);
+    if (!project) throw Error(tr("host.unknownProject2"));
+    if (!path.isAbsolute(project.path)) throw Error(tr("host.invalidProjectFolder"));
+    this.check();
+    await clipboard.writeText(project.path);
   }
   async copyTopicContextPath(input: TopicContextRef): Promise<void> {
     this.check();
@@ -7990,19 +8002,11 @@ export class HostService extends EventEmitter {
     try {
       if (selection.mode === "new") {
         branch = selection.name;
-        if (
-          typeof branch !== "string" ||
-          branch.startsWith("-") ||
-          branch.length > 180 ||
-          /[\x00-\x20]/.test(branch)
-        )
-          throw new Error(tr("host.invalidBranchName"));
+        if (typeof branch !== "string") throw new Error(tr("host.invalidBranchName"));
+        const nameError = topicNameError(branch, 180);
+        if (nameError) throw new Error(tr(nameError));
         await this.cmd(p, ["check-ref-format", "--branch", branch], true);
         topic = slug(branch);
-        if (!topic)
-          throw new Error(
-            tr("host.aTopicNameMustContainLatinLettersOrDigits"),
-          );
         if (
           typeof selection.baseRef !== "string" ||
           !selection.baseRef ||

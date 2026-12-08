@@ -1,3 +1,5 @@
+import { normalizeTopicNameInput, topicNameError } from "../shared/topic-name";
+import { applyTopicNameInput } from "./topic-name-input";
 import { t as trAssist } from "../shared/i18n";
 import type { FailureSource } from "./assistant/failure-evidence";
 import { FailureHelp } from "./assistant/FailureHelp";
@@ -291,6 +293,8 @@ export function TopicContextPicker({
     onSelectionRequestHandled?.();
   }, [requestedSelection, repository]);
 
+  const creationAvailable =
+    !!onCreated && typeof window.goga.createTopicContext === "function";
   const topics = useMemo(() => {
     const logical = new Map<string, TopicContextIdentity>();
     if (snapshot) {
@@ -365,13 +369,12 @@ export function TopicContextPicker({
     const term = query.trim().toLocaleLowerCase();
     return all
       .filter((topic) => !topic.isCurrent)
-      .filter(({ identity }) =>
-        `${identity.topic} ${identity.branch} ${identity.year}`
-          .toLocaleLowerCase()
-          .includes(term),
-      )
+      .filter(({ identity }) => {
+        const label = `${identity.topic} ${identity.branch} ${identity.year}`.toLocaleLowerCase();
+        return label.includes(term) || (creationAvailable && normalizeTopicNameInput(label).includes(term));
+      })
       .sort((a, b) => Number(b.isCurrent) - Number(a.isCurrent));
-  }, [snapshot, knownContexts, current, project.id, query, selectedKey, locale]);
+  }, [snapshot, knownContexts, current, project.id, query, selectedKey, locale, creationAvailable]);
   const primaryIndex = 0;
   const activeIndex = Math.min(focused, topics.length);
   const activeOption = activeIndex >= 0 ? optionId(activeIndex) : undefined;
@@ -725,15 +728,11 @@ export function TopicContextPicker({
         identity.topic.toLocaleLowerCase() === newName.toLocaleLowerCase() ||
         identity.branch.toLocaleLowerCase() === newName.toLocaleLowerCase(),
     );
-  const creationAvailable =
-    !!onCreated && typeof window.goga.createTopicContext === "function";
   const creation =
     showCreationFeedback && preparation?.create ? preparation : null;
-  const validNewName =
-    /^[\p{L}\p{N}][\p{L}\p{N}_/-]*$/u.test(newName) &&
-    newName.length <= 80 &&
-    !newName.endsWith("/") &&
-    !newName.includes("//");
+  const nameError = topicNameError(newName, 80);
+  const validNewName = !nameError &&
+    /^[\p{L}\p{N}][\p{L}\p{N}_/-]*$/u.test(newName);
   return (
     <div
       className={`topic-context-picker${creation ? " has-creation-feedback" : ""}`}
@@ -855,7 +854,8 @@ export function TopicContextPicker({
               value={query}
               placeholder={tr("topics.topicOrBranchName")}
               onChange={(event) => {
-                setQuery(event.target.value);
+                if (creationAvailable) applyTopicNameInput(event.currentTarget, setQuery);
+                else setQuery(event.currentTarget.value);
                 setFocused(0);
               }}
             />
@@ -1009,7 +1009,7 @@ export function TopicContextPicker({
                     ? tr("topics.creatingTopicsIsUnavailableInThisHostVersion")
                     : validNewName
                       ? tr("topics.describeTheTaskInTheNextStepThe")
-                      : tr("topics.useLettersDigitsHyphensUnderscoresOrUpTo")}
+                      : tr(nameError ?? "topics.useLettersDigitsHyphensUnderscoresOrUpTo")}
                 </small>
               </div>
             )}

@@ -159,7 +159,7 @@
   "aBuildIsAlreadyRunningInThisWorkingCopy": "A build is already running in this working copy.",
   "couldNotSaveTheAutosavePreferenceOnThisComputer": "Could not save the autosave preference on this computer.",
   "theWorkspaceChangedNavigationWasCanceled": "The workspace changed. Navigation was canceled.",
-  "theFileWasEditedInTwoEditorsCompareYourEdits": "The file was edited in two editors. Compare your edits in Overview and Project and save the version you want to keep.",
+  "theFileWasEditedInTwoEditorsCompareYourEdits": "The file was edited in two editors. Compare your edits in the Project and Settings tabs and save the version you want to keep.",
   "thereAreNewEditsInTheEditorReviewThemBefore": "There are new edits in the editor. Review them before leaving.",
   "nameInUse.profile": "A profile with this name or an equivalent spelling already exists.",
   "nameInUse.pipeline": "A pipeline with this name or an equivalent spelling already exists.",

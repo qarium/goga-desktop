@@ -15,6 +15,12 @@ it("validates show-bound tab commands without accepting raw CDP/upstream paramet
     { action: "open", scope: "p", engine: "system" },
     { action: "engine", engine: "embedded" },
     { action: "tab-create", showId: "show-a" },
+    {
+      action: "navigate",
+      showId: "show-a",
+      url: "https://example.com",
+      newTab: true,
+    },
     { action: "tab-select", showId: "show-a", tabId: "tab-a" },
     { action: "tab-close", showId: "show-a", tabId: "tab-a" },
   ])
@@ -30,6 +36,12 @@ it("validates show-bound tab commands without accepting raw CDP/upstream paramet
     { action: "engine", engine: "system", upstream: "http://192.168.1.1" },
     { action: "tab-create" },
     { action: "tab-create", showId: "show-a", url: "file:///secret" },
+    {
+      action: "navigate",
+      showId: "show-a",
+      url: "https://example.com",
+      newTab: "true",
+    },
     { action: "tab-select", showId: "show-a", targetId: "browser-target" },
     { action: "tab-close", showId: "show-a", tabId: "../../../secret" },
     {

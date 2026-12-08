@@ -50,6 +50,7 @@ vi.mock("../src/renderer/overview/FileTree", () => ({
     renderCounts.tree++;
     return <>
       <button onClick={() => onFile("main.go")}>main.go</button>
+      <button onClick={() => onFile("src/" + "b".repeat(96) + ".py")}>Open long test path</button>
       {scope !== "B" && (
         <button onClick={() => onFile("A/file.txt")}>Файл области A</button>
       )}
@@ -126,6 +127,9 @@ function setup(
       truncated: false,
     })),
     searchOverviewFiles: vi.fn(async () => ({ entries: [] })),
+    readOverviewPage: vi.fn(async (_scope: unknown, _path: string, _version: string, _offset: number, _anchor: string) =>
+      ({ start: 0, end: 10, size: 25 * 1024 * 1024, text: "first page" })),
+    searchOverviewFile: vi.fn(async () => null),
     readOverviewFile: vi.fn(async (_scope: string, path: string) => ({
       ...file,
       relativePath: path,
@@ -191,6 +195,28 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+it("keeps long open-file names accessible and separate from the fixed close and dirty controls", async () => {
+  const styles = document.createElement("style");
+  styles.textContent = readFileSync(`${process.cwd()}/src/renderer/overview/overview.css`, "utf8");
+  document.head.append(styles);
+  try {
+    setup();
+    const filename = "b".repeat(96) + ".py";
+    fireEvent.click(screen.getByRole("button", { name: "Open long test path" }));
+    const tab = await screen.findByRole("tab", { name: filename });
+    const row = tab.closest(".ov-tab")!;
+    expect(tab.title).toBe("src/" + filename);
+    const label = within(tab).getByText(filename, { selector: "span" });
+    expect(getComputedStyle(label).textOverflow).toBe("ellipsis");
+    expect(parseFloat(getComputedStyle(tab).minWidth)).toBe(0);
+    expect(getComputedStyle(row).flexShrink).toBe("0");
+    const close = within(row as HTMLElement).getByRole("button", { name: /src\// });
+    fireEvent.click(close);
+    expect(screen.queryByRole("tab", { name: filename })).toBeNull();
+  } finally {
+    styles.remove();
+  }
 });
 it("uses one search field without an inner focus ring even when shared styles load last", () => {
   const styles = document.createElement("style");
@@ -1135,4 +1161,28 @@ it("publishes the live buffer without rendering the tree and graph for every dir
   await waitFor(() => expect(api.saveOverviewFile).toHaveBeenCalledWith(
     "p", "README.md", "latest dirty" + initial, file.version,
   ));
+});
+
+it("shows a read-only preview with Find, but without an enabled Replace or Save", async () => {
+  const api = setup();
+  api.readOverviewFile.mockImplementationOnce(async () => ({...file, readOnly:true}));
+  fireEvent.click(screen.getByRole("button",{name:"main.go"}));
+  await screen.findByText(/Только просмотр: файл больше 1 МиБ/);
+  expect((screen.getByRole("button",{name:"Найти в файле"}) as HTMLButtonElement).disabled).toBe(false);
+  expect((screen.getByRole("button",{name:"Заменить в файле"}) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button",{name:"Сохранить"}) as HTMLButtonElement).disabled).toBe(true);
+  const cm=document.querySelector(".yaml-code-editor")?.shadowRoot?.querySelector<HTMLElement>(".cm-content");
+  expect(cm?.getAttribute("contenteditable")).toBe("false");
+});
+
+it("uses a paged reader for a large document, without treating it as empty Markdown", async () => {
+  const api = setup();
+  api.readOverviewFile.mockImplementationOnce(async () => ({...file, relativePath: "README.md",
+    readOnly: true, text: "", version: "large", paged: {size: 25 * 1024 * 1024}}));
+  fireEvent.click(screen.getByRole("button",{name:"README.md"}));
+  await screen.findByText("first page");
+  expect(api.readOverviewPage).toHaveBeenCalledTimes(1);
+  expect(document.querySelector(".yaml-code-editor")).toBeNull();
+  expect((screen.getByRole("button",{name:"Заменить в файле"}) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button",{name:"Сохранить"}) as HTMLButtonElement).disabled).toBe(true);
 });

@@ -98,6 +98,25 @@ is not added to the recovered model context.
 
 In the Claude Code connection choose **Custom server**. Enter the provider's public HTTPS base URL (for example, `https://models.example.org/anthropic`), the raw model ID expected by the server, and its API key if it requires one. The base URL can end in `/v1` or omit it; do not add `/messages`. This mode uses [Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create), not the OpenAI API. Leave the key format at **API key (x-api-key)** unless the provider documents `ANTHROPIC_AUTH_TOKEN`; in that case select **Bearer token (Authorization)** and enter the token value without a prefix. Only the chosen server receives the request and its optional key. Changing the address does not carry over the key. **Check connection** starts the adapter without asking the model; send a short message to verify the server and model together.
 
+On Apple Silicon, the installed standalone component runs its own **Read**,
+**Grep** and **Bash** in the selected project or topic, without a VM or a
+second checkout. In **With approval**, review the command and its working
+directory in the chat. **Reject** does not execute the command; **Approve**
+lets Claude Code execute that request once. Desktop does not substitute
+its own list, read or shell tools. The connection continues to use the
+configured Messages server through the same gateway.
+
+The Custom server key is used by the gateway, not passed to the shell.
+Native reads return file contents to Claude Code: text saved in an ordinary
+project file can enter the model request and Claude Code's own history. Do
+not rely on masking in Desktop's **Tools** view to prevent that.
+
+For a running [Desktop demonstration](demonstrations.md#use-a-demonstration-from-assistant)
+in the same project or topic, Bash uses the packaged Playwright connector.
+The connector uses the proxy already provided by Claude Code. It does not
+change the session's network permissions or expose the whole loopback
+interface. In **With approval**, rejecting the command leaves the browser alone.
+
 #### Web access in a project or topic
 
 With the installed standalone component, Claude Custom can call its built-in
@@ -118,7 +137,7 @@ or access through other harnesses.
 ### Sign in with Claude Code
 
 Open **Settings → Assistants** and install the standalone Claude Code component
-if prompted. **Add Claude Code account** opens Anthropic’s browser sign-in
+if prompted. **Connect Claude Code** opens Anthropic’s browser sign-in
 through Claude Code. In a **Claude Code account** connection, select the
 account to use. **Model** lists the options reported by Claude Code for that
 account, without sending a chat message. **Default** lets Claude Code pick its
@@ -135,6 +154,35 @@ The previous Goga profile and its existing connections stay in place without
 signing in again.
 **Sign out** affects only the selected account, not the other Goga accounts, the
 regular Claude Code profile, or any Custom server connections.
+
+#### Native workspace qualification for Claude Code account
+
+On Apple Silicon, a qualification build can start the installed Claude Code
+component with its own workspace tools. Qualification requires
+`GOGA_CLAUDE_NATIVE_PARITY=1` and a private, disposable root created with
+`mktemp -d /private/tmp/goga-claude-qualification-XXXXXXXX`. Use its private
+`home` as `HOME` and its separate private `profile` as
+`GOGA_DESKTOP_DATA_DIR`. Do not sign in with a real account for this test.
+The flag does not admit a regular profile. This route uses the fixture's
+project or topic folder, and the verified native session
+belongs to that chat. No Desktop shell, file, or Git tool is registered on
+this route. Claude Code calls Bash and edits files itself; Desktop shows the
+native approval or question and records its observed activity.
+
+If a demonstration is already running in the same workspace, its private
+CDP address is available to Bash as `$GD_DEMO_CDP` (not sent as chat text).
+The bundled Playwright client connects through Claude's own restricted proxy.
+In **With approval**, the card shows the exact command and working directory.
+Rejecting it does not connect to the browser. **Plan** does not grant
+demonstration access. There is no separate browser tool or MCP service.
+
+This is not enabled for regular profiles. Filtering Desktop's tool cards
+does not keep a protected value out of the provider request or native
+history when Claude's Read/Grep returns it from a plain workspace file.
+A result hook that can fail after the original result is recorded does not
+close that gap. This qualification is specific to **Claude Code account**;
+the **Custom server** route described above does not use the Account
+qualification flag or its shell launcher.
 
 ### Diagnose a Desktop error with Claude Code
 
@@ -170,7 +218,7 @@ Desktop initializes each inference session with the same conversation rules, inc
 
 For example, after “create a pipeline” or a file delivery selected in an interview, approving the scheme tells the assistant to submit the scoped file action. That submission is a request for review, not prior permission to write. Desktop asks once for the write in the normal mode; Auto skips that operation approval. “Design a pipeline” stops at the approved scheme, and “prepare a draft” produces YAML without writing. No mode turns a design decision into permission for a different task.
 
-To check whether a particular **model chooses** the right tool, run the opt-in cases in `tests/assistant-domain-deferred.test.ts` with `GOGA_ASSISTANT_QUALIFICATION_PORT` set to a local inference port and `GOGA_ASSISTANT_QUALIFICATION_MODEL` to its model name. Use a tool-capable Qwen-compatible endpoint serving synthetic data. The preceding scheme is seeded; the reply to the author's confirmation is real inference. These cases distinguish an action proposed for review from YAML printed in chat and from a verified file write. A protocol handshake or deterministic adapter test alone does not establish model behavior. With the same two variables pointing to an isolated local model, run `npm test -- tests/assistant-workspace-qualification.test.ts` to exercise a new workflow requested from Overview, Terminal and the Pipelines catalog. Each case uses a fresh disposable topic copy; it checks the model’s actual tool choice, exact output after approval, idempotence of a repeated approval and isolation from the primary project and sibling topic. The cases skip when no qualification port is supplied.
+To check whether a particular **model chooses** the right tool, run the opt-in cases in `tests/assistant-domain-deferred.test.ts` with `GOGA_ASSISTANT_QUALIFICATION_PORT` set to a local inference port and `GOGA_ASSISTANT_QUALIFICATION_MODEL` to its model name. Use a tool-capable Qwen-compatible endpoint serving synthetic data. The preceding scheme is seeded; the reply to the author's confirmation is real inference. These cases distinguish an action proposed for review from YAML printed in chat and from a verified file write. A protocol handshake or deterministic adapter test alone does not establish model behavior. With the same two variables pointing to an isolated local model, run `npm test -- tests/assistant-workspace-qualification.test.ts` to exercise a new workflow requested from the Project tab, Terminal and the Pipelines catalog. Each case uses a fresh disposable topic copy; it checks the model’s actual tool choice, exact output after approval, idempotence of a repeated approval and isolation from the primary project and sibling topic. The cases skip when no qualification port is supplied.
 
 In an earlier isolated Qwen ACP / gpt-oss:20b qualification of the design-review dialogue, three of five cases passed. Direct file creation and a scheme that explicitly named the next file action each produced one reviewed write; a design-only request produced none. Two older-style schemes did not lead to the expected file proposal: one left delivery implicit, and one followed an earlier file selection but the model returned YAML as text. In the latter case the selected answer reached the model without truncation. Do not assume that transferring the transcript guarantees tool selection.
 

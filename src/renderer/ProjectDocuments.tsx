@@ -11,7 +11,7 @@ import type { TopicContextRef } from "../shared/worktrees";
 import { contextKey, contextRef } from "./topic-context";
 import { useReadScope } from "./read-request";
 import { LoadingBoundary } from "./LoadingBoundary";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type {
   ProjectTool,
   ProjectToolEntry,
@@ -72,6 +72,7 @@ export function ProjectDocuments({
   );
   const loadedFiles: { tool: string; path: string }[] =
     JSON.parse(loadedSnapshot);
+  const selectedToolRow = useRef<HTMLButtonElement>(null);
   const availableTools = [
     ...new Set([
       ...tools.map((item) => item.name),
@@ -175,6 +176,7 @@ export function ProjectDocuments({
   if (tab === "config")
     return (
       <SettingsDocument
+        key={scopeKey}
         store={store}
         source={{
           scope: "project",
@@ -273,6 +275,7 @@ export function ProjectDocuments({
         type="button"
         className={`file-row ${file === entry.path ? "selected" : ""}`}
         aria-label={`${memorySource ? msg("project.inMemorySource") : msg("project.file")} ${entry.path}`}
+        ref={file === entry.path ? selectedToolRow : undefined}
         aria-pressed={file === entry.path}
         disabled={
           (!entry.editable || heldOnly) && !loadedPaths.includes(entry.path)
@@ -469,6 +472,11 @@ export function ProjectDocuments({
                     projectId: project.id,
                     ...(owner ? { context: contextRef(owner) } : {}),
                     target: { kind: "tool", tool, path: file },
+                  }}
+                  onClose={() => {
+                    const row = selectedToolRow.current;
+                    store.updateTool(scope, tool, { selected: "" });
+                    queueMicrotask(() => row?.focus());
                   }}
                   path={`.goga/tools/${tool}/${file}`}
                   title={file.split("/").pop()!}

@@ -99,11 +99,11 @@ const retainedEvidence = (a: Evidence) =>
   a.kind === "fragment" || a.kind === QUOTE_KIND;
 const screenNames: Record<string, string> = {
   home: "Home",
-  overview: "Overview",
+  overview: "Project",
   project: "Run",
   launch: "Pipeline launch",
   settings: "Settings",
-  "project-settings": "Project",
+  "project-settings": "Settings",
   topics: "Topics",
   terminal: "Terminal",
   build: "Build",
@@ -282,6 +282,8 @@ function canReviewLivePermission(p: AssistantPermission, mode: TurnModes["operat
   if (isLiveBashCandidate(p))
     // Only the host can mark the exact permission read-only.
     return claudeLive && scopedOwner && isExactClaudeBash(p);
+  if (claudeLive && mode === "auto" && p.label === "file.edit" && p.nativePatch === true)
+    return scopedOwner && p.mutates && isAssistantWorkspaceLocatorPath(p.path);
   if (claudeLive && mode === "auto" && p.label === "bash_check")
     return scopedOwner && p.mutates === true && isAssistantWorkspaceLocatorPath(p.path);
   return !mode || nativeModes || (claudeLive && p.mutates === false &&
@@ -1719,7 +1721,7 @@ export function AssistantProvider({
     return (
       <AssistantApprovalCard
         key={p.id} permission={p} scopeLabel={label} title={title} previewLabel={previewLabel}
-        stockPatch={stock && p.label === "stock_edit"} busy={busy}
+        stockPatch={(stock && p.label === "stock_edit") || p.nativePatch === true} busy={busy}
         bashPreview={bashPreview}
         approveDisabled={busy || (p.mutates && !stock &&
           (!owner || (!claudeBash && (!p.path || dirty?.(owner, p.path) !== false))))}

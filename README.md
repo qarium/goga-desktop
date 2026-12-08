@@ -11,7 +11,7 @@ Goga Desktop is a macOS app for running [Goga](https://github.com/qarium/goga) p
 
 ## What you can do
 
-- **Work with code and specifications.** Browse the file tree, edit project files, inspect the architecture graph and read project documentation in **Project → Usages**.
+- **Work with code and specifications.** Browse the file tree, edit project files and inspect the architecture graph in **Project**. Read project documentation in **Settings → Usages**.
 - **Keep work separate.** Use the original project folder, or give a Git topic its own working copy. Track topics in a table or on a board.
 - **Run pipelines and builds.** Choose a workflow, profile and stages; follow progress in the run tab and revisit logs in **Runs**.
 - **Work across projects.** Add projects to the sidebar, group them by team or product, and see their active runs on **Home**.
@@ -50,7 +50,7 @@ Click **+** next to **Projects** in the sidebar:
 
 To keep related projects together, use the folder-with-plus button beside **Projects** to create a group. Open a project’s **…** menu and choose the group to move it there. Grouping changes the sidebar, not the folder on disk.
 
-Open **Project → Launch**. Under **Goga → Executable**, keep `goga` if it is on your path. If it works in Terminal but Desktop cannot find it, run `command -v goga` in Terminal and paste the absolute path to the executable into the field, without arguments. Leave **Default profile** on **Automatic** unless the project calls for a specific profile. Save any changes.
+In your project, open **Settings → Launch**. Under **Goga → Executable**, keep `goga` if it is on your path. If it works in Terminal but Desktop cannot find it, run `command -v goga` in Terminal and paste the absolute path to the executable into the field, without arguments. Leave **Default profile** on **Automatic** unless the project calls for a specific profile. Save any changes.
 
 ## 4. Launch your first pipeline
 
@@ -58,7 +58,7 @@ Open **Project → Launch**. Under **Goga → Executable**, keep `goga` if it is
 2. Open **Launch** in the top right. **Pipeline** runs a set of stages, **Build** runs a build plan, and **Start demonstration** opens a web page. Choose **Pipeline**, then select `refinement` if available. The tour shows its four stages: `define`, `discover`, `specify`, and `review`. Check the workflow, profile, and stages for your own run. Opening the form does not start it.
 3. Click **Launch** at the bottom of the form. Follow progress in the run tab. To come back later, open **Runs** in the same project and topic context.
 
-If no pipelines appear, check that you opened the project root, that Goga is configured there, and that the executable in **Project → Launch** matches the one you tested. If a pipeline fails after launch, start with its output log.
+If no pipelines appear, check that you opened the project root, that Goga is configured there, and that the executable in **Settings → Launch** matches the one you tested. If a pipeline fails after launch, start with its output log.
 
 ## Guides
 

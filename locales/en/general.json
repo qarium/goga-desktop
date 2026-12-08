@@ -1,7 +1,7 @@
 {
   "fileSaving": "File saving",
   "autosaveWhenLeaving": "Autosave when leaving",
-  "saveEditsWithoutAskingWhenLeavingOverviewOrProject": "Save edits without asking when leaving Overview or Project, switching projects or topics, or starting a run.",
+  "saveEditsWithoutAskingWhenLeavingOverviewOrProject": "Save edits without asking when leaving the Project or project Settings tab, switching projects or topics, or starting a run.",
   "ifTheFileChangedOnDiskYouWillStay": "If the file changed on disk, you will stay here with your edits intact.",
   "chooseAUniqueProfileNameOfUpTo180": "Choose a unique profile name of up to 180 characters using Latin letters, numbers, dots, hyphens, or underscores.",
   "personalOnThisComputer": "PERSONAL · ON THIS COMPUTER",
@@ -237,6 +237,7 @@
   "available": "Available",
   "switchThePortToThisDemonstration": "Switch the port to this demonstration?",
   "switchPort": "Switch port",
+  "demoNoOpenTabs": "No open tabs. Enter an address or open a tab.",
   "demonstrationControls": "Demonstration controls",
   "reloadPage": "Reload page",
   "reloadPageUnsavedInputMayBeLost": "Reload page. Unsaved input may be lost.",

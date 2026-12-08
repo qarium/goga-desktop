@@ -37,7 +37,7 @@ if (process.argv[2] !== "--isolated-worker") {
       absWorkingDir: repo,
       stdin: {
         contents:
-          'export { Demonstrations } from "./src/host/demonstrations/runtime";export { createDemoBrowser } from "./src/main/demo-browser";',
+          'export { Demonstrations } from "./src/host/demonstrations/runtime";export { createDemoBrowser } from "./src/main/demo-browser";export { setLocale } from "./src/shared/i18n";',
         resolveDir: repo,
       },
       outfile: path.join(tmp, "runtime.cjs"),
@@ -142,10 +142,12 @@ app.whenReady().then(()=>import(${JSON.stringify(new URL(import.meta.url).href)}
   const [tmp, core, chrome, cli, imageID, engine] = process.argv.slice(3);
   assert.equal(process.env.HOME, path.join(tmp, "home"));
   assert.equal(process.cwd(), tmp);
-  const { Demonstrations, createDemoBrowser } = req(
+  const { Demonstrations, createDemoBrowser, setLocale } = req(
       path.join(tmp, "runtime.cjs"),
     ),
     { chromium } = req(core);
+  // Smoke locators assert the Russian UI, regardless of the app's default.
+  setLocale("ru");
   const rt = new Demonstrations({
     settingsFile: path.join(tmp, "port.json"),
     ...(engine === "system" ? { chromePath: chrome } : {}),
@@ -197,6 +199,13 @@ app.whenReady().then(()=>import(${JSON.stringify(new URL(import.meta.url).href)}
     assert.equal(a.engine, engine);
     assert.equal(b.engine, engine);
     assert.equal((await rt.state()).engine, engine);
+    if (engine === "embedded") {
+      for (const s of [a, b]) {
+        assert.deepEqual(s.tabs, [], "Embedded show started with a page");
+        assert.equal(s.activeTabId, null);
+        assert.equal(s.url, null);
+      }
+    }
     const show = async (id) =>
       (await rt.state()).shows.find((s) => s.showId === id);
     const activeTab = async (id) => {
@@ -219,12 +228,20 @@ app.whenReady().then(()=>import(${JSON.stringify(new URL(import.meta.url).href)}
     }
     agent = await chromium.connectOverCDP("http://127.0.0.1:" + port);
     assert.equal(agent.contexts().length, 1);
+    const context = agent.contexts()[0];
     assert.equal(
-      agent.contexts()[0].pages().length,
-      1,
-      "Desktop shell leaked into CDP targets",
+      context.pages().length,
+      engine === "embedded" ? 0 : 1,
+      "Unexpected initial CDP page targets",
     );
-    const page = agent.contexts()[0].pages()[0];
+    const page =
+      engine === "embedded" ? await context.newPage() : context.pages()[0];
+    if (engine === "embedded") {
+      await until(async () => {
+        const s = await show(a.showId);
+        return s.tabs.length === 1 && s.activeTabId === s.tabs[0].tabId;
+      }, "Agent's first page did not become active");
+    }
     const agentVersion = await page.evaluate(() => navigator.userAgent);
     if (engine === "embedded")
       assert.ok(
@@ -244,6 +261,23 @@ app.whenReady().then(()=>import(${JSON.stringify(new URL(import.meta.url).href)}
       ]),
       ["undefined", "undefined", "undefined"],
     );
+    if (engine === "embedded") {
+      // Exercise the pinned Electron hook on one real page twice. A scoped
+      // fix must keep Chromium's real CDP open/close events and JS result.
+      for (const accept of [true, false]) {
+        const decision = page.waitForEvent("dialog", { timeout: 5000 })
+          .then(async (dialog) => {
+            assert.equal(dialog.type(), "confirm");
+            if (accept) await dialog.accept();
+            else await dialog.dismiss();
+          });
+        const [confirmed] = await Promise.all([
+          page.evaluate(() => window.confirm("Remove test binding?")),
+          decision,
+        ]);
+        assert.equal(confirmed, accept);
+      }
+    }
     const isolated = await agent.newContext();
     try {
       const isolatedPage = await isolated.newPage();
@@ -371,9 +405,18 @@ app.whenReady().then(()=>import(${JSON.stringify(new URL(import.meta.url).href)}
       localStorage.setItem("project-marker", "first");
       document.cookie = "project_a=first";
     });
+    if (engine === "embedded") {
+      const empty = await viewerStatus(viewB);
+      assert.deepEqual(empty.tabs, []);
+      assert.equal(empty.activeTabId, null);
+      assert.equal(empty.url, null);
+      await viewB.locator("#empty").waitFor({ state: "visible" });
+      assert.equal(await viewB.locator("#reload").isDisabled(), true);
+    }
     await navigate(viewB, origin + "/green");
     await color(viewA, "10,86,122");
     await color(viewB, "32,112,64");
+    assert.equal((await show(b.showId)).tabs.length, 1);
     await rt.execute({
       action: "input",
       showId: a.showId,
@@ -459,6 +502,10 @@ app.whenReady().then(()=>import(${JSON.stringify(new URL(import.meta.url).href)}
     );
     assert(topic);
     assert.notEqual(topic.showId, a.showId);
+    if (engine === "embedded") {
+      assert.deepEqual(topic.tabs, []);
+      await rt.execute({ action: "tab-create", showId: topic.showId });
+    }
     const aTab = (await activeTab(a.showId)).tabId,
       bTab = (await activeTab(b.showId)).tabId,
       topicTab = (await activeTab(topic.showId)).tabId;
@@ -717,21 +764,23 @@ app.whenReady().then(()=>import(${JSON.stringify(new URL(import.meta.url).href)}
       "Закрытие активной вкладки не выбрало соседнюю.",
     );
     await color(viewA, "32,112,64");
-    // Closing the final tab creates a fresh blank page and preserves show/port.
+    // Embedded returns to zero pages. System mode keeps its blank fallback.
     const accessBeforeLast = (await rt.state()).access;
     await viewA
       .getByRole("button", { name: "Закрыть вкладку Demo green", exact: true })
       .click();
     await until(async () => {
       const s = await show(a.showId);
+      if (!s || s.url !== null) return false;
+      if (engine === "embedded")
+        return s.tabs.length === 0 && s.activeTabId === null;
       return (
-        s &&
         s.tabs.length === 1 &&
         s.tabs[0].url === null &&
         s.tabs[0].tabId !== viewerTabId &&
         s.activeTabId === s.tabs[0].tabId
       );
-    }, "Закрытие последней вкладки не оставило пустую вкладку в том же показе.");
+    }, "Closing the final tab did not preserve the expected empty state.");
     const blank = await show(a.showId),
       afterLast = await rt.state();
     assert.equal(blank.showId, a.showId);
@@ -754,6 +803,24 @@ app.whenReady().then(()=>import(${JSON.stringify(new URL(import.meta.url).href)}
         .isEnabled(),
       true,
     );
+    if (engine === "embedded") {
+      await until(
+        () => agent.contexts()[0].pages().length === 0,
+        "Closing the last embedded tab left a CDP page target",
+      );
+      await navigate(viewA, origin + "/blue#reopened");
+      await color(viewA, "10,86,122");
+      await until(
+        () =>
+          agent.contexts()[0].pages().length === 1 &&
+          agent.contexts()[0].pages()[0].url() === origin + "/blue#reopened",
+        "Viewer did not reopen a page on the existing CDP lease",
+      );
+      assert.equal(
+        (await rt.state()).access.connectionId,
+        accessBeforeLast.connectionId,
+      );
+    }
     // A show-wide stop, unlike a tab close, revokes viewers and releases port.
     await rt.execute({ action: "stop", showId: a.showId });
     await until(async () => {

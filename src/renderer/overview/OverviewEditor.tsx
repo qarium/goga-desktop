@@ -40,6 +40,7 @@ export interface OverviewEditorProps {
   onChange: (value: string) => void;
   onSave?: () => void;
   readOnly?: boolean;
+  largePreview?: boolean;
   canEdit?: () => boolean;
   active?: boolean;
   onNavigationChange?: (state: NavigationPresentation) => void;
@@ -92,6 +93,7 @@ function OverviewFileEditor({
   onChange,
   onSave,
   readOnly,
+  largePreview = false,
   canEdit,
   memory,
   commands,
@@ -99,7 +101,7 @@ function OverviewFileEditor({
   onNavigationChange,
   projectNavigation,
 }: OverviewEditorProps) {
-  const description = resolveOverviewLanguage(path);
+  const description = largePreview ? null : resolveOverviewLanguage(path);
   const builtin =
     description?.name === "YAML"
       ? "yaml"
@@ -114,7 +116,7 @@ function OverviewFileEditor({
   report.current = onNavigationChange;
   const project = useRef(projectNavigation);
   project.current = projectNavigation;
-  const languageId = resolveNavigationLanguage(path);
+  const languageId = largePreview ? null : resolveNavigationLanguage(path);
   const [navigation] = useState(() =>
     createNavigation({
       languageId, path, project: () => project.current,
@@ -176,7 +178,7 @@ function OverviewFileEditor({
   const extensions = useMemo(
     () => [
       navigation.extensions,
-      support ?? [],
+      (!largePreview && support) || [],
       syntaxHighlighting(overviewHighlightStyle),
       Prec.highest(sourceTheme),
       overviewSearch,
@@ -192,7 +194,7 @@ function OverviewFileEditor({
         ]),
       ),
     ],
-    [navigation, support],
+    [navigation, support, largePreview],
   );
 
   return (
@@ -206,6 +208,7 @@ function OverviewFileEditor({
         onChange={onChange}
         canEdit={canEdit}
         readOnly={readOnly}
+        largePreview={largePreview}
         memory={memory}
         plainText={!builtin}
         language={builtin}

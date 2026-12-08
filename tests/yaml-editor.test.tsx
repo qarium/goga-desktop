@@ -809,3 +809,28 @@ it("preserves cursors inside the retained indentation on dedent", () => {
   expect(view.state.doc.toString()).toBe("  foo");
   expect(view.state.selection.ranges.map((r) => r.head)).toEqual([0, 1]);
 });
+
+it("keeps CRLF selections exact without allocating ranges for off-screen lines in a large read-only preview", () => {
+  const line = "a synthetic log line";
+  const value = (line + "\r\n").repeat(60_000) + "trailing\r";
+  const onChange = vi.fn();
+  render(<YamlEditor value={value} onChange={onChange} readOnly largePreview plainText />);
+  const view = editor(), { doc } = view.state;
+  expect(doc.toString()).toBe(value);
+  const atoms = view.state.facet(EditorView.atomicRanges).map(provider => provider(view));
+  const count = atoms.reduce((sum, set) => sum + set.size, 0);
+  expect(count).toBeGreaterThan(0);
+  expect(count).toBeLessThan(1_000);
+  expect(view.dom.querySelector(".cm-line")?.textContent).toBe(line);
+  act(() => view.dispatch({selection:{anchor:line.length}}));
+  act(() => { expect(cursorCharForward(view)).toBe(true); });
+  expect(view.state.selection.main.head).toBe(line.length + 2);
+  // Even outside its viewport CodeMirror renders the main selection's lines.
+  const lastPair = doc.line(doc.lines - 1).to - 1;
+  act(() => view.dispatch({ selection: { anchor: lastPair - 1 } }));
+  const endpoints: number[] = [];
+  for (const provider of view.state.facet(EditorView.atomicRanges))
+    provider(view).between(lastPair, lastPair + 1, from => { endpoints.push(from); });
+  expect(endpoints).toContain(lastPair);
+  expect(onChange).not.toHaveBeenCalled();
+});

@@ -127,6 +127,7 @@
   "historyOrItsDirectoryChangedWhileBeingReadOpenHistory": "История или её каталог изменились во время чтения. Откройте историю заново.",
   "theFileIsNotValidUtf8": "Файл не является корректным UTF-8",
   "binaryDataAndControlCharactersAreNotSupported": "Бинарные данные или управляющие символы не поддерживаются",
+  "overviewFileExceedsPreviewLimit": "Файл превышает лимит предпросмотра {limit} МиБ.",
   "theFileExceedsThe1MibLimit": "Файл превышает лимит 1 МиБ",
   "binaryFilesCannotBeOpenedInTheHistoryViewer": "Бинарный формат доступен только вне просмотрщика истории",
   "symbolicLinksAreNotAllowed": "Символические ссылки не разрешены",

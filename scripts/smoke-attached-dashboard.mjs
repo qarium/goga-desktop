@@ -326,7 +326,7 @@ esac
   });
   assert.equal((await status.json()).run_id, id);
   phase = "expand a real project editor without remounting or saving the draft";
-  await button("Проект").click();
+  await button("Настройки проекта").click();
   await button("Конфигурация").click();
   const editor=shell.locator(".editor-pane .cm-content:visible");
   await editor.waitFor();

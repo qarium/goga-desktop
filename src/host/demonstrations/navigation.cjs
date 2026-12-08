@@ -112,4 +112,4 @@ async function trackPage(target, pageId, onPageLost) {
     throw e;
   }
 }
-module.exports = { trackPage };
+module.exports = { trackPage, typedURL };

@@ -116,7 +116,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 async function openSettings() {
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   return screen.findByLabelText("Исполняемый файл");
 }
 it("uses the terminal tab presentation for project sections without changing their navigation", async () => {
@@ -154,8 +154,8 @@ it("opens during an active run and returns to the same native run without reload
   ]);
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
-  await screen.findByRole("heading", { name: "Проект" });
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
+  await screen.findByRole("heading", { name: "Настройки проекта" });
   act(() => focusRun("run"));
   await screen.findByRole("tab", { name: "build · topic · main" });
   await waitFor(() => expect(api.selectRun).toHaveBeenLastCalledWith("run"));
@@ -258,7 +258,7 @@ it("retries loading and shows a missing saved profile without replacing it", asy
     });
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   fireEvent.click(
     await screen.findByRole("button", { name: "Повторить загрузку" }),
   );
@@ -404,7 +404,7 @@ it("ignores a late read from another project and keeps general settings separate
   );
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   api.readProjectSettings.mockResolvedValueOnce({
     ...settings,
     value: { ...settings.value, executable: "beta-goga" },

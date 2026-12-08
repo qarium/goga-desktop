@@ -2,6 +2,8 @@ import type { BrowserWindow, IpcMain } from "electron";
 import path from "node:path";
 import { mkdir, lstat, realpath } from "node:fs/promises";
 import type { AssistantAPI } from "../shared/assistant";
+import type { ScopeRef } from "../shared/context";
+import type { AssistantDemoAccess } from "../host/assistant/demo-access";
 import type { HostService } from "../host/service";
 import { createFocusedDesktopDiagnosticReader, type DesktopDiagnosticsJournal } from "../host/desktop-diagnostics";
 import type { TerminalPresetCrypto } from "../host/terminal-preset-store";
@@ -38,6 +40,7 @@ export function mountOpenCodeChatGPT(input: {
   service: HostService;
   diagnostics?: DesktopDiagnosticsJournal;
   diagnosticsWorkspace?: string;
+  demoAccess?(scope: ScopeRef): Promise<AssistantDemoAccess | undefined>;
   runtime: { type:"docker"; resources:string } |
     { type:"sdk"; resources:string; manifestSha256:string; direct?:true };
   account: {
@@ -98,6 +101,7 @@ export function mountOpenCodeChatGPT(input: {
     home: input.home,
     crypto: input.crypto,
     nativeModes: runtime.type === "sdk",
+    demoAccess: input.demoAccess,
     owner: scope => bindOpenCodeTopic(input.service, scope),
     accessToken: (id, signal) => input.account.accessToken(id, signal),
     accountLinked: async id => (await input.account.list()).some(row => row.id === id && row.connected && row.planPermission),

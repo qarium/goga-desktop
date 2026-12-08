@@ -1,7 +1,13 @@
 import { DOCUMENT_SAVE_CONFLICT_PREFIX } from "../shared/project-documents";
 import { isAssistantCatalogDocumentName } from "../shared/assistant";
 import { t as tr } from "../shared/i18n";
-import { isOverviewPath } from "../shared/project-overview";
+import {
+  isOverviewPath, OVERVIEW_WHOLE_BYTES, overviewSearchQuerySchema, overviewOffsetSchema,
+  overviewPageAnchorSchema, overviewSearchDirectionSchema,
+  type OverviewFile, type OverviewPageAnchor, type OverviewSearchDirection,
+} from "../shared/project-overview";
+import { findText, readTextPage } from "./overview-text-paging";
+import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { validateYaml } from "./yaml-validation";
 import { constants, type Stats } from "node:fs";
@@ -40,7 +46,9 @@ import { isPersonalProfileName } from "../shared/document-deletion";
 type SourceDocumentTarget =
   ProjectDocumentTarget | { kind: "source"; path: string };
 
-const MAX_BYTES = 1024 * 1024;
+const MIB = 1024 * 1024;
+const MAX_BYTES = MIB;
+const tooLarge = () => new NotEditable(tr("host.theFileExceedsThe1MibLimit"));
 const MAX_DEPTH = 16;
 const MAX_ENTRIES = 2048;
 const yamlName = /\.ya?ml$/;
@@ -187,15 +195,14 @@ async function verifyDirectories(identities: DirectoryIdentity[]) {
       throw changed();
   }
 }
-function editable(info: Stats) {
+function editable(info: Stats, maxBytes = MAX_BYTES) {
   if (info.isSymbolicLink())
     throw new NotEditable(tr("host.symbolicLinksAreNotAllowed"));
   if (!info.isFile())
     throw new NotEditable(tr("host.onlyRegularFilesCanBeEdited"));
   if (info.nlink !== 1)
     throw new NotEditable(tr("host.hardLinkedFilesAreNotAllowed"));
-  if (info.size > MAX_BYTES)
-    throw new NotEditable(tr("host.theFileExceedsThe1MibLimit"));
+  if (info.size > maxBytes) throw tooLarge();
 }
 function decode(bytes: Uint8Array, rawSource = false) {
   let text: string;
@@ -237,6 +244,7 @@ async function read(
   rawSource = false,
   allowMissingLeaf = allowMissing,
   expectedRoot?: SourceRootIdentity,
+  maxBytes = MAX_BYTES,
 ): Promise<ReadResult> {
   const parent = await directories(root, path.dirname(relative), allowMissing, expectedRoot);
   const missing = (): ReadResult => ({
@@ -263,39 +271,8 @@ async function read(
     }
     throw error;
   }
-  editable(initial);
-  // NONBLOCK prevents hanging if a regular file is replaced with a FIFO before open.
-  const handle = await open(
-    file,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
-  try {
-    const actual = await handle.stat();
-    editable(actual);
-    if (!sameFile(initial, actual)) throw changed();
-    const bytes = Buffer.alloc(MAX_BYTES + 1);
-    let length = 0;
-    while (length < bytes.length) {
-      const next = await handle.read(
-        bytes,
-        length,
-        bytes.length - length,
-        length,
-      );
-      if (!next.bytesRead) break;
-      length += next.bytesRead;
-    }
-    const after = await handle.stat();
-    await verifyDirectories(parent.identities);
-    const current = await lstat(file);
-    if (
-      !sameFile(actual, after) ||
-      !sameFile(actual, current) ||
-      current.isSymbolicLink()
-    )
-      throw changed();
-    if (length > MAX_BYTES) throw new NotEditable(tr("host.theFileExceedsThe1MibLimit"));
-    const contents = bytes.subarray(0, length);
+  return withVerifiedFile(file, initial, parent.identities, maxBytes, async (handle, actual) => {
+    const contents = await readWholeBytes(handle, actual.size, maxBytes);
     return {
       document: {
         text: decode(contents, rawSource),
@@ -306,9 +283,40 @@ async function read(
       info: actual,
       directories: parent.identities,
     };
+  });
+}
+
+/** All previews and all document readers share these identity checks. Keep the
+ * fd open and verify its path and ancestors again before returning any result. */
+async function withVerifiedFile<T>(file: string, initial: Stats, parents: DirectoryIdentity[], maxBytes: number,
+  readFrom: (handle: FileHandle, actual: Stats) => Promise<T>): Promise<T> {
+  editable(initial, maxBytes);
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const actual = await handle.stat();
+    editable(actual, maxBytes);
+    if (!sameFile(initial, actual)) throw changed();
+    const result = await readFrom(handle, actual);
+    const after = await handle.stat();
+    await verifyDirectories(parents);
+    const current = await lstat(file);
+    if (!sameFile(actual, after) || !sameFile(actual, current) || current.isSymbolicLink()) throw changed();
+    return result;
   } finally {
     await handle.close();
   }
+}
+
+async function readWholeBytes(handle: FileHandle, size: number, maxBytes: number): Promise<Buffer> {
+  const bytes = Buffer.alloc(size + 1);
+  let length = 0;
+  while (length < bytes.length) {
+    const {bytesRead} = await handle.read(bytes, length, bytes.length - length, length);
+    if (!bytesRead) break;
+    length += bytesRead;
+  }
+  if (length > maxBytes || length !== size) throw changed();
+  return bytes.subarray(0, length);
 }
 export function saveProjectDocument(
   root: string,
@@ -1110,6 +1118,57 @@ export async function readSourceFile(
 ): Promise<ProjectDocument> {
   if (!isOverviewPath(relative)) throw Error(tr("host.invalidFilePath"));
   return (await read(root, relative, false, true, false, expectedRoot)).document;
+}
+/** Interactive Overview only. Other readers (including assistant projections)
+ * and all write/version checks keep the document budget. */
+export async function readOverviewPreview(
+  root: string,
+  relative: string,
+): Promise<OverviewFile> {
+  return withOverviewFile(root, relative, async (handle, actual, parents) => {
+    const base = { exists: true, relativePath: relative };
+    if (actual.size > OVERVIEW_WHOLE_BYTES) {
+      // No body read or hash over the file. Page reads retain binary/UTF-8 checks.
+      return { ...base, text: "", version: pageVersion(actual, parents), readOnly: true, paged: { size: actual.size } };
+    }
+    const bytes = await readWholeBytes(handle, actual.size, OVERVIEW_WHOLE_BYTES);
+    return {
+      ...base, text: decode(bytes, true), version: version(bytes, actual, parents),
+      ...(actual.size > MAX_BYTES ? {readOnly: true as const} : {}),
+    };
+  });
+}
+
+async function withOverviewFile<T>(root: string, relative: string, readFrom:
+  (handle: FileHandle, actual: Stats, parents: DirectoryIdentity[]) => Promise<T>): Promise<T> {
+  if (!isOverviewPath(relative)) throw Error(tr("host.invalidFilePath"));
+  const {identities} = await directories(root, path.dirname(relative));
+  const file = path.join(root, relative);
+  return withVerifiedFile(file, await lstat(file), identities, Number.MAX_SAFE_INTEGER,
+    (handle, actual) => readFrom(handle, actual, identities));
+}
+
+// Unlike writable document versions, these snapshots deliberately do not hash the body.
+const pageVersion = (info: Stats, parents: DirectoryIdentity[]) => version(Buffer.alloc(0), info, parents);
+async function withPage<T>(root: string, relative: string, expected: string, offset: number, signal: AbortSignal | undefined,
+  readFrom: (handle: FileHandle, size: number) => Promise<T>) {
+  signal?.throwIfAborted();
+  overviewOffsetSchema.parse(offset);
+  return withOverviewFile(root, relative, async (handle, info, parents) => {
+    signal?.throwIfAborted();
+    if (info.size <= OVERVIEW_WHOLE_BYTES || offset > info.size || expected !== pageVersion(info, parents)) throw changed();
+    const result = await readFrom(handle, info.size);
+    signal?.throwIfAborted();
+    return result;
+  });
+}
+export function readOverviewPage(root: string, relative: string, expected: string, offset: number, anchor: OverviewPageAnchor, signal?: AbortSignal) {
+  return withPage(root, relative, expected, offset, signal, (handle, size) =>
+    readTextPage(handle, size, offset, overviewPageAnchorSchema.parse(anchor), bytes => decode(bytes, true), signal));
+}
+export function searchOverviewFile(root: string, relative: string, expected: string, query: string, from: number, direction: OverviewSearchDirection, signal?: AbortSignal) {
+  return withPage(root, relative, expected, from, signal, (handle, size) =>
+    findText(handle, size, overviewSearchQuerySchema.parse(query), from, overviewSearchDirectionSchema.parse(direction), signal));
 }
 /** Host-only preview of a removed path: only the bound root may exist. Links,
  * nonregular nodes and unsafe byte streams still fail as for ordinary reads. */

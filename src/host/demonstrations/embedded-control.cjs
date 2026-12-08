@@ -3,6 +3,7 @@ const { text: t, helperError } = require("./messages.cjs");
 // strict event/response order remain unchanged on the real Chromium pipe.
 const { createInterface } = require("node:readline");
 const LIMIT = 16 * 1024 * 1024;
+const dialogControl = "GogaDesktop.setPageDialogControl";
 const supported = new Set([
   "Target.createTarget", "Target.closeTarget", "Target.activateTarget",
   "Target.createBrowserContext", "Target.getBrowserContexts", "Target.disposeBrowserContext",
@@ -71,9 +72,16 @@ function createEmbeddedControl(proc) {
         buffered.push([frame,accept]);
       } else filtered(frame,accept);
     },
+    setPageDialogControl(targetId, enabled) {
+      return this.call(dialogControl, { targetId, enabled });
+    },
     call(method, params) {
       return new Promise((resolve, reject) => {
-        if (!supported.has(method) || closed || pending.size >= 128)
+        if (
+          (!supported.has(method) && method !== dialogControl) ||
+          closed ||
+          pending.size >= 128
+        )
           throw Error(t("hostTerminal.commandUnavailable"));
         const id = ++serial, data = JSON.stringify({id, method, params});
         const bytes=Buffer.byteLength(data)+1;

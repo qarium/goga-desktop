@@ -1,4 +1,6 @@
 {
+  "bashReviewUnsafeText": "The command contains control or invisible characters that cannot be shown faithfully for approval. Bash did not run.",
+  "bashReviewTooLarge": "Desktop could not show the entire command for approval. Bash did not run.",
   "invalid": "The assistant data is invalid. No changes were made.",
   "changed": "This conversation, connection, or working copy changed. Reopen it before continuing.",
   "conversationViewExpired": "This conversation view is out of date. Open the Assistant again before retrying.",

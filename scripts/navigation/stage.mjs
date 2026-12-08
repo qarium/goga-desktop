@@ -16,7 +16,14 @@ import {
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { stageRoot, treeDigest, lockDigest } from "./package.mjs";
+import {
+  assertDistributable,
+  lockDigest,
+  navigationLanguages,
+  navigationProfile,
+  stageRoot,
+  treeDigest,
+} from "./package.mjs";
 const project = fileURLToPath(new URL("../../", import.meta.url));
 const readInput = async (name) =>
   JSON.parse(await readFile(new URL(name, import.meta.url), "utf8"));
@@ -36,16 +43,59 @@ export function verifyArchive(bytes, integrity) {
   if (actual !== integrity)
     throw Error("Navigation archive integrity check failed");
 }
+/** Build-only transfer. Respect the builder's normal HTTPS/proxy configuration,
+ * bound transient retries, and expose only verified bytes to extraction. */
+export async function fetchArchive(
+  url,
+  archive,
+  integrity,
+  run = execFileSync,
+) {
+  const temp = await mkdtemp(path.join(path.dirname(archive), ".download-"));
+  try {
+    const file = path.join(temp, "input.tgz");
+    await run(
+      "/usr/bin/curl",
+      [
+        "--disable",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "180",
+        "--retry",
+        "2",
+        "--retry-all-errors",
+        "--retry-delay",
+        "1",
+        "--retry-max-time",
+        "200",
+        "--output",
+        file,
+        "--",
+        url,
+      ],
+      { stdio: "inherit", timeout: 385000 },
+    );
+    verifyArchive(await readFile(file), integrity);
+    await rename(file, archive);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
 async function unpack(input, dir, cache) {
   const integrity = input.integrity ?? "sha256:" + input.sha256;
   const archive = path.join(cache, sha256(integrity) + ".tgz");
-  if (!(await exists(archive))) {
-    const res = await fetch(input.url, { signal: AbortSignal.timeout(180000) });
-    if (!res.ok) throw Error("Cannot fetch " + input.url + ": " + res.status);
-    const bytes = Buffer.from(await res.arrayBuffer());
-    verifyArchive(bytes, integrity);
-    await writeFile(archive, bytes, { flag: "wx" });
-  } else verifyArchive(await readFile(archive), integrity);
+  if (!(await exists(archive)))
+    await fetchArchive(input.url, archive, integrity);
+  else verifyArchive(await readFile(archive), integrity);
   await mkdir(dir, { recursive: true });
   // Only pinned, pre-audited archives. bsdtar rejects absolute and traversal paths.
   execFileSync("/usr/bin/tar", [
@@ -278,14 +328,10 @@ export async function installSwiftOutput(dir, out) {
 
 export async function stage() {
   const args = process.argv.slice(2);
-  if (
-    args.includes("--if-enabled") &&
-    process.env.GOGA_BUILD_NAVIGATION !== "1"
-  ) {
-    console.log("Skipping experimental navigation assets");
-    return;
-  }
+  // --if-enabled was used by older packaging scripts. It no longer disables
+  // the base installer guarantee; only the expanded candidate needs opting in.
   const arch = args.find((a) => a !== "--if-enabled") ?? process.arch;
+  const profile = navigationProfile();
   if (process.platform !== "darwin" || arch !== process.arch)
     throw Error("Stage on a native Mac matching the target architecture");
   const { servers } = await readInput("servers.lock.json");
@@ -296,16 +342,17 @@ export async function stage() {
   const archives = path.join(build, "archives");
   await mkdir(archives);
   try {
-    for (const key of ["python", "javascript"])
-      for (const item of servers[key].inputs)
-        await unpack(item, path.join(out, key, item.name), archives);
-    await goBuild(path.join(out, "golang"), build, servers.golang, archives);
-    await swiftBuild(
-      path.join(out, "swift"),
-      path.join(build, "swift"),
-      archives,
-    );
-    await sealStage(out, dir, arch);
+    for (const key of navigationLanguages(profile)) {
+      if (key === "golang") {
+        await goBuild(path.join(out, key), build, servers[key], archives);
+      } else if (key === "swift") {
+        await swiftBuild(path.join(out, key), path.join(build, key), archives);
+      } else {
+        for (const item of servers[key].inputs)
+          await unpack(item, path.join(out, key, item.name), archives);
+      }
+    }
+    await sealStage(out, dir, arch, profile);
   } finally {
     if (await exists(path.join(build, "modules")))
       execFileSync("/bin/chmod", ["-R", "u+w", path.join(build, "modules")]);
@@ -313,10 +360,12 @@ export async function stage() {
     await rm(out, { recursive: true, force: true });
   }
 }
-export async function sealStage(out, dir, arch) {
+export async function sealStage(out, dir, arch, profile = navigationProfile()) {
+  await assertDistributable(out, profile);
   await chmod(out, 0o755);
   const seal = {
-    schemaVersion: 1,
+    schemaVersion: 2,
+    profile,
     arch,
     inputs: await lockDigest(),
     sha256: await treeDigest(out),
@@ -325,7 +374,7 @@ export async function sealStage(out, dir, arch) {
   if (await exists(dir)) {
     const old = JSON.parse(await readFile(dir + ".json", "utf8"));
     if (
-      old.schemaVersion !== 1 ||
+      ![1, 2].includes(old.schemaVersion) ||
       old.arch !== arch ||
       old.sha256 !== (await treeDigest(dir))
     )

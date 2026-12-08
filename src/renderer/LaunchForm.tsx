@@ -20,6 +20,8 @@ import type {
 import type { DiagnosticFailureResult } from "../shared/bridge";
 import type { TopicTarget } from "../shared/topics";
 import { TopicSelect } from "./TopicSelect";
+import { normalizeTopicBranch, topicNameError } from "../shared/topic-name";
+import { applyTopicNameInput } from "./topic-name-input";
 import {
   createDraftStore,
   useTaskDraft,
@@ -95,6 +97,7 @@ export function LaunchForm({
   const mounted = useRef(false);
   const read = useReadScope(ownerKey);
   const topicModeName = useId();
+  const nameErrorId = useId();
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -939,8 +942,10 @@ export function LaunchForm({
     !topicPreparationPending &&
     preview.stages.length > 0;
   const ready = !suspended && launchReady;
+  const nameError = mode === "new" ? topicNameError(name, 120) : null;
+  const visibleNameError = name ? nameError : null;
   const validTopic =
-    mode === "none" || (mode === "new" ? name.trim().length > 0 : !!topic);
+    mode === "none" || (mode === "new" ? !nameError : !!topic);
   // Identity is monotonic even for A→B→A changes. Consent never attaches to
   // a later draft, preview or catalog that merely has equivalent visible text.
   const launchSignature = JSON.stringify([
@@ -1396,13 +1401,13 @@ export function LaunchForm({
                   <div className="topic-new-row">
                     <label>{tr("launch.newTopicName")}<input
                         value={name}
-                        onChange={(e) => {
-                          setName(e.target.value);
-                        }}
+                        aria-invalid={visibleNameError ? true : undefined}
+                        aria-describedby={visibleNameError ? nameErrorId : undefined}
+                        onChange={(e) => applyTopicNameInput(e.currentTarget, setName)}
                         placeholder="feature/export-report"
                         maxLength={120}
                       />
-                      {onOpenTopic && name && (
+                      {onOpenTopic && name && !nameError && (
                         <button
                           type="button"
                           className="topic-link launch-topic-link"
@@ -1410,11 +1415,7 @@ export function LaunchForm({
                           onClick={() =>
                             onOpenTopic(
                               {
-                                topic: name
-                                  .toLowerCase()
-                                  .replace(/[^\x00-\x7f]/g, "")
-                                  .replace(/[^a-z0-9]+/g, "-")
-                                  .replace(/^-|-$/g, ""),
+                                topic: normalizeTopicBranch(name),
                                 branch: name,
                                 remote: false,
                               },
@@ -1459,6 +1460,9 @@ export function LaunchForm({
                           })),
                       ]}
                     />
+                    {visibleNameError && (
+                      <p className="error" id={nameErrorId} role="status">{tr(visibleNameError)}</p>
+                    )}
                   </div>
                 )}
                 <div

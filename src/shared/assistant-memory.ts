@@ -509,6 +509,18 @@ function findOriginals(
   return selected.sort((a, b) => a.index - b.index).map(({ row }) => row);
 }
 
+/** The only prompt fields serialized for the model or charged against its context.
+ * Hosts may enrich the same object with opaque runtime handles, credentials and
+ * local filesystem identities. Never enumerate or stringify that object. */
+export function assistantModelPromptFields(prompt: Pick<AssistantPrompt, "locale" | "intent" | "attachments" | "question">) {
+  return {
+    language: prompt.locale ?? "en",
+    intent: prompt.intent,
+    attachments: prompt.attachments.map(({ kind, title, text }) => ({ kind, title, text })),
+    question: prompt.question,
+  };
+}
+
 /** Authoritative history never changes: this is a disposable outbound view of a
  * single already-authorized chat. Extractive, grounded compaction avoids a
  * second inference and every retained fact can be traced to its local source. */
@@ -524,7 +536,7 @@ export function packAssistantConversationContext(
   // Leave 20% for reasoning, output and tool traffic, plus a small adapter
   // envelope. The transport supplies the actual instructions/schema where known.
   const overhead = options.overheadText === undefined ? 4800 : estimatedTextTokens(options.overheadText);
-  const available = Math.max(0, Math.floor(capacity * 0.8) - overhead - estimatedTokens(prompt) - 1024);
+  const available = Math.max(0, Math.floor(capacity * 0.8) - overhead - estimatedTokens(assistantModelPromptFields(prompt)) - 1024);
   if (!fixed && rows.reduce((n, row) => n + measure(row) + 1, 0) <= available)
     return { recent: [...rows], summary: [], matches: [], compacted: false };
 

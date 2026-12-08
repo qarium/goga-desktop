@@ -26,7 +26,8 @@ test("release phase runner records duration and uses fixed bounded commands", as
   assert.deepEqual(calls[0].args, ["run", "package:release", "--", "--arm64"]);
   assert.equal(calls[0].file, "npm");
   assert.equal(calls[0].options.cwd, root);
-  assert.equal(calls[0].options.timeout, 240000);
+  // Cold packaging provisions the verified native Go server before signing the DMG.
+  assert.equal(calls[0].options.timeout, 15 * 60_000);
   const events = (
     await readFile(root + "/work/release-report/phases.jsonl", "utf8")
   )

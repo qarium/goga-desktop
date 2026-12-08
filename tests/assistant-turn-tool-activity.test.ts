@@ -38,6 +38,15 @@ it("starts duplicate calls immediately, preserves call order, and correlates out
   expect(tools.snapshot()[0].state).toBe("completed");
 });
 
+it("accepts a partial native Bash receipt only when there is evidence to display", () => {
+  const base = { workingDirectory: "/workspace", output: "" };
+  for (const fields of [{output:"Missing required command"}, {exitCode:17}])
+    expect(verifiedReceipt(row("bash", {...base, ...fields}), "bash")).toBe(true);
+  for (const fields of [{}, {exitCode:-1}, {output:"", other:"unverified"},
+    {output:"x".repeat(8193)}, {command:"", output:"error"}])
+    expect(verifiedReceipt(row("bash", {...base, ...fields}), "bash")).toBe(false);
+});
+
 it("reports only genuine success for Bash, Git conflict resolution and a file replacement", () => {
   const tools = new AssistantToolLedger(() => {});
   for (const exitCode of [0, 2, null])

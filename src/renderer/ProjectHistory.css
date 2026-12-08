@@ -275,11 +275,6 @@
   top: 0;
   right: 0;
 }
-.history-scroll-toolbar button {
-  font-size: 12px;
-  min-height: 30px;
-  padding: 5px 10px;
-}
 .history-detail .file-tree {
   max-height: none;
   overflow: visible;

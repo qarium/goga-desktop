@@ -448,7 +448,7 @@ export function ProjectSettings({
           {!embedded && (
             <span className="eyebrow">{msg("project.project")}{project.name}</span>
           )}
-          <h2>{embedded ? msg("project.project2") : msg("project.projectSettings")}</h2>
+          <h2>{msg("project.projectSettings")}</h2>
         </div>
         {!embedded && (
           <button

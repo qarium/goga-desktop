@@ -698,6 +698,33 @@ it("shows only the current show's tabs before the address and binds select, crea
   ).toBe(false);
 });
 
+it("keeps the address and new tab actions available without polling frames when the show has no tabs", async () => {
+  const { s, store, bridge } = fixture();
+  Object.assign(s.shows[0], { tabs: [], activeTabId: null, url: null });
+  await store.refresh();
+  render(<DemoPanel store={store} showId="a" onSettings={() => {}} />);
+  const reload = screen.getByRole<HTMLButtonElement>("button", {
+    name: "Обновить страницу",
+  });
+  expect(reload.disabled).toBe(true);
+  expect(screen.queryByRole("img")).toBeNull();
+  expect(bridge.demoFrame).not.toHaveBeenCalled();
+  expect(screen.getByText("Нет открытых вкладок. Введите адрес или откройте вкладку.")).toBeTruthy();
+
+  const address = screen.getByRole("textbox", { name: "Адрес страницы" });
+  fireEvent.change(address, { target: { value: "https://chosen.example/" } });
+  fireEvent.keyDown(address, { key: "Enter" });
+  await waitFor(() => expect(bridge.demoExecute).toHaveBeenLastCalledWith({
+    action: "navigate", showId: "a", url: "https://chosen.example/", newTab: true,
+  }));
+  const add = screen.getByRole("button", { name: "Создать вкладку" });
+  await waitFor(() => expect((add as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(add);
+  await waitFor(() => expect(bridge.demoExecute).toHaveBeenLastCalledWith({
+    action: "tab-create", showId: "a",
+  }));
+});
+
 it("labels Chromium's empty-page snapshot as a new tab and closes only the exact owning tab id", async () => {
   const { store, bridge, s } = tabsFixture();
   s.shows[0].tabs = [

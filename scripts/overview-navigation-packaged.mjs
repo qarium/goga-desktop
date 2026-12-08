@@ -188,11 +188,12 @@ try {
     () => js("!!window.goga && !!document.querySelector('.app-version')"),
     "Desktop startup",
   );
-  if (!(await js("!!(" + button("Overview") + ")")))
+  const projectSection = "[...document.querySelectorAll('.project-page .tabs > button')].find(b=>b.getClientRects().length && b.textContent.trim() === 'Project')";
+  if (!(await js("!!(" + projectSection + ")")))
     await click(
       "[...document.querySelectorAll('button,[role=button],.project-row')].find(b=>b.textContent.includes('Packaged smoke fixture') && b.getClientRects().length)",
     );
-  await click(button("Overview"));
+  await click(projectSection);
   const parts = source.split("/");
   for (let i = 1; i <= parts.length; i++)
     await click(tree(parts.slice(0, i).join("/")));

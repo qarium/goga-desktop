@@ -159,7 +159,7 @@
   "aBuildIsAlreadyRunningInThisWorkingCopy": "В этой рабочей копии уже выполняется сборка.",
   "couldNotSaveTheAutosavePreferenceOnThisComputer": "Не удалось сохранить настройку автосохранения на этом компьютере.",
   "theWorkspaceChangedNavigationWasCanceled": "Рабочая область изменилась. Переход отменён.",
-  "theFileWasEditedInTwoEditorsCompareYourEdits": "Файл изменён в двух редакторах. Сверьте правки в «Обзоре» и «Проекте» и сохраните нужный вариант.",
+  "theFileWasEditedInTwoEditorsCompareYourEdits": "Файл изменён в двух редакторах. Сверьте правки на вкладках «Проект» и «Настройки» и сохраните нужный вариант.",
   "thereAreNewEditsInTheEditorReviewThemBefore": "В редакторе остались новые правки. Проверьте их перед переходом.",
   "nameInUse.profile": "Профиль с таким именем или эквивалентным написанием уже существует.",
   "nameInUse.pipeline": "Конвейер с таким именем или эквивалентным написанием уже существует.",

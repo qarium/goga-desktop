@@ -70,8 +70,8 @@ async function openSettings(primary = false) {
   if (!primary && document.querySelector(".launch-panel"))
     await openPrototypeDocuments();
   else {
-    click("Проект");
-    await screen.findByRole("heading", { name: "Проект" });
+    click("Настройки проекта");
+    await screen.findByRole("heading", { name: "Настройки проекта" });
   }
   click("Рабочие процессы");
   await waitFor(() => expect(api.listProjectWorkflows).toHaveBeenCalled());
@@ -89,7 +89,7 @@ async function resumeAfterWorkflowSave(readsBeforeReturn: number) {
 async function setup() {
   render(<App />);
   await openFirstProject();
-  await screen.findByRole("button", { name: "Проект" });
+  await screen.findByRole("button", { name: "Настройки проекта" });
   await openSettings();
 }
 async function create(name: string) {

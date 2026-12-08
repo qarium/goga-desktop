@@ -188,7 +188,7 @@ it("warns before discarding dirty retained overview files, including an inactive
   );
   fireEvent.click(screen.getByRole("button", { name: other.name }));
   const dialog = await openConfirmation(primary.name);
-  expect(dialog.textContent).toContain("Несохранённые файлы Обзора");
+  expect(dialog.textContent).toContain("Несохранённые файлы вкладки «Проект»");
   expect(dialog.textContent).toContain("notes.md");
   fireEvent.click(within(dialog).getByRole("button", { name: "Отмена" }));
   expect(api.removeProject).not.toHaveBeenCalled();

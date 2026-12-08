@@ -28,6 +28,8 @@ import { AssistantToolLedger, verifiedReceipt, workspaceActivityArgument } from 
 import { assistantWebEvidence, assistantWebFailure, assistantWebInputProtected, assistantWebTurn, reviewedAssistantWebTurn } from "./assistant-web-scope";
 import { callExa, exaToolInput, exaTools, isExaTool } from "./exa";
 import { pipelineBash, pipelineBashCommandForPath, pipelineBashRequest } from "./pipeline-bash";
+import type { ClaudeNativeWorkspaceLaunch } from "./claude-native-workspace";
+import type { AssistantDemoResolution } from "./demo-access";
 import type { ClaudeSessionBinding, ClaudeSessionCheckpoint } from "./claude-session-checkpoint";
 import { AssistantPipelineCreateError } from "./pipeline-create-error";
 import {
@@ -35,7 +37,7 @@ import {
   isCreatedProjectPipelinePath,
 } from "./workspace-create-pipeline";
 import { workspaceReplaceTool } from "./workspace-write";
-import { assistantQuestionWaitMs, assistantToolCallLimit } from "./work-budget";
+import { assistantQuestionWaitMs, assistantToolCallLimit, nativeClaudeApprovalDetailBytes } from "./work-budget";
 import { bundledSkillReader, hasBundledSkills, readBundledSkill } from "./bundled-skill-reader";
 import {
   isAutomaticAssistantMutation,
@@ -52,6 +54,7 @@ import {
   type DeferredActionExecutor, type PreparedDeferredAction,
 } from "./deferred-actions";
 import type { AssistantPermission } from "../../shared/assistant";
+import type { ClaudeFileActivityReason } from "../../shared/assistant";
 import { gitFilePathSchema } from "../../shared/git-workspace";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -546,6 +549,16 @@ export type AssistantRuntimePrompt = AssistantPrompt & {
     started(toolCallId: string, label: "web_search"|"web_fetch", argument: string): void;
     finished(toolCallId: string, state: "completed"|"failed"|"cancelled"): void;
   };
+  /** Host-only access to Claude Code's own tool permission and activity events. */
+  claudeNative?: {
+    workspace: ClaudeNativeWorkspaceLaunch;
+    assertCurrent(): Promise<void>;
+    approve(request: Omit<AssistantPermission, "id" | "automatic">, signal: AbortSignal,
+      toolCallId?: string): Promise<boolean>;
+    tool(activity: { toolCallId: string; name: string; state: "running" | "completed" | "failed" | "cancelled";
+      argument?: string; result?: string; exitCode?: number; fileReason?: ClaudeFileActivityReason;
+      nativeFileTool?: "Edit" | "Write" }): void;
+  };
   /** Desktop owns the transcript transaction; this port never enters ACP input. */
   claudeSession?: {
     binding: ClaudeSessionBinding;
@@ -558,6 +571,8 @@ export interface AgentTransport {
   readonly supportsContextWindowBudget?: boolean;
   readonly supportsDesktopDiagnosticTools?: boolean;
   readonly supportsClaudeNativeSessions?: boolean;
+  readonly supportsClaudeStockWorkspace?: boolean;
+  readonly supportsClaudeCustomStockWorkspace?: boolean;
   readonly supportsClaudeCustomSessions?: boolean;
   readonly supportsClaudeCustomDiagnostics?: boolean;
   /** Isolated text-only inference: do not create an ACP session or offer tools. */
@@ -618,7 +633,7 @@ class LiveAssistantTurn {
 }
 interface Transcript {
   generation: number;
-  claudeCheckpoint?: ClaudeSessionCheckpoint & { through: number };
+  claudeCheckpoint?: ClaudeSessionCheckpoint & { through: number; workspaceTools?: "native-custom" };
   messages: AssistantMessage[];
   /** Number of messages prepended by the (one possible) undo in this generation. */
   restoredPrefix?: number;
@@ -961,6 +976,7 @@ interface Bound {
   claudeNativeAccountId?: string;
   desktopDiagnostics?: true;
   claudeLiveActions?: true;
+  claudeStockWorkspace?: true;
   claudeLiveDiagnostics?: true;
   key: string;
 }
@@ -1108,6 +1124,11 @@ export class AssistantDomain implements AssistantAPI {
     private readonly resolveProjectSecrets?: (
       scope: ScopeRef, owner: string, workdir: AssistantWorkingDirectory, signal: AbortSignal,
     ) => Promise<readonly string[]>,
+    private readonly claudeWorkspace?: {
+      shell(scope: ScopeRef, owner: string, workdir: AssistantWorkingDirectory, signal: AbortSignal):
+        Promise<Pick<ClaudeNativeWorkspaceLaunch, "env" | "secrets">>;
+      demo(scope: ScopeRef): Promise<AssistantDemoResolution | undefined>;
+    },
   ) {}
   private async turnSecrets(p: Profile, binding: Bound, signal: AbortSignal, workdir?: AssistantWorkingDirectory) {
     const connection = connectionSecrets(p);
@@ -1940,6 +1961,9 @@ export class AssistantDomain implements AssistantAPI {
     if (claudeNativeAccount && this.retiringClaudeNativeAccounts.has(claudeNativeAccount))
       return fail("changed");
     const h = this.keys.get(key) ?? randomUUID();
+    const stockWorkspace = s !== null && this.resolveWorkdir && this.claudeWorkspace &&
+      (p.auth === "claude-account" && this.transport.supportsClaudeStockWorkspace === true ||
+       p.auth === "claude-custom" && this.transport.supportsClaudeCustomStockWorkspace === true);
     const b: Bound = this.handles.get(h) ?? {
       scope: s,
       owner,
@@ -1948,10 +1972,11 @@ export class AssistantDomain implements AssistantAPI {
       chatGPTRegistration: p.chatGPTRegistration,
       ...(claudeNativeAccount && { claudeNativeAccountId: claudeNativeAccount }),
       ...(desktopDiagnostics && { desktopDiagnostics: true as const }),
-      ...(p.auth === "claude-account" && s !== null && this.transport.supportsClaudeNativeSessions &&
-        this.deferredActions && { claudeLiveActions: true as const }),
+      ...(stockWorkspace && { claudeStockWorkspace: true as const }),
+      ...(p.auth === "claude-account" && s !== null && (stockWorkspace ||
+        this.transport.supportsClaudeNativeSessions && this.deferredActions) && { claudeLiveActions: true as const }),
       ...(p.auth === "claude-custom" && s !== null &&
-        this.transport.supportsClaudeCustomDiagnostics && this.resolveWorkdir && this.deferredActions &&
+        (stockWorkspace || this.transport.supportsClaudeCustomDiagnostics && this.resolveWorkdir && this.deferredActions) &&
         { claudeLiveDiagnostics: true as const }),
       key,
       lifetime: p.lifetime,
@@ -2819,7 +2844,25 @@ export class AssistantDomain implements AssistantAPI {
     const { b, p } = await this.binding(h);
     const { diagnosticRef, ...prompt } = incoming;
     const workdir = b.scope === null ? undefined : await this.resolveWorkdir?.(b.scope, b.owner);
-    const activitySecrets = await this.turnSecrets(p, b, controller.signal, workdir);
+    const baseSecrets = await this.turnSecrets(p, b, controller.signal, workdir);
+    const customStock = p.auth === "claude-custom" && b.claudeStockWorkspace === true;
+    const stockScope = b.claudeStockWorkspace && (!resume || customStock) ? b.scope : null;
+    let stockWorkspace: ClaudeNativeWorkspaceLaunch | undefined;
+    if (stockScope !== null) {
+      // A stock turn may not silently fall back to an unrelated tool
+      // catalogue if its owner or launch environment has disappeared.
+      if (!workdir || !this.claudeWorkspace) return fail("changed");
+      const shell = await this.claudeWorkspace.shell(stockScope, b.owner, workdir, controller.signal);
+      const plan = prompt.operationMode === "plan";
+      const resolved = plan ? undefined : await this.claudeWorkspace.demo(stockScope);
+      stockWorkspace = { workdir, env: shell.env, secrets: [...new Set([...baseSecrets, ...shell.secrets])],
+        ...(resolved && ("unavailable" in resolved ? { demoUnavailable: resolved.unavailable } : { demo: resolved })),
+        plan, autonomous: prompt.autonomous === true };
+    }
+    const activitySecrets = stockWorkspace ? [...new Set([
+      ...stockWorkspace.secrets,
+      ...(stockWorkspace.demo ? [stockWorkspace.demo.endpoint, stockWorkspace.demo.endpoint.split("/").at(-1)!] : []),
+    ])] : baseSecrets;
     if (controller.signal.aborted || this.handles.get(h) !== b) return fail("changed");
     const gitEvidence = prompt.attachments.filter(a => a.kind === "git-commit" || a.kind === "git-conflict");
     if (gitEvidence.length) {
@@ -2844,7 +2887,7 @@ export class AssistantDomain implements AssistantAPI {
     const nativeClaude = p.auth === "claude-account";
     const claudeNativeLive = b.claudeLiveActions === true;
     const claudeCustomLive = p.auth === "claude-custom" && b.claudeLiveDiagnostics === true;
-    const sessionPrincipal = claudeNativeLive ? b.claudeNativeAccountId
+    const sessionPrincipal = claudeNativeLive && this.transport.supportsClaudeNativeSessions ? b.claudeNativeAccountId
       : claudeCustomLive && this.transport.supportsClaudeCustomSessions ? b.connection : undefined;
     // The error is input to the session, not another capability profile.
     const claudeLive = claudeNativeLive || claudeCustomLive;
@@ -2881,7 +2924,7 @@ export class AssistantDomain implements AssistantAPI {
       !resume.outcome.checkReceipt && (!!modelPipelineWrite(resume.action) || !!modelLocalEdit(resume.action));
     const textOnly = resume?.kind === "action" && !reviewPath;
     // Keep actual verification calls in the audit even without live progress.
-    const cycleTools = !live && durable ? new AssistantToolLedger(() => {}) : undefined;
+    const cycleTools = !live && (durable || stockWorkspace) ? new AssistantToolLedger(() => {}) : undefined;
     const turnTools = live?.tools ?? cycleTools;
     const catalogAuthoring = !!assistantCatalogDocumentKind(prompt.intent);
     if (
@@ -2985,7 +3028,10 @@ export class AssistantDomain implements AssistantAPI {
         // current history as data, never by replaying any prior tool calls.
         if (sessionPrincipal) {
           claudeHistoryOmitted = start !== 0;
-          if (!start && storedClaudeCheckpoint?.through === originalMessages.length)
+          // Broker sessions ran in a private empty cwd, never in the real checkout.
+          // Bootstrap the visible dialogue without replaying their tool calls or forking them.
+          if (!start && storedClaudeCheckpoint?.through === originalMessages.length &&
+              (storedClaudeCheckpoint.workspaceTools === "native-custom") === customStock)
             priorClaudeCheckpoint = { ownerKey: storedClaudeCheckpoint.ownerKey, sessionId: storedClaudeCheckpoint.sessionId };
         }
         const historyClarifications = start ? s.clarifications?.filter(c => c.source > start)
@@ -3033,7 +3079,7 @@ export class AssistantDomain implements AssistantAPI {
       // Only the verified live non-Plan Claude turn can change Auto. Keep
       // this separate from the sent prompt, persisted questions and drafts.
       const flight = this.flights.get(h);
-      const liveAuto = claudeLive && !claudePlan && canClaudeBash && live &&
+      const liveAuto = claudeLive && !claudePlan && (stockWorkspace || canClaudeBash) && live &&
           !controller.signal.aborted && flight?.controller === controller && flight.live === live
         ? { enabled: prompt.operationMode === "auto" } : undefined;
       if (flight && liveAuto) flight.liveAuto = liveAuto;
@@ -3076,7 +3122,7 @@ export class AssistantDomain implements AssistantAPI {
       let registeringFingerprint: string | undefined;
       let deferredReady!: (chat: AssistantChat) => void;
       const userWait = new Promise<AssistantChat>((resolve) => { deferredReady = resolve; });
-      const deferredQuestion = !!durable && !textOnly && !reviewPath &&
+      const deferredQuestion = !stockWorkspace && !!durable && !textOnly && !reviewPath &&
         this.transport.supportsUserQuestions && !prompt.autonomous;
       const deferredAction = !!durable && !textOnly && !!workdir &&
         prompt.operationMode !== "plan";
@@ -3183,7 +3229,7 @@ export class AssistantDomain implements AssistantAPI {
       let detachModel!: (action: ManualAction) => void;
       const detached = new Promise<ManualAction>((resolve) => { detachModel = resolve; });
       const workspaceTools =
-        b.scope === null || textOnly
+        stockWorkspace || b.scope === null || textOnly
           ? undefined
           : this.createTools?.(
               b.scope,
@@ -3257,7 +3303,7 @@ export class AssistantDomain implements AssistantAPI {
       let activeTools = 0;
       let questionCount = 0;
       const interaction: AssistantTurnInteraction | undefined =
-        !durable && this.transport.supportsUserQuestions && !prompt.autonomous
+        (stockWorkspace || !durable) && this.transport.supportsUserQuestions && !prompt.autonomous
           ? {
               ask: async (input, requestSignal) => {
                 const spec = parseAssistantQuestion(input);
@@ -3268,7 +3314,7 @@ export class AssistantDomain implements AssistantAPI {
                 if (
                   this.questions.has(h) ||
                   activeTools !== 0 ||
-                  questionCount >= 3
+                  (!stockWorkspace && questionCount >= 3)
                 )
                   return fail("busy");
                 questionCount++;
@@ -3279,16 +3325,16 @@ export class AssistantDomain implements AssistantAPI {
                     if (this.questions.get(h)?.question.id !== question.id)
                       return;
                     this.questions.delete(h);
-                    clearTimeout(timer);
+                    if (timer) clearTimeout(timer);
                     controller.signal.removeEventListener("abort", abort);
                     requestSignal?.removeEventListener("abort", abort);
                     resolve(answer);
                   };
-                  const timer = setTimeout(() => {
+                  const timer = stockWorkspace ? undefined : setTimeout(() => {
                     questionExpired = true;
                     controller.abort();
                   }, this.questionWaitMs);
-                  timer.unref();
+                  timer?.unref();
                   this.questions.set(h, {
                     generation: g,
                     turnId,
@@ -3518,7 +3564,7 @@ export class AssistantDomain implements AssistantAPI {
       const canReadBundledSkills = p.agent === "claude" && hasBundledSkills &&
         b.scope !== null && !!workdir && !textOnly && !reviewPath;
       const tools: ToolInvocation | undefined =
-        reader || interaction || workspaceTools || deferredQuestion || web || canClaudeBash || canReadBundledSkills
+        !stockWorkspace && (reader || interaction || workspaceTools || deferredQuestion || web || canClaudeBash || canReadBundledSkills)
           ? {
               ...(durable && { deferredInteractions: true }),
               ...(canClaudeBash && { claudeWorkspaceBash: true as const }),
@@ -3874,6 +3920,103 @@ export class AssistantDomain implements AssistantAPI {
         ...publicPrompt,
         ...(activitySecrets.length > 0 && { protectedValues: activitySecrets }),
       };
+      if (stockWorkspace && stockScope !== null && workdir) {
+        const nativeCalls = new Map<string, {
+          tracked: NonNullable<ReturnType<AssistantToolLedger["startNative"]>>;
+          name: string; argument?: string;
+        }>();
+        const assertCurrent = async () => {
+          await verify();
+          const latest = await this.resolveWorkdir!(stockScope, b.owner);
+          if (latest.path !== workdir.path || latest.dev !== workdir.dev || latest.ino !== workdir.ino)
+            return fail("changed");
+          controller.signal.throwIfAborted();
+        };
+        wire.claudeNative = {
+          workspace: stockWorkspace,
+          assertCurrent,
+          approve: async (request, requestSignal, toolCallId) => {
+            const signal = AbortSignal.any([modelSignal, requestSignal]);
+            const { label, detail, path, bashPreview, mutates } = request;
+            const isBash = label === "bash" && bashPreview === "command" && path === undefined &&
+              detail.startsWith("Working directory: " + JSON.stringify(workdir.path) + "\n\n");
+            const isEdit = label === "file.edit" && request.nativePatch === true &&
+              mutates && gitFilePathSchema.safeParse(path).success;
+            if ((!isBash && !isEdit) || request.check || request.followUpCheck ||
+                (stockWorkspace.plan && mutates) || !detail.trim() ||
+                Buffer.byteLength(detail) > nativeClaudeApprovalDetailBytes || protect(detail) !== detail ||
+                (path && protect(path) !== path) || signal.aborted) return false;
+            await assertCurrent();
+            if (signal.aborted || transportEnded || liveReview || this.questions.has(h)) return false;
+            liveReview = true;
+            activeTools++;
+            let held = true;
+            const release = () => {
+              if (!held) return;
+              held = false;
+              activeTools--;
+              liveReview = false;
+              signal.removeEventListener("abort", release);
+            };
+            signal.addEventListener("abort", release, { once: true });
+            let approved = false;
+            try {
+              approved = await this.grant(h, g, request, controller, turnId,
+                mutates && (liveAuto?.enabled ?? prompt.operationMode === "auto"), signal, undefined, true);
+              if (!approved) return false;
+              approved = false;
+              await assertCurrent();
+              approved = !signal.aborted && !transportEnded;
+              const tracked = toolCallId && nativeCalls.get(toolCallId)?.tracked;
+              // If the adapter disappears after the approval, the only honest
+              // result for a potentially mutating call is unknown.
+              if (approved && mutates && tracked) unknownClaudeEffects.add(tracked.id);
+              return approved;
+            } finally {
+              if (!approved) release();
+            }
+          },
+          tool: ({ toolCallId, name, state, argument, result, exitCode, fileReason, nativeFileTool }) => {
+            if (controller.signal.aborted || transportEnded) return;
+            const present = nativeCalls.get(toolCallId);
+            const display = argument && maskAssistantSecrets(argument, activitySecrets).slice(0, 16_384);
+            if (present && present.name === name && !present.argument && display) {
+              present.argument = display;
+              present.tracked.nativeArgument(display);
+            }
+            if (!present) {
+              if (nativeCalls.size >= assistantToolCallLimit) return;
+              const tracked = turnTools?.startNative(name, display);
+              if (!tracked) return;
+              nativeCalls.set(toolCallId, { name, argument: display, tracked });
+            }
+            const call = nativeCalls.get(toolCallId);
+            if (!call || call.name !== name || state === "running") return;
+            if (state === "completed" || state === "failed")
+              unknownClaudeEffects.delete(call.tracked.id);
+            if (call.name === "bash" && (result !== undefined || exitCode !== undefined)) {
+              // Input validation can fail before the adapter supplies a command.
+              // Keep the reported outcome without reconstructing a command or an exit code.
+              const output = maskAssistantSecrets(result ?? "", activitySecrets);
+              call.tracked.record(JSON.stringify({
+                operation: "bash", ...(call.argument && { command: call.argument }), workingDirectory: workdir.path,
+                output: output.slice(0, 8192),
+                ...(typeof exitCode === "number" && Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255 && { exitCode }),
+                ...(output.length > 8192 && { truncated: true }),
+              }));
+            }
+            if (call.name === "file.edit") {
+              call.tracked.record(JSON.stringify({
+                operation:"file.edit", ...(nativeFileTool && {tool:nativeFileTool}),
+                ...(call.argument && {path:call.argument}),
+                ...(state === "completed" ? {completed:true} :
+                  {reason:fileReason ?? (state === "cancelled" ? "review-unavailable" : "operation-failed")}),
+              }));
+            }
+            call.tracked.finish(state);
+          },
+        };
+      }
       if (p.auth === "claude-custom" && b.scope !== null && workdir && !textOnly && !reviewPath) {
         const nativeWebTools = new Map<string, ReturnType<AssistantToolLedger["start"]>>();
         wire.claudeNativeWeb = {
@@ -3978,7 +4121,7 @@ export class AssistantDomain implements AssistantAPI {
               this.flights.get(h)?.controller === controller &&
               this.handles.get(h) === b
             ) {
-              const canPresentDraft = !textOnly && !reviewPath && !attemptedFileWrite() && prompt.operationMode !== "plan" &&
+              const canPresentDraft = !stockWorkspace && !textOnly && !reviewPath && !attemptedFileWrite() && prompt.operationMode !== "plan" &&
                 (catalogAuthoring || !!prompt.draftRef);
               live.preview(maskAssistantSecrets(text, activitySecrets), canPresentDraft ? phase : undefined);
             }
@@ -4012,7 +4155,7 @@ export class AssistantDomain implements AssistantAPI {
         memory,
         modelSignal,
         tools,
-        textOnly ? undefined : workdir,
+        textOnly && !customStock ? undefined : workdir,
         ...tail,
       ).then(
         (raw) => ({ kind: "reply" as const, raw }),
@@ -4065,8 +4208,16 @@ export class AssistantDomain implements AssistantAPI {
       } else {
         if (outcome.kind === "error") throw outcome.error;
         if (outcome.kind !== "reply") return fail("changed");
-        reply = parseReply(outcome.raw, prompt);
-        if (textOnly || reviewPath) reply = { role: "assistant", text: reply.text };
+        if (stockWorkspace) {
+          // Native ACP tools are the only source of actions in this route.
+          // The model's Markdown (including user-requested JSON) stays text.
+          if (typeof outcome.raw !== "string" || !outcome.raw.trim() || outcome.raw.length > 196608)
+            return fail("invalidResponse");
+          reply = { role: "assistant", text: outcome.raw };
+        } else {
+          reply = parseReply(outcome.raw, prompt);
+          if (textOnly || reviewPath) reply = { role: "assistant", text: reply.text };
+        }
         if (savedForModelRecheck && !recheckReceipt)
           reply.text = resume?.kind === "action" && modelLocalEdit(resume.action)
             ? t("assistantHost.savedCheckUnverified")
@@ -4099,7 +4250,8 @@ export class AssistantDomain implements AssistantAPI {
             JSON.stringify(s.claudeCheckpoint) === JSON.stringify(storedClaudeCheckpoint)) {
           // Undo may prepend dialogue while the renderer is waiting; publish
           // the visible reply, but never promote a native view of old history.
-          s.claudeCheckpoint = { ...stagedClaudeCheckpoint, through: s.pending.index + 1 };
+          s.claudeCheckpoint = { ...stagedClaudeCheckpoint, through: s.pending.index + 1,
+            ...(customStock && { workspaceTools: "native-custom" as const }) };
         }
         const recovery = interrupted && rememberRecovery(s.pending.index, interrupted.reason, interrupted.model);
         s.messages[s.pending.index] = {

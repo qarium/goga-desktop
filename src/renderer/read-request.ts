@@ -26,8 +26,8 @@ function trackedRequest<M extends ReadMethod>(
   method: M,
   args: ReadArgs<M>,
   onSettled?: () => void,
+  api: DesktopAPI = window.goga,
 ): Promise<ReadResult<M>> {
-  const api = window.goga;
   let coordinator = coordinators.get(api);
   if (!coordinator) {
     coordinator = new ReadCoordinator();
@@ -96,6 +96,11 @@ export function readWithSignal<M extends ReadMethod>(
   ...args: ReadArgs<M>
 ) {
   return request(signal, method, ...args);
+}
+export function readWithSignalUsing<M extends ReadMethod>(
+  api: DesktopAPI, signal: AbortSignal, method: M, ...args: ReadArgs<M>
+) {
+  return trackedRequest(signal, method, args, undefined, api);
 }
 export function readRequest<M extends ReadMethod>(
   method: M,

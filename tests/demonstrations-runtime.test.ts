@@ -6,6 +6,7 @@ import { runInNewContext } from "node:vm";
 import { join } from "node:path";
 import { createServer } from "node:net";
 import { EventEmitter, once } from "node:events";
+import { createRequire } from "node:module";
 import { PassThrough } from "node:stream";
 import { Demonstrations } from "../src/host/demonstrations/runtime";
 import { createPageDisplay } from "../src/host/demonstrations/display";
@@ -75,7 +76,7 @@ async function freePort() {
   await new Promise<void>((r) => s.close(() => r()));
   return p;
 }
-const topic = (revision: string): ScopeRef => ({
+const topic = (revision: string): Exclude<ScopeRef, string> => ({
   projectId: "one",
   topic: "demo",
   year: "2026",
@@ -129,6 +130,57 @@ async function ask(
   return JSON.parse(event.data);
 }
 describe("isolated demonstrations", () => {
+  it("gives an assistant a private endpoint only for its exact current show and revokes it at handoff", async () => {
+    const { runtime, port } = await setup();
+    const a = topic("00000000-0000-4000-8000-000000000001");
+    const b = { ...a, topic: "neighbor" };
+    await runtime.execute({ action: "port", port });
+    expect(await runtime.assistantEndpointResolution(a)).toEqual({ unavailable: "not-open" });
+    await runtime.execute({ action: "open", scope: a });
+    await runtime.execute({ action: "open", scope: b });
+    const [showA, showB] = runtime.shows();
+    const endpoint = (await runtime.assistantEndpoint(a))!;
+    expect(endpoint.port).not.toBe(port);
+    expect(await runtime.assistantEndpointResolution(b)).toEqual({ unavailable: "port-not-assigned" });
+    expect(await runtime.assistantEndpointResolution(a.projectId)).toEqual({ unavailable: "not-open" });
+    expect(
+      await runtime.assistantEndpoint({ ...a, revision: b.revision + "x" }),
+    ).toBeUndefined();
+    const guessed = new WebSocket("ws://127.0.0.1:" + endpoint.port + "/devtools/browser");
+    await once(guessed, "error");
+    const ws = new WebSocket(endpoint.endpoint);
+    cleanups.push(async () => { ws.close(); });
+    await once(ws, "open");
+    expect((await ask(ws, "Target.getTargets")).result.targetInfos).toHaveLength(1);
+    expect(await runtime.assistantEndpointResolution(a)).toEqual({ unavailable: "in-use" }); // Do not displace a client.
+    const disconnected = once(ws, "close");
+    await runtime.execute({
+      action: "switch-port",
+      showId: showB.showId,
+      fromShowId: showA.showId,
+    });
+    await disconnected;
+    const retired = new WebSocket(endpoint.endpoint);
+    await once(retired, "error");
+    expect(await runtime.assistantEndpoint(a)).toBeUndefined();
+    const next = (await runtime.assistantEndpoint(b))!;
+    expect(next.endpoint).not.toBe(endpoint.endpoint);
+    const client = new WebSocket(next.endpoint);
+    cleanups.push(async () => { client.close(); });
+    await once(client, "open");
+    const connectionId = (await runtime.state()).access.connectionId!;
+    const closed = once(client, "close");
+    await runtime.execute({ action: "handoff", showId: showB.showId, connectionId });
+    await closed;
+    const expired = new WebSocket(next.endpoint);
+    await once(expired, "error");
+    expect((await runtime.state()).port).toBe(port);
+    const fresh = (await runtime.assistantEndpoint(b))!;
+    expect(fresh.endpoint).not.toBe(next.endpoint);
+    await runtime.execute({ action: "stop", showId: showB.showId });
+    const stopped = new WebSocket(fresh.endpoint);
+    await once(stopped, "error");
+  });
   it("streams frames only for the requested show's active opaque tab, rejecting a waiting read when it is replaced", async () => {
     const { runtime, port } = await setup();
     await runtime.execute({ action: "port", port });
@@ -893,6 +945,78 @@ describe("atomic display selection", () => {
       },
     };
   }
+  it("keeps the embedded display alive at zero tabs and follows the first agent page each time", async () => {
+    const f = fixture();
+    f.targets.clear();
+    const d = await createPageDisplay(f.pipe, null, f.lost);
+    cleanups.push(() => d.close());
+    const empty = { tabs: [], activeTabId: null };
+    expect(d.tabSnapshot()).toEqual(empty);
+    const openAsAgent = async (url: string) => {
+      const { targetId } = (await f.pipe.command("Target.createTarget", {
+        url,
+      })) as { targetId: string };
+      await d.refreshTabs();
+      const snapshot = d.tabSnapshot();
+      expect(snapshot.tabs.map((tab) => tab.url)).toEqual([url]);
+      expect(snapshot.activeTabId).toBe(snapshot.tabs[0].tabId);
+      return { targetId, tabId: snapshot.activeTabId! };
+    };
+    const first = await openAsAgent("https://fixture.invalid/first");
+    await f.pipe.command("Target.closeTarget", { targetId: first.targetId });
+    await d.refreshTabs();
+    expect(d.tabSnapshot()).toEqual(empty);
+    await expect(d.view.nextFrame(first.tabId, null)).rejects.toThrow();
+    expect(f.sessions.find((s) => s.id === first.targetId)?.closed).toBe(true);
+    const next = await openAsAgent("https://fixture.invalid/next");
+    expect(next.tabId).not.toBe(first.tabId);
+    await expect(d.closeTab(first.tabId)).rejects.toThrow();
+    expect(f.lost).not.toHaveBeenCalled();
+    expect(
+      f.commands.filter((c) => c.method === "Target.createTarget"),
+    ).toHaveLength(2);
+  });
+
+  it("opens the first embedded tab explicitly with + or with a valid typed address", async () => {
+    const f = fixture();
+    f.targets.clear();
+    const d = await createPageDisplay(f.pipe, null, f.lost);
+    cleanups.push(() => d.close());
+    await expect(
+      d.navigation.navigate("file:///private/test"),
+    ).rejects.toThrow();
+    expect(d.tabSnapshot()).toEqual({ tabs: [], activeTabId: null });
+    await d.createTab();
+    const blank = d.tabSnapshot();
+    expect(blank.tabs).toHaveLength(1);
+    expect(blank.tabs[0].url).toBeNull();
+    await d.closeTab(blank.activeTabId!);
+    expect(d.tabSnapshot()).toEqual({ tabs: [], activeTabId: null });
+    const address = "https://fixture.invalid/opened-from-address";
+    await d.navigation.navigate(address);
+    expect(d.tabSnapshot().tabs.map((tab) => tab.url)).toEqual([address]);
+    expect(d.navigation.url).toBe(address);
+    expect(
+      f.commands
+        .filter((c) => c.method === "Target.createTarget")
+        .map((c) => c.params.url),
+    ).toEqual(["about:blank", address]);
+  });
+
+  it("does not overwrite an agent page when a person opens an address from the empty display", async () => {
+    const f = fixture();
+    f.targets.clear();
+    const d = await createPageDisplay(f.pipe, null, f.lost);
+    cleanups.push(() => d.close());
+    const agent = "https://fixture.invalid/agent-page";
+    await f.pipe.command("Target.createTarget", { url: agent });
+    await d.refreshTabs();
+    const own = "https://fixture.invalid/manual-page";
+    await d.navigation.navigate(own, true);
+    expect(d.tabSnapshot().tabs.map((tab) => tab.url)).toEqual([agent, own]);
+    expect(d.navigation.url).toBe(own);
+  });
+
   it("inventories opaque ordered tab aliases, sanitizes metadata and revalidates membership for each command", async () => {
     const f = fixture(),
       d = await createPageDisplay(f.pipe, "a", f.lost),
@@ -1299,7 +1423,136 @@ describe("atomic display selection", () => {
   });
 });
 
+const requireTestModule = createRequire(import.meta.url);
+const { installDialogDelegate } = requireTestModule(
+  "../src/main/demonstration-dialogs.cjs",
+);
+const pinnedElectron = requireTestModule("../package.json").devDependencies
+  .electron as string;
+
+function dialogPage(type = "offscreen", disableDialogs = true) {
+  const contents = Object.assign(new EventEmitter(), {
+    getType: () => type,
+    getLastWebPreferences: () => ({ disableDialogs }),
+  });
+  const stock = vi.fn(
+    (_info: unknown, done: (ok: boolean, text: string) => void) =>
+      done(false, ""),
+  );
+  contents.on("-run-dialog", stock);
+  const open = (dialogType = "confirm") => {
+    const complete = vi.fn();
+    contents.emit("-run-dialog", { dialogType }, complete);
+    return complete;
+  };
+  return { contents, open, stock };
+}
+
+describe("embedded CDP confirm delegation", () => {
+  it("leaves the real confirm pending without calling the OS handler; revokes the exact callback", () => {
+    const managed = dialogPage(),
+      neighbor = dialogPage();
+    const control = installDialogDelegate(managed.contents, pinnedElectron);
+    expect(
+      control,
+      "Requalify the native dialog hook after an Electron upgrade",
+    ).toBeTypeOf("function");
+    installDialogDelegate(neighbor.contents, pinnedElectron);
+    expect(managed.open()).toHaveBeenCalledExactlyOnceWith(false, "");
+    managed.stock.mockClear();
+    control(true);
+    const live = managed.open();
+    expect(live).not.toHaveBeenCalled();
+    expect(managed.stock).not.toHaveBeenCalled();
+    expect(neighbor.open()).toHaveBeenCalledExactlyOnceWith(false, "");
+    expect(managed.open("alert")).toHaveBeenCalledExactlyOnceWith(false, "");
+    expect(live).not.toHaveBeenCalled();
+    control(false);
+    expect(live).toHaveBeenCalledExactlyOnceWith(false, "");
+    expect(managed.open()).toHaveBeenCalledExactlyOnceWith(false, "");
+    control(false);
+    expect(live).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves other Electron windows and unknown handler shapes unchanged", () => {
+    const desktop = dialogPage("window");
+    const unguarded = dialogPage("offscreen", false);
+    const otherVersion = dialogPage();
+    const unexpected = dialogPage();
+    unexpected.contents.on("-run-dialog", () => {});
+    for (const [fixture, version] of [
+      [desktop, pinnedElectron],
+      [unguarded, pinnedElectron],
+      [otherVersion, "0.0.0"],
+      [unexpected, pinnedElectron],
+    ] as const) {
+      expect(installDialogDelegate(fixture.contents, version)).toBeUndefined();
+      expect(fixture.open()).toHaveBeenCalledExactlyOnceWith(false, "");
+      expect(fixture.stock).toHaveBeenCalledTimes(1);
+    }
+  });
+});
+
 describe("embedded lease barriers", () => {
+  it("delegates dialogs only on subscribed agent pages and revokes them before handing the same show over", async () => {
+    const input = new PassThrough(), output = new PassThrough();
+    const child = Object.assign(new EventEmitter(), {
+      stdio: [null, null, null, input, output],
+    }) as unknown as ChildProcess;
+    let sessions = 0;
+    input.on("data", (chunk) => {
+      const req = JSON.parse(chunk.toString().slice(0, -1));
+      const attach = req.method.startsWith("Target.attachTo");
+      output.write(JSON.stringify({
+        id: req.id,
+        result: attach ? { sessionId: "dialog-session-" + ++sessions } : {},
+      }) + "\0");
+    });
+    const setPageDialogControl = vi.fn(async (_target: string, _enabled: boolean) => {});
+    const control = {
+      handles: () => false,
+      forward: (f: unknown, _n: number, accept: (f: unknown) => void) =>
+        accept(f),
+      call: async () => ({}),
+      setPageDialogControl,
+    };
+    const pipe = createPipeTarget(child, undefined, control);
+    const host = await pipe.attachHostPage("preview-only");
+    await host.command("Page.enable", {});
+    const broker = createAgentBroker({ resolveUpstream: () => pipe });
+    const port = await freePort();
+    await broker.arm("show", port);
+    const ws = new WebSocket("ws://127.0.0.1:" + port + "/devtools/browser");
+    const attach = async (targetId: string) =>
+      (await ask(ws, "Target.attachToTarget", { targetId, flatten: true }))
+        .result.sessionId as string;
+    try {
+      await once(ws, "open");
+      const a = await attach("leased-a");
+      const a2 = await attach("leased-a");
+      const b = await attach("leased-b");
+      expect(setPageDialogControl).not.toHaveBeenCalled();
+      expect((await ask(ws, "Page.enable", {}, a)).error).toBeUndefined();
+      expect(setPageDialogControl.mock.calls).toEqual([["leased-a", true]]);
+      expect((await ask(ws, "Page.enable", {}, a2)).error).toBeUndefined();
+      expect((await ask(ws, "Page.disable", {}, a)).error).toBeUndefined();
+      expect(setPageDialogControl.mock.calls).toEqual([["leased-a", true]]);
+      expect((await ask(ws, "Page.enable", {}, b)).error).toBeUndefined();
+      expect((await ask(ws, "Page.disable", {}, b)).error).toBeUndefined();
+      expect(setPageDialogControl.mock.calls).toEqual([
+        ["leased-a", true], ["leased-b", true], ["leased-b", false],
+      ]);
+      await broker.handoff("show", "show");
+      expect(setPageDialogControl.mock.calls).toEqual([
+        ["leased-a", true], ["leased-b", true], ["leased-b", false],
+        ["leased-a", false],
+      ]);
+    } finally {
+      ws.close();
+      await broker.close();
+      await host.close();
+    }
+  });
   it.each(["handoff", "disconnect"])(
     "drains accepted helper mutations and disposes late transient contexts before %s gives the next agent access",
     async (kind) => {

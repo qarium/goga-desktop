@@ -1,3 +1,5 @@
+import { ArrowUpToLine } from "lucide-react";
+import { HintButton } from "./ActionHint";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import {
@@ -23,6 +25,7 @@ type Props = {
   className?: string;
   showTopButton?: boolean;
   actions?: ReactNode;
+  heading?: ReactNode;
 };
 const scrollKeys = new Set([
   "ArrowUp",
@@ -55,6 +58,7 @@ export function HistoryScrollPane({
   className,
   showTopButton = false,
   actions,
+  heading,
 }: Props) {
   useLocale();
   const region = useRef<HTMLDivElement>(null);
@@ -176,18 +180,34 @@ export function HistoryScrollPane({
     region.current.scrollLeft = 0;
   };
 
+  const toolbar = (showTopButton || actions) && (
+    <div className="history-scroll-toolbar">
+      {showTopButton && (
+        <HintButton
+          type="button"
+          className="document-heading-icon"
+          aria-label={msg("project.backToTop")}
+          hint={msg("project.backToTop")}
+          disabled={!active}
+          onClick={goToTop}
+        >
+          <ArrowUpToLine size={16} aria-hidden />
+        </HintButton>
+      )}
+      {actions}
+    </div>
+  );
+
   return (
     <div
       className={["history-scroll-pane", className].filter(Boolean).join(" ")}
     >
-      {(showTopButton || actions) && (
-        <div className="history-scroll-toolbar">
-          {showTopButton && (
-            <button type="button" onClick={goToTop} disabled={!active}>{msg("project.backToTop")}</button>
-          )}
-          {actions}
-        </div>
-      )}
+      {heading ? (
+        <header className="history-document-head">
+          <div className="history-document-caption">{heading}</div>
+          {toolbar}
+        </header>
+      ) : toolbar}
       <div
         ref={region}
         className="history-scroll-region"

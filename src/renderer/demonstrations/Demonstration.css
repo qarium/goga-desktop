@@ -143,6 +143,11 @@
   color: var(--muted);
   font-size: 12px;
 }
+.demo-frame-empty {
+  padding: 12px;
+  text-align: center;
+  line-height: 1.4;
+}
 .demo-foot {
   position: relative;
   min-height: 29px;

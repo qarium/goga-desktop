@@ -16,7 +16,7 @@ import {
 
 export type DemoBrowserAction =
   | { op: "reload" }
-  | { op: "navigate"; url: string }
+  | { op: "navigate"; url: string; newTab?: true }
   | { op: "tab-create" }
   | { op: "tab-select"; tabId: string }
   | { op: "tab-close"; tabId: string }
@@ -89,9 +89,15 @@ function action(value: unknown): DemoBrowserAction | null {
     names.length === Object.keys(v).length &&
     names.every((k) => Object.hasOwn(v, k));
   if (v.op === "reload" && only("op")) return { op: "reload" };
-  if (v.op === "navigate" && only("op", "url")) {
+  if (
+    v.op === "navigate" &&
+    (only("op", "url") || (v.newTab === true && only("op", "url", "newTab")))
+  ) {
     const url = webAddress(v.url);
-    return url ? { op: "navigate", url } : null;
+    if (!url) return null;
+    return v.newTab === true
+      ? { op: "navigate", url, newTab: true }
+      : { op: "navigate", url };
   }
   if (v.op === "tab-create" && only("op")) return { op: "tab-create" };
   if ((v.op === "tab-select" || v.op === "tab-close") && only("op", "tabId")) {
@@ -123,14 +129,15 @@ const viewerText = () => ({
   viewerEnded: t("native.viewerEnded"),
   viewerShowing: t("native.viewerShowing"),
   viewerNoFrame: t("native.viewerNoFrame"),
+  viewerNoTabs: t("general.demoNoOpenTabs"),
   viewerUnavailable: t("native.viewerUnavailable"),
   viewerActionFailed: t("native.viewerActionFailed"),
 });
-const html = () => `<!doctype html><html lang="${getLocale()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHTML(t("native.viewerTitle"))} · Goga Desktop</title><link rel="stylesheet" href="viewer.css"><main><header><h1>${escapeHTML(t("native.viewerTitle"))}</h1><span id="message" role="status">${escapeHTML(t("native.viewerStarting"))}</span></header><div class="tab-strip"><div id="tabs" role="tablist" aria-label="${escapeHTML(t("native.viewerTabs"))}"></div><button type="button" id="new-tab" aria-label="${escapeHTML(t("native.viewerNewTab"))}" title="${escapeHTML(t("native.viewerNewTab"))}">+</button></div><form><button type="button" id="reload">${escapeHTML(t("native.viewerReload"))}</button><label for="address">${escapeHTML(t("native.viewerAddress"))}</label><input id="address" autocomplete="off" spellcheck="false" placeholder="https://"><button>${escapeHTML(t("native.viewerGo"))}</button></form><img id="frame" tabindex="0" alt="${escapeHTML(t("native.viewerImage"))}"><p>${escapeHTML(t("native.viewerHint"))}</p></main><script src="viewer.js" defer></script></html>`;
-const css = `*{box-sizing:border-box}body{margin:0;background:#10151c;color:#ecf1f7;font:15px/1.45 system-ui,sans-serif}main{width:min(100%,1550px);margin:auto;padding:18px}header,form{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:21px;margin:0}p,#message{color:#b5c6d7}form{margin:15px 0}input,button{font:inherit;border:1px solid #485766;background:#1e2936;color:inherit;border-radius:6px;padding:6px 10px}input{flex:1;min-width:120px}button{cursor:pointer}img{display:block;width:auto;max-width:100%;height:auto;max-height:76vh;margin:auto}img:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid #64d7cc}.tab-strip,#tabs,.tab{display:flex;align-items:center;gap:4px}.tab-strip{margin-top:15px}#tabs{flex:1;min-width:0;overflow-x:auto}.tab{flex:none;border:1px solid #485766;border-radius:6px;max-width:300px}.tab button{border:0;background:transparent}.tab [role=tab]{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:70px}.tab:has([aria-selected=true]){background:#294651;border-color:#64d7cc}.tab-close{padding:6px 8px}#new-tab{flex:none}`;
+const html = () => `<!doctype html><html lang="${getLocale()}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHTML(t("native.viewerTitle"))} · Goga Desktop</title><link rel="stylesheet" href="viewer.css"><main><header><h1>${escapeHTML(t("native.viewerTitle"))}</h1><span id="message" role="status">${escapeHTML(t("native.viewerStarting"))}</span></header><div class="tab-strip"><div id="tabs" role="tablist" aria-label="${escapeHTML(t("native.viewerTabs"))}"></div><button type="button" id="new-tab" aria-label="${escapeHTML(t("native.viewerNewTab"))}" title="${escapeHTML(t("native.viewerNewTab"))}">+</button></div><form><button type="button" id="reload" disabled>${escapeHTML(t("native.viewerReload"))}</button><label for="address">${escapeHTML(t("native.viewerAddress"))}</label><input id="address" autocomplete="off" spellcheck="false" placeholder="https://"><button>${escapeHTML(t("native.viewerGo"))}</button></form><img id="frame" tabindex="0" alt="${escapeHTML(t("native.viewerImage"))}"><div id="empty" role="status" hidden>${escapeHTML(t("general.demoNoOpenTabs"))}</div><p id="viewer-hint">${escapeHTML(t("native.viewerHint"))}</p></main><script src="viewer.js" defer></script></html>`;
+const css = `*{box-sizing:border-box}body{margin:0;background:#10151c;color:#ecf1f7;font:15px/1.45 system-ui,sans-serif}main{width:min(100%,1550px);margin:auto;padding:18px}header,form{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:21px;margin:0}p,#message{color:#b5c6d7}form{margin:15px 0}input,button{font:inherit;border:1px solid #485766;background:#1e2936;color:inherit;border-radius:6px;padding:6px 10px}input{flex:1;min-width:120px}button{cursor:pointer}img{display:block;width:auto;max-width:100%;height:auto;max-height:76vh;margin:auto}img:focus-visible,button:focus-visible,input:focus-visible{outline:2px solid #64d7cc}.tab-strip,#tabs,.tab{display:flex;align-items:center;gap:4px}.tab-strip{margin-top:15px}#tabs{flex:1;min-width:0;overflow-x:auto}.tab{flex:none;border:1px solid #485766;border-radius:6px;max-width:300px}.tab button{border:0;background:transparent}.tab [role=tab]{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:70px}.tab:has([aria-selected=true]){background:#294651;border-color:#64d7cc}.tab-close{padding:6px 8px}#new-tab{flex:none}#empty{padding:48px 12px;text-align:center;color:#b5c6d7}img[hidden]{display:none}`;
 const js = () => `'use strict';
 let labels=${JSON.stringify(viewerText())},messageKey='viewerStarting';
-function showMessage(key){messageKey=key;message.textContent=labels[key];}
+function showMessage(key){messageKey=key;message.textContent=key==='viewerNoTabs'?'':labels[key];}
 function updateLanguage(next){
   if(!next||next.language===labels.language)return;
   labels=next;tabSignature='';document.documentElement.lang=labels.language;
@@ -138,14 +145,15 @@ function updateLanguage(next){
   document.querySelector('h1').textContent=labels.viewerTitle;
   document.querySelector('#tabs').setAttribute('aria-label',labels.viewerTabs);
   const add=document.querySelector('#new-tab');add.title=labels.viewerNewTab;add.setAttribute('aria-label',labels.viewerNewTab);
-  document.querySelector('#reload').textContent=labels.viewerReload;
+  reload.textContent=labels.viewerReload;
   document.querySelector('label[for=address]').textContent=labels.viewerAddress;
   document.querySelector('form button:not([type])').textContent=labels.viewerGo;
-  document.querySelector('p').textContent=labels.viewerHint;
+  hint.textContent=labels.viewerHint;empty.textContent=labels.viewerNoTabs;
   image.alt=labels.viewerImage;showMessage(messageKey);
 }
-const image=document.querySelector('#frame'),field=document.querySelector('#address'),message=document.querySelector('#message');
-let active=true,dirty=false,current='',previousImage='',tail=Promise.resolve(),queued=0,tabSignature='',currentTabId=null;
+const image=document.querySelector('#frame'),field=document.querySelector('#address'),message=document.querySelector('#message'),
+  reload=document.querySelector('#reload'),empty=document.querySelector('#empty'),hint=document.querySelector('#viewer-hint');
+let active=true,dirty=false,current='',previousImage='',tail=Promise.resolve(),queued=0,tabSignature='',currentTabId=null,noPage=false;
 function renderTabs(status){
   const tabs=Array.isArray(status.tabs)?status.tabs:[],signature=JSON.stringify([tabs,status.activeTabId]);if(signature===tabSignature)return;tabSignature=signature;
   const list=document.querySelector('#tabs');list.replaceChildren();
@@ -155,7 +163,7 @@ function renderTabs(status){
     close.className='tab-close';close.textContent='×';close.setAttribute('aria-label',labels.viewerCloseTab.replace('{title}',()=>title));close.onclick=()=>{dirty=false;send({op:'tab-close',tabId:tab.tabId});};item.append(select,close);list.append(item);
   }
 }
-function ended(){active=false;showMessage('viewerEnded');document.querySelectorAll('button,input').forEach(x=>x.disabled=true);image.removeAttribute('src');if(previousImage)URL.revokeObjectURL(previousImage);}
+function ended(){active=false;showMessage('viewerEnded');empty.hidden=true;document.querySelectorAll('button,input').forEach(x=>x.disabled=true);image.removeAttribute('src');if(previousImage)URL.revokeObjectURL(previousImage);}
 async function call(path,opts={}){const r=await fetch(path,{cache:'no-store',credentials:'same-origin',...opts});if([403,410].includes(r.status)){ended();throw Error();}if(!r.ok)throw Error();return r;}
 // Metadata updates do not pace the image: each visible viewer pulls the latest
 // available frame, with at most one request/decode in flight.
@@ -193,6 +201,10 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden)clearPage()
 async function update(){if(!active)return;if(!document.hidden)try{
   const status=await (await call('status',{headers:{'x-viewer-language':labels.language}})).json(),nextTabId=status.activeTabId??null;updateLanguage(status.ui);
   if(nextTabId!==currentTabId){clearPage();dirty=false;currentTabId=nextTabId;void pull();}
+  const isEmpty=status.activeTabId===null&&Array.isArray(status.tabs)&&status.tabs.length===0;
+  if(isEmpty&&(!noPage||messageKey==='viewerUnavailable'))showMessage('viewerNoTabs');
+  else if(noPage&&!isEmpty)showMessage('viewerStarting');
+  noPage=isEmpty;reload.disabled=noPage;empty.hidden=!noPage;image.hidden=hint.hidden=noPage;
   current=status.url||'';if(!dirty)field.value=current;renderTabs(status);
 }catch{if(active)showMessage('viewerUnavailable');}if(active)setTimeout(update,450);}
 function send(payload){if(!active||queued>=24)return;
@@ -203,9 +215,9 @@ function send(payload){if(!active||queued>=24)return;
   queued++;tail=tail.then(()=>call('control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})).catch(()=>{if(active)showMessage('viewerActionFailed');}).finally(()=>queued--);}
 field.oninput=()=>dirty=true;field.onblur=()=>{if(dirty){dirty=false;field.value=current;}};
 field.onkeydown=e=>{if(e.key==='Escape'){e.preventDefault();dirty=false;field.value=current;field.blur();}};
-document.querySelector('form').onsubmit=e=>{e.preventDefault();const url=field.value;dirty=false;send({op:'navigate',url});};
+document.querySelector('form').onsubmit=e=>{e.preventDefault();const url=field.value;dirty=false;send({op:'navigate',url,...(noPage?{newTab:true}:{})});};
 document.querySelector('form button:not([type])').onmousedown=e=>e.preventDefault();
-document.querySelector('#reload').onclick=()=>send({op:'reload'});
+reload.onclick=()=>{if(!noPage)send({op:'reload'});};
 document.querySelector('#new-tab').onclick=()=>{dirty=false;send({op:'tab-create'});};
 function point(e){const b=image.getBoundingClientRect();return {x:Math.min(1,Math.max(0,(e.clientX-b.left)/b.width)),y:Math.min(1,Math.max(0,(e.clientY-b.top)/b.height))};}
 image.onclick=e=>{image.focus();send({op:'input',action:'click',...point(e)});};

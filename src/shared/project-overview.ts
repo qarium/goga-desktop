@@ -33,7 +33,24 @@ export interface OverviewDirectory {
   entries: OverviewEntry[];
   truncated: boolean;
 }
-export type OverviewFile = ProjectDocument;
+/** Inclusive whole-preview budget. Editing is governed separately by the document service. */
+export const OVERVIEW_WHOLE_BYTES = 20 * 1024 * 1024;
+export const OVERVIEW_PAGE_BYTES = 64 * 1024;
+export type OverviewFile = ProjectDocument & { readOnly?: true; paged?: { size: number } };
+export type OverviewPageAnchor = "start" | "end";
+export type OverviewSearchDirection = "forward" | "backward";
+/** Exclusive end; both coordinates are file byte offsets, not JS string indices. */
+export interface OverviewMatch { start: number; end: number }
+/** A continuation is a cursor, never evidence that the query was absent. */
+export type OverviewSearchResult = OverviewMatch | { resumeFrom: number } | null;
+export interface OverviewPage extends OverviewMatch { size: number; text: string }
+export const overviewPageVersionSchema = z.string().regex(/^[a-f0-9]{64}$/);
+export const overviewOffsetSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+export const overviewPageAnchorSchema = z.enum(["start", "end"]);
+export const overviewSearchDirectionSchema = z.enum(["forward", "backward"]);
+export const overviewSearchQuerySchema = z.string().min(1).max(1024).refine(
+  (q) => !/[\uD800-\uDFFF]/u.test(q),
+);
 
 export const overviewFileActionRequestSchema = z.discriminatedUnion("kind", [
   z

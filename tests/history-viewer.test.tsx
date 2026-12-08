@@ -401,3 +401,15 @@ it("expands the loaded artifact without another host read or Markdown remount", 
   expect(screen.getByRole("heading", { name: "alpha" })).toBe(heading);
   expect(api.readHistoryArtifact.mock.calls.length).toBe(readCount);
 });
+
+it("closes an unsupported artifact without leaving its entry and can reopen it", async () => {
+  render(<ProjectHistory project={project} />);
+  await openEntry("alpha");
+  const select = () => screen.getByRole("button", { name: "Файл image.png" });
+  fireEvent.click(select());
+  const close = screen.getByRole("button", { name: "Закрыть файл .goga/history/2026/alpha/image.png" });
+  fireEvent.click(close);
+  expect(screen.queryByText("Двоичный файл")).toBeNull();
+  fireEvent.click(select());
+  expect(screen.getByText("Двоичный файл")).toBeTruthy();
+});

@@ -232,3 +232,22 @@ it("bridges file text paths and prepared paste through actual preload with exact
     decisions,
   );
 });
+
+it("binds paged preview and literal content search to validated scope, path, generation and offsets", async () => {
+  const handlers = new Map<string, Function>();
+  const service = { readOverviewPage: vi.fn(), searchOverviewFile: vi.fn(async () => ({resumeFrom: 6 * 1024 * 1024})) };
+  registerIPC({handle: (k:string,f:Function) => handlers.set(k,f)} as any, {service,window:{webContents:{id:1}},shellURL:"file:///app/index.html"} as any);
+  const event = { sender: { id: 1 }, senderFrame: { url: "file:///app/index.html", parent: null } };
+  const v = "a".repeat(64);
+  const get = handlers.get("goga:read-overview-page")!, find = handlers.get("goga:search-overview-file")!;
+  expect(() => get(event, "p", "../outside", v, 0, "start")).toThrow();
+  expect(() => get(event, "p", "log", "missing", 0, "start")).toThrow();
+  expect(() => get(event, "p", "log", v, -1, "end")).toThrow();
+  expect(() => find(event, "p", "log", v, "", 0, "forward")).toThrow();
+  expect(() => find(event, "p", "log", v, "x".repeat(1025), 0, "forward")).toThrow();
+  expect(() => find(event, "p", "log", v, "x", 0, "wrong")).toThrow();
+  await get(event, "p", "log", v, 128, "end");
+  await expect(find(event, "p", "log", v, "trace", 22 * 1024 * 1024, "backward")).resolves.toEqual({resumeFrom: 6 * 1024 * 1024});
+  expect(service.readOverviewPage).toHaveBeenCalledExactlyOnceWith("p", "log", v, 128, "end");
+  expect(service.searchOverviewFile).toHaveBeenCalledExactlyOnceWith("p", "log", v, "trace", 22 * 1024 * 1024, "backward");
+});

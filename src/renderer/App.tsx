@@ -35,7 +35,7 @@ import {canRestoreRunDashboard} from "./run-dashboard-state";
 import {dashboardRecoveryAllowed} from "../shared/dashboard-connection";
 import { TopicRemovalProvider, TopicRemovalPopup, useTopicRemovalController } from "./TopicRemovalController";
 import { useDashboardViewport } from "./useDashboardViewport";
-import { Boxes, FolderOpen, SquareTerminal, Layers } from "lucide-react";
+import { Settings as SettingsIcon, FolderOpen, SquareTerminal, Layers } from "lucide-react";
 import { NotificationBell } from "./notifications/Notifications";
 import { useNotifications } from "./notifications/useNotifications";
 import { ProjectOverview } from "./overview/ProjectOverview";
@@ -2666,17 +2666,18 @@ export function App() {
                 disabled={settingsBusy}
                 onClick={() => {if (page!=="overview") navigate(() => setPage("overview"));}}
               >
-                <Boxes size={16} aria-hidden="true" />{msg("shell.overview")}</button>
+                <FolderOpen size={16} aria-hidden="true" />{msg("shell.overview")}</button>
             )}
             {project && (
               <button
                 type="button"
                 className="topics-nav"
+                aria-label={msg("project.projectSettings")}
                 aria-pressed={page === "project-settings"}
                 disabled={settingsBusy}
                 onClick={() => {if (page!=="project-settings") navigate(() => setPage("project-settings"));}}
               >
-                <FolderOpen size={16} aria-hidden="true" />{msg("shell.project2")}</button>
+                <SettingsIcon size={16} aria-hidden="true" />{msg("shell.project2")}</button>
             )}
             {project && window.goga.terminal && (
               <button

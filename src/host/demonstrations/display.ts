@@ -1,7 +1,7 @@
 import { t } from "../../shared/i18n";
 import { randomUUID } from "node:crypto";
 import { createLiveView } from "./live-view.cjs";
-import { trackPage } from "./navigation.cjs";
+import { trackPage, typedURL } from "./navigation.cjs";
 import type { PipeTarget } from "./transport.cjs";
 
 type Page = {
@@ -34,9 +34,12 @@ function cleanTitle(raw: unknown) {
 // never leave this host-owned catalogue; aliases are unique to this one show.
 export async function createPageDisplay(
   pipe: PipeTarget,
-  initialId: string,
+  initialId: string | null,
   onLost: () => void,
 ) {
+  // Embedded Electron starts with no page and keeps running when all of its
+  // windows are gone. The system-browser path retains its startup page policy.
+  const tabless = initialId === null;
   let current: Page | undefined,
     tabs: Tab[] = [],
     neighborIndex = 0,
@@ -149,10 +152,10 @@ export async function createPageDisplay(
     requireOpen();
     await bind(id);
   }
-  async function newPage() {
+  async function newPage(url = "about:blank") {
     requireOpen();
     const result = (await pipe.command("Target.createTarget", {
-      url: "about:blank",
+      url,
     })) as { targetId?: string };
     requireOpen();
     await catalogue();
@@ -160,14 +163,21 @@ export async function createPageDisplay(
       throw unavailable();
     await activate(result.targetId);
   }
+  async function handleEmptyCatalogue() {
+    if (!tabless) {
+      await newPage();
+      return;
+    }
+    const previous = current;
+    current = undefined;
+    neighborIndex = 0;
+    retire(previous);
+  }
   async function recover() {
     requireOpen();
     const page = current;
     if (page && !page.lost && tabs.some((tab) => tab.id === page.id)) return;
-    if (!tabs.length) {
-      await newPage();
-      return;
-    }
+    if (!tabs.length) return handleEmptyCatalogue();
     // The right neighbor now occupies the removed tab's old index; if it was
     // the last tab, use the nearest tab to the left. Browser target lists are
     // snapshots: make a second finite sweep for pages created during the first.
@@ -190,10 +200,7 @@ export async function createPageDisplay(
         }
       }
       await catalogue();
-      if (!tabs.length) {
-        await newPage();
-        return;
-      }
+      if (!tabs.length) return handleEmptyCatalogue();
       if (tabs.every((tab) => attempted.has(tab.id))) throw failure;
     }
     // Further new pages are not proven unavailable. Yield a bounded task rather
@@ -248,7 +255,8 @@ export async function createPageDisplay(
   try {
     await run(async () => {
       await catalogue();
-      await bind(initialId);
+      if (initialId !== null) await bind(initialId);
+      else await recover();
     });
   } catch (error) {
     await close();
@@ -304,7 +312,16 @@ export async function createPageDisplay(
           ? cleanURL(current.navigation?.url)
           : null;
       },
-      navigate: (url: string) => selected().navigation!.navigate(url),
+      async navigate(url: string, newTab = false) {
+        if (tabless && (newTab || !current)) {
+          // Validate before opening anything. Create a dedicated tab even if
+          // a CDP agent opens its own page while the address is being submitted.
+          const address = typedURL(url);
+          await run(() => newPage(address));
+          return;
+        }
+        await selected().navigation!.navigate(url);
+      },
       close,
     },
     refreshTabs: () =>

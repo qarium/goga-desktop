@@ -115,6 +115,43 @@ it("refuses binary and oversized content without corrupting bytes", async () => 
   await expect(files.readOverviewFile(root, "bin")).rejects.toThrow();
   await expect(files.readOverviewFile(root, "large")).rejects.toThrow(/МиБ/);
 });
+it("opens complete Overview previews through 20 MiB without raising save or assistant limits", async () => {
+  const { HostService } = await import("../src/host/service");
+  const { DesktopStateStore } = await import("../src/host/desktop-state");
+  const root = await setup();
+  const project = root + "/project";
+  await mkdir(root + "/home");
+  await mkdir(project);
+  const store = new DesktopStateStore(root + "/home", root + "/data");
+  await store.addProject({ id: "p", name: "Fixture", path: project });
+  const host = new HostService({ home: root + "/home", dataDir: root + "/data" });
+  const mib = 1024 * 1024, name = "pytest.log", target = project + "/" + name;
+  try {
+    for (const bytes of [mib, mib + 1, 20 * mib]) {
+      const text = "Ж".repeat(Math.floor(bytes / 2)) + "x".repeat(bytes % 2);
+      await writeFile(target, text);
+      const document = await host.readOverviewFile("p", name);
+      expect(document.text === text).toBe(true);
+      expect(document.readOnly).toBe(bytes > mib ? true : undefined);
+      if (bytes > mib) {
+        await expect(host.saveOverviewFile("p", name, "replacement", document.version)).rejects.toThrow(/1 МиБ/);
+        await expect(host.readOverviewFile("p", name, "document")).rejects.toThrow(/1 МиБ/);
+        expect(await stat(target).then(s => s.size)).toBe(bytes);
+      } else {
+        await host.saveOverviewFile("p", name, "editable", document.version);
+        expect(await readFile(target, "utf8")).toBe("editable");
+      }
+    }
+    const size = 20 * mib + 1;
+    await writeFile(target, Buffer.alloc(size, 65));
+    const doc = await host.readOverviewFile("p", name);
+    expect(doc).toMatchObject({ text: "", paged: { size }, readOnly: true });
+    await expect(host.saveOverviewFile("p", name, "short", doc.version)).rejects.toThrow(/1 МиБ/);
+    await expect(host.readOverviewFile("p", name, "document")).rejects.toThrow(/1 МиБ/);
+  } finally {
+    await host.dispose();
+  }
+});
 it("binds Host file methods to a registered primary project and refuses unknown owners", async () => {
   const { HostService } = await import("../src/host/service");
   const { DesktopStateStore } = await import("../src/host/desktop-state");
@@ -188,4 +225,97 @@ it("marks a search incomplete when the total entry budget is exhausted", async (
   const result = await files.searchOverviewFiles(root, "", "does-not-exist");
   expect(result.entries).toEqual([]);
   expect(result.truncated).toBe(true);
+});
+
+it("seeks and searches a large pytest.log, retaining UTF-8 characters and CRLF at page and scan boundaries", async () => {
+  const root = await setup(), path = "pytest.log";
+  const page = 64 * 1024, scan = 256 * 1024, size = 22 * 1024 * 1024;
+  const bytes = Buffer.alloc(size, 0x61);
+  bytes.write("雪", page - 1);
+  bytes.write("\r\n", 2 * page - 2);
+  const query = "💥 ОШИБКА", last = size - Buffer.byteLength(query);
+  bytes.write(query, scan - 2);
+  bytes.write(query, last);
+  const split = 16 * 1024 * 1024 - 1;
+  const boundaryQuery = "грань🪄";
+  bytes.write(boundaryQuery, split);
+  const revSplit = size - 16 * 1024 * 1024 - 1, revNeedle = "обратно🎯";
+  bytes.write(revNeedle, revSplit);
+  await writeFile(root + "/" + path, bytes);
+  const {version} = await files.readOverviewPreview(root, path);
+  const at = (offset: number, anchor: "start" | "end") => files.readOverviewPage(root, path, version, offset, anchor);
+  const first = await at(0, "start"), next = await at(first.end, "start"), follow = await at(next.end, "start");
+  expect(first.end).toBe(page - 1);
+  expect(next.start).toBe(first.end); expect(next.text.startsWith("雪")).toBe(true);
+  expect(follow.start).toBe(next.end); expect(follow.text.startsWith("\r\n")).toBe(true);
+  expect(Buffer.from(first.text + next.text + follow.text).equals(bytes.subarray(0, follow.end))).toBe(true);
+  const end = await at(size, "end"), prev = await at(end.start, "end");
+  expect(end.text.endsWith(query)).toBe(true); expect(end.end).toBe(size); expect(prev.end).toBe(end.start);
+  const step = (q: string, from: number, direction: "forward" | "backward") => files.searchOverviewFile(root, path, version, q, from, direction);
+  const find = async (from: number, direction: "forward" | "backward") => {
+    let result = await step(query, from, direction);
+    while (result && "resumeFrom" in result) result = await step(query, result.resumeFrom, direction);
+    return result;
+  };
+  const window = 16 * 1024 * 1024;
+  expect(await step(boundaryQuery, 0, "forward")).toEqual({start:split,end:split+Buffer.byteLength(boundaryQuery)});
+  // Candidate starts precisely one byte before the backwards continuation. The
+  // second call still sees the trailing bytes on the already scanned side.
+  expect(await step(revNeedle, size, "backward")).toEqual({resumeFrom:revSplit+1});
+  expect(await step(revNeedle, revSplit+1, "backward")).toEqual({start:revSplit,end:revSplit+Buffer.byteLength(revNeedle)});
+  expect(await step(query, scan-1, "forward")).toEqual({resumeFrom: scan - 1 + window});
+  expect(await step("absent", size, "backward")).toEqual({resumeFrom: size - window});
+  expect(await step("absent", size - window, "backward")).toBeNull();
+  expect(await step("absent", 0, "forward")).toEqual({resumeFrom: window});
+  expect(await step("absent", window, "forward")).toBeNull();
+  expect(await find(0, "forward")).toEqual({start:scan-2,end:scan-2+Buffer.byteLength(query)});
+  expect(await find(scan-1, "forward")).toEqual({start:last,end:size});
+  expect(await find(last, "backward")).toEqual({start:scan-2,end:scan-2+Buffer.byteLength(query)});
+  expect(await find(last+1, "forward")).toBeNull();
+  expect(await find(size, "backward")).toEqual({start:last,end:size});
+  expect((await at(last, "start")).text).toBe(query);
+  await expect(files.searchOverviewFile(root,path,version,"absent",window,"forward",AbortSignal.abort())).rejects.toThrow();
+  await expect(at(size+1, "start")).rejects.toThrow();
+  await symlink(root + "/" + path, root + "/sym");
+  await expect(files.readOverviewPage(root, "sym", version, 0, "start")).rejects.toThrow();
+  await writeFile(root + "/" + path, "replacement");
+  await expect(at(0, "start")).rejects.toThrow();
+  await expect(find(0, "forward")).rejects.toThrow();
+});
+
+it("physically stops a search already reading the file (not just its pending UI promise)", async () => {
+  const { open } = await import("node:fs/promises");
+  const { findText } = await import("../src/host/overview-text-paging");
+  const root = await setup(), path = root + "/pytest.log", size = 2 * 1024 * 1024;
+  await writeFile(path, Buffer.alloc(size, 65));
+  const fd = await open(path, "r"), controller = new AbortController();
+  let reads = 0;
+  const tracked = {
+    async read(buffer: Buffer, offset: number, length: number, position: number) {
+      const result = await fd.read(buffer, offset, length, position);
+      if (++reads === 2) controller.abort(Error("panel closed"));
+      return result;
+    },
+  };
+  try {
+    await expect(findText(tracked as typeof fd, size, "missing", 0, "forward", controller.signal))
+      .rejects.toThrow("panel closed");
+    expect(reads).toBe(2);
+  } finally { await fd.close(); }
+});
+
+it("never decodes corrupt binary data as a valid page, and invalidates old large-file snapshots", async () => {
+  const { open } = await import("node:fs/promises");
+  const root = await setup(), name = "pytest.log", path = root + "/" + name, size = 21 * 1024 * 1024;
+  const bytes = Buffer.alloc(size, 0x61);
+  bytes.writeUInt8(0xff, size - 2);
+  await writeFile(path, bytes);
+  const doc = await files.readOverviewPreview(root, name);
+  await expect(files.readOverviewPage(root, name, doc.version, size, "end")).rejects.toThrow(/UTF-8/);
+  const handle = await open(path, "r+");
+  try { await handle.write(Buffer.from("OK"), 0, 2, size - 2); }
+  finally { await handle.close(); }
+  await expect(files.searchOverviewFile(root, name, doc.version, "OK", 0, "forward")).rejects.toThrow();
+  const fresh = await files.readOverviewPreview(root, name);
+  expect((await files.readOverviewPage(root, name, fresh.version, size, "end")).text.endsWith("OK")).toBe(true);
 });

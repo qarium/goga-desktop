@@ -877,7 +877,7 @@ async function fixture() {
       "document.body.innerText.includes('План не найден. Выберите существующий файл плана.')",
     );
     await shot("build-missing-ready");
-    await cacheRoundtrip("missing", "Проект");
+    await cacheRoundtrip("missing", "Настройки проекта");
     await ev(
       "document.querySelector('.scroll-area').scrollTop=document.querySelector('.scroll-area').scrollHeight",
     );
@@ -909,7 +909,7 @@ async function fixture() {
     releaseContext();
     await ready();
     await shot("build-error");
-    await cacheRoundtrip("error", "Проект");
+    await cacheRoundtrip("error", "Настройки проекта");
     await click("Повторить загрузку");
     await ready();
     assert.equal(
@@ -969,7 +969,7 @@ async function fixture() {
     await ready();
     await shot("pipeline-ready");
     await input(".launch-panel textarea", "Retained launch draft");
-    await click("Проект");
+    await click("Настройки проекта");
     await ready();
     await shot("both-tabs-home");
     await click("Новый запуск");
@@ -982,7 +982,7 @@ async function fixture() {
     await ready();
     await shot("both-tabs-build");
     for (const [label, away] of [
-      ["project", "Проект"],
+      ["project", "Настройки проекта"],
       ["topics", "Топики"],
       ["launch", "Новый запуск"],
       ["settings", "settings"],
@@ -1131,7 +1131,7 @@ async function fixture() {
       "Retained launch draft",
     );
     await shot("pipeline-retry-ready");
-    await click("Проект");
+    await click("Настройки проекта");
     await ready();
     let releaseCatalog = gate("list-project-pipelines");
     await click("Конвейеры");
@@ -1219,7 +1219,7 @@ async function fixture() {
       "original context dispatched",
     );
     const pendingStarted = buildCounts();
-    await click("Проект");
+    await click("Настройки проекта");
     releasePending();
     await waitHost(
       () => report.readCompletions.length >= completionsBefore + 2,
@@ -1346,7 +1346,7 @@ async function fixture() {
     releaseCreateBoard();
     await ready();
     await createShot("clean-refresh-error", []);
-    await click("Проект");
+    await click("Настройки проекта");
     await ready();
     releaseCreateBoard = gate(
       "read-topic-board",

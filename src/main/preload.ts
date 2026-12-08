@@ -260,6 +260,7 @@ const api: DesktopAPI = {
   ensureTopicContext: (identity) => invoke("ensure-topic-context", identity),
   resolveTopicContext: (ref) => invoke("resolve-topic-context", ref),
   resolveTopicConflictContext: (ref) => invoke("resolve-topic-conflict-context", ref),
+  copyProjectPath: (projectId) => invoke("copy-project-path", projectId),
   copyTopicContextPath: (ref) => invoke("copy-topic-context-path", ref),
   checkTopicContextReadiness: (ref) =>
     invoke("check-topic-context-readiness", ref),
@@ -318,6 +319,10 @@ const api: DesktopAPI = {
   stopOverviewNavigation: lease => invoke("stop-overview-navigation", lease),
   overviewDefinition: (scope, lease, docs, file, point) => invoke("overview-definition", scope, lease, docs, file, point),
   readOverviewFile: (scope, path) => invoke("read-overview-file", scope, path),
+  readOverviewPage: (scope, path, version, offset, anchor) =>
+    invoke("read-overview-page", scope, path, version, offset, anchor),
+  searchOverviewFile: (scope, path, version, query, from, direction) =>
+    invoke("search-overview-file", scope, path, version, query, from, direction),
   saveOverviewFile: (scope, path, text, version) =>
     invoke("save-overview-file", scope, path, text, version),
   createOverviewEntry: (scope, path, kind, text) =>

@@ -17,6 +17,7 @@ import {
   unlink,
 } from "node:fs/promises";
 import path from "node:path";
+import { normalizeTopicBranch as normalize, topicNameError } from "../shared/topic-name";
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
 import type { Project } from "../shared/types";
@@ -59,12 +60,7 @@ const sameIdentity = (a: TopicContextIdentity, b: TopicContextIdentity) =>
   a.year === b.year &&
   a.topic === b.topic &&
   a.branch === b.branch;
-const normalize = (name: string) =>
-  name
-    .toLowerCase()
-    .replace(/[^\x00-\x7f]/g, "")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
+
 /** Goga recognizes a current topic by its directory, even without a todo or
  * commit. Git does not carry empty directories when creating a clone. Call
  * only after resolving this owner and its currently checked-out branch. */
@@ -757,8 +753,8 @@ export class CloneManager {
   ): Promise<WorktreeRecord> {
     const request = createSchema.parse(input),
       topic = normalize(request.branch);
-    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(topic) || topic.length > 180)
-      throw Error(tr("host.theBranchNameDoesNotFormAValidTopic"));
+    const nameError = topicNameError(request.branch);
+    if (nameError) throw Error(tr(nameError));
     const identity = {
       projectId: project.id,
       year: request.year,

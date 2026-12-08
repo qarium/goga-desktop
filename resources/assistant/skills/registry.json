@@ -23,6 +23,11 @@
       "when": "Investigate or resolve a specific Git conflict in a project or topic",
       "relatedSources": ["git-conflict"],
       "dependencies": []
+    },
+    {
+      "id": "goga-demonstration",
+      "when": "Use the current Desktop demonstration browser",
+      "dependencies": []
     }
   ]
 }

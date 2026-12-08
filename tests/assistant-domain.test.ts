@@ -2120,6 +2120,261 @@ const claudeAccount = {
   claudeNativeAccountId: LEGACY_CLAUDE_ACCOUNT_ID,
 };
 
+it.each([
+  [claudeAccount, true], [claudeAccount, false], [customClaude, true], [customClaude, false],
+] as const)(
+  "uses stock $0.auth without Desktop tools and applies only the exact Bash vote ($1)",
+  async (connection, approve) => {
+  const scope = copy("native-owner");
+  const stats = await lstat(dir, { bigint: true });
+  const physical = { path: dir, dev: stats.dev, ino: stats.ino };
+  const endpoint = "ws://127.0.0.1:30123/devtools/browser/" + "a".repeat(48);
+  const secret = "fixture-native-project-secret-67e";
+  const demo = { endpoint, port: 30123, playwright: join(dir, "playwright.js"), node: "/test/node" };
+  const detail = 'Working directory: ' + JSON.stringify(dir) + '\n\nprintf demo';
+  const plainResponse = '{"answer":"This is literal JSON, not a Desktop envelope."}';
+  const ask = vi.fn<AgentTransport["ask"]>(async (_profile, prompt, history, signal, tools, workdir) => {
+    expect(tools).toBeUndefined();
+    expect(workdir).toEqual(physical);
+    expect(prompt.claudeNative?.workspace.demo).toEqual(demo);
+    expect(prompt.claudeNative?.workspace.env).toEqual({ FIXTURE: secret });
+    const encoded = await encodeAssistantACPPrompt(prompt, history, signal);
+    expect(JSON.stringify(encoded)).not.toContain(endpoint);
+    expect(JSON.stringify(encoded)).not.toContain(secret);
+    const request = new AbortController();
+    const native = prompt.claudeNative!;
+    expect(await native.approve({ label: "bash", bashPreview: "command", detail: detail + secret, mutates: true },
+      request.signal)).toBe(false);
+    // The pinned adapter announces the tool before it supplies rawInput.
+    native.tool({ toolCallId: "native-bash-1", name: "bash", state: "running" });
+    native.tool({ toolCallId: "native-bash-1", name: "bash", state: "running", argument: "printf demo" });
+    const accepted = await native.approve({ label: "bash", bashPreview: "command", detail, mutates: true },
+      request.signal);
+    expect(accepted).toBe(approve);
+    native.tool({ toolCallId: "native-bash-1", name: "bash", state: accepted ? "completed" : "cancelled",
+      ...(accepted && { result: "demo " + secret, exitCode: 0 }) });
+    request.abort();
+    return plainResponse;
+  });
+  const domain = new AssistantDomain(dir, crypto, async () => "native-owner", {
+    ask, supportsClaudeStockWorkspace: true, supportsClaudeCustomStockWorkspace: true, supportsUserQuestions: true,
+    probe: async () => ({ available: true, message: "ok" }),
+  }, undefined, undefined, undefined, undefined, async () => physical, undefined,
+  { prepare: vi.fn(), execute: vi.fn() }, undefined, async () => true, undefined, {
+    shell: async () => ({ env: { FIXTURE: secret }, secrets: [secret] }), demo: async () => demo,
+  });
+  try {
+    const profile = await domain.saveConnection(connection);
+    const chat = await domain.open(scope, profile.id);
+    expect(connection.auth === "claude-account" ? chat.claudeLiveActions : chat.claudeLiveDiagnostics).toBe(true);
+    const pending = domain.send(chat.handle, chat.generation, input("Use the demonstration."), randomUUID());
+    const grant = await vi.waitFor(async () => {
+      const [card] = await domain.permissions(chat.handle, chat.generation);
+      expect(card).toMatchObject({ label: "bash", detail, bashPreview: "command", mutates: true });
+      return card;
+    });
+    await domain.decide(chat.handle, chat.generation, grant.id, approve);
+    const result = await pending;
+    expect(result.messages.at(-1)).toMatchObject({
+      text: plainResponse, toolActivity: [expect.objectContaining({ name: "bash", state: approve ? "completed" : "cancelled",
+        argument: "printf demo",
+        ...(approve && { receipt: expect.stringContaining('"output":"demo [redacted]"') }) })],
+    });
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(JSON.stringify(result)).not.toContain(endpoint);
+  } finally { domain.dispose(); }
+});
+
+it("keeps safe native file outcomes and qualified skill names after reopening, not documents or tool instructions", async () => {
+  const scope = copy("native-activity");
+  const { dev, ino } = await lstat(dir,{bigint:true});
+  const ask:AgentTransport["ask"] = async(_profile,wire) => {
+    const tool=wire.claudeNative!.tool;
+    tool({toolCallId:"skill",name:"skill",state:"running"});
+    tool({toolCallId:"skill",name:"skill",state:"completed",argument:"other-plugin:diagram-skill",result:"PRIVATE INSTRUCTIONS"});
+    tool({toolCallId:"write",name:"file.edit",state:"running",argument:"diagram.html"});
+    tool({toolCallId:"write",name:"file.edit",state:"failed",nativeFileTool:"Write",fileReason:"outside-workspace",result:"PRIVATE HTML /private/tmp/other/diagram.html"});
+    tool({toolCallId:"edit",name:"file.edit",state:"failed",nativeFileTool:"Edit",fileReason:"invalid-input",result:"PRIVATE MISSING INPUT"});
+    tool({toolCallId:"ok",name:"file.edit",state:"completed",argument:"docs/diagram.html",result:"PRIVATE WRITTEN HTML"});
+    return "Done.";
+  };
+  const domain = new AssistantDomain(dir,crypto,async()=>"native-activity",{
+    ask,supportsClaudeCustomStockWorkspace:true,supportsUserQuestions:true,probe:async()=>({available:true,message:"ok"}),
+  },undefined,undefined,undefined,undefined,async()=>({path:dir,dev,ino}),undefined,
+    {prepare:vi.fn(),execute:vi.fn()},undefined,undefined,undefined,{shell:async()=>({env:{},secrets:[]}),demo:async()=>undefined});
+  try {
+    const profile=await domain.saveConnection(customClaude), chat=await domain.open(scope,profile.id);
+    await domain.send(chat.handle,chat.generation,input("Check the file changes."));
+    const rows=(await domain.open(scope,profile.id)).messages.at(-1)?.toolActivity ?? [];
+    expect(rows).toHaveLength(4);
+    expect(rows[0]).toMatchObject({name:"skill",argument:"other-plugin:diagram-skill",state:"completed"});
+    expect(rows[0].receipt).toBeUndefined();
+    expect(JSON.parse(rows[1].receipt!)).toEqual({operation:"file.edit",tool:"Write",path:"diagram.html",reason:"outside-workspace"});
+    expect(JSON.parse(rows[2].receipt!)).toEqual({operation:"file.edit",tool:"Edit",reason:"invalid-input"});
+    expect(JSON.parse(rows[3].receipt!)).toEqual({operation:"file.edit",path:"docs/diagram.html",completed:true});
+    expect(JSON.stringify(rows)).not.toMatch(/PRIVATE|private\/tmp/);
+  } finally {domain.dispose();}
+});
+
+it("retains a native Bash failure without inventing its command or exit status", async () => {
+  const scope = copy("native-failed-bash"), secret = "synthetic-diagnostic-marker";
+  const { dev, ino } = await lstat(dir, { bigint: true });
+  const ask: AgentTransport["ask"] = async (_profile, wire) => {
+    const report = wire.claudeNative!.tool;
+    report({ toolCallId: "before-input", name: "bash", state: "running" });
+    report({ toolCallId: "before-input", name: "bash", state: "failed", result: "Invalid input " + secret });
+    report({ toolCallId: "exit-only", name: "bash", state: "failed", exitCode: 17 });
+    report({ toolCallId: "no-evidence", name: "bash", state: "failed" });
+    return "Done.";
+  };
+  const domain = new AssistantDomain(dir, crypto, async () => "native-failed-bash", {
+    ask, supportsClaudeCustomStockWorkspace: true, supportsUserQuestions: true,
+    probe: async () => ({ available: true, message: "ok" }),
+  }, undefined, undefined, undefined, undefined, async () => ({path:dir, dev, ino}), undefined,
+  { prepare: vi.fn(), execute: vi.fn() }, undefined, undefined, undefined, {
+    shell: async () => ({ env:{}, secrets:[secret] }), demo: async () => undefined,
+  });
+  try {
+    const connection = await domain.saveConnection(customClaude);
+    const chat = await domain.open(scope, connection.id);
+    await domain.send(chat.handle, chat.generation, input("Check the recorded result."));
+    const saved = await domain.open(scope, connection.id);
+    const rows = saved.messages.at(-1)?.toolActivity ?? [];
+    expect(rows.map(r => [r.name,r.state])).toEqual(Array(3).fill(["bash","failed"]));
+    const receipt = (i: number) => rows[i].receipt && JSON.parse(rows[i].receipt!);
+    expect(receipt(0)).toEqual({operation:"bash", workingDirectory:dir, output:"Invalid input [redacted]"});
+    expect(receipt(1)).toMatchObject({operation:"bash",workingDirectory:dir,exitCode:17});
+    expect(receipt(1)).not.toHaveProperty("command");
+    expect(receipt(2)).toBeUndefined();
+    expect(JSON.stringify(rows)).not.toContain(secret);
+  } finally { domain.dispose(); }
+});
+
+it("looks up the current show again on each message in the same Claude Custom topic", async () => {
+  const scope = copy("native-demo-owner");
+  const { dev, ino } = await lstat(dir, { bigint: true });
+  const workdir = { path: dir, dev, ino };
+  const started = { endpoint: "ws://127.0.0.1:30123/devtools/browser/" + "a".repeat(48),
+    port: 30123, playwright: join(dir, "core.js"), node: "/test/node" };
+  const demo = vi.fn<() => Promise<typeof started | { unavailable: "not-open" | "in-use" }>>()
+    .mockResolvedValueOnce({ unavailable: "not-open" }).mockResolvedValueOnce(started).mockResolvedValueOnce({ unavailable: "in-use" });
+  const nativeSession = { ownerKey: "a".repeat(64), sessionId: randomUUID() };
+  const ask = vi.fn<AgentTransport["ask"]>(async (_profile, wire) => {
+    wire.claudeSession!.stage(nativeSession);
+    return "Done.";
+  });
+  const domain = new AssistantDomain(dir, crypto, async () => "native-demo-owner", {
+    ask, supportsClaudeCustomDiagnostics: true, supportsClaudeCustomSessions: true,
+    supportsClaudeCustomStockWorkspace: true, supportsUserQuestions: true,
+    probe: async () => ({ available: true, message: "ok" }),
+  }, undefined, undefined, undefined, undefined, async () => workdir, undefined,
+  { prepare: vi.fn(), execute: vi.fn() }, undefined, undefined, undefined, {
+    shell: async () => ({ env: {}, secrets: [] }), demo,
+  });
+  try {
+    const connection = await domain.saveConnection(customClaude);
+    const chat = await domain.open(scope, connection.id);
+    for (const text of ["First question", "Draw in the demonstration", "Another question"])
+      await domain.send(chat.handle, chat.generation, input(text));
+    const turns = ask.mock.calls.map(([, wire]) => wire);
+    expect(demo.mock.calls).toEqual([[scope], [scope], [scope]]);
+    expect(turns.map(t => t.claudeNative!.workspace.demo)).toEqual([undefined, started, undefined]);
+    expect(turns.map(t => t.claudeNative!.workspace.demoUnavailable)).toEqual(["not-open", undefined, "in-use"]);
+    expect(turns.map(t => t.claudeSession!.previous)).toEqual([undefined, nativeSession, nativeSession]);
+  } finally { domain.dispose(); }
+});
+
+it("budgets and sends only model fields, without inspecting or changing opaque native state", async () => {
+  const { packAssistantConversationContext } = await import("../src/shared/assistant-memory");
+  const p = { ...input("Find the failure"), locale: "ru" as const,
+    attachments: [{ kind: "note", title: "Attached", text: "Actual outcome" }] };
+  const originals = [{ source: 1, role: "user" as const, text: "Keep this earlier decision." }];
+  const secret = "test-private-host-setting";
+  const native = Object.freeze({ dev: 90n, ino: 42n, env: Object.freeze({ VALUE: secret }),
+    get permission() { throw Error("Host-only capabilities must not be read by the model packet"); } });
+  const rich = Object.freeze({ ...p, protectedValues: [secret], runtimeState: native,
+    attachments: [{ ...p.attachments[0], privateHostRecord: native }] });
+  const expected = packAssistantConversationContext(originals, p, { contextWindowTokens: 2000 });
+  const pack = () => packAssistantConversationContext(originals, rich, { contextWindowTokens: 2000 });
+  const serialized = await encodeAssistantACPPrompt(rich, expected, new AbortController().signal, "Guide", pack);
+  expect(JSON.parse(serialized)).toEqual({ sectionGuide: "Guide", language: "ru", intent: p.intent,
+    question: p.question, attachments: p.attachments, conversation: expected });
+  expect(pack()).toEqual(expected);
+  expect(rich.runtimeState).toBe(native);
+  expect(rich.runtimeState.ino).toBe(42n);
+  expect(rich.runtimeState.env.VALUE).toBe(secret);
+});
+
+it("migrates a Claude Custom topic from broker to stock without replay and keeps its project separate", async () => {
+  const project = "ordinary-project", topic = copy(project);
+  const owner = async (s: ScopeRef | null) => typeof s === "string" ? s : s?.contextId ?? "app";
+  const { dev, ino } = await lstat(dir, { bigint: true });
+  const physical = { path: dir, dev, ino };
+  const ask = vi.fn<AgentTransport["ask"]>();
+  const openDomain = (stock: boolean) => new AssistantDomain(dir, crypto, owner, {
+    ask, supportsClaudeCustomDiagnostics: true, supportsClaudeCustomSessions: true,
+    supportsClaudeCustomStockWorkspace: stock, supportsClaudeNativeSessions: true, supportsUserQuestions: true,
+    probe: async () => ({ available: true, message: "ok" }),
+  }, undefined, undefined, undefined, undefined, async () => physical, undefined,
+  { prepare: vi.fn(), execute: vi.fn() }, undefined, undefined, undefined, {
+    shell: async () => ({ env: {}, secrets: [] }), demo: async () => undefined,
+  });
+  const old = { ownerKey: "a".repeat(64), sessionId: randomUUID() };
+  const current = { ownerKey: "b".repeat(64), sessionId: randomUUID() };
+  let d = openDomain(false);
+  try {
+    const connection = await d.saveConnection(customClaude), before = await d.open(topic, connection.id);
+    let conversationId: string | undefined;
+    ask.mockImplementationOnce(async (_p, wire, _memory, _signal, tools) => {
+      expect(wire.claudeNative).toBeUndefined();
+      expect(tools).toBeDefined();
+      conversationId = wire.claudeSession!.binding.conversationId;
+      wire.claudeSession!.stage(old);
+      return '{"answer":"Previous confirmed decision."}';
+    });
+    await d.send(before.handle, before.generation, input("Remember our decision."));
+    d.dispose();
+    d = openDomain(true);
+    const migrated = await d.open(topic, connection.id);
+    expect(migrated.messages.at(-1)?.text).toBe("Previous confirmed decision.");
+    ask.mockImplementationOnce(async (_p, wire, memory, _signal, tools, cwd, question) => {
+      expect(wire.claudeNative?.workspace.workdir).toEqual(physical);
+      expect(cwd).toEqual(physical);
+      expect(wire.claudeNativeWeb).toBeDefined();
+      expect(wire.claudeSession?.binding.conversationId).toBe(conversationId);
+      expect(wire.claudeSession?.previous).toBeUndefined();
+      expect(tools).toBeUndefined();
+      expect(question?.ask).toBeTypeOf("function");
+      expect(JSON.stringify(memory.recent)).toContain("Previous confirmed decision.");
+      wire.claudeSession!.stage(current);
+      return "Now using stock tools.";
+    });
+    expect((await d.send(migrated.handle, migrated.generation, input("Continue."))).messages.at(-1)?.text)
+      .toBe("Now using stock tools.");
+    d.dispose();
+    d = openDomain(true);
+    const reopened = await d.open(topic, connection.id);
+    ask.mockImplementationOnce(async (_p, wire, _memory, _signal, tools) => {
+      expect(tools).toBeUndefined();
+      expect(wire.claudeSession?.previous).toEqual(current);
+      return "Same topic.";
+    });
+    await d.send(reopened.handle, reopened.generation, input("Continue this topic."));
+    const main = await d.open(project, connection.id);
+    expect(main.messages).toEqual([]);
+    ask.mockImplementationOnce(async (_p, wire, _memory, _signal, tools, cwd) => {
+      expect(tools).toBeUndefined();
+      expect(cwd).toEqual(physical);
+      expect(wire.claudeNative?.workspace.workdir).toEqual(physical);
+      expect(wire.claudeSession?.previous).toBeUndefined();
+      expect(wire.claudeSession?.binding.conversationId).not.toBe(conversationId);
+      return "Independent project.";
+    });
+    await d.send(main.handle, main.generation, input("Use the primary project."));
+    expect(ask).toHaveBeenCalledTimes(4);
+  } finally { d.dispose(); }
+});
+
 it("reviews exact native Claude web input in Auto without overlapping a desktop question", async () => {
   const scope = copy("web-owner");
   const query = "synthetic public test query";

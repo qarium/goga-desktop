@@ -1,5 +1,6 @@
 import {
   copyNavigation,
+  navigationProfile,
   verifyNavigationSignatures,
 } from "./navigation/package.mjs";
 import {
@@ -11,6 +12,7 @@ import path from "node:path";
 import {
   copyAssistantModules,
   preserveVendorCode,
+  verifyPackagedPlaywright,
 } from "./assistant-package.mjs";
 import {
   assertLocalKotlinBuild,
@@ -42,10 +44,13 @@ export default async function signLocal(context) {
   const binaries = terminalPackageFiles(app);
   await verifyNativeFiles(binaries, process.arch);
   await copyAssistantModules(app, context.packager.projectDir);
-  const enableNavigation = process.env.GOGA_BUILD_NAVIGATION === "1";
-  const navigation = enableNavigation
-    ? await copyNavigation(app, context.packager.projectDir, process.arch)
-    : [];
+  await verifyPackagedPlaywright(app, context.packager.projectDir);
+  const navigation = await copyNavigation(
+    app,
+    context.packager.projectDir,
+    process.arch,
+    navigationProfile(),
+  );
   if (localKotlin) navigation.push(...(await copyLocalKotlin(context, app)));
   await signAsync({
     ignore: (file) => preserveVendorCode(app, file),
@@ -65,5 +70,5 @@ export default async function signLocal(context) {
       timestamp: "none",
     }),
   });
-  if (enableNavigation) verifyNavigationSignatures(navigation);
+  verifyNavigationSignatures(navigation);
 }

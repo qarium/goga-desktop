@@ -90,6 +90,26 @@ export async function copyPackagedOpenCodeSDK(app, project) {
   }
 }
 
+/** Extra resources silently skip a missing source in electron-builder.
+ * A signed app without the bundled browser client cannot qualify. */
+export async function verifyPackagedPlaywright(app, project) {
+  const root = path.join(app, "Contents", "Resources", "assistant-runtimes", "playwright-core");
+  const invalid = () => Error("Missing or invalid packaged Playwright Core");
+  try {
+    const lock = JSON.parse(await readFile(path.join(project, "package-lock.json"), "utf8"));
+    const pin = lock.packages?.["node_modules/playwright-core"];
+    if (!pin || !/^\d+\.\d+\.\d+$/.test(pin.version) ||
+        await realpath(root) !== root || !(await lstat(root)).isDirectory()) throw invalid();
+    for (const name of ["package.json", "index.js", "lib/coreBundle.js", "lib/utilsBundle.js"]) {
+      const file = path.join(root, name);
+      const stat = await lstat(file);
+      if (!stat.isFile() || !stat.size || await realpath(file) !== file) throw invalid();
+    }
+    const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
+    if (pkg.name !== "playwright-core" || pkg.version !== pin.version) throw invalid();
+  } catch { throw invalid(); }
+}
+
 export async function copyAssistantModules(app, project, arch = process.arch) {
   if (arch !== "arm64") return;
   const root = path.join(app, "Contents", "Resources", "assistant-runtimes");

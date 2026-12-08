@@ -102,6 +102,7 @@ export const demoCommandSchema = z.discriminatedUnion("action", [
       action: z.literal("navigate"),
       ...show,
       url: z.string().min(1).max(8192),
+      newTab: z.literal(true).optional(),
     })
     .strict(),
   z.object({ action: z.literal("reload"), ...show }).strict(),

@@ -150,10 +150,10 @@ async function openBuild() {
 async function mount() {
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   await screen.findByLabelText("Исполняемый файл");
   act(() => focusRun("b"));
-  click("Проект");
+  click("Настройки проекта");
 }
 const values: [string | RegExp, string][] = [
   ["План сборки", "docs/custom.md"],
@@ -219,7 +219,7 @@ it("keeps one clickable build tab and all draft values through Home, Topics, run
   );
   fireEvent.click(screen.getByRole("switch", { name: "Пропустить ревью" }));
   fireEvent.click(field("Разрешить сборку с незакоммиченными контрактами"));
-  for (const destination of ["Проект", "Топики", "run"]) {
+  for (const destination of ["Настройки проекта", "Топики", "run"]) {
     if (destination === "run")
       fireEvent.click(screen.getByRole("tab", { name: /Сборка · main/ }));
     else click(destination);
@@ -289,7 +289,7 @@ it.each(["Закрыть форму сборки", "Отмена"])(
 it("inactive close preserves the current section and respects dirty Home navigation guard", async () => {
   await mount();
   await openBuild();
-  click("Проект");
+  click("Настройки проекта");
   await screen.findByLabelText("Исполняемый файл");
   change("Исполняемый файл", "/changed");
   click(/^Закрыть вкладку Новая сборка · /);
@@ -302,12 +302,12 @@ it("inactive close preserves the current section and respects dirty Home navigat
   click(/^Закрыть вкладку Новая сборка · /);
   click("Не сохранять и перейти");
   expect(screen.queryByRole("tab", { name: /^Новая сборка · / })).toBeNull();
-  expect(screen.getByRole("heading", { name: "Проект" })).toBeTruthy();
+  expect(screen.getByRole("heading", { name: "Настройки проекта" })).toBeTruthy();
 });
 it("guards dirty Home before returning to a draft and keyboard navigates between run and draft tabs", async () => {
   await mount();
   await openBuild();
-  click("Проект");
+  click("Настройки проекта");
   await screen.findByLabelText("Исполняемый файл");
   change("Исполняемый файл", "/changed");
   fireEvent.click(draftTab());

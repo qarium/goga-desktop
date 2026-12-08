@@ -491,6 +491,47 @@ it("passes the selected existing catalog labels as display-only launch metadata"
   });
 });
 
+it("explains an invalid new topic name without submitting or blocking a corrected name", async () => {
+  await setup();
+  fireEvent.click(screen.getByRole("radio", { name: "Создать новый" }));
+  const field = screen.getByLabelText<HTMLInputElement>("Имя нового топика");
+  expect(field.hasAttribute("aria-invalid")).toBe(false);
+  fireEvent.change(field, { target: { value: "feature/bad..name" } });
+  expect(field.getAttribute("aria-invalid")).toBe("true");
+  const error = document.getElementById(field.getAttribute("aria-describedby")!);
+  expect(error?.textContent?.trim()).toBeTruthy();
+  const launch = screen.getByRole("button", { name: "Запустить" });
+  expect(launch).toHaveProperty("disabled", true);
+  fireEvent.click(launch);
+  expect(api.launch).not.toHaveBeenCalled();
+  fireEvent.change(field, { target: { value: "feature/release-1.2" } });
+  expect(field.hasAttribute("aria-invalid")).toBe(false);
+  await waitFor(() => expect(launch).toHaveProperty("disabled", false));
+});
+
+it("replaces spaces in a pasted new topic name without moving the caret or changing task text", async () => {
+  const user = userEvent.setup();
+  await setup();
+  await newBranch();
+  const field = screen.getByLabelText<HTMLInputElement>("Имя нового топика");
+  await user.click(field);
+  field.setSelectionRange(8, 8); // feature/|exact
+  await user.paste("add new ");
+  expect(field.value).toBe("feature/add-new-exact");
+  expect(field.selectionStart).toBe("feature/add-new-".length);
+
+  fireEvent.change(screen.getByLabelText("Что нужно сделать?"), {
+    target: { value: "write new tests" },
+  });
+  await user.click(screen.getByRole("button", { name: "Запустить" }));
+  await user.click(await screen.findByRole("button", { name: "Создать и запустить" }));
+  await waitFor(() => expect(api.launch).toHaveBeenCalledOnce());
+  expect(api.launch.mock.calls[0][0]).toMatchObject({
+    topic: { mode: "new", name: "feature/add-new-exact" },
+    task: "write new tests",
+  });
+});
+
 it("new branch approval captures base, task and ordinary mode only once", async () => {
   await setup();
   await newBranch();

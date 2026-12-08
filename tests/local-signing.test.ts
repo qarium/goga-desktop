@@ -12,6 +12,7 @@ vi.mock("@electron/osx-sign", () => ({ signAsync }));
 vi.mock("../scripts/assistant-package.mjs", async (original) => ({
   ...(await original<Record<string, unknown>>()),
   copyAssistantModules,
+  verifyPackagedPlaywright: vi.fn(async () => {}),
 }));
 vi.mock("../scripts/terminal-native-build.mjs", async (original) => ({
   ...(await original<Record<string, unknown>>()),
@@ -22,7 +23,8 @@ const { copyNavigation, verifyNavigationSignatures } = vi.hoisted(() => ({
   copyNavigation: vi.fn(),
   verifyNavigationSignatures: vi.fn(),
 }));
-vi.mock("../scripts/navigation/package.mjs", () => ({
+vi.mock("../scripts/navigation/package.mjs", async (original) => ({
+  ...(await original<Record<string, unknown>>()),
   copyNavigation,
   verifyNavigationSignatures,
 }));
@@ -90,6 +92,7 @@ it("signs nested bundle without certificate lookup, profiles, timestamp, or new 
     options.app,
     "/fixture/project",
     process.arch,
+    "extended",
   );
   expect(verifyNavigationSignatures).toHaveBeenCalledWith(navigationNative);
   expect(copyAssistantModules).toHaveBeenCalledWith(
@@ -173,15 +176,28 @@ it("refuses to sign when assistant resources fail the integrity check", async ()
   expect(signAsync).not.toHaveBeenCalled();
 });
 
-it("does not copy unqualified navigation runtimes into a normal build", async () => {
+it("signs and verifies the standard Python and Go profile without flags", async () => {
   vi.stubEnv("GOGA_BUILD_NAVIGATION", undefined);
   const { default: signLocal } = await import(hookPath);
   await signLocal(context());
-  expect(copyNavigation).not.toHaveBeenCalled();
-  expect(verifyNavigationSignatures).not.toHaveBeenCalled();
-  expect(signAsync.mock.calls[0][0].binaries).not.toContain(
-    navigationNative[0],
+  expect(copyNavigation).toHaveBeenCalledWith(
+    "/fixture/output/Goga Desktop.app",
+    "/fixture/project",
+    process.arch,
+    "standard",
   );
+  expect(verifyNavigationSignatures).toHaveBeenCalledWith(navigationNative);
+  expect(signAsync.mock.calls[0][0].binaries).toContain(navigationNative[0]);
+  expect(copyLocalKotlin).not.toHaveBeenCalled();
+});
+it("fails ordinary packaging before signing if the required language servers are absent", async () => {
+  vi.stubEnv("GOGA_BUILD_NAVIGATION", undefined);
+  copyNavigation.mockRejectedValueOnce(Error("Missing navigation stage"));
+  const { default: signLocal } = await import(hookPath);
+  await expect(signLocal(context())).rejects.toThrow(
+    "Missing navigation stage",
+  );
+  expect(signAsync).not.toHaveBeenCalled();
 });
 
 it("signs and verifies extracted JNI libraries only for the local directory candidate", async () => {

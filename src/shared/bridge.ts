@@ -8,7 +8,7 @@ import type { AttachedDashboard } from "./attached-dashboard";
 import type { DashboardViewport } from "./dashboard-viewport";
 import type {
   OverviewDirectory,
-  OverviewFile,
+  OverviewFile, OverviewPage, OverviewSearchResult, OverviewPageAnchor, OverviewSearchDirection,
   OverviewFileActionRequest,
   OverviewFileActionPreview,
   OverviewFileActionResult,
@@ -208,6 +208,8 @@ export interface DesktopAPI {
   stopOverviewNavigation(lease: string): Promise<void>;
   overviewDefinition(scope: ScopeRef, lease: string, docs: import("./overview-navigation").NavDocument[], path: string, point: import("./overview-navigation").NavPoint): Promise<import("./overview-navigation").NavResult>;
   readOverviewFile(scope: ScopeRef, path: string): Promise<OverviewFile>;
+  readOverviewPage(scope: ScopeRef, path: string, version: string, offset: number, anchor: OverviewPageAnchor): Promise<OverviewPage>;
+  searchOverviewFile(scope: ScopeRef, path: string, version: string, query: string, from: number, direction: OverviewSearchDirection): Promise<OverviewSearchResult>;
   prepareOverviewFileAction(
     scope: ScopeRef,
     request: OverviewFileActionRequest,
@@ -343,6 +345,7 @@ export interface DesktopAPI {
     record: WorktreeRecord;
     operation: "merge" | "rebase";
   }>;
+  copyProjectPath(projectId: string): Promise<void>;
   copyTopicContextPath(ref: TopicContextRef): Promise<void>;
   checkTopicContextReadiness(
     request: TopicContextIdentity | TopicContextRef,

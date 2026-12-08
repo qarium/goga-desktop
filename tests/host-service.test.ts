@@ -149,6 +149,22 @@ async function setup(
   const project = await service.addProject(repo);
   return { service, project, repo, home, calls, node, runner };
 }
+it("copies the registered original folder as plain text without reading Git or accepting a supplied path", async () => {
+  const clipboard = {
+    readFiles: vi.fn(async () => []), writeFiles: vi.fn(async () => {}),
+    writeText: vi.fn(async (_text: string) => {}),
+  };
+  const { service, project, calls } = await setup(false, clipboard);
+  calls.length = 0;
+  await expect(service.copyProjectPath("/some/other/project")).rejects.toThrow();
+  expect(clipboard.writeText).not.toHaveBeenCalled();
+  await service.copyProjectPath(project.id);
+  expect(clipboard.writeText).toHaveBeenCalledExactlyOnceWith(project.path);
+  expect(clipboard.writeFiles).not.toHaveBeenCalled();
+  expect(clipboard.readFiles).not.toHaveBeenCalled();
+  expect(calls).toEqual([]);
+}, gitIntegrationBudget(20000));
+
 it(
   "copies the verified absolute topic working copy path, not the project's path",
   async () => {

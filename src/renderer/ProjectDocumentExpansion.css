@@ -86,7 +86,8 @@
   padding: 0;
   white-space: nowrap;
 }
-.project-document-heading .document-heading-icon {
+.project-document-heading .document-heading-icon,
+.history-scroll-toolbar .document-heading-icon {
   display: inline-grid;
   place-items: center;
   flex: none;
@@ -98,7 +99,8 @@
   color: #93aac1;
   border-radius: 5px;
 }
-.project-document-heading .document-heading-icon:hover:enabled {
+.project-document-heading .document-heading-icon:hover:enabled,
+.history-scroll-toolbar .document-heading-icon:hover:enabled {
   color: #61e0cb;
   background: #203449;
 }

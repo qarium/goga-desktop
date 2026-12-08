@@ -20,7 +20,8 @@ export async function runReleaseStep(
     build: { args: ["run", "build"], timeout: 420000 },
     package: {
       args: ["run", "package:release", "--", `--${arch}`],
-      timeout: 240000,
+      // Includes the cold, pinned gopls build and native DMG packaging/signing.
+      timeout: 15 * 60_000,
     },
   };
   if (!Object.hasOwn(phases, phase) || !["arm64", "x64"].includes(arch))

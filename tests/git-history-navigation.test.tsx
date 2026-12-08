@@ -146,13 +146,13 @@ beforeEach(() => {
 it("embeds commits beside changes, preserving project draft, terminal, file and scroll across projects", async () => {
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   await screen.findByLabelText("Fixture draft");
   click("Терминал");
   fireEvent.change(screen.getByLabelText("Fixture terminal"), {
     target: { value: "shell stays" },
   });
-  click("Проект");
+  click("Настройки проекта");
   fireEvent.change(screen.getByLabelText("Fixture draft"), {
     target: { value: "unsaved" },
   });
@@ -178,7 +178,7 @@ it("embeds commits beside changes, preserving project draft, terminal, file and 
     75,
   );
   click("Beta");
-  click("Проект");
+  click("Настройки проекта");
   await screen.findByLabelText("Fixture draft");
   click("Коммиты");
   await screen.findByRole("button", { name: /Commit q/ });
@@ -345,7 +345,7 @@ it("updates the current HEAD history when the shared branch indicator observes a
   }));
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   await screen.findByLabelText("Fixture draft");
   await waitFor(() => expect(api.readGitSummary).toHaveBeenCalled());
   click("Коммиты");

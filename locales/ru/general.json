@@ -1,7 +1,7 @@
 {
   "fileSaving": "Сохранение файлов",
   "autosaveWhenLeaving": "Автосохранение при переходе",
-  "saveEditsWithoutAskingWhenLeavingOverviewOrProject": "Сохранять правки без напоминания при выходе из «Обзора» или «Проекта», смене проекта или топика и перед запуском.",
+  "saveEditsWithoutAskingWhenLeavingOverviewOrProject": "Сохранять правки без напоминания при выходе из вкладок «Проект» или «Настройки проекта», смене проекта или топика и перед запуском.",
   "ifTheFileChangedOnDiskYouWillStay": "Если файл изменился на диске, переход остановится. Ваши правки останутся в редакторе.",
   "chooseAUniqueProfileNameOfUpTo180": "Укажите уникальное имя профиля: до 180 символов, латинские буквы, цифры, точка, дефис или подчёркивание.",
   "personalOnThisComputer": "ЛИЧНОЕ · НА ЭТОМ КОМПЬЮТЕРЕ",
@@ -237,6 +237,7 @@
   "available": "Свободен",
   "switchThePortToThisDemonstration": "Переключить порт на этот показ?",
   "switchPort": "Переключить порт",
+  "demoNoOpenTabs": "Нет открытых вкладок. Введите адрес или откройте вкладку.",
   "demonstrationControls": "Управление показом",
   "reloadPage": "Обновить страницу",
   "reloadPageUnsavedInputMayBeLost": "Обновить страницу. Несохранённый ввод может быть потерян.",

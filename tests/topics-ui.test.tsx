@@ -10,6 +10,7 @@ import {
   within,
   waitFor,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { TopicsWorkspace } from "../src/renderer/TopicsWorkspace";
 import { TopicTableCache } from "../src/renderer/topic-table-cache";
 import { TopicFeedback } from "../src/renderer/TopicsCommon";
@@ -174,6 +175,49 @@ async function openTopicCreateForm() {
     };
   });
 }
+
+it("blocks an invalid branch even on direct submit and unlocks after correction", async () => {
+  mount();
+  const { branch, dialog } = await openTopicCreateForm();
+  const task = within(dialog).getByLabelText("Задача") as HTMLTextAreaElement;
+  const submit = within(dialog).getByRole("button", { name: "Продолжить" }) as HTMLButtonElement;
+  fireEvent.change(task, { target: { value: "A task" } });
+  fireEvent.change(branch, { target: { value: "feature//broken" } });
+  expect(submit.disabled).toBe(true);
+  fireEvent.submit(task.form!);
+  expect(api.prepareTopicOperation).not.toHaveBeenCalled();
+  fireEvent.change(branch, { target: { value: "feature/fixed" } });
+  expect(submit.disabled).toBe(false);
+});
+
+it("normalizes typed and pasted spaces in the topic branch, not in the task", async () => {
+  const user = userEvent.setup();
+  mount();
+  const { branch, dialog } = await openTopicCreateForm();
+  const name = branch as HTMLInputElement;
+  const prefix = "feature/исправить";
+  await user.type(name, prefix + "файлу");
+  name.setSelectionRange(prefix.length, prefix.length);
+  await user.keyboard(" ");
+  expect(name.value).toBe(prefix + "-файлу");
+  expect(name.selectionStart).toBe(prefix.length + 1);
+  await user.paste("переход к ");
+  expect(name.value).toBe("feature/исправить-переход-к-файлу");
+  fireEvent.change(within(dialog).getByLabelText("Задача"), {
+    target: { value: "Проверить переход к файлу" },
+  });
+  await user.click(within(dialog).getByRole("button", { name: "Продолжить" }));
+  await waitFor(() =>
+    expect(api.prepareTopicOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "create",
+        branch: "feature/исправить-переход-к-файлу",
+        task: "Проверить переход к файлу",
+      }),
+    ),
+  );
+  expect(api.executeTopicOperation).not.toHaveBeenCalled();
+});
 
 it.each([
   [true, false],

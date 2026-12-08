@@ -9,7 +9,9 @@ Use a demonstration to share a live prototype, diagram, or other web page in a p
 3. Use **Reload page** to refresh the current tab. The address bar follows navigation; Esc cancels an address you have not submitted. The copy icon copies the URL of the open page, not the text you are still typing. In a narrow view, use the link icon to reveal the address bar.
 4. To view the same page in your usual browser, choose **Open in browser** from the demonstration. Use this action rather than opening the agent port in a browser.
 
-Use **+** to open a page tab. Close a page with the **× on that tab**; closing the last page opens a blank one. Close the **main Demonstration tab** to end the whole demonstration. Leaving the expanded view does not end it. You can scroll the tab strip horizontally or use the arrow, Home, and End keys.
+The bundled browser starts with no page tabs. Enter an address to open the first page, or use **+** to open a blank tab. Close a page with the **× on that tab**. Closing the last page returns the bundled browser to its empty state without ending the demonstration or disconnecting the agent. In System browser mode, the blank tab at startup and after closing the last page remains unchanged.
+
+Close the **main Demonstration tab** to end the whole demonstration. Leaving the expanded view does not end it. You can scroll the tab strip horizontally or use the arrow, Home, and End keys.
 
 Each project or topic working context gets its own temporary browser profile and tabs. Opening a second demonstration does not expose the first one's pages or automatically move its agent.
 
@@ -24,10 +26,16 @@ Under **Settings → Demonstration**, set the agent port before starting the dem
 | On the same computer | `http://127.0.0.1:45123` |
 | In Docker Desktop | `http://host.docker.internal:45123` |
 
-Substitute your configured port in either address. To show a page created by the agent, bring the page to the front with Playwright's `page.bringToFront()` or CDP's `Target.activateTarget`. Creating a tab alone does not switch the viewer to it. If the agent disconnects, the last selected page remains visible: **Waiting for agent** does not mean the content is gone.
+Substitute your configured port in either address. With no pages open, the agent can create the first one with Playwright's `browser.contexts()[0].newPage()` or CDP's `Target.createTarget`. If a page is already displayed, bring a different page to the front with Playwright's `page.bringToFront()` or CDP's `Target.activateTarget`; creating another tab does not switch the viewer to it. If the agent disconnects, the last selected page remains visible: **Waiting for agent** does not mean the content is gone.
 
 - **Transfer control** disconnects the current client so the next agent can take over the same page without reloading it. Disable the old client's automatic reconnection first.
 - **Switch port to this demonstration** moves the connection to another open context. The previous client sessions lose access; both demonstrations keep their pages. The agent indicator's tooltip identifies the port owner.
+
+### Use a demonstration from Assistant
+
+Start the demonstration in the same project or topic as the chat and check that it owns the agent port. Then ask, for example, “Show the diagram in a new tab and keep the current tab.” Native OpenCode Shell and Claude Custom Bash use the bundled Playwright client; you do not need to install a browser or a package. In **With approval**, review the Bash command before it runs.
+
+Claude Custom connects through its shell’s existing proxy to that demonstration only. A refused connection is not a reason to disable the sandbox or allow all of localhost. If no demonstration is available, check the project or topic and port owner. In Plan, or while another client controls the show, the assistant does not receive the CDP address. Stopping the show or transferring control revokes the old address. If Claude cannot use the demonstration, it can report what Desktop observed for that message (for example, the show is not open in this topic, its port is not assigned, or another client is connected). Once the show is ready, send a new message in the same chat; no restart is needed.
 
 ## Select text and change browsers
 

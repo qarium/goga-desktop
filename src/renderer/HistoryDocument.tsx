@@ -1,3 +1,5 @@
+import { Maximize2, Minimize2 } from "lucide-react";
+import { HintButton } from "./ActionHint";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
@@ -6,6 +8,7 @@ import {
   type HistoryScrollHandle,
   type HistoryScrollPositions,
 } from "./HistoryScrollPane";
+import { CloseDocumentButton } from "./CloseDocumentButton";
 import "./HistoryDocument.css";
 
 /** The same document stays mounted in normal flow and in the modal top layer. */
@@ -13,6 +16,7 @@ import {FailureHelp} from "./assistant/FailureHelp";
 import type {FailureSource} from "./assistant/failure-evidence";
 export function HistoryDocument({
   failureSource,
+  closeFile,
   identity,
   active,
   ready,
@@ -24,6 +28,7 @@ export function HistoryDocument({
   children,
 }: {
   failureSource?: FailureSource;
+  closeFile?: { path: string; onClose: () => void };
   identity: string;
   active: boolean;
   ready: boolean;
@@ -157,10 +162,6 @@ export function HistoryDocument({
           </div>
         )}
         <div className="history-reader-body">
-          <header className="history-document-head">
-            <h3>{title}</h3>
-            <span>{format}</span>
-          </header>
           {error && (
             <p role="alert" className="error">
               {error}{failureSource&&<FailureHelp {...failureSource} error={error}/>}
@@ -173,22 +174,34 @@ export function HistoryDocument({
             active={ready}
             label={msg("project.artifactContents")}
             showTopButton={readable}
-            actions={
-              readable && (
-                <button
-                  type="button"
-                  ref={toggle}
-                  disabled={!active}
-                  aria-label={
-                    expanded ? msg("project.collapseDocument") : msg("project.expandDocument")
-                  }
-                  aria-expanded={expanded}
-                  onClick={() => (expanded ? collapse() : expand())}
-                >
-                  {expanded ? msg("project.collapse") : msg("project.expand")}
-                </button>
-              )
-            }
+            heading={<><h3>{title}</h3><span>{format}</span></>}
+            actions={(readable || closeFile) && (
+              <>
+                {readable && (
+                  <HintButton
+                    type="button"
+                    className="document-heading-icon"
+                    ref={toggle}
+                    disabled={!active}
+                    aria-label={
+                      expanded ? msg("project.collapseDocument") : msg("project.expandDocument")
+                    }
+                    hint={expanded ? msg("general.collapseDocumentEsc") : msg("general.expandToWorkspace")}
+                    aria-expanded={expanded}
+                    onClick={() => (expanded ? collapse() : expand())}
+                  >
+                    {expanded ? <Minimize2 size={16} aria-hidden /> : <Maximize2 size={16} aria-hidden />}
+                  </HintButton>
+                )}
+                {closeFile && (
+                  <CloseDocumentButton
+                    path={closeFile.path}
+                    disabled={!active}
+                    onClose={() => { collapse(false); closeFile.onClose(); }}
+                  />
+                )}
+              </>
+            )}
           >
             {children}
           </HistoryScrollPane>

@@ -207,7 +207,7 @@ async function mountContexts(extraRuns: any[] = []) {
   ]);
   render(<App />);
   await openFirstProject();
-  fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
   await screen.findByLabelText("Исполняемый файл");
   await screen.findByRole("button", { name: "Выбрать другой топик" });
 }
@@ -320,7 +320,7 @@ it("closing a background contextual tab preserves the current project page", asy
   fireEvent.click(
     screen.getByRole("button", { name: "Открыть запуск verify" }),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   await screen.findByRole("region", { name: "Контекст недоступен" });
   fireEvent.click(
     screen.getByRole("button", { name: /Закрыть вкладку verify/ }),
@@ -498,8 +498,8 @@ it("dismisses a dashboard presentation failure without reopening it in a loop", 
       ([id]: [string | null]) => id === pipeline.id,
     ),
   ).toHaveLength(1);
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
-  expect(await screen.findByRole("heading", { name: "Проект" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
+  expect(await screen.findByRole("heading", { name: "Настройки проекта" })).toBeTruthy();
 });
 it.each([false, true])(
   "opens Changes for verified handoff only in the still-current project (switched=%s)",

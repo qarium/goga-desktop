@@ -1,0 +1,64 @@
+name: Navigation qualification (manual, no publication)
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  native:
+    # Dedicated disposable Macs carry the qualified project SDKs and primed offline
+    # build dependencies. A translated Intel process is not a native Intel measurement.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ARM64
+            arch: arm64
+          - label: X64
+            arch: x64
+    runs-on: [self-hosted, macOS, '${{ matrix.label }}', goga-navigation]
+    timeout-minutes: 75
+    env:
+      GOGA_BUILD_NAVIGATION: '1'
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Check native architecture and SDK
+        run: |
+          test "$(node -p process.arch)" = "${{ matrix.arch }}"
+          xcrun swift --version | grep -F 'Swift version 5.9.2'
+          xcrun --sdk macosx --show-sdk-path
+      - run: npm ci
+      - run: npm run typecheck && npm run locales:check
+      - name: Build local package without publishing
+        run: npm run package -- --${{ matrix.arch }}
+      - name: Test the user workflow and then all five language backends
+        run: |
+          set -eu
+          app="$(find "$PWD/release" -maxdepth 2 -type d -name 'Goga Desktop.app' -print -quit)"
+          test -n "$app"
+          codesign --verify --strict --deep "$app"
+          mkdir -p work/navigation-report
+          failed=0
+          for lang in python javascript golang swift kotlin; do
+            node scripts/overview-navigation-packaged.mjs "$app" "$lang" > "work/navigation-report/gui-$lang.json" || failed=1
+          done
+          NAVIGATION_APP="$app" node scripts/navigation/qualify.mjs > work/navigation-report/servers.json || failed=1
+          NAVIGATION_APP="$app" node scripts/navigation/qualify.mjs --drafts > work/navigation-report/drafts.json || failed=1
+          if node scripts/overview-navigation-benchmark.mjs "$app/Contents/Resources/navigation-runtimes" "$(command -v goga)" 30 > work/navigation-report/workload.log; then
+            report="$(sed -n 's/^Evidence: //p' work/navigation-report/workload.log | head -1)"
+            test -f "$report" && cp "$report" work/navigation-report/workload.json || failed=1
+          else
+            failed=1
+          fi
+          exit "$failed"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: navigation-receipts-${{ matrix.arch }}
+          path: work/navigation-report
+          if-no-files-found: warn

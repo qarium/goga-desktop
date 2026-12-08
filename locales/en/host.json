@@ -127,6 +127,7 @@
   "historyOrItsDirectoryChangedWhileBeingReadOpenHistory": "History or its directory changed while being read. Open history again.",
   "theFileIsNotValidUtf8": "The file is not valid UTF-8",
   "binaryDataAndControlCharactersAreNotSupported": "Binary data and control characters are not supported",
+  "overviewFileExceedsPreviewLimit": "The file exceeds the {limit} MiB preview limit.",
   "theFileExceedsThe1MibLimit": "The file exceeds the 1 MiB limit",
   "binaryFilesCannotBeOpenedInTheHistoryViewer": "Binary files cannot be opened in the history viewer",
   "symbolicLinksAreNotAllowed": "Symbolic links are not allowed",

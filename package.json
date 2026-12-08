@@ -25,8 +25,8 @@
     "locales:check": "node scripts/locales.mjs --check",
     "assistant:stage": "node scripts/stage-assistant-runtimes.mjs",
     "assistant:stage:opencode-guest": "node scripts/opencode-guest-assets.mjs",
-    "prepackage": "npm run assistant:stage && npm run navigation:stage -- --if-enabled",
-    "prepackage:release": "npm run assistant:stage && npm run navigation:stage -- --if-enabled",
+    "prepackage": "npm run assistant:stage && npm run navigation:stage",
+    "prepackage:release": "npm run assistant:stage && npm run navigation:stage",
     "navigation:stage": "node scripts/navigation/stage.mjs",
     "navigation:qualify": "node scripts/navigation/qualify.mjs"
   },
@@ -55,6 +55,7 @@
     "lucide-react": "0.468.0",
     "marked": "18.1.1",
     "node-pty": "1.1.0",
+    "playwright-core": "1.62.1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "undici": "7.30.1",
@@ -98,6 +99,7 @@
       "!node_modules/node-pty/prebuilds/**",
       "!node_modules/node-pty/build/Debug/**",
       "!node_modules/node-pty/build/Release/obj*/**",
+      "!node_modules/playwright-core/**",
       "!**/[dD][oO][cC][sS]/**",
       "!dist-electron/navigation-runtimes/**"
     ],
@@ -138,6 +140,20 @@
       "node_modules/node-pty/**"
     ],
     "extraResources": [
+      {
+        "from": "node_modules/playwright-core",
+        "to": "assistant-runtimes/playwright-core",
+        "filter": [
+          "package.json",
+          "LICENSE",
+          "NOTICE",
+          "ThirdPartyNotices.txt",
+          "index.js",
+          "index.mjs",
+          "browsers.json",
+          "lib/**"
+        ]
+      },
       {
         "from": "dist-electron/native",
         "to": "terminal",

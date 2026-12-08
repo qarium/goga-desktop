@@ -230,7 +230,7 @@ it("asks before preparing a run with multiple dirty Overview files, keeps skippe
   await waitFor(() => expect(api.discover).toHaveBeenCalledTimes(1));
   expect(api.saveOverviewFile).not.toHaveBeenCalled();
   expect(disk.get("a.txt")).toBe("disk:a.txt");
-  fireEvent.click(screen.getByRole("button", { name: "Обзор" }));
+  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
   await waitFor(() =>
     expect(buffer()?.state.doc.toString()).toBe("draft:b.txt"),
   );
@@ -301,7 +301,7 @@ it("checks every Overview file before writing; an external change keeps the laun
   await waitFor(() =>
     expect(buffer()?.state.doc.toString()).toBe("draft:a.txt"),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Проект" }));
+  fireEvent.click(screen.getByRole("button", { name: "Настройки проекта" }));
   const again = await screen.findByRole("dialog", {
     name: "Сохранить правки?",
   });

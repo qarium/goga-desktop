@@ -300,7 +300,7 @@ it.each(["current-header", "selector", "board"])(
     );
     render(<App />);
     await openFirstProject();
-    fireEvent.click(await screen.findByRole("button", { name: "Проект" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки проекта" }));
     await screen.findByLabelText("Исполняемый файл");
     if (entry === "selector" || entry === "current-header") {
       fireEvent.click(

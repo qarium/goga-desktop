@@ -2,6 +2,7 @@ import type { QualifiedOpenCodeWorker } from "./opencode-native-replies";
 import type { OpenCodeProjectedFile } from "./opencode-patch-controls";
 import type { OpenCodePipelineInfoBash } from "./opencode-pipeline-info-bash";
 import type { AssistantWorkingDirectory } from "./domain";
+import type { AssistantDemoAccess } from "./demo-access";
 
 /** Shell access is granted only for matching saved and projected content,
  * through a host-owned read lease. The runtime never supplies its own digest. */
@@ -42,6 +43,8 @@ export interface OpenCodeRuntimeInput {
   directWorkspace?: Readonly<AssistantWorkingDirectory>;
   /** Only direct execution, including protected direct Plan. */
   projectShell?: OpenCodeProjectShell;
+  /** Validated by Main for the bound project or topic, fresh per direct turn. */
+  demoAccess?: AssistantDemoAccess;
   /** An ordinary workspace-free chat has no file, shell or web tools. */
   applicationDiagnostics?: true;
   questions?: true;
