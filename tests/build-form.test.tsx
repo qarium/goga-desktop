@@ -84,6 +84,17 @@ function mount(props = {}) {
     />,
   );
 }
+async function openLaunchOptions() {
+  // Plan text may be mounted while the loading boundary still owns the controls.
+  const form = screen.getByRole("region", { name: "Новая сборка" });
+  const options = await waitFor(() => {
+    expect(form.getAttribute("aria-busy")).toBe("false");
+    const button = screen.getByRole<HTMLButtonElement>("button", { name: "Варианты запуска" });
+    expect(button.disabled).toBe(false);
+    return button;
+  });
+  await act(async () => { fireEvent.click(options); });
+}
 it("searches shared build catalogs by label and submits their exact values", async () => {
   mount();
   await screen.findByText("План доступен");
@@ -184,9 +195,9 @@ it("confirms clean before any side effects and supports explicit image update", 
   fireEvent.click(
     screen.getByLabelText("Очистить состояние предыдущей сборки"),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Варианты запуска" }));
+  await openLaunchOptions();
   fireEvent.click(
-    screen.getByRole("menuitem", { name: "Запустить с обновлением образа" }),
+    await screen.findByRole("menuitem", { name: "Запустить с обновлением образа" }),
   );
   expect(api.launchBuild).not.toHaveBeenCalled();
   fireEvent.click(
@@ -688,9 +699,9 @@ it("shows the shared compact lock before disabled launch controls and removes it
       .getByRole("button", { name: "Запустить" })
       .getAttribute("aria-describedby"),
   ).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Варианты запуска" }));
+  await openLaunchOptions();
   expect(
-    screen.getByRole("menuitem", { name: "Запустить с обновлением образа" }),
+    await screen.findByRole("menuitem", { name: "Запустить с обновлением образа" }),
   ).toBeTruthy();
   expect(api.launchBuild).not.toHaveBeenCalled();
 });
