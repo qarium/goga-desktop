@@ -473,10 +473,12 @@ export async function encodeAssistantACPPrompt(
   nativeHistory = false,
 ) {
   signal.throwIfAborted();
+  const { question, ...fields } = assistantModelPromptFields(prompt);
   return JSON.stringify({
     ...(sectionGuide && { sectionGuide }),
-    ...assistantModelPromptFields(prompt),
+    ...fields,
     ...(!nativeHistory && { conversation: context?.() ?? conversation }),
+    question,
   });
 }
 

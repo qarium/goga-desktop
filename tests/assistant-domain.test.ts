@@ -2120,6 +2120,62 @@ const claudeAccount = {
   claudeNativeAccountId: LEGACY_CLAUDE_ACCOUNT_ID,
 };
 
+it.each([false, true])("opens a native Claude Account workspace with a marked project value: %s", async marked => {
+  const { dev, ino } = await lstat(dir, { bigint: true });
+  const value = "synthetic-private-marker";
+  const ask = vi.fn<AgentTransport["ask"]>(async (_p, wire, _history, _signal, tools, cwd) => {
+    expect(cwd?.path).toBe(dir);
+    expect(wire.claudeNative?.workspace.secrets).toEqual(marked ? [value] : []);
+    expect(tools).toBeUndefined();
+    return "Native reply";
+  });
+  const domain = new AssistantDomain(dir, crypto, async () => "workspace", {
+    ask, supportsClaudeStockWorkspace: true, probe: async () => ({ available: true, message: "ok" }),
+  }, undefined, undefined, undefined, undefined, async () => ({path:dir,dev,ino}), undefined,
+  {prepare:vi.fn(),execute:vi.fn()}, undefined, async () => true,
+  async () => marked ? [value] : [], {shell:async () => ({env:{},secrets:[]}), demo:async () => undefined});
+  try {
+    const connection = await domain.saveConnection(claudeAccount);
+    const chat = await domain.open(copy("ordinary-account"), connection.id);
+    expect((await domain.send(chat.handle, chat.generation, input("Use the workspace."))).messages.at(-1)?.text).toBe("Native reply");
+    expect(ask).toHaveBeenCalledOnce();
+  } finally { domain.dispose(); }
+});
+
+it("continues a saved legacy Account question with native tools in the original workspace", async () => {
+  const scope = copy("continued-account"), {dev,ino} = await lstat(dir,{bigint:true});
+  const start = vi.fn<AgentTransport["ask"]>(async (_profile,_wire,_history,_signal,tools) => {
+    await tools!.call("ask_desktop_user",{prompt:"Choose the next step?",mode:"binary",options:[],allowCustom:true});
+    return '{"answer":"Waiting."}';
+  });
+  const resumed = vi.fn<AgentTransport["ask"]>(async (_profile,wire,_history,_signal,tools,cwd) => {
+    expect(wire.claudeNative?.workspace.workdir.path).toBe(dir);
+    expect(wire.question).toContain("Proceed");
+    expect(cwd?.path).toBe(dir);
+    expect(tools).toBeUndefined();
+    return "Continued without repeating the question.";
+  });
+  const make = (stock:boolean) => new AssistantDomain(dir,crypto,async () => "original",{
+    supportsUserQuestions:true, supportsClaudeNativeSessions:true, supportsClaudeStockWorkspace:stock,
+    ask:stock ? resumed : start, probe:async () => ({available:true,message:"ok"}),
+  },undefined,undefined,undefined,undefined,async () => ({path:dir,dev,ino}),undefined,
+  { prepare:vi.fn(),execute:vi.fn() },undefined,async () => true,undefined,
+  {shell:async () => ({env:{},secrets:[]}),demo:async () => undefined});
+  let domain=make(false);
+  try {
+    const connection=await domain.saveConnection(claudeAccount);
+    let chat=await domain.open(scope,connection.id);
+    chat=await domain.send(chat.handle,chat.generation,input("Continue the original task."));
+    const id=chat.interaction!.id;
+    await domain.resolveInteraction(chat.handle,chat.generation,id,{kind:"question",answer:{action:"accept",text:"Proceed"}});
+    domain.dispose(); domain=make(true);
+    chat=await domain.open(scope,connection.id);
+    const done=await domain.continueInteraction(chat.handle,chat.generation,id);
+    expect(done.messages.at(-1)?.text).toBe("Continued without repeating the question.");
+    expect(start).toHaveBeenCalledOnce();expect(resumed).toHaveBeenCalledOnce();
+  } finally { domain.dispose(); }
+});
+
 it.each([
   [claudeAccount, true], [claudeAccount, false], [customClaude, true], [customClaude, false],
 ] as const)(

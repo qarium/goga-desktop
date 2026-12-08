@@ -113,8 +113,10 @@ afterEach(() => { cleanup(); setLocale("en"); vi.unstubAllGlobals(); });
 
 test.each([true,false])("sends identical Git evidence without automatic dispatch (native %s)", async native => {
   const api = show(native,[],undefined,native,true);
-  fireEvent.click(screen.getByRole("button",{name:"Attach fixture terminal"}));
-  await screen.findByRole("button",{name:/Preview Fixture shell/});
+  // Opening the panel, loading its chat and attaching the snapshot are async.
+  // Flush that interaction before querying the badge, even on a cold renderer.
+  await act(async () => { fireEvent.click(screen.getByRole("button",{name:"Attach fixture terminal"})); });
+  expect(screen.getByRole("button",{name:"Preview Fixture shell"})).toBeDefined();
   fireEvent.click(screen.getByRole("button",{name:"Attach fixture commit"}));
   await screen.findByRole("button",{name:/Preview .*commit/i});
   expect(api.send).not.toHaveBeenCalled();

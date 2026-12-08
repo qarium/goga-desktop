@@ -3600,14 +3600,22 @@ it("finishes the departed turn but pauses its follow-up queue until explicitly r
 
 it("keeps a not-yet-dispatched message and a newer draft if saving the composer fails", async () => {
   const { api, reply } = fixture();
+  render(<View />);
+  click("Assistant");
+  const input = await screen.findByRole("textbox", { name: "Question for the assistant" });
+  fireEvent.change(input, { target: { value: "Original request" } });
+  await waitFor(() => expect(api.saveComposer).toHaveBeenCalledWith(
+    scopeKey(owner("B")) + "first", 0, expect.objectContaining({ question: "Original request" }),
+  ));
+  // Reject the pre-dispatch save of the emptied composer, not an earlier typing autosave.
   let fail!: (error: Error) => void;
   vi.mocked(api.saveComposer).mockImplementationOnce(
     () => new Promise<void>((_resolve, reject) => { fail = reject; }),
   );
-  render(<View />);
-  click("Assistant");
-  await ask("Original request");
-  const input = screen.getByRole("textbox", { name: "Question for the assistant" });
+  click("Send");
+  expect(api.saveComposer).toHaveBeenLastCalledWith(
+    scopeKey(owner("B")) + "first", 0, expect.objectContaining({ question: "" }),
+  );
   fireEvent.change(input, { target: { value: "New draft" } });
   await act(async () => fail(Error("Could not save")));
   expect(api.send).not.toHaveBeenCalled();
@@ -6046,7 +6054,7 @@ it.each([
   await screen.findByText("Finished examining fixture");
   expect(api.send).toHaveBeenCalledExactlyOnceWith(h, 0, {
     question: "Investigate the recorded error", intent: "screen.help",
-    attachments: [{kind:"screen",title:"Current screen",text:"Overview · Topic working copy"}], diagnosticRef: ref,
+    attachments: [{kind:"screen",title:"Current screen",text:"Project · Topic working copy"}], diagnosticRef: ref,
     locale: "en", ...(expectedMode && {operationMode: expectedMode}), autonomous: true,
   });
 });

@@ -1,7 +1,6 @@
 import path from "node:path";
 import { lstat, realpath } from "node:fs/promises";
 import { AssistantDomain } from "../host/assistant/domain";
-import { claudeWorkspaceQualificationProfile } from "../host/assistant/claude-native-workspace";
 import type { AssistantDemoResolution } from "../host/assistant/demo-access";
 import type { ClaudeNativeAccountContext } from "../host/assistant/claude-native-account";
 import { createDeferredActionExecutor } from "../host/assistant/deferred-actions";
@@ -41,10 +40,7 @@ export async function createDesktopAssistant(deps: DesktopAssistantDependencies)
   const { home, userData, privateRuntimeRoot, service, crypto, nativeClaude, chatGPT, diagnostics,
     appPath, resourcesPath, packaged, executable, translatedIntelBuild, observeClaudeSession } = deps;
   const browserSupported = process.platform === "darwin" && process.arch === "arm64";
-  const claudeQualification = await claudeWorkspaceQualificationProfile(
-    home, userData,
-    browserSupported && process.env.GOGA_CLAUDE_NATIVE_PARITY === "1",
-  );
+  const claudeProfile = browserSupported ? await realpath(userData) : undefined;
   return new AssistantDomain(
     home, crypto, (scope) => service.assistantOwner(scope),
     new ManagedACP(
@@ -53,9 +49,9 @@ export async function createDesktopAssistant(deps: DesktopAssistantDependencies)
       executable, privateRuntimeRoot, undefined,
       process.platform === "darwin" && process.arch === "x64" && translatedIntelBuild,
       chatGPT, undefined, deps.customUpstream, nativeClaude,
-      claudeQualification ? path.join(claudeQualification, "claude-session-workspaces") : undefined,
-      browserSupported ? path.join(await realpath(userData), "claude-custom-session-workspaces") : undefined,
-      claudeQualification ? { executable, runner: path.join(appPath, "dist-electron", "claude-stock-shell.cjs") } : undefined,
+      claudeProfile ? path.join(claudeProfile, "claude-session-workspaces") : undefined,
+      claudeProfile ? path.join(claudeProfile, "claude-custom-session-workspaces") : undefined,
+      claudeProfile ? { executable, runner: path.join(appPath, "dist-electron", "claude-stock-shell.cjs") } : undefined,
       observeClaudeSession,
     ),
     assistantExecutor(service),

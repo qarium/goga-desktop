@@ -1,11 +1,11 @@
 import { afterEach, expect, it } from "vitest";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, lstat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, lstat, symlink, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { build } from "esbuild";
-import { claudeWorkspaceQualificationProfile, prepareClaudeNativeWorkspace } from "../src/host/assistant/claude-native-workspace";
+import { prepareClaudeNativeWorkspace } from "../src/host/assistant/claude-native-workspace";
 import { claudeDemoInstructions } from "../src/host/assistant/demo-access";
 
 const roots: string[] = [];
@@ -29,31 +29,6 @@ async function fixture() {
   return { account, host, workspace, runtime };
 }
 
-it.skipIf(process.platform !== "darwin")("qualifies native Claude only with a dedicated disposable home and profile", async () => {
-  const fixture = await mkdtemp("/private/tmp/goga-claude-qualification-");
-  roots.push(fixture);
-  const home = path.join(fixture, "home");
-  const profile = path.join(fixture, "profile");
-  await mkdir(home, { mode: 0o700 });
-  await mkdir(profile, { mode: 0o700 });
-  expect(await claudeWorkspaceQualificationProfile(home, profile, true)).toBe(profile);
-  expect(await claudeWorkspaceQualificationProfile(home, profile, false)).toBeUndefined();
-  expect(await claudeWorkspaceQualificationProfile(home, home, true)).toBeUndefined();
-  expect(await claudeWorkspaceQualificationProfile(home, path.dirname(fixture), true)).toBeUndefined();
-
-  const external = await mkdtemp("/private/tmp/goga-claude-qualification-");
-  roots.push(external);
-  const externalProfile = path.join(external, "profile");
-  await mkdir(externalProfile, { mode: 0o700 });
-  expect(await claudeWorkspaceQualificationProfile(home, externalProfile, true)).toBeUndefined();
-
-  await chmod(profile, 0o755);
-  expect(await claudeWorkspaceQualificationProfile(home, profile, true)).toBeUndefined();
-  await rm(profile, { recursive: true });
-  await symlink(externalProfile, profile);
-  expect(await claudeWorkspaceQualificationProfile(home, profile, true)).toBeUndefined();
-});
-
 it("registers native file, Bash and question tools without supplying tool credentials", async () => {
   const {account,host,workspace,runtime} = await fixture();
   const prepared = await prepareClaudeNativeWorkspace(workspace, account, runtime, host);
@@ -73,6 +48,14 @@ it("registers native file, Bash and question tools without supplying tool creden
   expect(JSON.stringify(prepared.env)).not.toContain("untrusted-supplied");
   expect((await readFile(prepared.env.CLAUDE_CODE_SHELL_PREFIX,"utf8"))).not.toContain("canary-native-stock");
   expect((await lstat(prepared.env.CLAUDE_CODE_SHELL_PREFIX)).mode & 0o777).toBe(0o500);
+});
+
+it("protects the Desktop settings directory for every project, even with a separate app data directory", async () => {
+  const {account,host,workspace,runtime} = await fixture();
+  const directory = path.join(account.home, ".goga", "desktop", "settings");
+  const prepared = await prepareClaudeNativeWorkspace(workspace, account, runtime, host, path.join(runtime, "data"));
+  expect(prepared.options.settings.sandbox.credentials.files).toContainEqual({ path: directory, mode: "deny" });
+  expect(prepared.options.settings.permissions.deny).toContain(`Read(/${directory}/**)`);
 });
 
 it("preserves Bash in Plan while forbidding workspace writes and not supplying the live show", async () => {

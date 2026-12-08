@@ -13,6 +13,8 @@ jobs:
   tests:
     strategy:
       fail-fast: false
+      # Keep excess shards inside the matrix instead of expiring in the hosted macOS queue.
+      max-parallel: 3
       matrix:
         include:
           - domain: git-conflicts
@@ -207,6 +209,8 @@ jobs:
   remaining-tests:
     strategy:
       fail-fast: false
+      # Keep excess shards inside the matrix instead of expiring in the hosted macOS queue.
+      max-parallel: 3
       matrix:
         include:
           - domain: git-safety

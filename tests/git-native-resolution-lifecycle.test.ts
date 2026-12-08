@@ -5,6 +5,7 @@ import {
   createOperationFixture,
   type Scenario,
 } from "./helpers/git-operation-fixtures";
+import { gitIntegrationBudget } from "./helpers/git-integration";
 import { NativeGitSequence } from "../src/host/git-native-sequence";
 import { NativeGitConflictActions } from "../src/host/git-native-conflict-save";
 import { GitConflictReader } from "../src/host/git-conflicts";
@@ -179,7 +180,8 @@ for (const scenario of [
       if (action === "abort")
         expect((await f.git(["rev-parse", "HEAD"])).trim()).toBe(f.original);
     },
-    30000,
+    // The complete rebase lifecycle exceeded 30 seconds on the ARM runner.
+    scenario.endsWith("rebase") ? gitIntegrationBudget(30000) : 30000,
   );
 }
 it.each(["continue", "abort"] as const)(

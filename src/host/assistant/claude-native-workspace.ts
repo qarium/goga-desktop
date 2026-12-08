@@ -32,29 +32,6 @@ const authEnv = [
   "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY",
 ] as const;
 
-/** A successful launcher/Approve fixture is not authorization to open a
- * real conversation: native Read/Grep results can reach provider and session
- * storage before the Desktop projection. Keep qualification on disposable
- * data until the runtime can enforce redaction at both boundaries. */
-export async function claudeWorkspaceQualificationProfile(
-  home: string, profile: string, enabled: boolean,
-): Promise<string | undefined> {
-  if (!enabled || process.platform !== "darwin") return;
-  const root = path.dirname(profile);
-  if (!/^\/private\/tmp\/goga-claude-qualification-[A-Za-z0-9_-]+$/.test(root) ||
-      home !== path.join(root, "home") || profile !== path.join(root, "profile")) return;
-  const uid = userInfo().uid;
-  try {
-    for (const dir of [root, home, profile]) {
-      const actual = await realpath(dir);
-      const info = await lstat(dir);
-      if (actual !== dir || !info.isDirectory() || info.uid !== uid || (info.mode & 0o077) !== 0)
-        return;
-    }
-    return profile;
-  } catch { return; }
-}
-
 async function protectedRoots(account: ClaudeNativeAccountContext, desktopData?: string) {
   const goga = path.join(account.home,".goga","desktop");
   const settings = ["assistant-chatgpt.json","assistant-connections.json",
@@ -77,7 +54,9 @@ async function protectedRoots(account: ClaudeNativeAccountContext, desktopData?:
   const override = process.env.GOGA_DESKTOP_DATA_DIR;
   const candidates = [
     account.configDirectory, ...homePaths.map(part => path.join(account.home, part)),
-    ...credentialFiles,
+    // DesktopStateStore keeps marked environment values for every project
+    // here, regardless of where Electron's application data is stored.
+    path.join(goga,"settings"), ...credentialFiles,
     ...(desktopData ? await dataPath(desktopData) : []),
     ...(override && safePath(override) ? await dataPath(override) : []),
   ];

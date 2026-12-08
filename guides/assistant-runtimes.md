@@ -155,19 +155,14 @@ signing in again.
 **Sign out** affects only the selected account, not the other Goga accounts, the
 regular Claude Code profile, or any Custom server connections.
 
-#### Native workspace qualification for Claude Code account
+#### Workspace tools for Claude Code account
 
-On Apple Silicon, a qualification build can start the installed Claude Code
-component with its own workspace tools. Qualification requires
-`GOGA_CLAUDE_NATIVE_PARITY=1` and a private, disposable root created with
-`mktemp -d /private/tmp/goga-claude-qualification-XXXXXXXX`. Use its private
-`home` as `HOME` and its separate private `profile` as
-`GOGA_DESKTOP_DATA_DIR`. Do not sign in with a real account for this test.
-The flag does not admit a regular profile. This route uses the fixture's
-project or topic folder, and the verified native session
-belongs to that chat. No Desktop shell, file, or Git tool is registered on
-this route. Claude Code calls Bash and edits files itself; Desktop shows the
-native approval or question and records its observed activity.
+On Apple Silicon, a Claude Code account connection uses Claude Code’s built-in
+Read, Grep, Glob, Bash, file editing, skills and question tools in the selected
+project or topic. No test flags or disposable profile are required. Desktop
+shows native approvals and tool activity; it does not substitute a Desktop file
+or Git tool. Continuing a saved answer uses the same native tools. Old actions
+are not automatically replayed when migrating the visible conversation.
 
 If a demonstration is already running in the same workspace, its private
 CDP address is available to Bash as `$GD_DEMO_CDP` (not sent as chat text).
@@ -176,13 +171,13 @@ In **With approval**, the card shows the exact command and working directory.
 Rejecting it does not connect to the browser. **Plan** does not grant
 demonstration access. There is no separate browser tool or MCP service.
 
-This is not enabled for regular profiles. Filtering Desktop's tool cards
-does not keep a protected value out of the provider request or native
-history when Claude's Read/Grep returns it from a plain workspace file.
-A result hook that can fail after the original result is recorded does not
-close that gap. This qualification is specific to **Claude Code account**;
-the **Custom server** route described above does not use the Account
-qualification flag or its shell launcher.
+**Marked secrets.** Account Bash masks configured secret values in its output,
+and Desktop masks them when presenting tool activity. These protections do not
+rewrite Claude Code’s native file reads. If a file contains the value of a
+variable marked **Secret**, Read or Grep can send it to the selected model and
+save it in Claude Code’s native transcript. Marking a variable does not make
+copies of its value in source or log files safe to share. Keep such values out
+of files the agent reads. Desktop credential stores remain protected.
 
 ### Diagnose a Desktop error with Claude Code
 
