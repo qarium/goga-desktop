@@ -883,6 +883,7 @@ describe("native commit retained admission", () => {
         /^100644 blob /,
       );
     }),
+    gitIntegrationBudget(15000),
   );
 });
 
