@@ -132,9 +132,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Keep the full native commit suite on its own runner, outside Git-heavy worker contention.
           - domain: git-workspace
             shard: 1
-            count: 1
+            count: 3
+          - domain: git-workspace
+            shard: 2
+            count: 3
+          - domain: git-workspace
+            shard: 3
+            count: 3
     runs-on: macos-15
     timeout-minutes: 15
     env:

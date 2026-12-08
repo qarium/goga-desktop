@@ -649,8 +649,14 @@ it("shows only the current show's tabs before the address and binds select, crea
     showId: "a",
     tabId: "second",
   });
-  fireEvent.click(
-    within(tabs).getByRole("button", { name: "Закрыть вкладку: Главная" }),
+  // A tab snapshot may arrive before the previous command releases its
+  // controls. Click once, only after the action is available to the user.
+  const clickReady = async (button: HTMLButtonElement) => {
+    await waitFor(() => expect(button.disabled).toBe(false));
+    fireEvent.click(button);
+  };
+  await clickReady(
+    within(tabs).getByRole<HTMLButtonElement>("button", { name: "Закрыть вкладку: Главная" }),
   );
   await waitFor(() =>
     expect(within(tabs).queryByRole("tab", { name: "Главная" })).toBeNull(),
@@ -666,13 +672,13 @@ it("shows only the current show's tabs before the address and binds select, crea
       .getAttribute("aria-selected"),
   ).toBe("true");
 
-  fireEvent.click(screen.getByRole("button", { name: "Создать вкладку" }));
+  await clickReady(screen.getByRole<HTMLButtonElement>("button", { name: "Создать вкладку" }));
   await screen.findByRole("tab", { name: "Созданная", selected: true });
   expect(bridge.demoExecute).toHaveBeenLastCalledWith({
     action: "tab-create",
     showId: "a",
   });
-  fireEvent.click(screen.getByRole("button", { name: "Развернуть показ" }));
+  await clickReady(screen.getByRole<HTMLButtonElement>("button", { name: "Развернуть показ" }));
   const full = screen.getByRole("dialog", { name: "Развёрнутый показ" });
   const fullTabs = within(full).getByRole("tablist", {
     name: "Вкладки показа",

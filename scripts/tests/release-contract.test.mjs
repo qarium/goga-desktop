@@ -247,7 +247,7 @@ test("domain matrix covers eight areas and complete numbered subgroups", async (
       ]),
     ),
     {
-      "git-workspace": 1,
+      "git-workspace": 3,
       "git-conflicts": 8,
       "git-safety": 1,
       topics: 3,
@@ -479,7 +479,9 @@ test("expensive domains start before short domains without skipping checks on a 
   assert.equal(w.jobs["workspace-tests"].if, "${{ !cancelled() }}");
   assert.equal(w.jobs["workspace-tests"].env.GOGA_TEST_PROFILE, "slow-git");
   assert.deepEqual(w.jobs["workspace-tests"].strategy.matrix.include, [
-    { domain: "git-workspace", shard: 1, count: 1 },
+    { domain: "git-workspace", shard: 1, count: 3 },
+    { domain: "git-workspace", shard: 2, count: 3 },
+    { domain: "git-workspace", shard: 3, count: 3 },
   ]);
   assert.deepEqual(remaining.needs, ["check"]);
   assert.equal(remaining.if, "${{ !cancelled() }}");
