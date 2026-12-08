@@ -127,6 +127,11 @@ jobs:
         run: node scripts/release-step.mjs build
       - name: Package only this native architecture, without publishing
         run: node scripts/release-step.mjs package
+      - name: Install the Go SDK for the navigation test project
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: "1.26.0"
+          cache: false
       - name: Verify mounted DMG, signature, native runtime and Python/Go navigation in the isolated UI
         shell: bash
         run: |

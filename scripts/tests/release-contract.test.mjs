@@ -11,6 +11,7 @@ const load = async (name) =>
     ),
   );
 const pins = new Set([
+  "actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16",
   "actions/cache@5a3ec84eff668545956fd18022155c47e93e2684",
   "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
   "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
@@ -64,6 +65,18 @@ test("CI and release use pinned actions, read-only builds and explicit native-te
           assert.ok(commands.includes(command), `${name}: ${command}`);
       }
     }
+  }
+});
+test("both packaged F12 checks install the pinned Go project SDK before navigating", async () => {
+  const lock = JSON.parse(await readFile(new URL("../../scripts/navigation/servers.lock.json", import.meta.url), "utf8"));
+  const version = lock.servers.golang.inputs[0].toolchain.replace(/^go/, "");
+  for (const [config, name] of [["ci", "claude-packaged-contract"], ["release", "build"]]) {
+    const job = (await load(config)).jobs[name];
+    const setup = job.steps.findIndex(s => s.uses?.startsWith("actions/setup-go@"));
+    const verify = job.steps.findIndex(s => s.run?.includes("NAVIGATION_GO_BINARY="));
+    assert.ok(setup >= 0 && setup < verify, config + ": missing native project SDK before F12");
+    assert.equal(job.steps[setup].with["go-version"], version);
+    assert.equal(job.steps[setup].with.cache, false);
   }
 });
 test("release gates native two-architecture builds and narrowly scoped publisher", async () => {

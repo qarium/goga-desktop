@@ -300,6 +300,11 @@ jobs:
           APP="$RUNNER_TEMP/goga-claude-contract/mac-arm64/Goga Desktop.app"
           /usr/bin/codesign --verify --deep --strict "$APP"
           node scripts/smoke-claude-contract.mjs "$APP"
+      - name: Install the Go SDK for the navigation test project
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: "1.26.0"
+          cache: false
       - name: Check Python and Go cross-file navigation in the same normal app
         shell: bash
         run: |
