@@ -161,6 +161,11 @@ export async function runPackagedUI(
   assertReceipt(receipt, version, arch);
   return receipt;
 }
+// Use the signed app inside the mounted DMG and a local, deterministic model.
+export async function verifyMountedOpenCodeChatGPT(app, root, env, command) {
+  const script = fileURLToPath(new URL("./smoke-opencode-chatgpt.mjs", import.meta.url));
+  await command(process.execPath, [script, app], {cwd:root, env, timeout:90_000});
+}
 // Drive the signed renderer from the mounted release, not an app or servers from the checkout.
 export async function verifyPackagedNavigation(app, arch, root, command) {
   const script = fileURLToPath(new URL("./overview-navigation-packaged.mjs", import.meta.url));
@@ -249,11 +254,13 @@ export async function verifyDmg(
   {
     ui = false,
     reportDirectory = process.env.GOGA_RELEASE_REPORT_DIR,
-    nativeCandidate = process.env.GOGA_BUILD_NATIVE_OPENCODE === "1",
+    nativeSDK = process.env.GOGA_BUILD_NATIVE_OPENCODE === "1",
+    directOpenCode = process.env.GOGA_BUILD_DIRECT_OPENCODE === "1",
   } = {},
 ) {
   // With the UI enabled, launch two additional offline editor fixtures (one per language).
-  const budget = smokeBudget(ui ? 400000 : 160000, { run });
+  assert.ok(!directOpenCode || (nativeSDK && arch === "arm64"), "Direct OpenCode requires the sealed Apple Silicon SDK");
+  const budget = smokeBudget((ui ? 400000 : 160000) + (directOpenCode ? 90_000 : 0), { run });
   const command = budget.run;
   // Cleanup gets 20 seconds total, even after the shared work deadline expires.
   const cleanupCommand = createDmgCleanup();
@@ -346,7 +353,8 @@ export async function verifyDmg(
             throw Error('Unexpected duplicate Playwright Core SDK in ASAR');
           const assets=p.join(root,'dist','assets');
           const texts=fs.readdirSync(assets).filter(n=>n.endsWith('.js')).map(n=>fs.readFileSync(p.join(assets,n),'utf8'));
-          console.log(JSON.stringify({terminalNativeLoaded:true,playwrightVersion,arch:process.arch,electron:process.versions.electron,version:pkg.version,rendererVersion:texts.some(t=>t.includes(JSON.stringify(pkg.version))),nativeOpenCodeSeal:fs.readFileSync(p.join(root,'dist-electron','index.cjs'),'utf8').match(/desktopNativeOpenCodeManifestSHA = "([a-f0-9]{64})"/)?.[1]}));`;
+          const main=fs.readFileSync(p.join(root,'dist-electron','index.cjs'),'utf8');
+          console.log(JSON.stringify({terminalNativeLoaded:true,playwrightVersion,arch:process.arch,electron:process.versions.electron,version:pkg.version,rendererVersion:texts.some(t=>t.includes(JSON.stringify(pkg.version))),nativeOpenCodeDirect:main.includes('desktopNativeOpenCodeDirect = true;'),nativeOpenCodeSeal:main.match(/desktopNativeOpenCodeManifestSHA = "([a-f0-9]{64})"/)?.[1]}));`;
         const runtime = await command(executable, ["-e", runtimeScript], {
           env: {
             ...env,
@@ -367,7 +375,7 @@ export async function verifyDmg(
         };
         validateMetadata(metadata, tag, arch);
         await assertDistributable(path.join(contents, "Resources", "navigation-runtimes"), "standard");
-        if (nativeCandidate) {
+        if (nativeSDK) {
           assert.equal(arch, "arm64");
           const runtimes = path.join(contents,"Resources/assistant-runtimes");
           await assert.rejects(lstat(path.join(runtimes,"opencode-guest")), { code:"ENOENT" });
@@ -381,6 +389,10 @@ export async function verifyDmg(
             });
           }
         }
+        if (directOpenCode) {
+          assert.equal(metadata.nativeOpenCodeDirect, true, "Packaged Main did not select the direct OpenCode route");
+          await verifyMountedOpenCodeChatGPT(app, root, env, command);
+        }
         if (ui) {
           await runPackagedUI(executable, root, version, arch, asar, command);
           navigation = await verifyPackagedNavigation(app, arch, root, command);
@@ -392,7 +404,8 @@ export async function verifyDmg(
           adhoc: true,
           nativeRuntime: true,
           playwrightCore: metadata.playwrightVersion,
-          ...(nativeCandidate && { nativeOpenCodeSDK: true }),
+          ...(nativeSDK && { nativeOpenCodeSDK: true }),
+          ...(directOpenCode && { directOpenCodeChatGPT: true }),
           packagedUI: ui,
           navigation,
           uiRuntime: ui
@@ -419,6 +432,7 @@ export async function verifyDmg(
             outcome: verified ? "passed" : "failed",
             elapsedMs: Math.ceil(performance.now() - started),
             packagedUI: ui,
+            expectedDirectOpenCode: directOpenCode,
             navigation,
           }) + "\n",
           { mode: 0o600, flag: "wx" },

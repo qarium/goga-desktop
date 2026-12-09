@@ -207,6 +207,29 @@ test("both ordinary Claude routes gate the same normal Apple Silicon app build",
   assert.doesNotMatch(JSON.stringify(contract), /GOGA_CLAUDE_NATIVE_PARITY|GOGA_ASSISTANT_SECONDARY_FIXTURE|continue-on-error/);
 });
 
+test("the same signed direct OpenCode route gates ARM CI and all ARM releases, never Intel", async () => {
+  const workflow = await load("release"), build = workflow.jobs.build;
+  const job = (await load("ci")).jobs["claude-packaged-contract"];
+  assert.equal(workflow.on.workflow_dispatch.inputs.native_opencode_candidate, undefined);
+  for (const flag of ["GOGA_BUILD_NATIVE_OPENCODE", "GOGA_BUILD_DIRECT_OPENCODE"]) {
+    assert.equal(build.env[flag], "${{ matrix.arch == 'arm64' && '1' || '0' }}");
+    assert.equal(job.env[flag], "1");
+  }
+  for (const [j, buildCmd, prepareIf] of [[job, "npm run build", undefined],
+    [build, "node scripts/release-step.mjs build", "matrix.arch == 'arm64'"]]) {
+    const prep = j.steps.find(s=>s.run === "node scripts/prepare-opencode-native.mjs");
+    const compile = j.steps.find(s=>s.run === buildCmd);
+    assert.ok(prep && compile && j.steps.indexOf(prep) < j.steps.indexOf(compile));
+    assert.equal(prep.if, prepareIf);
+    assert.notEqual(prep["continue-on-error"], true);
+  }
+  const packaged = job.steps.find(s => s.run?.includes("electron-builder --mac dir --arm64"));
+  const smoke = job.steps.find(s=>s.run?.includes('node scripts/smoke-opencode-chatgpt.mjs "$APP"'));
+  assert.ok(packaged && smoke && job.steps.indexOf(packaged) < job.steps.indexOf(smoke));
+  assert.equal(smoke.if, undefined);
+  assert.notEqual(smoke["continue-on-error"], true);
+});
+
 test("ordinary PR app stages the release navigation profile and exercises cross-file UI before CI succeeds", async () => {
   const { jobs } = await load("ci");
   const job = jobs["claude-packaged-contract"];
@@ -504,11 +527,6 @@ test("manual release validation cannot publish and still requires exact-commit C
   const w = await load("release");
   assert.equal(w.on.workflow_dispatch.inputs.validation_tag.required, true);
   assert.equal(w.on.workflow_dispatch.inputs.validation_tag.type, "string");
-  assert.equal(w.on.workflow_dispatch.inputs.native_opencode_candidate.default, false);
-  assert.equal(w.jobs.build.env.GOGA_BUILD_NATIVE_OPENCODE,
-    "${{ github.event_name == 'workflow_dispatch' && inputs.native_opencode_candidate && matrix.arch == 'arm64' && '1' || '0' }}");
-  const native = w.jobs.build.steps.find(s => s.run === "node scripts/prepare-opencode-native.mjs");
-  assert.equal(native?.if, "env.GOGA_BUILD_NATIVE_OPENCODE == '1'");
   assert.equal(w.env.RELEASE_TAG, "${{ github.event_name == 'workflow_dispatch' && inputs.validation_tag || github.ref_name }}");
   assert.equal(w.jobs.publish.if, "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}");
   assert.equal(w.jobs.build.needs, "verify-ci");

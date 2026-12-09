@@ -8,8 +8,8 @@ import { resolve } from "node:path";
 
 execFileSync(process.execPath, [fileURLToPath(new URL("./assistant-skill-source.mjs",import.meta.url)), "--check"], { stdio: "inherit" });
 
-// This is a compile-time input to the signed candidate, not a runtime switch.
-// Normal development and release builds do not admit the new runtime yet.
+// Compile-time input to the signed Apple Silicon application. Release packaging
+// stages and pins the SDK first; the running app cannot enable or override it.
 let nativeOpenCodeSeal;
 const directOpenCodeCandidate = process.env.GOGA_BUILD_DIRECT_OPENCODE === "1";
 if (directOpenCodeCandidate && process.env.GOGA_BUILD_NATIVE_OPENCODE !== "1")
@@ -31,6 +31,7 @@ await build({
     "src/main/terminal-bootstrap.ts",
     "src/main/acceptance-host.ts",
     "src/main/claude-contract-host.ts",
+    "src/main/opencode-contract-host.ts",
     { in: "src/native/claude-stock-shell.ts", out: "claude-stock-shell" },
     { in: "src/native/claude-stock-demo.ts", out: "claude-stock-demo" },
   ],

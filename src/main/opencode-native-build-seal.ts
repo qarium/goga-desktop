@@ -1,6 +1,6 @@
-// Normal builds do not select the native candidate. The release-candidate
-// compiler replaces this one module with the hash of its sealed runtime.
+// Unsealed local builds and Intel keep the existing route. The ARM64 release
+// compiler replaces this module with the verified digest of its SDK.
 export const desktopNativeOpenCodeManifestSHA: string | undefined = undefined;
 
-/** Explicit qualification switch, never enabled by the normal build. */
+/** Build-time route choice. No environment override at application startup. */
 export const desktopNativeOpenCodeDirect: boolean = false;

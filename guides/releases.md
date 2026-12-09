@@ -29,6 +29,23 @@ Keep Actions pinned to full commit SHAs. CI and build jobs use read-only reposit
 
 Packaging and smoke are not routine session-start commands. Review their side effects and obtain permission before running them on a user's machine.
 
+## ChatGPT packaging and qualification
+
+From v0.0.18 the public Apple Silicon DMG must ship the sealed native OpenCode
+SDK and select the direct workspace route for a linked ChatGPT **Codex**
+connection. A developer build with extra flags is not a substitute for testing
+the default release package. This does not change the Intel package or the
+independent OpenCode connection. The tag still selects the product version;
+do not change versioned manifests in the working checkout.
+
+Do not supply account credentials to CI. Report a packaged test using a
+scripted provider separately from a live subscription test. For the latter,
+use the [two-message check in a fresh test account and workspace](assistant-runtimes.md#check-the-packaged-route-with-a-real-chatgpt-account).
+Record the release and architecture, whether each reply completed and whether
+the marker was recalled; do not collect login URLs, tokens, personal prompts,
+project contents or account identifiers. An older pilot's live result is not
+evidence about a newly tagged binary.
+
 ## Packaged smoke: what it proves
 
 [DMG verification](../scripts/verify-dmg.mjs) takes a validated `RELEASE_TAG`, DMG path and architecture, with optional `--ui`. It mounts the image read-only, checks the Applications link, Mach-O architecture, ad-hoc signature and consistent ASAR, Info.plist and renderer versions, executes the packaged binary in Node mode under a temporary home, then unmounts it.

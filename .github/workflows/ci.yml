@@ -281,6 +281,8 @@ jobs:
     timeout-minutes: 35
     env:
       EXPECTED_ARCH: arm64
+      GOGA_BUILD_NATIVE_OPENCODE: "1"
+      GOGA_BUILD_DIRECT_OPENCODE: "1"
       GOGA_TOPIC_READONLY_CLI: /nonexistent/disabled
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
@@ -296,6 +298,8 @@ jobs:
           test "$(uname -m)" = arm64
           node -e 'if (process.platform !== "darwin" || process.arch !== "arm64") process.exit(1)'
       - run: npm ci
+      - name: Stage the pinned native ChatGPT runtime before sealing the app
+        run: node scripts/prepare-opencode-native.mjs
       - run: npm run build
       - run: npm run assistant:stage
       - run: npm run navigation:stage
@@ -307,6 +311,10 @@ jobs:
           APP="$RUNNER_TEMP/goga-claude-contract/mac-arm64/Goga Desktop.app"
           /usr/bin/codesign --verify --deep --strict "$APP"
           node scripts/smoke-claude-contract.mjs "$APP"
+      - name: Verify two ChatGPT turns in the normal direct OpenCode route
+        run: |
+          APP="$RUNNER_TEMP/goga-claude-contract/mac-arm64/Goga Desktop.app"
+          node scripts/smoke-opencode-chatgpt.mjs "$APP"
       - name: Install the Go SDK for the navigation test project
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:

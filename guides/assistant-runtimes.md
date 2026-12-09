@@ -14,24 +14,24 @@ The end-to-end verified configuration for these drivers is a trusted loopback mo
 
 The following describes the broker-backed adapters, not the native Claude Code account or Custom server workspace routes described below. In a project or topic, Desktop starts the adapter in the actual working directory of that context. General conversations use a private scratch directory. Each turn still gets a private HOME and scratch space. The adapter may include this directory path in its model context. The adapter can inspect the working directory itself (including its immediate entry names), but the grant does not allow direct reading or writing of project file contents. When the user sends a question in a project or topic, the agent can use the Desktop broker to read eligible files and local Git state in that workspace without a copy. The broker does not provide general shell access, and operations with side effects require a separate confirmation. Runtime access to files, executables and network destinations remains restricted; only the chosen loopback model, scoped Desktop tool endpoint and (for OpenCode) its own authenticated loopback listener may be reachable.
 
-## ChatGPT through OpenCode in a managed topic
+## Codex with a linked ChatGPT account on Apple Silicon
 
-On Apple Silicon, a qualified Desktop build can use stock OpenCode 2.4.1 for
-a saved, linked ChatGPT connection in a Desktop-managed topic copy. The build
-with the sealed native SDK does not require Docker. The older build with Linux
-guest assets still requires a specific local Docker image; it cannot pull an
-image, install Docker, or use a remote context. Neither route silently falls
-back after selection. Other connections and chats outside managed topics keep
-their existing runtimes; earlier assistant transcripts are not imported.
+In the public Apple Silicon build starting with v0.0.18, a saved **Codex**
+connection linked to a ChatGPT account uses the bundled native OpenCode
+2.4.1 SDK in the ordinary Assistant panel. This applies in a primary project
+and in its Desktop-managed topics. OpenCode works in the selected working
+directory with its stock tools; no Docker image, additional installation or
+user-set feature flag is needed to run the assistant. If the selected worker
+or its model connection fails, Desktop does not replay the request on a
+different engine. The independent **OpenCode** connection, Codex custom
+servers, other agents, and the Intel build are not switched by this change.
 
-You can ask for `goga pipeline NAME --info` without selecting a file. The Bash
-tool requests one approval for that exact saved pipeline and uses the project's
-configured executable in the current copy. Tools shows its exit code and
-verified stage names. The check does not execute stages; Goga may still run
-project hooks or prepare its container or image. The current native route
-uses stock OpenCode tools in the current working directory. The older
-projected route does not provide a general host shell. Exa search and reading
-a public result use separately reviewed requests. Exa is the only MCP service.
+For example, in **With approval** ask the assistant to check a saved pipeline
+with `"$GD_GOGA_BIN" pipeline NAME --info`. Review the Bash command and its
+working directory before approving it; the result appears under **Tools**.
+This command does not run pipeline stages, but the project's Goga
+configuration may start Docker or run project hooks. Exa is the only MCP
+service used by this route.
 
 The native SDK has **With approval**, **Auto**, and **Plan** in one selector.
 Auto skips manual review only for eligible local actions in the current chat;
@@ -87,6 +87,41 @@ process exit does not replay a previous prompt or action. An approved action
 without a verified outcome is marked unknown. Send a new question to continue
 from the last completed native session; an interrupted turn stays visible but
 is not added to the recovered model context.
+
+### What happens to an existing conversation?
+
+A compatible native session can resume in its original workspace with the
+same saved connection, ChatGPT account, model and reasoning setting. The
+native session and the visible transcript are separate. A transcript from
+the older non-OpenCode route is **not** imported or sent to ChatGPT to
+rebuild its context. If the connection previously used that route, its
+native chat starts empty; this is not a migration or a promise that every
+old conversation can be resumed. Changing project or topic must not bring
+the other workspace's messages into the new one.
+
+### Check the packaged route with a real ChatGPT account
+
+Use a separate macOS test user with its own home and login keychain and an
+empty disposable local project. Do not copy your normal Goga profile, CLI
+login or account files. Changing just the Electron data directory does not
+isolate all Desktop state.
+
+1. Open the Apple Silicon release, choose **Connect ChatGPT** in Settings
+   and complete the browser sign-in yourself. Select the linked account and a
+   model in a saved **Codex** connection; do not enter an API key.
+2. Open the Assistant in the empty project's primary workspace. Leave it in
+   **With approval**, remove any file or terminal attachments, and send a new
+   one-off marker, such as `Remember marker ORBIT-372; reply only OK. Do not use tools.`
+3. After the reply, ask `What was my marker? Reply with only the marker and do
+   not use tools.` without including the marker a second time. Check that the
+   reply matches, no tool was invoked, and both answers remain visible.
+   No external service besides the model is needed. A connection check alone
+   is not this test.
+
+The packaged tests can check the same route and session behavior against a
+local scripted model. That result **does not** demonstrate that live browser
+authorization, subscription entitlements or cloud inference work for a
+particular release or account.
 
 ## Installing Claude Code (Apple Silicon macOS)
 

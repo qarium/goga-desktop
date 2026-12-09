@@ -286,3 +286,21 @@ test("mounted app verification cannot pass with a Go same-file fallback", async 
       return { stdout: JSON.stringify(result) };
     }), /golang/);
 });
+
+test("direct OpenCode release smoke must exercise the mounted application and failures propagate", async () => {
+  const { verifyMountedOpenCodeChatGPT } = await import("../verify-dmg.mjs");
+  const app = "/private/tmp/release-fixture/mount/Goga Desktop.app";
+  const root = "/private/tmp/release-fixture", env = { HOME: root };
+  let calls = 0;
+  const failing = async (file,args,options) => {
+    calls++;
+    assert.equal(file, process.execPath);
+    assert.equal(args.length, 2);
+    assert.match(args[0], /\/scripts\/smoke-opencode-chatgpt\.mjs$/);
+    assert.equal(args[1], app);
+    assert.deepEqual(options, {cwd:root, env, timeout:90_000});
+    throw Error("offline smoke failed");
+  };
+  await assert.rejects(verifyMountedOpenCodeChatGPT(app, root, env, failing), /offline smoke failed/);
+  assert.equal(calls, 1);
+});

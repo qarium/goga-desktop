@@ -10,8 +10,8 @@ import type { AssistantDemoResolution } from "../host/assistant/demo-access";
 import type { ScopeRef } from "../shared/context";
 import { resolvePackagedOpenCodeGuestAssets } from "../host/assistant/opencode-bundle-assets";
 import { desktopOpenCodeChatGPTQualified, mountOpenCodeChatGPT } from "./opencode-chatgpt";
-import { desktopNativeOpenCodeDirect, desktopNativeOpenCodeManifestSHA } from "./opencode-native-build-seal";
-import { packagedOpenCodeSDKDigest } from "../host/assistant/opencode-sdk-packaged";
+import { desktopNativeOpenCodeDirect } from "./opencode-native-build-seal";
+import { bundledOpenCodeSDK } from "./opencode-bundled-runtime";
 import { openCodePublicationArgument } from "../shared/opencode-editor-publication";
 import {safeStorage} from "electron";
 import { DesktopLanguagePreference } from "./interface-language";
@@ -98,19 +98,11 @@ if (!app.requestSingleInstanceLock()) {
         app.isPackaged,
       );
       const { html } = rendererAssets;
-      const openCodeSDKSeal = packagedOpenCodeSDKDigest({
-        packaged:app.isPackaged, platform:process.platform, arch:process.arch,
-        signedManifestSha256:desktopNativeOpenCodeManifestSHA,
-      });
-      const openCodeGuestAssets = !openCodeSDKSeal && desktopOpenCodeChatGPTQualified && process.platform === "darwin" && process.arch === "arm64"
+      const sdk = bundledOpenCodeSDK(app.isPackaged, process.resourcesPath);
+      const guest = !sdk && desktopOpenCodeChatGPTQualified && process.platform === "darwin" && process.arch === "arm64"
         ? await resolvePackagedOpenCodeGuestAssets(app.isPackaged, process.resourcesPath)
         : undefined;
-      const openCodeRuntime = openCodeSDKSeal
-        ? {type:"sdk" as const,resources:process.resourcesPath,manifestSha256:openCodeSDKSeal,
-            ...(desktopNativeOpenCodeDirect && {direct:true as const}) }
-        : openCodeGuestAssets
-          ? {type:"docker" as const,resources:openCodeGuestAssets}
-          : undefined;
+      const openCodeRuntime = sdk ?? (guest ? {type:"docker" as const,resources:guest} : undefined);
       const diagnosticsSupported = process.platform === "darwin" && process.arch === "arm64";
       const win = new BrowserWindow({
         width: 1320,
