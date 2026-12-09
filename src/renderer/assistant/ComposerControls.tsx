@@ -3,6 +3,8 @@ import { Send, Square, X } from "lucide-react";
 import { HintButton } from "../ActionHint";
 import { t } from "../../shared/i18n";
 
+const composerHintDelayMs = 450;
+
 type KeyboardState = {
   defaultPrevented?: boolean;
   repeat?: boolean;
@@ -129,6 +131,7 @@ export function AssistantSendControls({
           aria-label={stop}
           aria-busy={stopping || undefined}
           hint={stopping ? t("assistant.stopping") : stop}
+          hintDelayMs={composerHintDelayMs}
           disabled={stopping}
           onClick={onStop}
         >
@@ -155,6 +158,7 @@ export function AssistantSendControls({
           className="primary assistant-icon-action assistant-send-button"
           aria-label={sendLabel}
           hint={t("assistant.sendHint", { action: sendLabel })}
+          hintDelayMs={composerHintDelayMs}
           aria-describedby={descriptionId}
           disabled={!canSend}
           onClick={onSend}

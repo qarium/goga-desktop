@@ -103,6 +103,62 @@ async function directFixture() {
   return { lease, input:{ ...input,directWorkspace,prepare } };
 }
 
+type TextEvent = readonly [kind: "delta" | "ended", ordinal: number, text: string];
+async function workerAnswer(events: readonly TextEvent[], limit = 120_000) {
+  // Exercise the shipped collector and prompt boundary; no model, native SDK or profile is needed.
+  const worker = await readFile(new URL("../src/native/opencode-sdk-worker.mjs", import.meta.url), "utf8");
+  const source = ts.createSourceFile("worker.mjs", worker, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+  const names = ["prompt", "collect", "notice", "recordAnswerText"];
+  const declarations = source.statements.filter(statement =>
+    ts.isFunctionDeclaration(statement) && names.includes(statement.name?.text ?? ""));
+  const frames: unknown[] = [];
+  let deliver!: (id: string) => void;
+  const dispatched = new Promise<string>(resolve => { deliver = resolve; });
+  const session = {id:"ses_fixture"};
+  await runInNewContext(declarations.map(statement => statement.getText(source)).join("\n") +
+    '\nprompt({type:"prompt", content:[{type:"text",text:"q"}]})', {
+    ready:true, closing:false, turn:undefined, config:{direct:true}, session,
+    hasKeys:() => true, strictId:() => true, join:(...key:unknown[]) => JSON.stringify(key),
+    bytes:(text:string, budget:number) => Buffer.byteLength(text) <= budget, textLimit:limit, Buffer,
+    invalid:() => Error("invalid worker event"), AbortController, randomUUID:() => "test",
+    options:() => ({}), pendingFetch:new Map(), quiet:async () => {}, emit:(frame:unknown) => frames.push(frame),
+    sdk:{sessions:{prompt:async (args:{id:string;sessionID:string}) => { deliver(args.id); return args; }},
+      experimental:{session:{wait:async () => {}}},
+      events:{async *subscribe() {
+        yield {type:"server.connected"};
+        yield {type:"session.inbox.delivered",data:{sessionID:session.id,inboxID:await dispatched}};
+        for (const [kind, ordinal, text] of events) yield {type:"session.text." + kind, data:{
+          sessionID:session.id, assistantMessageID:"msg_one", ordinal, [kind === "delta" ? "delta" : "text"]:text,
+        }};
+        yield {type:"session.execution.succeeded",data:{sessionID:session.id}};
+      }}},
+  });
+  return frames;
+}
+const chunk = (text:string) => ({type:"update",notice:{sessionId:"ses_fixture",update:{
+  sessionUpdate:"agent_message_chunk",content:{type:"text",text},
+}}});
+const snapshot = (text:string) => ({type:"textSnapshot",sessionId:"ses_fixture",text});
+const complete = {type:"complete",stopReason:"end_turn"};
+
+it("streams normal SDK deltas, appending only a missing suffix at the authoritative end", async () => {
+  expect(await workerAnswer([["delta",0,"a"],["delta",0,"b"],["ended",0,"abc"],["ended",1,"d"]]))
+    .toEqual([chunk("a"),chunk("b"),chunk("c"),chunk("d"),complete]);
+});
+
+it("reconciles an authoritative SDK correction once without losing other interleaved text", async () => {
+  expect(await workerAnswer([["delta",0,"old"],["delta",1," b"],["delta",0,"!"],["delta",1," c"],
+    ["ended",0,"new"],["ended",1," b c"],["ended",2,"."]]))
+    .toEqual([chunk("old"),chunk(" b"),chunk("!"),chunk(" c"),snapshot("new b c"),chunk("."),complete]);
+});
+
+it("admits shorter, empty and UTF-8 corrections under the visible answer byte limit", async () => {
+  expect(await workerAnswer([["delta",0,"🟠"],["delta",1,"!"],["ended",0,"🟢"],["ended",1,""]],5))
+    .toEqual([chunk("🟠"),chunk("!"),snapshot("🟢!"),snapshot("🟢"),complete]);
+  await expect(workerAnswer([["delta",0,"x"],["delta",1,"!!"],["ended",0,"🟢"]],5))
+    .rejects.toThrow("invalid worker event");
+});
+
 async function emittedDirectInstructions(flags: { questions?: boolean; plan?: boolean;
   planShell?: boolean; auto?: boolean; applicationDiagnostics?: boolean }) {
   // Run the real worker context hook in Node without loading Bun/OpenCode or a

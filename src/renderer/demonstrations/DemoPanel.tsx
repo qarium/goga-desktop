@@ -324,49 +324,6 @@ export function DemoPanel({
   if (!show || !snap) return null;
   const disabled = !!busy || !!failure;
   const noPage = show.activeTabId === null && show.tabs?.length === 0;
-  const status =
-    phase === "connected"
-      ? t("general.agentConnected")
-      : phase === "connecting"
-        ? t("general.agentConnecting")
-        : phase === "waiting"
-          ? t("general.waitingForAgent")
-          : owner
-            ? t("general.portAssigned", {name: owner.label})
-            : t("general.portNotAssigned");
-  const shortStatus =
-    phase === "connected"
-      ? t("general.agent")
-      : phase === "connecting"
-        ? t("general.connection")
-        : phase === "waiting"
-          ? t("general.waiting")
-          : owner
-            ? t("general.otherDemonstration")
-            : t("general.available");
-  const info = (
-    <div className="demo-connection-info">
-      <span
-        className="demo-access"
-        role="status"
-        data-phase={phase}
-        aria-live="polite"
-        aria-label={status}
-        title={status}
-      >
-        <i
-          aria-hidden
-          className={
-            "status-dot " +
-            (phase === "connected" ? "running" : owned ? "starting" : "")
-          }
-        />
-        <span className="demo-access-label" aria-hidden>
-          {shortStatus}
-        </span>
-      </span>
-    </div>
-  );
   function switchPort() {
     if (!show || !snap || owned) return;
     const cmd = {
@@ -435,7 +392,6 @@ export function DemoPanel({
   );
   const toolbar = (
     <header className="demo-bar" role="toolbar" aria-label={t("general.demonstrationControls")}>
-      {info}
       {tabs}
       {location}
       <div className="demo-actions">
@@ -515,15 +471,9 @@ export function DemoPanel({
         notice.text ||
         (busy === "navigate"
           ? t("general.navigating")
-          : !owned
-            ? owner
-              ? t("general.portAssignedManual", {name: owner.label})
-              : t("general.portAvailableConnectItToAllowAnAgentTo")
-            : phase === "waiting"
-              ? t("general.theFirstClientOnThisPortWillGainControl")
-              : noPage
-                ? ""
-                : t("general.dragToSelectTextUseCCtrlCTo"))}
+          : noPage
+            ? ""
+            : t("general.dragToSelectTextUseCCtrlCTo"))}
       {notice.operation && !failure && <FailureHelp owner={show.scope} action={trAssist("assistantErrors.demo")}
         error={notice.text} diagnosticOperation={notice.operation} occurrenceId={notice.occurrenceId}/>}
       {failure && <FailureHelp owner={null} action={trAssist("assistantErrors.demoCatalog")}

@@ -18,7 +18,7 @@ import standalone from "../resources/assistant/distributions/private-claude-stan
 import {
   hasStandalonePrivateClaude,
   importPrivateClaude,
-  snapshotPrivateClaude,
+  verifiedPrivateClaudeRuntime,
 } from "../src/host/assistant/private-claude";
 let tmp = "",
   source = "",
@@ -68,7 +68,7 @@ it("rejects same-size tampering without replacing an older installation", async 
   await expect(importPrivateClaude(source, dest)).rejects.toThrow();
   expect(await readdir(dest)).toEqual([pinned.id]);
   expect(await readFile(path.join(old, "previous"), "utf8")).toBe("existing");
-  await expect(snapshotPrivateClaude(dest, tmp)).rejects.toThrow();
+  await expect(verifiedPrivateClaudeRuntime(dest)).rejects.toThrow();
 });
 
 

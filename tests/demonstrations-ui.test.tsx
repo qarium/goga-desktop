@@ -151,7 +151,8 @@ it("invalidates a retired client's handoff, confirms caller/target transfer, and
       name: "Переключить порт",
     }),
   );
-  await screen.findByLabelText("Ожидаем агента");
+  await waitFor(() => expect(store.state?.access).toMatchObject({ owner: "b", phase: "waiting" }));
+  expect(screen.queryByLabelText("Ожидаем агента")).toBeNull();
   expect(bridge.demoExecute).toHaveBeenCalledWith({
     action: "switch-port",
     showId: "b",
@@ -434,8 +435,8 @@ it("keeps tabs, address and essential icon actions in one compact toolbar in bot
       document.getElementById(toggle.getAttribute("aria-controls")!),
     ).toBeTruthy();
     expect(
-      controls.getByRole("status", { name: "Агент подключён" }).title,
-    ).toBe("Агент подключён");
+      controls.queryByRole("status", { name: "Агент подключён" }),
+    ).toBeNull();
     expect(controls.queryByRole("note", { name: "Порт 45678" })).toBeNull();
     expect(
       controls.getByRole("button", { name: "Скопировать адрес страницы" }),
@@ -556,27 +557,19 @@ it("opens the narrow address overlay without losing Enter, Escape or show and ta
   expect(address().value).toBe("");
 });
 
-it("keeps the current port owner's name accessible even while an action notice occupies the footer", async () => {
-  const { store, bridge, s } = tabsFixture();
+it("keeps action feedback and port settings accessible without a connection badge", async () => {
+  const { store, bridge } = tabsFixture();
+  const settings = vi.fn();
   await store.refresh();
-  render(<DemoPanel store={store} showId="b" onSettings={() => {}} />);
-  const status = () =>
-    screen.getByRole("status", { name: "Порт привязан к показу «Первый»" });
-  expect(status().title).toBe("Порт привязан к показу «Первый»");
+  render(<DemoPanel store={store} showId="b" onSettings={settings} />);
+  expect(screen.queryByRole("status", { name: /Порт привязан/ })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Обновить страницу" }));
   await screen.findByText("Страница обновлена.");
-  expect(status().title).toContain("Первый");
   fireEvent.click(screen.getByRole("button", { name: "Открыть в браузере" }));
   await screen.findByText("Показ открыт в основном браузере.");
-  expect(status().title).toContain("Первый");
   expect(bridge.demoOpenBrowser).toHaveBeenCalledWith("b");
-  s.shows[0].label = "Переименованный владелец";
-  await act(() => store.refresh());
-  expect(
-    screen.getByRole("status", {
-      name: "Порт привязан к показу «Переименованный владелец»",
-    }).title,
-  ).toContain("Переименованный владелец");
+  fireEvent.click(screen.getByRole("button", { name: "Настройки порта" }));
+  expect(settings).toHaveBeenCalledOnce();
 });
 
 it("scrolls overflowing tabs horizontally with a vertical mouse wheel without consuming zoom or horizontal gestures", async () => {

@@ -1118,7 +1118,7 @@ async function bindRelay(
   let openCodeInferenceFailed = false;
   // Keep only the last foreground boundary, never the message, tool data,
   // provider body or stock background title requests.
-  let openCodeTrace: Pick<NativeAssistantIssue, "modelPhase" | "round"> = { modelPhase: "notSeen" };
+  let openCodeTrace: Pick<NativeAssistantIssue, "modelPhase" | "round" | "status" | "requestId"> = { modelPhase: "notSeen" };
   const server = createServer(
     { requestTimeout: 30000, headersTimeout: 6000, maxHeaderSize: 8192 },
     async (req, res) => {
@@ -1160,13 +1160,17 @@ async function bindRelay(
       const startedAt = performance.now();
       let responseSettled = false;
       let openCodeForeground = false;
+      let attemptDetails: Pick<FailureDetails, "status" | "requestId" | "clientRequestId"> | undefined;
       const markOpenCode = (modelPhase: NativeAssistantIssue["modelPhase"]) => {
-        if (openCodeForeground && (openCodeTrace.round ?? 0) <= sequence)
-          openCodeTrace = { modelPhase, round: sequence };
+        if (!openCodeForeground || (openCodeTrace.round ?? 0) > sequence) return;
+        // Only provider-confirmed headers from this attempt; never the
+        // locally generated ID or metadata from a prior attempt or round.
+        const { status, requestId } = attemptDetails ?? {};
+        openCodeTrace = { modelPhase, round: sequence,
+          ...(status !== undefined && { status }), ...(requestId && { requestId }) };
       };
       let ownFailure: ObservedFailure | undefined;
       let claudeForwarding = false;
-      let attemptDetails: Pick<FailureDetails, "status" | "requestId" | "clientRequestId"> | undefined;
       const stopOpenCode = (kind: NativeAssistantIssue["kind"]) => {
         if (!openCodeForeground || !onOpenCodeInferenceFailure || openCodeInferenceFailed ||
             responseSettled || signal.aborted || ac.signal.aborted || res.destroyed) return;
@@ -1445,10 +1449,14 @@ async function bindRelay(
             return no(502);
           }
           if (attemptDetails) {
-            attemptDetails.status = r.status;
+            if (Number.isInteger(r.status) && r.status >= 100 && r.status <= 599)
+              attemptDetails.status = r.status;
             const requestId = r.headers.get("x-request-id");
-            if (requestId && requestId !== secret && /^req_[a-f0-9]{16,64}$/i.test(requestId))
+            if (requestId && /^req_[a-f0-9]{16,64}$/i.test(requestId) &&
+                !echoesCredential(requestId, secret) && !echoesCredential(requestId, token))
               attemptDetails.requestId = requestId;
+            // Receipt of HTTP headers is not a completed Responses stream.
+            markOpenCode("forwarded");
           }
           const rawMedia = r.headers
             .get("content-type")
@@ -1683,8 +1691,10 @@ async function bindRelay(
               return no(502);
             }
             responseSettled = true;
-            await send([end.completed]);
+            // This describes the verified upstream result, even if the
+            // local OpenCode channel closes while receiving its final frame.
             markOpenCode("completed");
+            await send([end.completed]);
           } else if (claudeStream?.atTerminal && !ac.signal.aborted) {
             responseSettled = true;
             report(undefined);

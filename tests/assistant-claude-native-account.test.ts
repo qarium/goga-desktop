@@ -27,19 +27,21 @@ async function fixture() {
   await mkdir(installed, { mode: 0o700 });
   await writeFile(path.join(installed, "claude"), "fixture native", { mode: 0o500 });
   await writeFile(path.join(installed, "claude-agent-acp"), "fixture adapter", { mode: 0o500 });
-  const snapshot = vi.fn(async (_source: string, temporaryRoot: string) => {
-    const directory = await mkdtemp(path.join(temporaryRoot, "fixture-"));
-    const native = path.join(directory, "claude");
-    const entry = path.join(directory, "claude-agent-acp");
-    await writeFile(native, "fixture native", { mode: 0o500 });
-    await writeFile(entry, "fixture adapter", { mode: 0o500 });
-    return { directory, native, entry, kind: "standalone" as const };
+  const verifyRuntime = vi.fn(async (source: string) => {
+    const directory = path.join(source, standalone.id);
+    const native = path.join(directory, "claude"), entry = path.join(directory, "claude-agent-acp");
+    const check = async () => {
+      if ((await readFile(native, "utf8")) !== "fixture native" ||
+          (await readFile(entry, "utf8")) !== "fixture adapter") throw Error("invalid fixture");
+    };
+    await check();
+    return { directory, native, entry, kind: "standalone" as const, assertCurrent:check };
   });
-  return { privateRoot, profile, snapshot };
+  return { privateRoot, profile, verifyRuntime };
 }
 
 it("reads only native status, retains its separate profile across instances, and signs out only there", async () => {
-  const { privateRoot, profile, snapshot } = await fixture();
+  const { privateRoot, profile, verifyRuntime } = await fixture();
   const accountState = {
     loggedIn: false,
     authMethod: "none",
@@ -47,7 +49,8 @@ it("reads only native status, retains its separate profile across instances, and
     email: "private-account@example.invalid",
   };
   const invoke = vi.fn<typeof import("../src/host/assistant/claude-native-account").invokeClaudeAuth>(
-    async ({ args, env, cwd }) => {
+    async ({ args, env, cwd, executable }) => {
+      expect(executable).toBe(path.join(privateRoot, standalone.id, "claude"));
       expect(env).toMatchObject({
         HOME: userInfo().homedir,
         USER: userInfo().username,
@@ -73,13 +76,13 @@ it("reads only native status, retains its separate profile across instances, and
       return { code: 0 };
     },
   );
-  const options = { platformSupported: true, snapshot, invoke };
+  const options = { platformSupported: true, verifyRuntime, invoke };
   const first = createClaudeNativeAccount(privateRoot, profile, options);
   try {
     expect(await first.status()).toEqual({ state: "signed-out" });
     expect(await first.signIn()).toEqual({ state: "connected", email: accountState.email });
     expect(await first.signIn()).toEqual({ state: "connected", email: accountState.email });
-    expect(snapshot).toHaveBeenCalledTimes(1);
+    expect(verifyRuntime).toHaveBeenCalledTimes(1);
   } finally { await first.close(); }
   const next = createClaudeNativeAccount(privateRoot, profile, options);
   try {
@@ -95,13 +98,13 @@ it("reads only native status, retains its separate profile across instances, and
 });
 
 it("does not accept a different profile or another auth method as a connected account", async () => {
-  const { privateRoot, profile, snapshot } = await fixture();
+  const { privateRoot, profile, verifyRuntime } = await fixture();
   let accountState = { loggedIn: true, authMethod: "claude.ai",
     configDirectory: path.join(root, "other-profile"), email: "not-this-account@example.invalid" };
   const invoke = vi.fn<typeof import("../src/host/assistant/claude-native-account").invokeClaudeAuth>(
     async () => ({ code: 0, status: JSON.stringify(accountState) }),
   );
-  const account = createClaudeNativeAccount(privateRoot, profile, { platformSupported: true, snapshot, invoke });
+  const account = createClaudeNativeAccount(privateRoot, profile, { platformSupported: true, verifyRuntime, invoke });
   try {
     expect(await account.status()).toEqual({ state: "failed" });
     expect(await account.signOut()).toEqual({ state: "failed" });
@@ -124,11 +127,11 @@ it.each([
   "<script>@example.invalid",
   "a".repeat(255) + "@example.invalid",
 ])("keeps a verified account connected when its display email is unusable (%j)", async email => {
-  const { privateRoot, profile, snapshot } = await fixture();
+  const { privateRoot, profile, verifyRuntime } = await fixture();
   const invoke = vi.fn<typeof invokeClaudeAuth>(async () => ({
     code: 0, status: JSON.stringify({ loggedIn: true, authMethod: "claude.ai", configDirectory: profile, email }),
   }));
-  const account = createClaudeNativeAccount(privateRoot, profile, { platformSupported: true, snapshot, invoke });
+  const account = createClaudeNativeAccount(privateRoot, profile, { platformSupported: true, verifyRuntime, invoke });
   try {
     expect(await account.status()).toEqual({ state: "connected" });
     await expect(account.assertConnected()).resolves.toEqual({
@@ -139,7 +142,7 @@ it.each([
 });
 
 it("runs only one browser flow, supports explicit cancellation, and never asks the renderer for a code", async () => {
-  const { privateRoot, profile, snapshot } = await fixture();
+  const { privateRoot, profile, verifyRuntime } = await fixture();
   let notify!: () => void;
   const entered = new Promise<void>(resolve => { notify = resolve; });
   const invoke = vi.fn<typeof import("../src/host/assistant/claude-native-account").invokeClaudeAuth>(
@@ -154,7 +157,7 @@ it("runs only one browser flow, supports explicit cancellation, and never asks t
       throw Error("cancelled");
     },
   );
-  const account = createClaudeNativeAccount(privateRoot, profile, { platformSupported: true, snapshot, invoke });
+  const account = createClaudeNativeAccount(privateRoot, profile, { platformSupported: true, verifyRuntime, invoke });
   try {
     const first = account.signIn();
     const second = account.signIn();
@@ -168,9 +171,9 @@ it("runs only one browser flow, supports explicit cancellation, and never asks t
 });
 
 it("will not follow a linked credential profile or run an absent/unverified binary", async () => {
-  const { privateRoot, profile, snapshot } = await fixture();
+  const { privateRoot, profile, verifyRuntime } = await fixture();
   const invoke = vi.fn();
-  const unsafe = createClaudeNativeAccount(privateRoot, profile, { platformSupported: true, snapshot, invoke });
+  const unsafe = createClaudeNativeAccount(privateRoot, profile, { platformSupported: true, verifyRuntime, invoke });
   const target = path.join(root, "outside");
   await mkdir(target, { mode: 0o700 });
   await symlink(target, profile);
@@ -180,7 +183,7 @@ it("will not follow a linked credential profile or run an absent/unverified bina
     expect(invoke).not.toHaveBeenCalled();
   } finally { await unsafe.close(); }
   const missing = createClaudeNativeAccount(path.join(root, "missing"), path.join(root, "new"), {
-    platformSupported: true, snapshot, invoke,
+    platformSupported: true, verifyRuntime, invoke,
   });
   try {
     expect(await missing.status()).toEqual({ state: "runtime-required" });
@@ -210,7 +213,7 @@ it("keeps the native login stdin open without a terminal and never captures its 
 });
 
 it("keeps two native account profiles isolated across a restart and only retires the account signing out", async () => {
-  const { privateRoot, profile, snapshot } = await fixture();
+  const { privateRoot, profile, verifyRuntime } = await fixture();
   // Only the substitute native CLI touches this stand-in for Keychain. It
   // survives a new controller and a new substitute CLI, not just a reused Set.
   const fakeKeychain = (configDirectory: string) => path.join(configDirectory, "test-native-state");
@@ -237,7 +240,7 @@ it("keeps two native account profiles isolated across a restart and only retires
   });
   const call = stubNative();
   const retire = vi.fn(async (_accountId: string) => {});
-  const options = { platformSupported: true, snapshot, invoke: call, retire };
+  const options = { platformSupported: true, verifyRuntime, invoke: call, retire };
   const first = createClaudeNativeAccounts(privateRoot, profile, options);
   let work: string;
   let personal: string;
@@ -256,7 +259,7 @@ it("keeps two native account profiles isolated across a restart and only retires
     expect(await first.has(work)).toBe(true);
     // Authentication credentials were never read and one verified executable is
     // sufficient for all three profile-scoped invocations.
-    expect(snapshot).toHaveBeenCalledTimes(1);
+    expect(verifyRuntime).toHaveBeenCalledTimes(1);
     expect(call.mock.calls.filter(([c]) => c.args[1] === "login").map(([c]) => c.env.CLAUDE_CONFIG_DIR))
       .toEqual([path.join(root, "assistant-claude-accounts", work), path.join(root, "assistant-claude-accounts", personal)]);
     expect(JSON.parse(await readFile(metadataPath, "utf8"))).toEqual({
@@ -295,7 +298,7 @@ it("keeps two native account profiles isolated across a restart and only retires
 });
 
 it("serializes browser login, only cancels its selected slot, and rejects unregistered profile paths", async () => {
-  const { privateRoot, profile, snapshot } = await fixture();
+  const { privateRoot, profile, verifyRuntime } = await fixture();
   const entered = deferred();
   const call = vi.fn<typeof invokeClaudeAuth>(async ({ args, env, signal }) => {
     if (args[1] !== "login") return {
@@ -306,7 +309,7 @@ it("serializes browser login, only cancels its selected slot, and rejects unregi
       () => reject(signal.reason), { once: true }));
     throw Error("cancelled");
   });
-  const account = createClaudeNativeAccounts(privateRoot, profile, { platformSupported:true, snapshot, invoke:call });
+  const account = createClaudeNativeAccounts(privateRoot, profile, { platformSupported:true, verifyRuntime, invoke:call });
   try {
     const first = account.signIn({ add: true });
     await entered.promise;
@@ -332,7 +335,7 @@ function deferred() {
 }
 
 it("gates only one account's transport before retiring that account, including in-flight status", async () => {
-  const { privateRoot, profile, snapshot } = await fixture();
+  const { privateRoot, profile, verifyRuntime } = await fixture();
   const connected = new Set<string>([profile]);
   const entered = deferred(), release = deferred();
   const staleEntered = deferred(), staleRelease = deferred();
@@ -351,7 +354,7 @@ it("gates only one account's transport before retiring that account, including i
       authMethod: loggedIn ? "claude.ai" : "none" }) };
   });
   const retire = vi.fn(async () => { entered.resolve(); await release.promise; });
-  const accounts = createClaudeNativeAccounts(privateRoot, profile, { platformSupported:true, snapshot, invoke:call, retire });
+  const accounts = createClaudeNativeAccounts(privateRoot, profile, { platformSupported:true, verifyRuntime, invoke:call, retire });
   try {
     const { id } = await accounts.signIn({ add: true });
     blockOneLegacyRead = true;
@@ -373,7 +376,7 @@ it("gates only one account's transport before retiring that account, including i
 });
 
 it("exposes a new login during preflight so reopened settings can cancel it without launching a browser", async () => {
-  const { privateRoot, profile, snapshot } = await fixture();
+  const { privateRoot, profile, verifyRuntime } = await fixture();
   const preflight = deferred();
   const call = vi.fn<typeof invokeClaudeAuth>(async ({ args, env, signal }) => {
     const configDirectory = env.CLAUDE_CONFIG_DIR!;
@@ -385,7 +388,7 @@ it("exposes a new login during preflight so reopened settings can cancel it with
     }
     return { code: 1, status: JSON.stringify({ configDirectory, loggedIn: false, authMethod: "none" }) };
   });
-  const accounts = createClaudeNativeAccounts(privateRoot, profile, { platformSupported: true, snapshot, invoke: call });
+  const accounts = createClaudeNativeAccounts(privateRoot, profile, { platformSupported: true, verifyRuntime, invoke: call });
   try {
     const signingIn = accounts.signIn({ add: true });
     await preflight.promise;
@@ -400,7 +403,7 @@ it("exposes a new login during preflight so reopened settings can cancel it with
 });
 
 it("refuses a replaced catalogue without losing or invoking another native profile", async () => {
-  const { privateRoot, profile, snapshot } = await fixture();
+  const { privateRoot, profile, verifyRuntime } = await fixture();
   const connected = new Set<string>([profile]);
   const call = vi.fn<typeof invokeClaudeAuth>(async ({ args, env }) => {
     const configDirectory = env.CLAUDE_CONFIG_DIR!;
@@ -409,7 +412,7 @@ it("refuses a replaced catalogue without losing or invoking another native profi
     return { code: loggedIn ? 0 : 1, status: JSON.stringify({ configDirectory, loggedIn,
       authMethod: loggedIn ? "claude.ai" : "none" }) };
   });
-  const accounts = createClaudeNativeAccounts(privateRoot, profile, { platformSupported: true, snapshot, invoke: call });
+  const accounts = createClaudeNativeAccounts(privateRoot, profile, { platformSupported: true, verifyRuntime, invoke: call });
   try {
     const { id } = await accounts.signIn({ add: true });
     const file = path.join(root, "assistant-claude-accounts", "accounts.json");

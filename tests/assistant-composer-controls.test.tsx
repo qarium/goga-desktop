@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import React from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   assistantComposerKey,
@@ -111,6 +111,45 @@ it("shows the prepare action without bypassing its disabled state", () => {
   expect(prepare).toHaveProperty("disabled", true);
   fireEvent.click(prepare);
   expect(onSend).not.toHaveBeenCalled();
+});
+
+it("does not flash a tooltip across the window on quick Send, Queue, or Stop clicks", () => {
+  vi.useFakeTimers();
+  try {
+    const onSend = vi.fn(), onStop = vi.fn();
+    const props = {canSend:true, prepare:false, stopping:false, onSend, onStop};
+    const {rerender} = render(<AssistantSendControls {...props} sending={false} queued={false} />);
+    const clickWithoutFlash = (name: string) => {
+      const control = screen.getByRole("button", {name});
+      fireEvent.mouseEnter(control);
+      act(() => vi.advanceTimersByTime(60));
+      expect(screen.queryByRole("tooltip")).toBeNull();
+      fireEvent.pointerDown(control);
+      fireEvent.focus(control);
+      expect(screen.queryByRole("tooltip")).toBeNull();
+      fireEvent.click(control);
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.queryByRole("tooltip")).toBeNull();
+    };
+    clickWithoutFlash("Send");
+    rerender(<AssistantSendControls {...props} sending queued />);
+    clickWithoutFlash("Add to queue");
+    clickWithoutFlash("Stop");
+    expect(onSend).toHaveBeenCalledTimes(2);
+    expect(onStop).toHaveBeenCalledOnce();
+
+    const stop = screen.getByRole("button", {name:"Stop"});
+    fireEvent.mouseEnter(stop);
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByRole("tooltip").textContent).toBe("Stop");
+    fireEvent.mouseLeave(stop);
+    act(() => vi.advanceTimersByTime(1000));
+    fireEvent.focus(stop);
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByRole("tooltip").textContent).toBe("Stop");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("shows paused FIFO previews and allows removing messages or explicitly resuming", () => {

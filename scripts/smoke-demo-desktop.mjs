@@ -204,10 +204,10 @@ esac
     } else assert.equal(await copy.isDisabled(), true);
     if (openForCopy)
       await scope.getByRole("button", {name:"Показать адрес страницы",exact:true}).click();
+    assert.equal(await scope.locator(".demo-bar").getByRole("status", { name: /.+/ }).count(), 0);
     const measured = await scope.locator(".demo-bar").evaluate((el) => {
       const bar = el.getBoundingClientRect();
       const selectors = [
-        ".demo-connection-info",
         ".demo-tabs-bar",
         ".demo-page-address",
         'button[aria-label="Обновить страницу"]',
@@ -321,7 +321,6 @@ esac
     }
     assert.equal(measured.createWidth, 34, "Плюс использует размеры терминала");
     for (const name of [
-      "demo-connection-info",
       "demo-tabs-bar",
       "demo-page-address",
       "Обновить страницу",

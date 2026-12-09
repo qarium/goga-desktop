@@ -55,6 +55,8 @@ const inbound = z.discriminatedUnion("type", [
     }),
   }),
   z.strictObject({ type: z.literal("update"), notice: zSessionNotification }),
+  z.strictObject({ type: z.literal("textSnapshot"), sessionId: id,
+    text: z.string().refine(text => Buffer.byteLength(text) <= 120_000) }),
   z.strictObject({ type: z.literal("workspaceRead"), sessionId: id }),
   workspaceActivity,
   skillActivity,
@@ -63,7 +65,7 @@ const inbound = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("fetchCancel"), id }),
   fetchRequest,
 ]);
-const wireIssue = (kind: "acpTransport" | "acpProtocol" | "acpRequest" | "checkpoint" | "relay") =>
+const wireIssue = (kind: "acpTransport" | "acpProtocol" | "worker" | "checkpoint" | "relay") =>
   new OpenCodeTurnError({ kind });
 export type OpenCodeSdkStart = {
   type: "start";
@@ -98,6 +100,7 @@ export type OpenCodeSkillActivity = Pick<z.infer<typeof skillActivity>, "callId"
 export type OpenCodeWorkspaceActivity = Pick<z.infer<typeof workspaceActivity>, "callId" | "name" | "state" | "argument">;
 type Callbacks = {
   update?(notice: SessionNotification): void;
+  textSnapshot?(sessionId: string, text: string): void;
   workspaceRead?(): void;
   workspaceActivity?(activity: OpenCodeWorkspaceActivity): void;
   skillActivity?(activity: OpenCodeSkillActivity): void;
@@ -281,7 +284,10 @@ export async function connectOpenCodeSdkWorker(
         clearTimeout(startupTimer);
         startup.resolve(sessionId);
         break;
-      case "failed": throw wireIssue("acpRequest");
+      case "failed":
+        // The SDK worker sends this frame without a cause. A refusal is a
+        // separate, explicit "complete" outcome; don't invent one here.
+        throw wireIssue(capturing ? "checkpoint" : "worker");
       case "parkedQuestion": {
         const turn = current;
         if (!turn || !sessionId || start.questions !== true || item.sessionId !== sessionId || turn.userDeclined)
@@ -308,6 +314,10 @@ export async function connectOpenCodeSdkWorker(
       case "update":
         if (current && usable(current) && item.notice.sessionId === sessionId)
           current.callbacks?.update?.(item.notice);
+        break;
+      case "textSnapshot":
+        if (current && usable(current) && item.sessionId === sessionId)
+          current.callbacks?.textSnapshot?.(item.sessionId, item.text);
         break;
       case "workspaceRead":
         if (current && usable(current) && item.sessionId === sessionId)

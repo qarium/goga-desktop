@@ -110,7 +110,7 @@ function tool(name: string, id: string, arguments_: unknown) {
 function scriptedSse() {
   let sequence = 0;
   type Part = string | ReturnType<typeof tool>;
-  return function responseStream(output: Part | Part[]) {
+  return function responseStream(output: Part | Part[], textDelta?: string) {
     const id = ++sequence;
     const response = { id: "resp_" + id, object: "response", model: connection.model,
       status: "in_progress", output: [] };
@@ -127,7 +127,7 @@ function scriptedSse() {
         item = { type: "message", id: where.item_id, role: "assistant", status: "completed", content: [part] };
         event("response.output_item.added", { ...where, item: { ...item, status: "in_progress", content: [] } });
         event("response.content_part.added", { ...position, part: { ...part, text: "" } });
-        event("response.output_text.delta", { ...position, delta: entry });
+        event("response.output_text.delta", { ...position, delta: textDelta ?? entry });
         event("response.output_text.done", { ...position, text: entry });
         event("response.content_part.done", { ...position, part });
       } else {
@@ -308,6 +308,77 @@ function expectWorkspaceActivity(activity: AssistantMessage["toolActivity"]) {
   expect(JSON.stringify(rows)).not.toContain(searchSecret);
   expect(JSON.stringify(rows)).not.toContain(searchReadOutput);
 }
+
+run("stock SDK checkpoints only the authoritative final wording after one real read", async () => {
+  const seal = process.env.GOGA_OPENCODE_SDK_FIXTURE_SHA;
+  assert.match(seal ?? "", /^[a-f0-9]{64}$/);
+  const root = await realpath(await mkdtemp("/private/tmp/goga-oc-final-text-"));
+  const home = path.join(root, "profile"), cwd = path.join(root, "topic");
+  const owner = "synthetic-final-text-owner", file = "fixture.txt", marker = "FIXTURE_READ_CONFIRMED";
+  const preliminary = "My provisional answer is amber.", final = "The verified answer is violet.";
+  const lifetime = new AbortController(), crypto = testCrypto(), sse = scriptedSse();
+  let runtime: Awaited<ReturnType<typeof stageOpenCodeSDKRuntime>> | undefined;
+  let mounted: ReturnType<typeof composeOpenCodeAssistant> | undefined;
+  let sessionId: string | undefined;
+  try {
+    await mkdir(home, { mode: 0o700 }); await mkdir(cwd, { mode: 0o700 });
+    await writeFile(path.join(cwd, file), marker);
+    const { dev, ino } = await lstat(cwd, { bigint: true });
+    const bind = async () => ({ owner, workdir: { path: cwd, dev, ino }, async checkOwner() {} });
+    const staged = runtime = await stageOpenCodeSDKRuntime({
+      resources: await realpath(resources!), expectedManifestSha256: seal!, signal: lifetime.signal,
+    });
+    const calls: string[] = [];
+    const inference: typeof fetch = async (_url, init) => {
+      const items = JSON.parse(String(init?.body)).input as { type: string; tools?: { name: string }[];
+        call_id?: string; output?: unknown }[];
+      if (!items.some(item => item.type === "additional_tools" && item.tools?.length)) return sse("Fixture title");
+      const reads = items.filter(item => item.type === "function_call_output" && item.call_id === "call_one_read");
+      if (!reads.length) {
+        calls.push("request read");
+        return sse(tool("read", "one_read", { path: path.join(cwd, file) }));
+      }
+      assert.equal(reads.length, 1);
+      assert.ok(JSON.stringify(reads[0]!.output).includes(marker));
+      calls.push("return final text");
+      // Real Responses events: an output_item.done can revise text already streamed as deltas.
+      return sse(final, preliminary);
+    };
+    mounted = composeOpenCodeAssistant(testLegacy(), {
+      home, crypto, nativeModes: true, owner: bind, accessToken: async () => syntheticToken,
+      async start() { throw Error("Unexpected projected route"); }, select: () => false,
+      direct: { bind, select: () => true, async start(input, signal) {
+        const worker = await startDirectOpenCodeSDKChat({ ...input, inference, prepare: staged.prepare }, signal);
+        sessionId = worker.session.sessionId;
+        return worker;
+      } },
+    });
+    const api = mounted.assistant, chat = await api.open(scope, connection.id);
+    const done = await api.send(chat.handle, chat.generation, prompt("Read the fixture once and state its result."));
+    expect(calls).toEqual(["request read", "return final text"]);
+    const answer = done.messages.at(-1);
+    expect(answer, JSON.stringify(answer?.nativeIssue)).toMatchObject({
+      role: "assistant", text: final, toolActivity: [{ name: "read", state: "completed" }],
+    });
+    expect(answer?.toolActivity).toHaveLength(1);
+    expect(answer?.nativeInterruption).toBeUndefined();
+    expect(answer?.nativeIssue).toBeUndefined();
+    await mounted.dispose();
+    mounted = undefined;
+    const vault = createOpenCodeVault(home, crypto);
+    const key = openCodeStorageKey(owner, openCodeChatGPTPrincipal(connection as Parameters<typeof openCodeChatGPTPrincipal>[0]), connection.id);
+    assert.ok(sessionId);
+    expect((await vault.loadNativeProfile(key, sessionId)).length).toBeGreaterThan(0);
+    const saved = await vault.load(key);
+    expect(saved?.messages.at(-1)).toEqual(answer);
+    expect(JSON.stringify(saved?.messages)).not.toContain(preliminary);
+  } finally {
+    await mounted?.dispose().catch(() => {});
+    lifetime.abort();
+    try { await runtime?.close(); }
+    finally { await rm(root, { recursive: true, force: true }); }
+  }
+}, 90_000);
 
 run("actual stock SDK edits, runs Bash and interrupts a pending approval without replaying native history", async () => {
   const expectedManifestSha256 = process.env.GOGA_OPENCODE_SDK_FIXTURE_SHA;

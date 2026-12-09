@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createReadStream } from "node:fs";
 import { Readable } from "node:stream";
 import { expect, it, vi } from "vitest";
-import { createPrivateClaudeInstaller, snapshotPrivateClaude } from "../src/host/assistant/private-claude";
+import { createPrivateClaudeInstaller, verifiedPrivateClaudeRuntime } from "../src/host/assistant/private-claude";
 import { downloadPrivateClaude } from "../src/host/assistant/private-claude-download";
 
 const contents = { "claude-agent-acp": "adapter fixture", claude: "native fixture" } as const;
@@ -134,14 +134,135 @@ for (const {label, enabled, download} of [
       await expect(installer.install()).resolves.toBe("installed");
       expect(await installer.status()).toEqual({state:"installed"});
       expect(await readdir(f.root)).toEqual(["claude-acp-0.109.1-standalone-arm64-v1"]);
-      const turn = path.join(path.dirname(f.root),"turn");
-      await mkdir(turn,{mode:0o700});
-      const snapshot = await snapshotPrivateClaude(f.root,turn);
-      expect(snapshot.kind).toBe("standalone");
-      expect(path.basename(snapshot.entry)).toBe("claude-agent-acp");
-      expect(path.basename(snapshot.native)).toBe("claude");
-      expect((await lstat(snapshot.native)).size).toBe(363855808);
+      const installed = await verifiedPrivateClaudeRuntime(f.root,undefined,{standaloneOnly:true});
+      expect(installed.kind).toBe("standalone");
+      expect(installed.directory).toBe(path.join(f.root,"claude-acp-0.109.1-standalone-arm64-v1"));
+      expect(path.basename(installed.entry)).toBe("claude-agent-acp");
+      expect(path.basename(installed.native)).toBe("claude");
+      expect((await lstat(installed.native)).size).toBe(363855808);
+      await installed.assertCurrent();
     } finally { await installer.close(); await f.close(); }
   },
   6 * 60_000,
 );
+
+// Exercise launch with tiny pinned artifacts. No account, model, OS keychain,
+// downloaded executables or launch of the real application.
+it("launches only the installed, verified version without ever making a per-turn binary copy", async () => {
+  const f = await fixture(), legacy = {id: "synthetic-legacy", files: [
+    {...files[0],name:"adapter.mjs",executable:false}, files[1],
+  ]};
+  const standaloneModule = "../resources/assistant/distributions/private-claude-standalone.json";
+  const legacyModule = "../resources/assistant/distributions/private-claude.json";
+  vi.resetModules();
+  vi.doMock(standaloneModule, () => ({default: distribution}));
+  vi.doMock(legacyModule, () => ({default: legacy}));
+  try {
+    const { verifiedPrivateClaudeRuntime } = await import("../src/host/assistant/private-claude");
+    const installed = path.join(f.root, distribution.id), legacySlot = path.join(f.root, legacy.id);
+    await mkdir(legacySlot,{recursive:true,mode:0o700});
+    await writeFile(path.join(legacySlot,"claude"),contents.claude,{mode:0o500});
+    await writeFile(path.join(legacySlot,"adapter.mjs"),contents["claude-agent-acp"],{mode:0o400});
+    const legacyRuntime = await verifiedPrivateClaudeRuntime(f.root);
+    expect(legacyRuntime.kind).toBe("legacy");
+    await expect(verifiedPrivateClaudeRuntime(f.root,undefined,{standaloneOnly:true})).rejects.toThrow();
+    const installer = createPrivateClaudeInstaller(f.root,{supported:true,download:w=>f.writeRuntime(w),distribution});
+    try {await installer.install();} finally {await installer.close();}
+    await legacyRuntime.assertCurrent(); // publishing a distinct version does not revoke an in-flight sibling
+    const original = await verifiedPrivateClaudeRuntime(f.root);
+    expect(original).toMatchObject({kind:"standalone",directory:installed,entry:path.join(installed,"claude-agent-acp"),native:path.join(installed,"claude")});
+    const inode = (await lstat(original.native,{bigint:true})).ino;
+    for(const next of await Promise.all([verifiedPrivateClaudeRuntime(f.root),verifiedPrivateClaudeRuntime(f.root)])) {
+      await next.assertCurrent();
+      expect(next.native).toBe(original.native);
+      expect((await lstat(next.native,{bigint:true})).ino).toBe(inode);
+    }
+    expect((await readdir(f.root)).sort()).toEqual([legacy.id,distribution.id].sort());
+    const cancelled = AbortSignal.abort();
+    await expect(verifiedPrivateClaudeRuntime(f.root,cancelled)).rejects.toThrow();
+    // Same name, size and mode, but now with a different inode and bad digest.
+    await rename(original.native, path.join(f.root,"moved"));
+    await writeFile(original.native, "X".repeat(contents.claude.length),{mode:0o500});
+    await expect(original.assertCurrent()).rejects.toThrow();
+    await expect(verifiedPrivateClaudeRuntime(f.root)).rejects.toThrow(); // never downgrade past a broken standalone installation
+    await rm(original.native);
+    await symlink(path.join(f.root,"moved"),original.native);
+    await expect(verifiedPrivateClaudeRuntime(f.root)).rejects.toThrow();
+    await rm(original.native);
+    await link(path.join(f.root,"moved"),original.native);
+    await expect(verifiedPrivateClaudeRuntime(f.root)).rejects.toThrow();
+    await rm(original.native);
+    await rename(path.join(f.root,"moved"),original.native);
+    await chmod(original.native,0o700);
+    await expect(verifiedPrivateClaudeRuntime(f.root)).rejects.toThrow();
+    await chmod(original.native,0o500);
+    const repaired = await verifiedPrivateClaudeRuntime(f.root);
+    await repaired.assertCurrent();
+    await writeFile(path.join(installed,"unexpected.dylib"),"fixture",{mode:0o400});
+    await expect(repaired.assertCurrent()).rejects.toThrow();
+  } finally {
+    vi.doUnmock(standaloneModule);vi.doUnmock(legacyModule);vi.resetModules();
+    await f.close();
+  }
+});
+
+it("repairs unsafe permissions instead of reporting a non-launchable installed slot as ready",async()=>{
+  const f=await fixture(), download=vi.fn((work:string)=>f.writeRuntime(work));
+  try {
+    await mkdir(f.root,{mode:0o700});
+    const existing=path.join(f.root,distribution.id);
+    await mkdir(existing,{mode:0o700});
+    for (const [name,data] of Object.entries(contents))
+      await writeFile(path.join(existing,name),data,{mode:name==="claude" ? 0o700 : 0o500});
+    const native=path.join(existing,"claude"),before=(await lstat(native,{bigint:true})).ino;
+    const installer=createPrivateClaudeInstaller(f.root,{supported:true,download,distribution,legacyDistribution:distribution});
+    try {
+      expect(await installer.status()).toEqual({state:"missing"});
+      await expect(installer.install()).resolves.toBe("installed");
+      expect(download).toHaveBeenCalledOnce();
+      const repaired=await lstat(native,{bigint:true});
+      expect(repaired.ino).not.toBe(before);
+      expect(Number(repaired.mode & 0o777n)).toBe(0o500);
+      await installer.install();
+      expect((await lstat(native,{bigint:true})).ino).toBe(repaired.ino);
+      expect(download).toHaveBeenCalledOnce();
+    }finally{await installer.close();}
+  }finally{await f.close();}
+});
+
+it("reuses both installed files across host restarts and switches the pair only for a new pinned release", async () => {
+  const f = await fixture();
+  const manifest = "../resources/assistant/distributions/private-claude-standalone.json";
+  async function openHost(pin: typeof distribution) {
+    vi.resetModules();
+    vi.doMock(manifest, () => ({default:pin}));
+    return (await import("../src/host/assistant/private-claude")).verifiedPrivateClaudeRuntime;
+  }
+  async function install(pin: typeof distribution, body?: string) {
+    const installer = createPrivateClaudeInstaller(f.root, {
+      supported:true, distribution:pin, download:work=>f.writeRuntime(work,body),
+    });
+    try { await installer.install(); } finally { await installer.close(); }
+  }
+  const identify = async (pair: {entry:string;native:string}) =>
+    Promise.all([pair.entry,pair.native].map(async name=>[name,(await lstat(name,{bigint:true})).ino] as const));
+  try {
+    await install(distribution);
+    const v1 = await (await openHost(distribution))(f.root);
+    const original = await identify(v1);
+    expect(await identify(await (await openHost(distribution))(f.root))).toEqual(original);
+    const body = "native release 2";
+    const v2pin = { id:"synthetic-standalone-v2", files:files.map(file=>file.name!=="claude" ? file :
+      {...file, bytes:Buffer.byteLength(body), sha256:createHash("sha256").update(body).digest("hex")}) };
+    await install(v2pin,body);
+    const lookup = await openHost(v2pin);
+    const next = await lookup(f.root);
+    expect(next.directory).toBe(path.join(f.root,v2pin.id));
+    const updated = await identify(next);
+    for (const i of [0,1]) expect(updated[i]![1]).not.toBe(original[i]![1]);
+    expect(await identify(await lookup(f.root,undefined,{standaloneOnly:true}))).toEqual(updated);
+    await v1.assertCurrent();
+  } finally {
+    vi.doUnmock(manifest);vi.resetModules();await f.close();
+  }
+});

@@ -26,10 +26,10 @@ Under **Settings → Demonstration**, set the agent port before starting the dem
 | On the same computer | `http://127.0.0.1:45123` |
 | In Docker Desktop | `http://host.docker.internal:45123` |
 
-Substitute your configured port in either address. With no pages open, the agent can create the first one with Playwright's `browser.contexts()[0].newPage()` or CDP's `Target.createTarget`. If a page is already displayed, bring a different page to the front with Playwright's `page.bringToFront()` or CDP's `Target.activateTarget`; creating another tab does not switch the viewer to it. If the agent disconnects, the last selected page remains visible: **Waiting for agent** does not mean the content is gone.
+Substitute your configured port in either address. With no pages open, the agent can create the first one with Playwright's `browser.contexts()[0].newPage()` or CDP's `Target.createTarget`. If a page is already displayed, bring a different page to the front with Playwright's `page.bringToFront()` or CDP's `Target.activateTarget`; creating another tab does not switch the viewer to it. If the agent disconnects, the last selected page remains visible. To check whether an agent is connected, open **Settings → Demonstration**.
 
 - **Transfer control** disconnects the current client so the next agent can take over the same page without reloading it. Disable the old client's automatic reconnection first.
-- **Switch port to this demonstration** moves the connection to another open context. The previous client sessions lose access; both demonstrations keep their pages. The agent indicator's tooltip identifies the port owner.
+- **Switch port to this demonstration** moves the connection to another open context. The previous client sessions lose access; both demonstrations keep their pages. **Settings → Demonstration** identifies the port owner.
 
 ### Use a demonstration from Assistant
 

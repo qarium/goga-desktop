@@ -13,6 +13,13 @@ import {
   type DemoState as Snapshot,
 } from "../shared/demonstrations";
 import "./DemoSettings.css";
+const connectionLabel = {
+  off: "general.portNotAssigned",
+  waiting: "general.waitingForAgent",
+  connecting: "general.agentConnecting",
+  connected: "general.agentConnected",
+} as const;
+
 const problem = (e: unknown) =>
   e instanceof Error
     ? e.message.replace(
@@ -238,6 +245,7 @@ export function DemoSettings() {
                   : t("general.portRange", {port: DEMO_DEFAULT_PORT})}
             </small>
           </form>
+          <p role="status">{t(connectionLabel[state.access.phase])}</p>
           <DemoOpenShows
             shows={state.shows}
             stop={async (showId) => {

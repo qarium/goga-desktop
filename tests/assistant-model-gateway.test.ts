@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { once } from "node:events";
-import { createServer } from "node:http";
+import { createServer, ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { Agent, getGlobalDispatcher } from "undici";
 import {
@@ -3148,9 +3148,17 @@ it("distinguishes an OpenCode request blocked locally without echoing its conten
 it("records only the last foreground OpenCode inference boundary without recording content", async () => {
   let finish!: (value: Response) => void;
   const pending = new Promise<Response>(resolve => { finish = resolve; });
+  const source = planSource();
+  const requestId = "req_" + "a".repeat(24);
+  const headers = { "content-type": "text/event-stream", "x-request-id": requestId,
+    "x-private-header": testPlanSecret };
   const upstream = vi.fn<typeof fetch>()
-    .mockResolvedValueOnce(new Response(planComplete, { headers: { "content-type": "text/event-stream" } }))
-    .mockReturnValueOnce(pending);
+    .mockResolvedValueOnce(new Response(planComplete, { status: 201, headers }))
+    .mockReturnValueOnce(pending)
+    .mockResolvedValueOnce(new Response(planComplete, { status: 201, headers }))
+    .mockResolvedValueOnce(new Response(planComplete, { status: 202, headers: {
+      ...headers, "x-request-id": "private provider detail",
+    } }));
   const { relay } = await openCodeFixture(upstream);
   expect(relay.openCodeTrace()).toEqual({ modelPhase: "notSeen" });
   // Stock title generation must not be mistaken for the user's answer.
@@ -3164,11 +3172,74 @@ it("records only the last foreground OpenCode inference boundary without recordi
     await vi.waitFor(() => expect(upstream).toHaveBeenCalledTimes(2));
     expect(relay.openCodeTrace()).toEqual({ modelPhase: "forwarded", round: 2 });
   } finally {
-    finish(new Response(planComplete, { headers: { "content-type": "text/event-stream" } }));
+    finish(new Response(source.stream, { headers }));
   }
-  const response = await request;
-  await response.text();
-  expect(relay.openCodeTrace()).toEqual({ modelPhase: "completed", round: 2 });
+  source.push(planCreated, planDelta("private answer fragment"));
+  const reader = (await request).body!.getReader();
+  try {
+    await readThrough(reader, "private answer fragment");
+    expect(relay.openCodeTrace()).toEqual({ modelPhase: "forwarded", round: 2, status: 200, requestId });
+    await (await openCodePost(relay)).text(); // Stock background title.
+    expect(relay.openCodeTrace()).toEqual({ modelPhase: "forwarded", round: 2, status: 200, requestId });
+    // The newer response has no usable reference, and stays current even
+    // when an older stream subsequently completes.
+    await (await openCodePost(relay, body)).text();
+    expect(relay.openCodeTrace()).toEqual({ modelPhase: "completed", round: 4, status: 202 });
+    source.push(planComplete);
+    await readThrough(reader, "response.completed");
+    expect(relay.openCodeTrace()).toEqual({ modelPhase: "completed", round: 4, status: 202 });
+  } finally { await reader.cancel().catch(() => {}); }
+});
+
+it("keeps verified OpenCode completion when the local channel closes during the final write", async () => {
+  const source = planSource();
+  const { relay } = await openCodeFixture(async () => new Response(source.stream, {
+    headers: { "content-type": "text/event-stream" },
+  }));
+  const request = openCodePost(relay, { ...openCodeBody, tools: [openCodeTool("websearch")] });
+  source.push(planCreated, planDelta("synthetic partial text."));
+  const reader = (await request).body!.getReader();
+  const write = ServerResponse.prototype.write;
+  const local = vi.spyOn(ServerResponse.prototype, "write").mockImplementation(function (this: ServerResponse, ...args) {
+    if (args[0] !== planComplete) return Reflect.apply(write, this, args);
+    this.destroy();
+    return false; // Wait for a drain that the disconnected OpenCode cannot provide.
+  });
+  try {
+    await readThrough(reader, "synthetic partial text.");
+    expect(relay.openCodeTrace()).toEqual({ modelPhase: "forwarded", round: 1, status: 200 });
+    source.push(planComplete);
+    await expect(reader.read()).rejects.toThrow();
+    expect(local).toHaveBeenCalledWith(planComplete);
+    expect(relay.openCodeTrace()).toEqual({ modelPhase: "completed", round: 1, status: 200 });
+  } finally {
+    local.mockRestore();
+    await reader.cancel().catch(() => {});
+  }
+});
+
+it("clears OpenCode trace headers on a recovery attempt and rejects a credential-shaped reference", async () => {
+  const secret = "a".repeat(24);
+  let finish!: (r: Response) => void;
+  const second = new Promise<Response>(resolve => { finish = resolve; });
+  const firstId = "req_" + "b".repeat(24);
+  const upstream = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response("{}", { status: 503, headers: {
+      "content-type": "application/json", "x-request-id": firstId, "retry-after": "0",
+    } }))
+    .mockReturnValueOnce(second);
+  const { relay } = await openCodeFixture(upstream, secret);
+  const request = openCodePost(relay, { ...openCodeBody, tools: [openCodeTool("websearch")] });
+  try {
+    await vi.waitFor(() => expect(upstream).toHaveBeenCalledTimes(2));
+    expect(relay.openCodeTrace()).toEqual({ modelPhase: "forwarded", round: 1 });
+  } finally {
+    finish(new Response(planComplete, { headers: {
+      "content-type": "text/event-stream", "x-request-id": "req_" + secret,
+    } }));
+    await (await request).text();
+  }
+  expect(relay.openCodeTrace()).toEqual({ modelPhase: "completed", round: 1, status: 200 });
 });
 
 const stockQuestionArgs = { questions: [{ question: "Continue?", header: "Choice", options: [

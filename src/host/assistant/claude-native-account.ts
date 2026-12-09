@@ -5,7 +5,7 @@ import path from "node:path";
 import standalone from "../../../resources/assistant/distributions/private-claude-standalone.json";
 import type { ClaudeNativeAccountStatus } from "../../shared/assistant";
 import { t } from "../../shared/i18n";
-import { snapshotPrivateClaude } from "./private-claude";
+import { verifiedPrivateClaudeRuntime } from "./private-claude";
 
 export type ClaudeNativeAccountContext = {
   readonly configDirectory: string;
@@ -104,12 +104,11 @@ export function invokeClaudeAuth(command: AuthCommand): Promise<AuthResult> {
 
 export type ClaudeNativeAccountOptions = {
   platformSupported?: boolean;
-  snapshot?: typeof snapshotPrivateClaude;
+  verifyRuntime?: typeof verifiedPrivateClaudeRuntime;
   invoke?: typeof invokeClaudeAuth;
   runtimePool?: ReturnType<typeof createClaudeAccountRuntimePool>;
 };
-type StandaloneSnapshot = Awaited<ReturnType<typeof snapshotPrivateClaude>>;
-type Runtime = { installed: string; sealed: string; snapshot: StandaloneSnapshot };
+type Runtime = Awaited<ReturnType<typeof verifiedPrivateClaudeRuntime>>;
 type Profile = { context: ClaudeNativeAccountContext; dev: bigint; ino: bigint };
 type Operation = {
   action: "login" | "logout";
@@ -126,18 +125,6 @@ async function ownedDirectory(directory: string) {
   if (!info.isDirectory() || info.uid !== BigInt(userInfo().uid) || (info.mode & 0o077n))
     throw unavailable();
   return info;
-}
-
-async function runtimeStamp(directory: string) {
-  const info = await ownedDirectory(directory);
-  const files = await Promise.all(standalone.files.map(async ({ name }) => {
-    const file = path.join(directory, name);
-    const stat = await lstat(file, { bigint: true });
-    if (!stat.isFile() || !(stat.mode & 0o100n) || (stat.mode & 0o022n) ||
-        stat.uid !== info.uid) throw unavailable();
-    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.mode].join(":");
-  }));
-  return [info.dev, info.ino, info.mtimeNs, info.ctimeNs, ...files].join(":");
 }
 
 // Display-only data. Admit a bounded mailbox address, not a display name,
@@ -174,7 +161,7 @@ function classify(result: AuthResult, profile: string): ClaudeNativeAccountStatu
  * credential state are selected separately for every stock CLI process. */
 export function createClaudeAccountRuntimePool(
   privateRuntimeRoot: string,
-  takeSnapshot = snapshotPrivateClaude,
+  verifyRuntime = verifiedPrivateClaudeRuntime,
 ) {
   const lifetime = new AbortController();
   let runtime: Runtime | undefined;
@@ -189,17 +176,17 @@ export function createClaudeAccountRuntimePool(
     const installedDirectory = path.join(privateRuntimeRoot, standalone.id);
     try {
       lifetime.signal.throwIfAborted();
-      await ownedDirectory(privateRuntimeRoot);
-      const installed = await runtimeStamp(installedDirectory);
-      if (runtime?.installed === installed &&
-          runtime.sealed === await runtimeStamp(runtime.snapshot.directory).catch(() => undefined))
-        return runtime;
-      const work = await scratchRoot();
-      const snapshot = await takeSnapshot(privateRuntimeRoot, work, lifetime.signal);
-      if (snapshot.kind !== "standalone" || path.dirname(snapshot.directory) !== work ||
-          snapshot.native !== path.join(snapshot.directory, "claude") ||
-          installed !== await runtimeStamp(installedDirectory)) return;
-      return runtime = { installed, sealed: await runtimeStamp(snapshot.directory), snapshot };
+      if (runtime) {
+        // A changed slot must be admitted afresh; never execute a stale path
+        // after a reinstall, even if its textual version is the same.
+        try { await runtime.assertCurrent(); return runtime; } catch { runtime = undefined; }
+      }
+      const candidate = await verifyRuntime(privateRuntimeRoot, lifetime.signal, { standaloneOnly: true });
+      if (candidate.kind !== "standalone" || candidate.directory !== installedDirectory ||
+          candidate.native !== path.join(installedDirectory, "claude") ||
+          candidate.entry !== path.join(installedDirectory, "claude-agent-acp")) return;
+      await candidate.assertCurrent();
+      return runtime = candidate;
     } catch {
       lifetime.signal.throwIfAborted();
       return;
@@ -235,7 +222,7 @@ export function createClaudeNativeAccount(
 ) {
   const supported = options.platformSupported ?? (process.platform === "darwin" && process.arch === "arm64");
   const invoke = options.invoke ?? invokeClaudeAuth;
-  const pool = options.runtimePool ?? createClaudeAccountRuntimePool(privateRuntimeRoot, options.snapshot);
+  const pool = options.runtimePool ?? createClaudeAccountRuntimePool(privateRuntimeRoot, options.verifyRuntime);
   const lifetime = new AbortController();
   const pending = new Set<Promise<unknown>>();
   let operation: Operation | undefined;
@@ -271,11 +258,11 @@ export function createClaudeNativeAccount(
     signal.throwIfAborted();
     const cwd = await mkdtemp(path.join(await pool.scratchRoot(), "run-"));
     try {
-      if (pinned.sealed !== await runtimeStamp(pinned.snapshot.directory)) throw unavailable();
       await sameProfile(known);
+      await pinned.assertCurrent();
       signal.throwIfAborted();
       const result = await invoke({
-        executable: pinned.snapshot.native,
+        executable: pinned.native,
         args, cwd,
         env: claudeNativeAccountEnvironment(known.context, cwd),
         signal,

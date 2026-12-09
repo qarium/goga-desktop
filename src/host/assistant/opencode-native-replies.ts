@@ -115,6 +115,7 @@ export type OpenCodeReviewDecision = OpenCodeApprovalActivation | false | undefi
 
 interface NativeTurnCallbacks {
   update?(notice: SessionNotification): void;
+  textSnapshot?(sessionId: string, text: string): void;
   workspaceRead?(): void;
   skillActivity?(activity: OpenCodeSkillActivity): void;
   workspaceActivity?(activity: OpenCodeWorkspaceActivity): void;
@@ -653,6 +654,15 @@ export function createNativeOpenCodeReplies(
     turn.revision++;
     void journal(entry, turn);
   }
+  function collectText(turn: Turn, text: string, replace: boolean) {
+    if ((replace ? 0 : Buffer.byteLength(turn.text)) + Buffer.byteLength(text) > maxTextBytes) {
+      turn.issue ??= { kind: "replyLimit" };
+      turn.abort.abort();
+      return;
+    }
+    turn.text = replace ? text : turn.text + text;
+    turn.revision++;
+  }
   function collect(entry: Entry, turn: Turn, event: SessionNotification) {
     if (
       !live(entry, turn) ||
@@ -664,16 +674,7 @@ export function createNativeOpenCodeReplies(
       update.sessionUpdate === "agent_message_chunk" &&
       update.content.type === "text"
     ) {
-      if (
-        Buffer.byteLength(turn.text) + Buffer.byteLength(update.content.text) >
-        maxTextBytes
-      ) {
-        turn.issue ??= { kind: "replyLimit" };
-        turn.abort.abort();
-        return;
-      }
-      turn.text += update.content.text;
-      turn.revision++;
+      collectText(turn, update.content.text, false);
     } else if (update.sessionUpdate === "tool_call" &&
       update.kind === "edit" && update.title === "patch" && update.status === "failed") {
       // The stock worker can decline admission before there is a card.
@@ -1078,6 +1079,10 @@ export function createNativeOpenCodeReplies(
           ],
           {
             update: (notice) => collect(entry, turn, notice),
+            textSnapshot: (sessionId, text) => {
+              if (live(entry, turn) && sessionId === turn.worker?.session.sessionId)
+                collectText(turn, text, true);
+            },
             workspaceRead: () => {
               if (!live(entry, turn)) return;
               turn.workspaceReads++;

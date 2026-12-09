@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, lstat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, lstat, symlink, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -97,6 +97,32 @@ it("runs the trusted native Bash prefix and masks a split output before capture,
       stderr:"",
     });
   }
+});
+
+it("runs Account Bash heredocs with Claude's private zsh temp prefix, never one supplied by the project", async () => {
+  const {account,host,workspace,runtime} = await fixture();
+  await build({entryPoints:["src/native/claude-stock-shell.ts"],outfile:host.runner,bundle:true,platform:"node",format:"cjs"});
+  const scratch = await mkdtemp(path.join(runtime,"shell temp "));
+  const vendorPrefix = path.join(scratch,"zsh");
+  const prepared = await prepareClaudeNativeWorkspace({...workspace,
+    env:{...workspace.env,TMPPREFIX:path.join(runtime,"not-created","zsh")}},account,runtime,host);
+  const options = {cwd:workspace.workdir.path,env:{...prepared.env,PATH:"/usr/bin:/bin",TMPDIR:runtime}};
+  const command = [
+    'printf "%s\\n" "$TMPPREFIX"',
+    `"${host.executable}" <<'NODE'`,
+    "//" + "x".repeat(20 * 1024),
+    'console.log("script received: $literal")',
+    "NODE",
+  ].join("\n");
+  const {stdout} = await exec(prepared.env.CLAUDE_CODE_SHELL_PREFIX,[command],{
+    ...options,env:{...options.env,TMPPREFIX:vendorPrefix},
+  });
+  expect(stdout).toBe(vendorPrefix+"\nscript received: $literal\n");
+  const fallback = await exec(prepared.env.CLAUDE_CODE_SHELL_PREFIX,['print -r -- "$TMPPREFIX"'],options);
+  const unconfigured = await exec("/bin/zsh",["-f","-c",'print -r -- "$TMPPREFIX"'],{env:{TMPDIR:runtime}});
+  expect(fallback.stdout).toBe(unconfigured.stdout);
+  expect(await readdir(scratch)).toEqual([]);
+  expect(await readdir(workspace.workdir.path)).toEqual([]);
 });
 
 it("limits the vendor native network to the selected Desktop show and keeps its capability shell-only", async () => {

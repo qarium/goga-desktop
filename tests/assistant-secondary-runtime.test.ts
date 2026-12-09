@@ -3,7 +3,8 @@ import path from "node:path";
 import { withAssistantModel } from "./helpers/assistant-model-fixture";
 import { withAssistantConflict } from "./helpers/assistant-topic-conflict";
 import { constants } from "node:fs";
-import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir, userInfo } from "node:os";
 import { importPrivateClaude } from "../src/host/assistant/private-claude";
 import * as privateClaude from "../src/host/assistant/private-claude";
@@ -257,26 +258,27 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64").each([
   { kind: "standalone", entryName: "claude-agent-acp" },
   { kind: "legacy", entryName: "adapter.mjs" },
 ] as const)(
-  "launches a verified $kind Claude snapshot without widening its isolation",
+  "launches the verified installed $kind Claude runtime without widening its isolation",
   async ({ kind, entryName }) => {
     const temporary = await realpath(tmpdir());
-    const root = await mkdtemp(path.join(temporary, "goga-claude-recipe-"));
+    const container = await mkdtemp(path.join(temporary, "goga-claude-recipe-"));
+    const root = path.join(container,"turn");
     const workspaceCwd = await mkdtemp(path.join(temporary, "goga-claude-topic-"));
-    const directory = path.join(root, "private-claude");
+    const directory = path.join(container,"fixture-installed",kind);
     const entry = path.join(directory, entryName);
     const native = path.join(directory, "claude");
     const bundle = path.join(root, "Test.app", "Contents");
     const executable = path.join(bundle, "MacOS", "Test");
-    const importedClaudeRoot = path.join(root, "profile");
+    const importedClaudeRoot = path.dirname(directory);
     const home = path.join(root, "home");
     const tmp = path.join(root, "tmp");
     const signal = new AbortController().signal;
-    const snapshot = { directory, entry, native, kind };
-    const spy = vi.spyOn(privateClaude, "snapshotPrivateClaude").mockResolvedValue(snapshot);
+    const snapshot = { directory, entry, native, kind, assertCurrent:async () => {} };
+    const spy = vi.spyOn(privateClaude, "verifiedPrivateClaudeRuntime").mockResolvedValue(snapshot);
     try {
       await mkdir(path.dirname(executable), { recursive: true });
       await writeFile(executable, "");
-      await mkdir(directory);
+      await mkdir(directory,{recursive:true});
       const recipe = await prepareSecondary({
         agent: "claude",
         root,
@@ -311,7 +313,8 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64").each([
         },
         signal,
       });
-      expect(spy).toHaveBeenCalledWith(importedClaudeRoot, root, signal);
+      expect(spy).toHaveBeenCalledWith(importedClaudeRoot, signal);
+      expect(recipe.assertRuntimeCurrent).toBe(snapshot.assertCurrent);
       const [execLine] = recipe.profile.split("\n").filter((line) => line.startsWith("(allow process-exec "));
       const literal = (value: string) => "(literal " + JSON.stringify(value) + ")";
       if (kind === "standalone") {
@@ -350,7 +353,7 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64").each([
       expect(JSON.stringify(recipe)).not.toContain("a".repeat(64));
     } finally {
       spy.mockRestore();
-      await Promise.all([root, workspaceCwd].map(dir => rm(dir, { recursive: true, force: true })));
+      await Promise.all([container, workspaceCwd].map(dir => rm(dir, { recursive: true, force: true })));
     }
   },
 );
@@ -361,8 +364,8 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     const directory = path.join(root,"verified-runtime");
     const entry = path.join(directory,"claude-agent-acp");
     const native = path.join(directory,"claude");
-    const spy = vi.spyOn(privateClaude,"snapshotPrivateClaude")
-      .mockResolvedValue({directory,entry,native,kind:"standalone"});
+    const spy = vi.spyOn(privateClaude,"verifiedPrivateClaudeRuntime")
+      .mockResolvedValue({directory,entry,native,kind:"standalone",assertCurrent:async()=>{}});
     try {
       const home = path.join(root,"home");
       const bundle = path.join(root,"Test.app","Contents");
@@ -386,7 +389,7 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
         claudeNativeWeb:{port:17503,publicCAPath},
       };
       const recipe = await prepareSecondary(input);
-      expect(spy).toHaveBeenCalledExactlyOnceWith(input.importedClaudeRoot,root,undefined,{standaloneOnly:true});
+      expect(spy).toHaveBeenCalledExactlyOnceWith(input.importedClaudeRoot,undefined,{standaloneOnly:true});
       expect(recipe.sessionOverrides?._meta).toMatchObject({claudeCode:{options:{
         tools:["WebSearch","WebFetch"], settings:{permissions:{defaultMode:"default",ask:["WebSearch","WebFetch"]}},
         settingSources:[], strictMcpConfig:true,
@@ -398,7 +401,7 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
       expect(network).toBe('(allow network-outbound (remote tcp "localhost:17501") (remote tcp "localhost:17502") (remote tcp "localhost:17503"))');
       await expect(prepareSecondary({...input,claudeNativeWeb:{port:17502,publicCAPath}})).rejects.toThrow();
       await expect(prepareSecondary({...input,toolBroker:undefined})).rejects.toThrow();
-      spy.mockResolvedValueOnce({directory,entry,native,kind:"legacy"});
+      spy.mockResolvedValueOnce({directory,entry,native,kind:"legacy",assertCurrent:async()=>{}});
       await expect(prepareSecondary(input)).rejects.toThrow();
     } finally { spy.mockRestore(); await rm(root,{recursive:true,force:true}); }
   },
@@ -2552,4 +2555,64 @@ it.skipIf(process.env.GOGA_ASSISTANT_SECONDARY_FIXTURE !== "1").each(["qwen", "c
     }
     expect([...seen]).toEqual(intents);
   }, 120_000,
+);
+
+// Use the actual host preparation and verifier with tiny, synthetic pinned files.
+// No network requests, vendor processes, user credentials, or Goga profile.
+it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
+  "uses the same installed Claude in both ACP routes and auth, independent of every turn directory",
+  async () => {
+    const module = "../resources/assistant/distributions/private-claude-standalone.json";
+    const contents = {"claude-agent-acp":"adapter fixture","claude":"cli fixture"};
+    const manifest = { ...standaloneClaude, files:Object.entries(contents).map(([name,data])=>({
+      name,bytes:Buffer.byteLength(data),sha256:createHash("sha256").update(data).digest("hex"),executable:true,
+    }))};
+    const base = await mkdtemp(path.join(await realpath(tmpdir()),"goga-native-routes-"));
+    const install = path.join(base,"profile","assistant-private-runtimes");
+    const slot = path.join(install,manifest.id), native=path.join(slot,"claude"), entry=path.join(slot,"claude-agent-acp");
+    const configDirectory=path.join(base,"fixture-account");
+    const bundle=path.join(base,"Test.app","Contents"),executable=path.join(bundle,"MacOS","Test");
+    const signal=new AbortController().signal;
+    vi.resetModules();
+    vi.doMock(module,()=>({default:manifest}));
+    try {
+      const { prepareNativeClaudeAccount,prepareSecondary } = await import("../src/host/assistant/secondary-runtimes");
+      const { createClaudeNativeAccount }=await import("../src/host/assistant/claude-native-account");
+      await mkdir(slot,{recursive:true,mode:0o700});await mkdir(path.dirname(executable),{recursive:true});await writeFile(executable,"");
+      for(const [file,data] of Object.entries(contents)) await writeFile(path.join(slot,file),data,{mode:0o500});
+      const before=await Promise.all([native,entry].map(f=>lstat(f,{bigint:true})));
+      const invoked:string[]=[];
+      const account=createClaudeNativeAccount(install,configDirectory,{platformSupported:true,invoke:async c=>{
+        invoked.push(c.executable);expect(c.args).toEqual(["auth","status","--json"]);
+        return {code:0,status:JSON.stringify({loggedIn:true,authMethod:"claude.ai",configDirectory})};
+      }});
+      try {
+        const ctx=await account.assertConnected();
+        let last: (()=>Promise<void>) | undefined;
+        for (let n=0;n<2;n++) {
+          const root=await mkdtemp(path.join(base,"turn-")),tmp=path.join(root,"tmp"),scratch=path.join(root,"workspace");
+          const actual=await prepareNativeClaudeAccount(install,{root,tmp,scratch},ctx,"test",signal);
+          const custom=await prepareSecondary({agent:"claude",root,home:path.join(root,"home"),tmp,cwd:scratch,
+            policy:path.join(root,"system.md"),bundle,executable,runtimeRoot:path.join(base,"no-bundled-fallback"),
+            importedClaudeRoot:install,port:17501,model:"fixture",env:{},guidance:"test",tools:[],probe:true});
+          expect([actual.executable,custom.executable]).toEqual([entry,entry]);
+          expect(actual.assertRuntimeCurrent).toBeTypeOf("function");await actual.assertRuntimeCurrent!();
+          expect(custom.assertRuntimeCurrent).toBeTypeOf("function");await custom.assertRuntimeCurrent!();
+          last=custom.assertRuntimeCurrent;
+          expect(custom.profile).toContain(`(allow process-exec (literal ${JSON.stringify(entry)}) (literal ${JSON.stringify(native)}))`);
+          expect(custom.profile).not.toContain(`(subpath ${JSON.stringify(install)})`);
+          expect((await readdir(root)).some(n=>n.startsWith("private-claude-"))).toBe(false);
+          await rm(root,{recursive:true});
+        }
+        await account.assertConnected();
+        expect(invoked).toEqual([native,native]);
+        expect((await Promise.all([native,entry].map(f=>lstat(f,{bigint:true})))).map(s=>[s.dev,s.ino])).toEqual(before.map(s=>[s.dev,s.ino]));
+        // A pending recipe may not execute a replacement, even with the same bytes.
+        await writeFile(path.join(base,"replacement"),contents.claude,{mode:0o500});
+        await rename(path.join(base,"replacement"),native);
+        await expect(last!()).rejects.toThrow();
+      } finally {await account.close();}
+      expect(await readFile(native,"utf8")).toBe(contents.claude);
+    } finally {vi.doUnmock(module);vi.resetModules();await rm(base,{recursive:true,force:true});}
+  },
 );

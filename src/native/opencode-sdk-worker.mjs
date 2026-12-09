@@ -1082,6 +1082,42 @@ function workspaceToolArgument(name, input) {
   if (value.length <= 512) return value;
 }
 
+async function recordAnswerText(t, key, ended, value) {
+  if (typeof value !== "string") throw invalid();
+  const old = t.parts.get(key) ?? "";
+  if (ended && !value.startsWith(old)) {
+    // The SDK's durable text end may replace, not just extend, its live deltas.
+    // Anchor the final part at its first printed run; preserve the order of
+    // every other part, even when their live deltas arrived interleaved.
+    if (!bytes(value, textLimit)) throw invalid();
+    const runs = [];
+    let replaced = false;
+    for (const run of t.textRuns) {
+      if (run.key !== key) runs.push(run);
+      else if (!replaced) {
+        if (value) runs.push({key, text:value});
+        replaced = true;
+      }
+    }
+    const text = runs.map(run => run.text).join("");
+    const size = Buffer.byteLength(text);
+    if (!replaced || size > textLimit) throw invalid();
+    t.parts.set(key, value);
+    t.textRuns = runs;
+    t.textBytes = size;
+    await emit({type:"textSnapshot", sessionId:session.id, text});
+    return;
+  }
+  const more = ended ? value.slice(old.length) : value;
+  if (!more) return;
+  if ((t.textBytes += Buffer.byteLength(more)) > textLimit) throw invalid();
+  t.parts.set(key, old + more);
+  const last = t.textRuns.at(-1);
+  if (last?.key === key) last.text += more;
+  else t.textRuns.push({key, text:more});
+  await notice({sessionUpdate:"agent_message_chunk", content:{type:"text", text:more}});
+}
+
 async function collect(t) {
   const events = sdk.events.subscribe({ signal: t.abort.signal })[Symbol.asyncIterator]();
   try {
@@ -1128,12 +1164,8 @@ async function collect(t) {
         if (!strictId(d.assistantMessageID) || !Number.isSafeInteger(d.ordinal) || d.ordinal < 0 || d.ordinal > 1000)
           throw invalid();
         const key = join(d.assistantMessageID, d.ordinal);
-        const old = t.parts.get(key) ?? "";
-        if (type === "session.text.ended" && (typeof d.text !== "string" || !d.text.startsWith(old))) throw invalid();
-        const more = type === "session.text.delta" ? d.delta : d.text.slice(old.length);
-        if (typeof more !== "string" || (t.textBytes += Buffer.byteLength(more)) > textLimit) throw invalid();
-        t.parts.set(key, old + more);
-        if (more) await notice({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: more } });
+        const ended = type === "session.text.ended";
+        await recordAnswerText(t, key, ended, ended ? d.text : d.delta);
         continue;
       }
       if (!type.startsWith("session.tool.")) continue;
@@ -1202,7 +1234,7 @@ async function prompt(input) {
   if (!text.trim() || !bytes(text, config.direct ? 240_000 : textLimit)) throw invalid();
   const t = {
     abort: new AbortController(), inputId: "msg_" + randomUUID().replaceAll("-", ""),
-    pending: new Map(), seenPerm: new Set(), activeTools: new Map(), parts: new Map(), textBytes: 0,
+    pending: new Map(), seenPerm: new Set(), activeTools: new Map(), parts: new Map(), textRuns: [], textBytes: 0,
     declinedPlanCommands: new Set(),
     delivered: false, stopping: false,
   };

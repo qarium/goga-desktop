@@ -42,6 +42,7 @@ export function TooltipButton({
   buttonClassName = "repository-action-button",
   sidebar = false,
   tooltipEnabled = true,
+  hintDelayMs = 0,
   fitViewport = false,
   tabProps,
   native,
@@ -60,6 +61,7 @@ export function TooltipButton({
   buttonClassName?: string;
   sidebar?: boolean;
   tooltipEnabled?: boolean;
+  hintDelayMs?: number;
   fitViewport?: boolean;
   disabled: boolean;
   label: string;
@@ -77,22 +79,37 @@ export function TooltipButton({
   const tooltip = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [overflowing, setOverflowing] = useState(false);
-  const leaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+  const hintTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
-  const cancelLeave = () => {
-    clearTimeout(leaveTimer.current);
+  const cancelTimer = () => {
+    clearTimeout(hintTimer.current);
   };
   const show = () => {
-    cancelLeave();
+    cancelTimer();
     if (tooltipEnabled) setOpen(true);
   };
+  const showOnIntent = () => {
+    cancelTimer();
+    if (hintDelayMs && !open) {
+      if (tooltipEnabled && !disabled)
+        hintTimer.current = setTimeout(show, hintDelayMs);
+    } else show();
+  };
+  const dismiss = () => {
+    cancelTimer();
+    setOpen(false);
+  };
+  useEffect(() => {
+    // Do not let an old Send hint surface after the button becomes Queue.
+    if (hintDelayMs) dismiss();
+  }, [hintDelayMs, disabled, tooltipLabel]);
   useEffect(() => {
     if (!tooltipEnabled) setOpen(false);
   }, [tooltipEnabled]);
   const leave = () => {
-    cancelLeave();
-    leaveTimer.current = setTimeout(() => {
+    cancelTimer();
+    hintTimer.current = setTimeout(() => {
       if (trigger.current?.ownerDocument.activeElement !== tooltip.current)
         setOpen(false);
     }, 180);
@@ -114,7 +131,7 @@ export function TooltipButton({
         : anchor.current?.querySelector("button");
     control?.focus();
   };
-  useEffect(() => () => clearTimeout(leaveTimer.current), []);
+  useEffect(() => () => clearTimeout(hintTimer.current), []);
   const [position, setPosition] = useState({
     left: 8,
     top: 8,
@@ -167,7 +184,7 @@ export function TooltipButton({
       if (event.key === "Escape") {
         // A compact button hint must not swallow Escape meant for its menu or dialog.
         if (!native || document.activeElement === tooltip.current) event.stopPropagation();
-        cancelLeave();
+        cancelTimer();
         if (document.activeElement === tooltip.current) returnFocus();
         setOpen(false);
       }
@@ -263,7 +280,7 @@ export function TooltipButton({
           aria-describedby={describedBy}
           onMouseEnter={(e) => {
             native.onMouseEnter?.(e);
-            show();
+            showOnIntent();
           }}
           onMouseLeave={(e) => {
             native.onMouseLeave?.(e);
@@ -271,18 +288,19 @@ export function TooltipButton({
           }}
           onFocus={(e) => {
             native.onFocus?.(e);
-            show();
+            showOnIntent();
           }}
           onBlur={(e) => {
             native.onBlur?.(e);
-            if (!contains(e.relatedTarget)) setOpen(false);
+            if (!contains(e.relatedTarget)) dismiss();
           }}
           onKeyDown={(e) => {
             native.onKeyDown?.(e);
+            if (hintDelayMs && e.key === "Escape") dismiss();
             if (!e.defaultPrevented) keydown(e);
           }}
           onClick={(e) => {
-            setOpen(false);
+            dismiss();
             native.onClick?.(e);
           }}
         >
@@ -338,9 +356,10 @@ export function TooltipButton({
 /** Keeps the original button as the layout/focus target, including inside dialogs and foreign documents. */
 export function HintButton({
   hint,
+  hintDelayMs,
   children,
   ...native
-}: ComponentPropsWithRef<"button"> & { hint?: string }) {
+}: ComponentPropsWithRef<"button"> & { hint?: string; hintDelayMs?: number }) {
   return (
     <TooltipButton
       native={native}
@@ -348,6 +367,7 @@ export function HintButton({
       disabled={!!native.disabled}
       busy={false}
       tooltipEnabled={!!hint}
+      hintDelayMs={hintDelayMs}
       fitViewport
     >
       {children}

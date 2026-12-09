@@ -74,7 +74,7 @@ export function createClaudeNativeAccounts(
   const appData = path.dirname(legacyProfileRoot);
   const registryRoot = path.join(appData, "assistant-claude-accounts");
   const catalog = path.join(registryRoot, "accounts.json");
-  const pool = createClaudeAccountRuntimePool(privateRuntimeRoot, options.snapshot);
+  const pool = createClaudeAccountRuntimePool(privateRuntimeRoot, options.verifyRuntime);
   const slots = new Map<string, ClaudeNativeAccount>();
   const changes = new Map<string, Change>();
   const epochs = new Map<string, symbol>();

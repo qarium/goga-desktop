@@ -38,6 +38,10 @@ async function run() {
     cwd, env: {
       ...env,
       ...shellProxyEnv,
+      // Claude gives zsh a writable filename prefix inside its sandbox.
+      // TMPDIR alone does not control heredocs. Never use a project override,
+      // even if the harness omitted the value (undefined is not exported).
+      TMPPREFIX: process.env.TMPPREFIX,
       // Preserve only vendor network controls and non-credential terminal bits.
       // No config dir, model authorization, relay env, or prefix payload.
       ...Object.fromEntries(["USER","LOGNAME","LANG","TERM","NO_COLOR","TMPDIR",

@@ -17,6 +17,39 @@ const prompt = (question: string): AssistantPrompt => ({
   attachments: [],
 });
 
+it("replaces provisional OpenCode text in the same turn without losing or repeating its tool receipt", async () => {
+  const f = fixture();
+  const native = f.make(undefined, true, true);
+  const chat = await native.open(topic, "connection");
+  const underway = deferred<NonNullable<Parameters<QualifiedOpenCodeWorker["session"]["prompt"]>[1]>>();
+  const done = deferred<{ stopReason: "end_turn" }>();
+  f.nativePrompt.mockImplementationOnce(async (_, callbacks) => { underway.resolve(callbacks!); return done.promise; });
+  const send = native.send(chat.handle, chat.generation, prompt("Inspect the fixture"), "final-text");
+  const cb = await underway.promise;
+  const sessionId = "native-s1";
+  const chunk = (text: string) => cb.update?.({ sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } });
+  try {
+    cb.workspaceActivity?.({callId:"r1", name:"read", state:"running", argument:"fixture.md"});
+    cb.workspaceActivity?.({callId:"r1", name:"read", state:"completed"});
+    chunk("Предварительный ответ");
+    cb.textSnapshot?.("foreign", "Не тот чат");
+    expect((await native.progress(chat.handle,chat.generation,"final-text"))?.text).toBe("Предварительный ответ");
+    cb.textSnapshot?.(sessionId, "Итог");
+    chunk(" готов.");
+    expect((await native.progress(chat.handle,chat.generation,"final-text"))?.text).toBe("Итог готов.");
+  } finally {
+    done.resolve({stopReason:"end_turn"});
+    await send;
+  }
+  cb.textSnapshot?.(sessionId, "Опоздавшее событие");
+  const reopened = await f.make(undefined, true, true).open(topic,"connection");
+  expect(reopened.messages).toHaveLength(2);
+  expect(reopened.messages.at(-1)).toMatchObject({ text:"Итог готов.", toolActivity:[
+    {name:"read", state:"completed", argument:"fixture.md"},
+  ] });
+  expect(f.nativePrompt).toHaveBeenCalledTimes(1);
+});
+
 it("reports workspace reads live without adding them to durable action receipts", async () => {
   const f = fixture();
   const native = f.make(undefined, true);

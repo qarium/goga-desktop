@@ -1267,6 +1267,12 @@ export class ManagedACP implements AgentTransport {
             }, stock?.workspace);
       if (workdir) await assertAssistantWorkingDirectory(workdir);
       if (signal.aborted) throw failed();
+      // Slow recipe/workspace preparation must not separate the runtime identity
+      // check from spawn. All other agents keep their existing launch path.
+      if ("assertRuntimeCurrent" in recipe && recipe.assertRuntimeCurrent) {
+        await recipe.assertRuntimeCurrent();
+        signal.throwIfAborted();
+      }
       child = "profile" in recipe
         ? spawn("/usr/bin/sandbox-exec", ["-p", recipe.profile, recipe.executable, ...recipe.args], {
             cwd, env: recipe.env, stdio: ["pipe", "pipe", "pipe"], detached: true,

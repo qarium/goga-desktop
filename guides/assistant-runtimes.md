@@ -92,6 +92,7 @@ is not added to the recovered model context.
 
 1. Open **Settings → Assistant**, choose **Claude Code**, then click **Install component**. Desktop downloads the matching [Claude Agent ACP release](https://github.com/agentclientprotocol/claude-agent-acp/releases/tag/v0.109.1) (about 203 MB). No source checkout, Node.js, npm, or global CLI is required.
 2. Desktop verifies the archive and both executables before making them available under the app's private Application Support directory. Cancelling or failing an installation does not replace another working runtime. A compatible component that is already installed is not downloaded again. The app does not download anything just because you open Settings or start it.
+   Both account and custom-server connections run the executables from this versioned installation. Sending another message or restarting Goga does not create new copies. macOS can still verify a newly installed release. Only request-specific data uses a temporary directory.
 3. Configure the model endpoint or API key separately, then use **Check connection**. Downloading the runtime neither signs in to Claude nor sends a prompt.
 
 ### Claude Code with a custom server
@@ -195,7 +196,7 @@ Existing verified manual imports still work. In older builds that offer only **I
 
 1. Use a checkout of the Desktop version you installed. With Node and npm available, run `npm ci`, then `npm run assistant:stage -- --private-claude`. This explicitly downloads the pinned dependencies from npm without running their installation scripts. It creates a private folder named `dist-electron/assistant-private-import/Claude-0.3.330`. Do not redistribute or commit this folder.
 2. In Desktop, open **Settings → Assistant**, choose **Claude Code**, then **Import Claude runtime…**. Review the notice and choose **the folder itself** (not a global CLI, archive, home directory, or credentials). Only your original `adapter.mjs` and `claude` files are accepted, with the exact hashes for this Desktop version.
-3. Set up the model endpoint/authorization in the connection and use **Check connection**. Importing is local and does not sign in to an account. Your source folder can be moved after import. The private copy is stored in the app’s Application Support area and verified again before each session; the signed application is never changed.
+3. Set up the model endpoint/authorization in the connection and use **Check connection**. Importing is local and does not sign in to an account. Your source folder can be moved after import. Desktop launches the verified installation in Application Support, never the original import folder. It checks file identity and permissions before launch and refuses a changed component that fails digest verification. The signed application is never changed.
 
 ## Qualification
 

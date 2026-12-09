@@ -113,3 +113,25 @@ it("changes the default engine with a live show without moving its port or runni
       .disabled,
   ).toBe(true);
 });
+
+
+it.each([
+  ["off", "Порт не привязан"],
+  ["waiting", "Ожидаем агента"],
+  ["connecting", "Агент подключается…"],
+  ["connected", "Агент подключён"],
+])("displays the current %s agent connection in demonstration settings", async (phase, label) => {
+  window.goga = {
+    demoState: async () => ({
+      port: 45123,
+      shows: [{ showId: "demo", label: "A" }],
+      access: {
+        owner: phase === "off" ? null : "demo",
+        phase,
+        connectionId: phase === "connected" ? "client" : null,
+      },
+    }),
+  } as any;
+  render(<Settings selectedTab="demonstrations" />);
+  expect((await screen.findByText(label)).getAttribute("role")).toBe("status");
+});

@@ -1,6 +1,6 @@
 import { flatAssistantToolName } from "./tool-names";
 import { isAssistantEnvironmentName } from "../../shared/assistant-environment";
-import { snapshotPrivateClaude } from "./private-claude";
+import { verifiedPrivateClaudeRuntime } from "./private-claude";
 import { claudeNativeAccountEnvironment, type ClaudeNativeAccountContext } from "./claude-native-account";
 import { prepareClaudeNativeWorkspace, type ClaudeNativeShellHost, type ClaudeNativeWorkspaceLaunch } from "./claude-native-workspace";
 import type { createToolServer } from "./tool-server";
@@ -59,6 +59,7 @@ type Recipe = {
   args: string[];
   profile: string;
   env: Record<string, string>;
+  assertRuntimeCurrent?: () => Promise<void>;
   sessionOverrides?: { _meta?: Record<string, unknown> };
 };
 
@@ -82,7 +83,7 @@ export async function prepareNativeClaudeAccount(
       paths.scratch !== path.join(paths.root, "workspace"))
     throw unavailable();
   signal.throwIfAborted();
-  const runtime = await snapshotPrivateClaude(privateRoot, paths.root, signal);
+  const runtime = await verifiedPrivateClaudeRuntime(privateRoot, signal, { standaloneOnly: true });
   signal.throwIfAborted();
   if (runtime.kind !== "standalone" || (stock && (catalog || !paths.shellHost))) throw unavailable();
   const workspace = stock && await prepareClaudeNativeWorkspace(
@@ -91,6 +92,7 @@ export async function prepareNativeClaudeAccount(
   signal.throwIfAborted();
   return {
     executable: runtime.entry,
+    assertRuntimeCurrent: runtime.assertCurrent,
     args: [],
     env: {
       ...claudeNativeAccountEnvironment(account, paths.tmp),
@@ -314,8 +316,8 @@ export async function prepareSecondary(i: SecondaryInputs, stock?: ClaudeNativeW
   const imported =
     agent === "claude" && i.importedClaudeRoot
       ? nativeWeb || stock
-        ? await snapshotPrivateClaude(i.importedClaudeRoot, i.root, i.signal, { standaloneOnly: true })
-        : await snapshotPrivateClaude(i.importedClaudeRoot, i.root, i.signal)
+        ? await verifiedPrivateClaudeRuntime(i.importedClaudeRoot, i.signal, { standaloneOnly: true })
+        : await verifiedPrivateClaudeRuntime(i.importedClaudeRoot, i.signal)
       : null;
   const standalone = imported?.kind === "standalone";
   const modules =
@@ -406,6 +408,7 @@ export async function prepareSecondary(i: SecondaryInputs, stock?: ClaudeNativeW
     });
     return {
       executable: standalone ? entry : i.executable,
+      ...(imported && {assertRuntimeCurrent: imported.assertCurrent}),
       args: standalone ? [] : [entry],
       // The vendor installs its own macOS sandbox on each native Bash call.
       // Applying the old MCP-worker seatbelt first prevents that sandbox from

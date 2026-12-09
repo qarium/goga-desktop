@@ -27,6 +27,76 @@ function wire() {
   return { open, read, write, stop, relay, stdout };
 }
 
+it("does not report an unspecified SDK failure as a rejected request or replay completed work", async () => {
+  const { open, read, write, stop } = wire();
+  try {
+    const opening = open({ direct: true });
+    await read();
+    write({ type: "ready", sessionId });
+    const native = await opening;
+    const workspaceActivity = vi.fn();
+    const content = [{ type: "text" as const, text: "Inspect the fixture" }];
+    const prompt = native.prompt(content, { workspaceActivity });
+    expect(await read()).toEqual({ type: "prompt", content });
+    write({ type: "workspaceActivity", sessionId, callId: "read-1", name: "read", state: "running" });
+    write({ type: "workspaceActivity", sessionId, callId: "read-1", name: "read", state: "completed" });
+    write({ type: "failed" }); // The stock worker did not report a refusal.
+    await expect(prompt).rejects.toMatchObject({ issue: { kind: "worker" } });
+    await expect(native.prompt(content)).rejects.toMatchObject({ issue: { kind: "worker" } });
+    expect(workspaceActivity.mock.calls.map(([row]) => row.state)).toEqual(["running", "completed"]);
+  } finally { stop(); }
+});
+
+it("accepts a final text correction only in the current live session", async () => {
+  const { open, read, write, stop } = wire();
+  try {
+    const opening = open();
+    await read(); write({ type:"ready", sessionId });
+    const native = await opening;
+    const textSnapshot = vi.fn();
+    const answer = native.prompt([{ type:"text", text:"Question" }], { textSnapshot });
+    await read();
+    write({ type:"textSnapshot", sessionId:"another", text:"Wrong topic" });
+    write({ type:"textSnapshot", sessionId, text:"Final answer" });
+    write({ type:"complete", stopReason:"end_turn" });
+    write({ type:"textSnapshot", sessionId, text:"Too late" });
+    expect(await answer).toEqual({ stopReason:"end_turn" });
+    expect(textSnapshot.mock.calls).toEqual([[sessionId, "Final answer"]]);
+  } finally { stop(); }
+});
+
+it("rejects an oversized final text correction in bytes, not characters", async () => {
+  const { open, read, write, stop } = wire();
+  try {
+    const opening = open();
+    await read(); write({type:"ready", sessionId});
+    const native = await opening;
+    const textSnapshot = vi.fn();
+    const answer = native.prompt([{type:"text", text:"Question"}], {textSnapshot});
+    await read(); write({type:"textSnapshot", sessionId, text:"Я".repeat(60_001)});
+    await expect(answer).rejects.toMatchObject({issue:{kind:"acpProtocol"}});
+    expect(textSnapshot).not.toHaveBeenCalled();
+  } finally { stop(); }
+});
+
+it("reports a worker failure while saving the session as a checkpoint failure", async () => {
+  const { open, read, write, stop } = wire();
+  try {
+    const opening = open();
+    await read();
+    write({ type: "ready", sessionId });
+    const native = await opening;
+    const prompt = native.prompt([{ type: "text", text: "Fixture" }]);
+    await read();
+    write({ type: "complete", stopReason: "end_turn" });
+    await prompt;
+    const checkpoint = native.checkpoint();
+    expect(await read()).toEqual({ type: "checkpoint" });
+    write({ type: "failed" });
+    await expect(checkpoint).rejects.toMatchObject({ issue: { kind: "checkpoint" } });
+  } finally { stop(); }
+});
+
 it.each([false, true])("keeps all 16 selected badges, an error and a question in one stock prompt (stock: %s)", async (direct) => {
   const { open, read, write, stop } = wire();
   try {

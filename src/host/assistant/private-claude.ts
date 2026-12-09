@@ -121,7 +121,7 @@ const active = new Set<string>();
 const supportedClaudePlatform = () => process.platform === "darwin" && process.arch === "arm64";
 
 /** Lightweight capability hint for route selection only. The selected
- * standalone runtime must still pass the pinned snapshot's full verification. */
+ * standalone runtime must still pass the pinned installation's full verification. */
 export async function hasStandalonePrivateClaude(privateRoot: string): Promise<boolean> {
   if (!supportedClaudePlatform()) return false;
   try {
@@ -143,6 +143,9 @@ async function publishSlot(staged: string, privateRoot: string, manifest: Runtim
     throw error;
   })) {
     await directory(dest);
+    // An identical installation/import must not change the identity of a
+    // live executable. A different release has a different immutable slot ID.
+    if (await intactInstallation(privateRoot, manifest)) return;
     // Do not merge into old code or remove a working copy until the new
     // complete slot is published. The manual legacy slot is a different ID.
     const retired = path.join(privateRoot, ".previous-" + randomUUID());
@@ -196,10 +199,7 @@ export function createPrivateClaudeInstaller(privateRoot: string, options: Insta
     try { await userRoot(privateRoot, false); }
     catch { signal?.throwIfAborted(); return false; }
     for (const manifest of manifests) {
-      try {
-        await verifiedCopy(path.join(privateRoot, manifest.id), undefined, signal, manifest);
-        return true;
-      } catch { signal?.throwIfAborted(); }
+      if (await intactInstallation(privateRoot, manifest, signal)) return true;
     }
     return false;
   }
@@ -272,34 +272,80 @@ export function createPrivateClaudeInstaller(privateRoot: string, options: Insta
   }
   return {status, install, cancel, async close() { closed = true; await cancel(); }};
 }
-/** The child receives a per-turn sealed copy. Tampering with Application Support
- * between Check and Send, or changing/removing the original folder, cannot
- * switch the bytes that execute. No source files are read after spawn. */
-export async function snapshotPrivateClaude(
-  privateRoot: string,
-  turnRoot: string,
-  signal?: AbortSignal,
-  options?: { standaloneOnly: true },
-) {
+// Installed slots are atomically published from a private verified staging
+// directory. Execute from that slot, never the user's import/download source.
+// Keep the executables' macOS identity across turns/restarts; per-request
+// cwd, state, permissions, and cleanup must not own either executable.
+const verifiedInstallations = new Map<string, string>();
+
+async function installationIdentity(root: string, manifest: RuntimeDistribution) {
+  await userRoot(root, false);
+  const slot = path.join(root, manifest.id);
+  await userRoot(slot, false);
+  const parent = await lstat(root, { bigint: true });
+  const dir = await lstat(slot, { bigint: true });
+  const entries = (await readdir(slot)).filter(name => name !== ".DS_Store").sort();
+  if (JSON.stringify(entries) !== JSON.stringify(manifest.files.map(f=>f.name).sort())) throw invalid();
+  const files = await Promise.all(manifest.files.map(async f=>{
+    const meta = await lstat(path.join(slot,f.name),{bigint:true});
+    if (!meta.isFile() || meta.uid !== dir.uid || meta.nlink !== 1n ||
+        (meta.mode & 0o222n) !== 0n || (meta.mode & 0o7000n) !== 0n ||
+        Boolean(meta.mode & 0o100n) !== f.executable || meta.size !== BigInt(f.bytes)) throw invalid();
+    return [meta.dev,meta.ino,meta.uid,meta.mode,meta.size,meta.mtimeNs,meta.ctimeNs].join(":");
+  }));
+  // A different installation in the same private root does not invalidate an
+  // active one. Only the root directory's identity/permissions and this exact
+  // version's directory and files matter. Ignore read-induced atime changes.
+  return [parent.dev,parent.ino,parent.uid,parent.mode,dir.dev,dir.ino,dir.uid,dir.mode,
+    dir.mtimeNs,dir.ctimeNs,...files].join("|");
+}
+
+async function intactInstallation(root: string, manifest: RuntimeDistribution, signal?: AbortSignal) {
   try {
-    await userRoot(privateRoot, false);
-    await directory(turnRoot);
-    for (const [manifest, kind, entry] of [
+    const identity = await installationIdentity(root, manifest);
+    await verifiedCopy(path.join(root, manifest.id), undefined, signal, manifest);
+    return identity === await installationIdentity(root, manifest);
+  } catch {
+    signal?.throwIfAborted();
+    return false;
+  }
+}
+
+export async function verifiedPrivateClaudeRuntime(
+  privateRoot: string,
+  signal?: AbortSignal,
+  options?: {standaloneOnly:true},
+) {
+  signal?.throwIfAborted();
+  try {
+    await userRoot(privateRoot,false);
+    for (const [manifest,kind,entryName] of [
       [standalone, "standalone", "claude-agent-acp"],
       ...(options?.standaloneOnly ? [] : [[pinned, "legacy", "adapter.mjs"]] as const),
     ] as const) {
-      signal?.throwIfAborted();
-      const snap = await mkdtemp(path.join(turnRoot, "private-claude-"));
-      try {
-        await verifiedCopy(path.join(privateRoot, manifest.id), snap, signal, manifest);
-        return { directory:snap, entry:path.join(snap,entry), native:path.join(snap,"claude"), kind };
-      } catch {
-        await rm(snap, {recursive:true,force:true});
-        signal?.throwIfAborted();
+      const slot = path.join(privateRoot,manifest.id);
+      const exists = await lstat(slot).catch((e:NodeJS.ErrnoException)=>{
+        if(e.code==="ENOENT") return undefined;
+        throw e;
+      });
+      if (!exists) continue;
+      // A present but invalid standalone install must NOT fall back to legacy.
+      const identity = await installationIdentity(privateRoot,manifest);
+      const assertCurrent = async () => {
+        if (await installationIdentity(privateRoot,manifest) !== identity) throw invalid();
+      };
+      if (verifiedInstallations.get(slot) !== identity) {
+        await verifiedCopy(slot,undefined,signal,manifest);
+        await assertCurrent();
+        if (!verifiedInstallations.has(slot) && verifiedInstallations.size >= 8)
+          verifiedInstallations.delete(verifiedInstallations.keys().next().value!);
+        verifiedInstallations.set(slot,identity);
       }
+      signal?.throwIfAborted();
+      return {directory:slot,entry:path.join(slot,entryName),native:path.join(slot,"claude"),kind,assertCurrent};
     }
-    throw invalid();
   } catch {
-    throw invalid();
+    signal?.throwIfAborted();
   }
+  throw invalid();
 }
