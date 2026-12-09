@@ -1,0 +1,53 @@
+--- a/@electron/osx-sign/dist/cjs/util.js
++++ b/@electron/osx-sign/dist/cjs/util.js
+@@ -30,6 +30,7 @@
+ const child = __importStar(require("child_process"));
+ const fs = __importStar(require("fs-extra"));
+ const isbinaryfile_1 = require("isbinaryfile");
++const { open } = require("node:fs/promises");
+ const path = __importStar(require("path"));
+ const debug_1 = __importDefault(require("debug"));
+ exports.debugLog = (0, debug_1.default)('electron-osx-sign');
+@@ -102,10 +103,16 @@
+  * This function returns a promise resolving the file path if file binary.
+  */
+ async function getFilePathIfBinary(filePath) {
+-    if (await (0, isbinaryfile_1.isBinaryFile)(filePath)) {
+-        return filePath;
++    // Match the pinned isbinaryfile path overload's 512-byte sample, but await close.
++    const handle = await open(filePath, 'r');
++    try {
++        const sample = Buffer.alloc(512);
++        const { bytesRead } = await handle.read(sample, 0, sample.length, 0);
++        return (await (0, isbinaryfile_1.isBinaryFile)(sample, bytesRead)) ? filePath : null;
+     }
+-    return null;
++    finally {
++        await handle.close();
++    }
+ }
+ /**
+  * This function returns a promise validating opts.app, the application to be signed or flattened.
+@@ -151,7 +158,7 @@
+     (0, exports.debugLog)('Walking... ' + dirPath);
+     async function _walkAsync(dirPath) {
+         const children = await fs.readdir(dirPath);
+-        return await Promise.all(children.map(async (child) => {
++        const visit = async (child) => {
+             const filePath = path.resolve(dirPath, child);
+             const stat = await fs.stat(filePath);
+             if (stat.isFile()) {
+@@ -174,7 +181,12 @@
+                 return walkResult;
+             }
+             return null;
+-        }));
++        };
++        const entries = [];
++        for (const child of children) {
++            entries.push(await visit(child));
++        }
++        return entries;
+     }
+     const allPaths = await _walkAsync(dirPath);
+     return compactFlattenedList(allPaths);

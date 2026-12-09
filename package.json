@@ -20,7 +20,7 @@
     "test:release": "node --test scripts/tests/*.test.mjs",
     "release:version": "node scripts/release-version.mjs",
     "package:release": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dmg --publish never",
-    "postinstall": "node scripts/patch-yaml-parser.mjs",
+    "postinstall": "node scripts/patch-yaml-parser.mjs && node scripts/patch-osx-sign.mjs",
     "locales:generate": "node scripts/locales.mjs",
     "locales:check": "node scripts/locales.mjs --check",
     "assistant:stage": "node scripts/stage-assistant-runtimes.mjs",

@@ -19,10 +19,12 @@ import {
   copyLocalKotlin,
 } from "./navigation/local-kotlin.mjs";
 import { signAsync } from "@electron/osx-sign";
+import { patchOsxSign } from "./patch-osx-sign.mjs";
 
 /** Local-only bundle signing: never search or use a user's signing identity. */
 export default async function signLocal(context) {
   if (context.electronPlatformName !== "darwin") return;
+  patchOsxSign(undefined, { check: true });
   const config = context.packager.config;
   // afterPack runs before builder's fuse/signing steps: prevent a later mutation
   // or a second signing/notarization path from invalidating this local signature.

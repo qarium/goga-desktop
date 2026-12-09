@@ -94,7 +94,11 @@ test("clean dependency installs require the reviewed parser patch", () => {
   const lock = JSON.parse(
     readFileSync(path.join(root, "package-lock.json"), "utf8"),
   );
-  assert.equal(pkg.scripts.postinstall, "node scripts/patch-yaml-parser.mjs");
+  assert.ok(
+    pkg.scripts.postinstall
+      .split(" && ")
+      .includes("node scripts/patch-yaml-parser.mjs"),
+  );
   assert.equal(lock.packages[""].hasInstallScript, true);
   assert.equal(lock.packages["node_modules/@lezer/yaml"].version, "1.0.4");
 });
