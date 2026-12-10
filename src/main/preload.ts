@@ -157,6 +157,9 @@ const api: DesktopAPI = {
     saveComposer:(h,g,p)=>invoke("assistant-composer",h,g,p),
     pendingQuestion:(h,g)=>invoke("assistant-pending-question",h,g),
     answerQuestion:(h,g,id,answer)=>invoke("assistant-answer-question",h,g,id,answer),
+    backgroundTasks:(h,g)=>invoke("assistant-background-tasks",h,g),
+    stopBackgroundTask:(h,g,id)=>invoke("assistant-stop-background-task",h,g,id),
+    steer:(h,g,token,id,prompt)=>invoke("assistant-steer",h,g,token,id,prompt),
     setLiveAuto:(h,g,token,enabled)=>invoke("assistant-set-live-auto",h,g,token,enabled),
     permissions:(h,g)=>invoke("assistant-permissions",h,g),decide:(h,g,id,allow)=>invoke("assistant-decide",h,g,id,allow)
   },

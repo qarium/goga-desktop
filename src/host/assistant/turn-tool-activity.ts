@@ -195,6 +195,7 @@ type TerminalState = Exclude<AssistantToolActivity["state"], "running">;
 type ActiveTool = {
   id: number;
   record(receipt: string): void;
+  background(status:NonNullable<AssistantToolActivity["background"]>): void;
   nativeArgument(value: string): void;
   complete(result: unknown): void;
   finish(state: TerminalState, pipelineCreateFailure?: unknown): void;
@@ -246,6 +247,13 @@ export class AssistantToolLedger {
     };
     return {
       id: row.id,
+      background: status=>{
+        if(!native || name!=="bash" || (row.background && row.background.id!==status.id)) return;
+        row.background={...status};
+        // Bash successfully dispatched this native job; its own outcome is separate.
+        row.state="completed";
+        if(!this.closed) this.notify();
+      },
       nativeArgument: (value) => {
         if (!native || this.closed || row.state !== "running" || row.argument !== undefined ||
             !value || (name === "skill" && !isAssistantActivitySkillId(value))) return;
@@ -281,12 +289,12 @@ export class AssistantToolLedger {
     return this.rows.map((row) => ({ ...row }));
   }
 
-  cancelRunning(): void {
+  settleRunning(state:"cancelled"|"unknown"): void {
     this.closed = true;
     let changed = false;
     for (const row of this.rows) {
       if (row.state !== "running") continue;
-      row.state = "cancelled";
+      row.state = state;
       changed = true;
     }
     if (changed) this.notify();

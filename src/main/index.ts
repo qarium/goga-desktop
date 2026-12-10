@@ -9,7 +9,7 @@ import {createClaudeNativeAccounts} from "../host/assistant/claude-native-accoun
 import type { AssistantDemoResolution } from "../host/assistant/demo-access";
 import type { ScopeRef } from "../shared/context";
 import { resolvePackagedOpenCodeGuestAssets } from "../host/assistant/opencode-bundle-assets";
-import { desktopOpenCodeChatGPTQualified, mountOpenCodeChatGPT } from "./opencode-chatgpt";
+import { desktopOpenCodeChatGPTQualified, mountDesktopOpenCode } from "./opencode-chatgpt";
 import { desktopNativeOpenCodeDirect } from "./opencode-native-build-seal";
 import { bundledOpenCodeSDK } from "./opencode-bundled-runtime";
 import { openCodePublicationArgument } from "../shared/opencode-editor-publication";
@@ -368,21 +368,21 @@ if (!app.requestSingleInstanceLock()) {
         privateRuntimeRoot, service, crypto: assistantCrypto, nativeClaude, chatGPT,
         diagnostics, demoAccess: resolveDemo,
       });
-      const nativeChatGPT = openCodeRuntime && chatGPT ? mountOpenCodeChatGPT({
+      const nativeOpenCode = openCodeRuntime ? mountDesktopOpenCode({
         ipc: ipcMain, window: win, shellURL, legacy: assistant, home: assistantHome,
         crypto: assistantCrypto, service, runtime: openCodeRuntime, account: chatGPT, diagnostics,
-        demoAccess,
+        demoAccess, providerCredential: (profile,signal) => assistant.openCodeEndpointCredential(profile,signal),
         ...(diagnostics && {diagnosticsWorkspace:path.join(await realpath(app.getPath("userData")),"diagnostics-workspace")}),
       }) : undefined;
       win.once("closed", () => {
         void privateClaudeRuntime.close();
         void nativeClaude.close();
-        void nativeChatGPT?.dispose().catch(() => {});
+        void nativeOpenCode?.dispose().catch(() => {});
         assistant.dispose();
         chatGPT?.close();
       });
       registerIPC(ipcMain, {
-        assistant: nativeChatGPT?.assistant ?? assistant,
+        assistant: nativeOpenCode?.assistant ?? assistant,
         privateClaudeRuntime,
         nativeClaudeAccount: nativeClaude,
         ...(diagnostics && {
@@ -536,11 +536,12 @@ if (!app.requestSingleInstanceLock()) {
         },
         finalize: async () => {
           overviewExit.validate();
+          await assistant.shutdownBackgroundTasks();
           await privateClaudeRuntime.close();
           await nativeClaude.close();
           // Keep Main alive until the native worker has stopped and its owned
           // runtime/projection is gone. The closed handler is a fallback only.
-          if (openCodeRuntime?.type === "sdk") await nativeChatGPT?.dispose();
+          if (openCodeRuntime?.type === "sdk") await nativeOpenCode?.dispose();
           await service.finalizeShutdown();
           // Diagnostics never controls shutdown, even if encrypted storage is unavailable.
           await Promise.race([diagnostics?.flush().catch(()=>{}), new Promise<void>(resolve => setTimeout(resolve,250).unref())]);

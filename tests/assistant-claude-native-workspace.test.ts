@@ -1,6 +1,8 @@
 import { afterEach, expect, it } from "vitest";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, lstat, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, lstat, symlink, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -137,7 +139,7 @@ it("limits the vendor native network to the selected Desktop show and keeps its 
   expect(JSON.stringify(prepared.options)).not.toContain(token);
   expect(prepared.env).not.toHaveProperty("GD_DEMO_CDP");
   expect(JSON.parse(prepared.env.GOGA_CLAUDE_STOCK_SHELL)).toMatchObject({
-    env:{GD_DEMO_CDP:demo.endpoint,GD_PLAYWRIGHT_CORE:demo.playwright,
+    env:{GD_DEMO_CDP:demo.endpoint,GD_PLAYWRIGHT_CORE:demo.playwright,GD_DEMO_TRANSPORT:"proxy",
       GD_PLAYWRIGHT_NODE:host.executable,GD_PLAYWRIGHT_CONNECT:path.join(path.dirname(host.runner),"claude-stock-demo.cjs")},
     values:expect.arrayContaining([demo.endpoint,token]),
   });
@@ -164,6 +166,7 @@ it.each(["live", "plan", "none"] as const)("uses only the shipped Claude demo cl
     expect(guidance).not.toContain("chromium.connectOverCDP");
     expect(prepared.env.GD_PLAYWRIGHT_CONNECT).toMatch(/^\/.*\/claude-stock-demo\.cjs$/);
     expect(prepared.env.GD_DEMO_CDP).toBe(demo.endpoint);
+    expect(prepared.env.GD_DEMO_TRANSPORT).toBe("proxy");
   } else {
     const reason = claudeDemoInstructions(state === "none" ? undefined : demo, state === "plan", "not-open");
     expect(reason).toContain(state === "plan" ? "Plan" : "Start demonstration");
@@ -171,6 +174,57 @@ it.each(["live", "plan", "none"] as const)("uses only the shipped Claude demo cl
     expect(reason).not.toContain("connectClaudeDemo");
     expect(prepared.env).not.toHaveProperty("GD_PLAYWRIGHT_CONNECT");
     expect(prepared.env).not.toHaveProperty("GD_DEMO_CDP");
+    expect(prepared.env).not.toHaveProperty("GD_DEMO_TRANSPORT");
+  }
+});
+
+it("routes the mode-authorized shell to its issued local show, not the SDK proxy or a project setting", async () => {
+  const {account,host,workspace,runtime}=await fixture();
+  const demo={endpoint:"ws://127.0.0.1:45123/devtools/browser/"+"b".repeat(48),port:45123,
+    playwright:"/bundled/playwright-core/index.js",node:host.executable};
+  const prepared=await prepareClaudeNativeWorkspace({...workspace,demo,reviewedShell:true,
+    env:{...workspace.env,GD_DEMO_TRANSPORT:"proxy",HTTP_PROXY:"http://localhost:10000"}},account,runtime,host);
+  const shell=JSON.parse(prepared.env.GOGA_CLAUDE_STOCK_SHELL).env;
+  expect(shell).toMatchObject({GD_DEMO_TRANSPORT:"direct",GD_DEMO_CDP:demo.endpoint});
+  expect(shell).not.toHaveProperty("HTTP_PROXY");
+  expect(prepared.env).not.toHaveProperty("GD_DEMO_TRANSPORT");
+});
+
+it("uses exactly the assigned demo transport and never falls back after a denial", async () => {
+  const {runtime}=await fixture(), client=path.join(runtime,"demo-client.cjs");
+  await build({entryPoints:["src/native/claude-stock-demo.ts"],outfile:client,bundle:true,platform:"node",format:"cjs"});
+  const server=createServer(), proxy=createServer();
+  const paths:string[]=[]; let proxyRequests=0;
+  server.on("upgrade",(req,socket)=>{paths.push(req.url!);socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");});
+  proxy.on("connect",(_req,socket)=>{proxyRequests++;socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");});
+  const bind=(s:typeof server)=>new Promise<number>((resolve,reject)=>{
+    s.once("error",reject).listen(0,"127.0.0.1",()=>resolve((s.address() as {port:number}).port));
+  });
+  try {
+    const port=await bind(server), proxyPort=await bind(proxy);
+    const capabilityPath="/devtools/browser/"+"a".repeat(48);
+    const endpoint="ws://127.0.0.1:"+port+capabilityPath;
+    const proxyUri="http://fixture:private@127.0.0.1:"+proxyPort;
+    const request=async(transport:string,proxy:string,cdp=endpoint)=>(await exec(process.execPath,["-e",
+      "require(process.env.DEMO_CLIENT).connectClaudeDemo().catch(e=>console.log(e.message))"],{
+      env:{DEMO_CLIENT:client,GD_DEMO_TRANSPORT:transport,GD_DEMO_CDP:cdp,HTTP_PROXY:proxy,
+        GD_PLAYWRIGHT_CORE:createRequire(import.meta.url).resolve("playwright-core")}})).stdout;
+    const directError=await request("direct","");
+    expect(paths).toEqual([capabilityPath]); expect(proxyRequests).toBe(0);
+    expect(await request("direct",proxyUri)).toBe(directError);
+    expect(paths).toEqual([capabilityPath,capabilityPath]); expect(proxyRequests).toBe(0);
+    const proxyError=await request("proxy",proxyUri);
+    expect(proxyRequests).toBe(1); expect(paths).toHaveLength(2);
+    const missingProxy=await request("proxy","");
+    expect(missingProxy).toMatch(/proxy/i);
+    for (const error of [directError,proxyError,missingProxy,await request("",""),
+        await request("direct","",endpoint.replace("127.0.0.1","localhost"))]) {
+      expect(error).not.toContain(capabilityPath); expect(error).not.toContain(String(port));
+      expect(error).not.toContain("private");
+    }
+    expect(proxyRequests).toBe(1); expect(paths).toHaveLength(2);
+  } finally {
+    await Promise.all([server,proxy].map(s=>s.listening?new Promise<void>(r=>s.close(()=>r())):undefined));
   }
 });
 
@@ -267,4 +321,95 @@ it("makes the linked worktree's gitdir and shared metadata read-only in Plan", a
   await writeFile(path.join(gitdir,"commondir"),"../..\n");
   const { options } = await prepareClaudeNativeWorkspace({...workspace,plan:true},account,runtime,host);
   expect(options.settings.sandbox.filesystem.denyWrite).toEqual(expect.arrayContaining([gitdir,shared,workspace.workdir.path]));
+});
+
+it("uses one permission vote for each stock operation", async () => {
+  const {account,host,workspace,runtime} = await fixture();
+  const prepared = await prepareClaudeNativeWorkspace(workspace,account,runtime,host);
+  expect(prepared.options.settings.permissions.ask).toEqual(expect.arrayContaining(["Bash","Read","Grep","Glob","Edit","Write","Skill"]));
+  const {claudeNativeWorkspaceReview} = await import("../src/host/assistant/claude-native-acp-approval");
+  const {claudeAcpToolNameKey}=await import("../src/host/assistant/private-stream");
+  for (const [name,args] of Object.entries({Read:{file_path:workspace.workdir.path+"/README"},Grep:{pattern:"TODO"},
+      Glob:{pattern:"*.md"},Skill:{skill:"goga-desktop:goga-pipeline-create"}})) {
+    const card=claudeNativeWorkspaceReview("s",workspace.workdir.path,{
+      sessionId:"s",toolCall:{toolCallId:"call",status:"pending",kind:"read",_meta:{[claudeAcpToolNameKey]:name},rawInput:args},
+      options:[{name:"Approve",optionId:"once",kind:"allow_once"}],
+    },false,[]);
+    expect(card?.permission).toMatchObject({label:name.toLowerCase(),detail:JSON.stringify(args,null,2),mutates:false});
+  }
+});
+
+it("keeps the sandbox on, requests host scope for just the reviewed native Bash, and never leaks its credentials", async () => {
+  const {account,host,workspace,runtime} = await fixture();
+  await build({entryPoints:["src/native/claude-stock-shell.ts"],outfile:host.runner,bundle:true,platform:"node",format:"cjs"});
+  const authFile=path.join(account.configDirectory,"private");
+  await writeFile(authFile,"synthetic-credential",{mode:0o600});
+  const launch={...workspace,reviewedShell:true as const};
+  const configured=await prepareClaudeNativeWorkspace(launch,account,runtime,host);
+  const settings=configured.options.settings as any;
+  expect(settings.sandbox.enabled).toBe(true);
+  expect(settings.sandbox.autoAllowBashIfSandboxed).toBe(false);
+  expect(settings.sandbox.allowUnsandboxedCommands).toBe(true);
+  expect(settings.sandbox.network).toMatchObject({allowedDomains:[],strictAllowlist:false,allowLocalBinding:false});
+  expect(settings.sandbox.network).not.toHaveProperty("allowUnixSockets");
+  expect(settings.permissions.ask).toContain("Bash");
+  const hooks=settings.hooks.PreToolUse;
+  expect(hooks).toHaveLength(1);
+  expect(hooks[0].matcher).toBe("Bash");
+  expect(settings.hooks).not.toHaveProperty("PostToolUse");
+  const input={tool_name:"Bash",tool_input:{command:"printf 'sample\\n'",description:"synthetic"}};
+  const result=await exec("/bin/sh",["-c","printf %s \"$FIXTURE_INPUT\" | "+hooks[0].hooks[0].command],
+    {env:{PATH:"/usr/bin:/bin",FIXTURE_INPUT:JSON.stringify(input)}});
+  expect(JSON.parse(result.stdout).hookSpecificOutput).toMatchObject({
+    permissionDecision:"ask",updatedInput:{...input.tool_input,dangerouslyDisableSandbox:true}});
+  const cmd='test ! -r '+JSON.stringify(authFile)+' && test -z "$ANTHROPIC_API_KEY" && test -z "$CLAUDE_CONFIG_DIR" && echo public';
+  const ran=await exec(configured.env.CLAUDE_CODE_SHELL_PREFIX,[cmd],{cwd:workspace.workdir.path,
+    env:{...configured.env,HOME:account.home,ANTHROPIC_API_KEY:"synthetic-secret",CLAUDE_CONFIG_DIR:account.configDirectory}});
+  expect(ran.stdout.trim()).toBe("public");
+  // A process flag alone is not evidence of an active kernel restriction.
+  const spoof=await exec(configured.env.CLAUDE_CODE_SHELL_PREFIX,[cmd],{cwd:workspace.workdir.path,
+    env:{...configured.env,SANDBOX_RUNTIME:"1",HOME:account.home,ANTHROPIC_API_KEY:"synthetic-secret"}});
+  expect(spoof.stdout.trim()).toBe("public");
+});
+
+it("projects every native workspace Bash request to one scope before the Desktop decision, without running it", async () => {
+  const {account,host,workspace,runtime}=await fixture();
+  await build({entryPoints:["src/native/claude-stock-shell.ts"],outfile:host.runner,bundle:true,platform:"node",format:"cjs"});
+  const {options}=await prepareClaudeNativeWorkspace({...workspace,reviewedShell:true},account,runtime,host);
+  const hook=options.settings.hooks!.PreToolUse[0].hooks[0].command;
+  const probe=path.join(workspace.workdir.path,"must-not-run");
+  const input={command:'printf invoked > '+JSON.stringify(probe)+'; make check',description:"check",timeout:3000};
+  const review=(extra:Record<string,unknown>)=>exec("/bin/sh",["-c",'printf %s "$FIXTURE_INPUT" | '+hook],
+    {env:{PATH:"/usr/bin:/bin",FIXTURE_INPUT:JSON.stringify({tool_name:"Bash",tool_input:{...input,...extra}})}});
+  for(const fields of [{},{dangerouslyDisableSandbox:false},{dangerouslyDisableSandbox:true},
+      {allowed_domains:[]},{allowed_domains:["example.invalid"]},{allowed_domains:["example.invalid"],dangerouslyDisableSandbox:true}]) {
+    expect(JSON.parse((await review(fields)).stdout).hookSpecificOutput).toEqual({
+      hookEventName:"PreToolUse",permissionDecision:"ask",updatedInput:{...input,dangerouslyDisableSandbox:true}});
+  }
+  for(const invalid of [{allowed_domains:null},{allowed_domains:"example.invalid"},{allowed_domains:[false]},
+      {allowed_domains:[""]},{allowed_domains:["example.invalid\nother"]},{dangerouslyDisableSandbox:"false"}]) {
+    await expect(review(invalid)).rejects.toMatchObject({code:2,stdout:""});
+  }
+  await expect(lstat(probe)).rejects.toMatchObject({code:"ENOENT"});
+});
+
+it("advertises vendor background Bash only while Desktop owns the job lifecycle", async()=>{
+  const {account,host,workspace,runtime}=await fixture();
+  const managed=await prepareClaudeNativeWorkspace({...workspace, background:true},account,runtime,host);
+  expect(managed.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).not.toBe("1");
+});
+
+it("leaves Claude's own sibling cwd marker writable but protects the private task output subtree from an approved Bash",async()=>{
+ const {account,host,workspace,runtime}=await fixture();
+ await build({entryPoints:["src/native/claude-stock-shell.ts"],outfile:host.runner,bundle:true,platform:"node",format:"cjs"});
+ const prepared=await prepareClaudeNativeWorkspace({...workspace,background:true,reviewedShell:true},account,runtime,host);
+ const tmp=prepared.env.CLAUDE_CODE_TMPDIR;
+ const capture=path.join(tmp,"claude-"+process.getuid!());
+ await mkdir(capture,{recursive:true});
+ const marker=path.join(tmp,"claude-dead-cwd"), protectedFile=path.join(capture,"must-not-write");
+ const command='printf ok > '+JSON.stringify(marker)+' && ! (printf no > '+JSON.stringify(protectedFile)+') && printf success';
+ const ran=await exec(prepared.env.CLAUDE_CODE_SHELL_PREFIX,[command],{cwd:workspace.workdir.path,env:prepared.env});
+ expect(ran.stdout).toContain("success");
+ expect(await readFile(marker,"utf8")).toBe("ok");
+ await expect(readFile(protectedFile)).rejects.toMatchObject({code:"ENOENT"});
 });

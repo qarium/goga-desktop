@@ -9,9 +9,11 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown> : undefined;
 
-function canonical(value: unknown) {
-  return typeof value === "string" && canonicalOpenCodePublicPage(value) ? value : undefined;
+function canonical(value: unknown, reviewedQuery = false) {
+  return typeof value === "string" && canonicalOpenCodePublicPage(value,reviewedQuery) ? value : undefined;
 }
+
+export type OpenCodeWebFetchSource = "search-result" | "reviewed-url";
 
 type Reply = { status: number; contentType: string; body: Uint8Array };
 type Request = {
@@ -68,8 +70,8 @@ function unpack(reply: Reply) {
 }
 
 /**
- * One-turn authorization for an explicitly reviewed public document from an
- * actual approved Exa wire response. Not an HTTP client or a proxy.
+ * One-shot authorization bound to an exact reviewed public document and turn.
+ * Projected workers additionally require provenance from an approved Exa reply.
  *
  * The trusted Router alone supplies worker/turn objects, calls recordExaReply
  * only after ExaWireAdmission consumed the search grant and bounded the real
@@ -82,7 +84,8 @@ export class OpenCodeWebFetchAdmission {
   readonly #entries = new WeakMap<object, Entry>();
   readonly #retired = new WeakSet<object>();
 
-  constructor(knownPages?: readonly string[], private readonly now = () => performance.now()) {
+  constructor(knownPages?: readonly string[], private readonly now = () => performance.now(),
+      private readonly source: OpenCodeWebFetchSource = "search-result") {
     if (knownPages) {
       if (!knownPages.length || knownPages.length > maxResults || knownPages.some(url => canonical(url) !== url))
         throw Error("Invalid curated OpenCode WebFetch destinations");
@@ -90,16 +93,22 @@ export class OpenCodeWebFetchAdmission {
     }
   }
 
-  recordExaReply(worker: object, turn: object, reply: Reply): string[] {
-    if (this.#retired.has(turn)) return [];
-    const text = unpack(reply);
-    if (!text) return [];
+  #entry(worker: object, turn: object) {
+    if (this.#retired.has(turn)) return;
     let entry = this.#entries.get(worker);
     if (!entry || entry.turn !== turn) {
       if (entry) this.#retired.add(entry.turn);
       entry = { turn, urls:new Set(), used:new Set() };
       this.#entries.set(worker,entry);
     }
+    return entry;
+  }
+
+  recordExaReply(worker: object, turn: object, reply: Reply): string[] {
+    if (this.source !== "search-result") return [];
+    const text = unpack(reply);
+    const entry = text && this.#entry(worker,turn);
+    if (!entry) return [];
     const recognized:string[]=[];
     for (const section of text.replace(/^(?:Note: [^\n]+\n)+\n*/, "").split("\n\n---\n\n").slice(0, maxResults)) {
       // Metadata starts the provider's result record; ignore a URL-looking
@@ -114,18 +123,25 @@ export class OpenCodeWebFetchAdmission {
   }
 
   candidate(worker:object, turn:object, expectedSessionId:string, request:RequestPermissionRequest) {
-    const entry=this.#entries.get(worker);
     const call=request.toolCall;
     const raw=record(call.rawInput);
-    if (!entry || entry.turn!==turn || request.sessionId!==expectedSessionId ||
+    if (request.sessionId!==expectedSessionId ||
         call.kind!=="fetch" || !raw || Object.keys(raw).some(key => !["url","format","timeout"].includes(key)) ||
         (raw.format!==undefined && raw.format!=="markdown") ||
         (raw.timeout!==undefined && (typeof raw.timeout!=="number" ||
           !Number.isInteger(raw.timeout) || raw.timeout<1 || raw.timeout>30)))
       return;
-    const url=canonical(raw.url);
-    return url && call.title===url && entry.urls.has(url) && !entry.used.has(url)
-      ? url : undefined;
+    const url=canonical(raw.url,this.source === "reviewed-url");
+    if (!url || call.title !== url || (this.#pages && !this.#pages.has(url))) return;
+    if (this.source === "reviewed-url") {
+      const entry = this.#entry(worker,turn);
+      if (!entry) return;
+      // Eligibility is not a grant. Only the trusted permission decision may issue it.
+      entry.urls.add(url);
+      return url;
+    }
+    const entry = this.#entries.get(worker);
+    return entry?.turn === turn && entry.urls.has(url) && !entry.used.has(url) ? url : undefined;
   }
 
   issue(worker:object, turn:object, url:string):symbol|undefined {
@@ -159,7 +175,8 @@ export class OpenCodeWebFetchAdmission {
     // Fully consume before upstream I/O: no redirects, retry, cookie or guest
     // request headers may reuse any issued capability.
     delete entry.approval;
-    entry.used.add(active.url);
+    if (this.source === "reviewed-url") entry.urls.delete(active.url);
+    else entry.used.add(active.url);
     return {
       method:"GET" as const, url:active.url, redirect:"error" as const, credentials:"omit" as const,
       headers: { Accept:"text/markdown, text/plain, text/html", "Accept-Encoding":"identity" },

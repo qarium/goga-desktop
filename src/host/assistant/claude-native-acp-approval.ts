@@ -1,3 +1,4 @@
+import { nativeReadActivityArgument } from "./workspace-reader";
 import path from "node:path";
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
@@ -7,7 +8,8 @@ import { isAssistantActivitySkillId, type ClaudeFileActivityReason, type Assista
 import type { AssistantTurnInteraction } from "./domain";
 import type { AcpElicitationResult } from "./codex-elicitation";
 import { nativeClaudeApprovalDetailBytes } from "./work-budget";
-import { nativePatchReviewBytes, nativePatchTextBytes } from "./opencode-patch-limits";
+import { nativePatchReviewBytes } from "./opencode-patch-limits";
+import { escapePatchText } from "./native-patch-display";
 import { claudeAcpToolNameKey } from "./private-stream";
 import { parseAssistantQuestion, parseAssistantQuestionAnswer } from "./question-input";
 import { hasAssistantSecret, maskAssistantSecrets } from "./env-secret-values";
@@ -34,6 +36,12 @@ function graphemePrefix(value: string, end: number): string {
 const identifier = (value: unknown): value is string =>
   typeof value === "string" && /^[A-Za-z0-9_.:-]{1,160}$/u.test(value);
 
+// A filename is an authority boundary; the file body is not a UI label.
+// The existing ACP frame bound limits incoming tool data, while an existing
+// file is read with a separate bounded, revision-checked snapshot.
+const fileText = (v:unknown):v is string => typeof v==="string" &&
+  !/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F\p{Cs}]/u.test(v);
+
 /** Keep native Plan semantics; Auto is decided by Desktop under default mode. */
 export function claudeNativeConsentMode(plan?: boolean): "plan" | "default" {
   return plan ? "plan" : "default";
@@ -46,6 +54,15 @@ function relativePath(root: string, input: unknown): string | undefined {
   if (!file || file === "." || file === ".." || path.isAbsolute(file) ||
       file.split("/").some(segment => !segment || segment === ".." || segment === ".")) return;
   return file;
+}
+
+// The wire may use an absolute path for either an in-topic or an external
+// file. Do not resolve an ambiguous "../..." or grant a different spelling.
+function reviewPath(root: string, input: unknown): string | undefined {
+  const local = relativePath(root, input);
+  if (local) return local;
+  if (visible(input,4096) && path.isAbsolute(input) && path.normalize(input) === input &&
+      !/[\r\n\t\\]/.test(input) && gitFilePathSchema.safeParse(input.slice(1)).success) return input;
 }
 
 // Display only: never grant access or reveal an external directory in the receipt.
@@ -69,6 +86,7 @@ function unifiedReview(file: string, before: string | null, after: string) {
       old[old.length - tail - 1] === next[next.length - tail - 1]) tail++;
   const removed = old.slice(first,old.length-tail), added = next.slice(first,next.length-tail);
   const layout = (line: string) => {
+    line = escapePatchText(line);
     if (line.endsWith("\r\n")) return line.slice(0,-2) + "\\r\\n";
     if (line.endsWith("\r")) return line.slice(0,-1) + "\\r";
     if (line.endsWith("\n")) return line.slice(0,-1);
@@ -126,7 +144,7 @@ async function observeNativeEditFile(root: string, filePath: string, signal?: Ab
       folder = target;
       continue;
     }
-    if (!stat.isFile() || stat.nlink !== 1n || stat.size > BigInt(nativePatchTextBytes) ||
+    if (!stat.isFile() || stat.nlink !== 1n || stat.size > BigInt(nativePatchReviewBytes) ||
         await realpath(target) !== target) throw changedEdit();
     const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -144,7 +162,7 @@ async function observeNativeEditFile(root: string, filePath: string, signal?: Ab
       if (BigInt(count) !== stat.size ||
           fileRevision(await file.stat({ bigint: true })) !== revision) throw changedEdit();
       const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, count));
-      if (!visible(text, nativePatchTextBytes)) throw changedEdit();
+      if (!fileText(text)) throw changedEdit();
       return { revision: [...trail, revision].join("/"), text };
     } finally { await file.close(); }
   }
@@ -177,7 +195,7 @@ function nativeEditPreview(before: string | null, requested: NativeFileRequest) 
   const occurrences = before.split(oldText).length - 1;
   const growth = Math.max(0, Buffer.byteLength(newText) - Buffer.byteLength(oldText));
   if (!occurrences || (!replaceAll && occurrences !== 1) ||
-      Buffer.byteLength(before) + occurrences * growth > nativePatchTextBytes) throw changedEdit();
+      Buffer.byteLength(before) + occurrences * growth > nativePatchReviewBytes) throw changedEdit();
   // Deleting a whole line also removes the next LF, as the pinned native Edit does.
   const target = !newText && !oldText.endsWith("\n") && before.includes(oldText + "\n")
     ? oldText + "\n" : oldText;
@@ -187,19 +205,42 @@ function nativeEditPreview(before: string | null, requested: NativeFileRequest) 
 /** Construct the displayed patch from the rooted disk snapshot, then
  * verify the same physical file (or absence) just before the ACP vote.
  * Goga observes these bytes but never writes them. */
-export async function prepareClaudeNativeEdit(
+export async function prepareClaudeNativeEditVote(
   root: string, requested: NativeFileRequest, secrets: readonly string[], signal?: AbortSignal,
+  protectedRoots?: readonly string[],
 ) {
-  const baseline = await observeNativeEditFile(root, requested.path, signal);
+  let physicalRoot = root, relative = requested.path;
+  if (path.isAbsolute(requested.path)) {
+    // External previews are host reads. Apply the trusted launch's credential
+    // exclusions BEFORE reading any baseline. Never accept paths from the UI.
+    const key = (value:string) => value.normalize("NFD").toLowerCase();
+    const target = key(requested.path);
+    if (!protectedRoots?.length || reviewPath(root,requested.path) !== requested.path ||
+        protectedRoots.some(dir => target === key(dir) || target.startsWith(key(dir) + "/"))) throw changedEdit();
+    physicalRoot = path.parse(requested.path).root;
+    relative = requested.path.slice(physicalRoot.length);
+  }
+  const baseline = await observeNativeEditFile(physicalRoot, relative, signal);
   const next = nativeEditPreview(baseline.text, requested);
-  if (!visible(next, nativePatchTextBytes) || hasAssistantSecret(baseline.text ?? "", secrets) ||
+  if (!fileText(next) || hasAssistantSecret(baseline.text ?? "", secrets) ||
       hasAssistantSecret(next, secrets) || hasAssistantSecret(requested.path, secrets)) throw changedEdit();
-  const detail = unifiedReview(requested.path, baseline.text, next);
-  if (!detail || hasAssistantSecret(detail, secrets)) throw changedEdit();
+  // Auto needs the exact path for the editor veto and the same revision
+  // check, not a human diff. Never present this path-only ticket to a person.
   const permission: Omit<AssistantPermission, "id" | "automatic"> = {
-    label: "file.edit", path: requested.path, detail, mutates: true, nativePatch: true,
+    label: "file.edit", path: requested.path, detail:requested.path, mutates: true, nativePatch: true,
   };
-  return { permission, assertCurrent: checkNativeEditStillCurrent(root, requested.path, baseline, signal) };
+  const manual = () => {
+    const detail = unifiedReview(requested.path, baseline.text, next);
+    if (!detail || hasAssistantSecret(detail, secrets)) throw changedEdit();
+    return {...permission,detail};
+  };
+  return { permission, manual, assertCurrent: checkNativeEditStillCurrent(physicalRoot, relative, baseline, signal) };
+}
+
+/** Eager human preview for callers that explicitly request a review. */
+export async function prepareClaudeNativeEdit(...args:Parameters<typeof prepareClaudeNativeEditVote>) {
+  const vote=await prepareClaudeNativeEditVote(...args);
+  return {permission:vote.manual(),assertCurrent:vote.assertCurrent};
 }
 
 type Review = { toolCallId: string; optionId: string } & (
@@ -216,6 +257,8 @@ export function claudeNativeWorkspaceReview(
   plan: boolean,
   secrets: readonly string[],
   onFailure?: (reason: "bashReviewTooLarge" | "bashReviewUnsafeText" | ClaudeFileActivityReason) => void,
+  reviewedShell = false,
+  canOwnBackground = false,
 ): Review | undefined {
   if (!expectedSession || request.sessionId !== expectedSession) return;
   const call = request.toolCall;
@@ -224,16 +267,29 @@ export function claudeNativeWorkspaceReview(
   if (once.length !== 1 || !identifier(once[0].optionId)) return;
   const reviewed = { toolCallId: call.toolCallId, optionId: once[0].optionId };
   const name = call._meta?.[claudeAcpToolNameKey];
+  if (!plan && typeof name === "string" && ["Read","Grep","Glob","Skill"].includes(name) && object(call.rawInput)) {
+    // The input comes from the pinned ACP frame. Display the entire invocation,
+    // including ranges, file filters, and skill arguments; never trust a title.
+    const detail = JSON.stringify(call.rawInput, null, 2);
+    if (visible(detail,nativeClaudeApprovalDetailBytes) && !hasAssistantSecret(detail,secrets))
+      return {...reviewed, permission:{label:name.toLowerCase(),detail,mutates:false}};
+  }
   if (name === "Bash" && call.kind === "execute" && only(call.rawInput,
-      ["command", "description", "timeout", "run_in_background", "dangerouslyDisableSandbox"])) {
-    const {command,timeout,run_in_background,dangerouslyDisableSandbox} = call.rawInput;
+      ["command", "description", "timeout", "run_in_background", "dangerouslyDisableSandbox", "allowed_domains"])) {
+    const {command,timeout,run_in_background,dangerouslyDisableSandbox,allowed_domains} = call.rawInput;
+    // Reviewed production sessions normalize Bash input in a mandatory
+    // PreToolUse hook. Do not vote on a different, unnormalized request.
+    if (reviewedShell && !plan && (dangerouslyDisableSandbox !== true || allowed_domains !== undefined)) return;
+    if (allowed_domains !== undefined && (!Array.isArray(allowed_domains) ||
+        !allowed_domains.every((d):d is string=>typeof d==="string" && visible(d,nativeClaudeApprovalDetailBytes) &&
+          !/[\r\n\t]/u.test(d) && !hasAssistantSecret(d,secrets)))) return;
     if (typeof command !== "string" || !command.trim() ||
-        (timeout !== undefined && (!Number.isSafeInteger(timeout) || Number(timeout) < 1 || Number(timeout) > 600_000)) ||
-        (run_in_background !== undefined && run_in_background !== false) ||
-        (dangerouslyDisableSandbox !== undefined && dangerouslyDisableSandbox !== false)) return;
+        (timeout !== undefined && (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout < 0)) ||
+        (run_in_background !== undefined && run_in_background !== false && !(canOwnBackground && run_in_background === true)) ||
+        (dangerouslyDisableSandbox !== undefined && dangerouslyDisableSandbox !== false && !(reviewedShell && !plan && dangerouslyDisableSandbox === true))) return;
     const detail = "Working directory: " + JSON.stringify(root) + "\n\n" + command;
     // The vote covers the original ACP input, not the bounded history preview.
-    if (Buffer.byteLength(detail) > nativeClaudeApprovalDetailBytes) {
+    if (Buffer.byteLength(detail) + (allowed_domains ? Buffer.byteLength(JSON.stringify(allowed_domains)) : 0) > nativeClaudeApprovalDetailBytes) {
       onFailure?.("bashReviewTooLarge");
       return;
     }
@@ -242,26 +298,25 @@ export function claudeNativeWorkspaceReview(
       return;
     }
     if (hasAssistantSecret(detail,secrets)) return;
-    return { ...reviewed, permission: { label: "bash", detail, bashPreview: "command", mutates: !plan } };
-  }
-  if ((name === "Edit" || name === "Write") && call.kind === "edit" && fileActivityLocator(root,call.rawInput)?.outside) {
-    onFailure?.("outside-workspace");
-    return;
+    return { ...reviewed, permission: { label: "bash", detail, bashPreview: "command", mutates: !plan,
+      ...(typeof timeout === "number" && {nativeBashTimeoutMs:timeout}),
+      ...(allowed_domains !== undefined && {nativeBashAllowedDomains:[...allowed_domains]}),
+      ...(run_in_background === true && {nativeBashBackground:true as const}), ...(dangerouslyDisableSandbox === true && {nativeBashUserScope:true as const}) } };
   }
   if (!plan && (name === "Edit" || name === "Write") && call.kind === "edit" &&
       object(call.rawInput) && call.content?.length === 1 && call.content[0].type === "diff") {
     const cell = call.content[0];
     const raw = call.rawInput;
-    const file = relativePath(root,cell.path);
+    const file = reviewPath(root,cell.path);
     const rawPath = typeof raw.file_path === "string" ? raw.file_path : name === "Write" ? raw.path : undefined;
-    if (!file || file !== relativePath(root,rawPath) ||
-        !gitFilePathSchema.safeParse(file).success || hasAssistantSecret(file,secrets) ||
-        !visible(cell.newText,nativePatchTextBytes) || hasAssistantSecret(cell.newText,secrets)) {
+    if (!file || file !== reviewPath(root,rawPath) ||
+        !gitFilePathSchema.safeParse(file.replace(/^\//,"")).success || hasAssistantSecret(file,secrets) ||
+        !fileText(cell.newText) || hasAssistantSecret(cell.newText,secrets)) {
       onFailure?.("review-unavailable"); return;
     }
     if (name === "Edit") {
       if (!only(raw, ["file_path", "old_string", "new_string", "replace_all"]) ||
-          !visible(raw.old_string,nativePatchTextBytes) || raw.old_string === raw.new_string ||
+          !fileText(raw.old_string) || raw.old_string === raw.new_string ||
           raw.old_string !== (cell.oldText ?? "") || raw.new_string !== cell.newText ||
           (raw.replace_all !== undefined && typeof raw.replace_all !== "boolean") ||
           hasAssistantSecret(raw.old_string,secrets)) {
@@ -291,7 +346,15 @@ const activity: Readonly<Record<string, string>> = {
 export function claudeNativeActivityName(value: unknown) {
   return typeof value === "string" && Object.hasOwn(activity,value) ? activity[value] : undefined;
 }
-export function claudeNativeActivityArgument(name: string, root: string, raw: unknown, secrets: readonly string[]) {
+export function claudeNativeActivityArgument(name: string, root: string, raw: unknown, secrets: readonly string[], locations?:unknown) {
+  if (name === "read") {
+    // Prefer the native argument, even when its value cannot safely be shown.
+    // A location is not the invocation if there are multiple possible files.
+    if (object(raw) && Object.hasOwn(raw,"file_path"))
+      return nativeReadActivityArgument(root,raw.file_path,secrets);
+    if (!Array.isArray(locations) || locations.length !== 1 || !object(locations[0])) return;
+    return nativeReadActivityArgument(root,locations[0].path,secrets);
+  }
   if (!object(raw)) return;
   if (name === "skill") {
     const skill = raw.skill;
@@ -299,7 +362,6 @@ export function claudeNativeActivityArgument(name: string, root: string, raw: un
     return skill.replace(/^goga-desktop:/,"");
   }
   const value = name === "file.edit" ? fileActivityLocator(root,raw)?.path
-    : name === "read" ? relativePath(root,raw.file_path)
     : name === "bash" ? raw.command
       : name === "web_search" ? raw.query : name === "web_fetch" ? raw.url
         : raw.pattern;
@@ -327,14 +389,65 @@ export function claudeNativeActivityResult(raw: unknown, secrets: readonly strin
   return visibleBashText(safe,32 * 1024) ? safe : undefined;
 }
 
+/** ACP v1 sends the complete display output first, then a separate status
+ * with terminal_exit. Only retain bounded, masked text for the matching call. */
+export function claudeBashTerminalOutput(update: {toolCallId:string; _meta?:unknown}, secrets:readonly string[]) {
+  const meta=object(update._meta) ? update._meta : undefined;
+  const out=meta?.terminal_output;
+  return object(out) && out.terminal_id === update.toolCallId && typeof out.data === "string"
+    ? claudeNativeActivityResult(out.data,secrets) : undefined;
+}
+
+/** In the pinned ACP display-terminal extension an exit belongs to a tool
+ * call, not to a command string. A null exit, interruption, or refusal is
+ * not success; a command can also legitimately print "Exit code N". */
+export function claudeBashTerminalResult(update: {
+  toolCallId:string; status?:string|null; _meta?:unknown; rawOutput?:unknown; content?:unknown;
+}, secrets: readonly string[], priorOutput?:string, nativeAir=false) {
+  const meta = object(update._meta) ? update._meta : undefined;
+  const call = update.toolCallId;
+  const exit = meta?.terminal_exit;
+  const matches = (entry:unknown): entry is Record<string,unknown> =>
+    object(entry) && entry.terminal_id === call;
+  const result = claudeBashTerminalOutput(update,secrets) ?? priorOutput ??
+    claudeNativeActivityResult(update.rawOutput,secrets) ?? claudeNativeActivityResult(update.content,secrets);
+  const code = matches(exit) && exit.signal == null ? exit.exit_code : undefined;
+  if (nativeAir && update.status === "failed" && code===1) {
+    // In AIR, 1 means only "tool failed" (even a refusal or cancellation).
+    // The pinned CLI prepends the actual process status before user output.
+    // Match its first header only, and only on the same failed terminal.
+    const header=/^Exit code ([1-9]\d{0,2})(?:\r?\n|$)/u.exec(priorOutput??"");
+    return {result,exitCode:header && Number(header[1])<=255 ? Number(header[1]) : undefined};
+  }
+  if (typeof code === "number" && Number.isInteger(code) && code >= 0 && code <= 255)
+    return {result,exitCode:code};
+  // The vendor may omit the number from its structured stderr for a failed
+  // command, but still report it in the SDK-generated raw error header.
+  // Never parse successful stdout or apply this fallback to another terminal.
+  const header = update.status === "failed" && typeof update.rawOutput === "string" &&
+    (exit === undefined || (matches(exit) && exit.signal == null)) &&
+    /^Exit code ([1-9]\d{0,2})(?:\r?\n|$)/u.exec(update.rawOutput);
+  return {result,exitCode:header && Number(header[1]) <= 255 ? Number(header[1]) : undefined};
+}
+
 /** Never retain arbitrary SDK errors: they can quote the submitted file contents. */
 export function claudeNativeFileFailure(raw: unknown, content: unknown): ClaudeFileActivityReason {
   const error = typeof raw === "string" ? raw : Array.isArray(content) && content.length === 1 &&
     object(content[0]) && content[0].type === "content" && object(content[0].content) &&
     content[0].content.type === "text" ? content[0].content.text : undefined;
   if (typeof error !== "string") return "operation-failed";
-  const message = error.slice(0,256).replace(/^<tool_use_error>/,"");
+  // The Messages error is bare text; the stock ACP adapter displays that
+  // same error inside a Markdown fence. Classify, never persist either text.
+  const message = error.slice(0,4096).replace(/^```\r?\n/,"").replace(/^<tool_use_error>/,"");
   if (/^(?:File has not been read yet|You must read the file before)/i.test(message)) return "file-unread";
+  if (/^InputValidationError: Write failed due to the following issues?:\r?\n/.test(message)) {
+    const missing=(field:"file_path"|"content")=>message.split(/\r?\n|<\/tool_use_error>/)
+      .includes("The required parameter `"+field+"` is missing");
+    const path=missing("file_path"), content=missing("content");
+    if (path && content) return "missing-write-arguments";
+    if (path) return "missing-file-path";
+    if (content) return "missing-write-content";
+  }
   if (/^(?:InputValidationError|Input validation failed)/i.test(message)) return "invalid-input";
   if (/^Tool permission request failed:/i.test(message)) return "review-unavailable";
   return "operation-failed";

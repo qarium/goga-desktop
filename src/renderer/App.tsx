@@ -57,7 +57,7 @@ import { RetainedViews } from "./RetainedViews";
 import { ProjectSaveGuardShell } from "./ProjectSaveGuardShell";
 import { useWorkspaceLeave } from "./workspace-leave";
 import { WorkspaceLeaveDialog } from "./WorkspaceLeaveDialog";
-import { getOverviewLeaveFiles } from "./overview-leave-drafts";
+import { getOverviewLeaveFiles, externalDraftConflict } from "./overview-leave-drafts";
 import { getProjectLeaveFiles } from "./project-leave-drafts";
 import { TerminalWorkspace } from "./TerminalWorkspace";
 import {
@@ -417,11 +417,18 @@ export function App() {
     },
     [],
   );
-  const assistantFileDirty = useCallback((scope: AssistantOwner, path: string) =>
-    settingsDocuments.hasUnsavedFile(scope, path) ||
-    getOverviewLeaveFiles(sessionStore, scope).some(file => fileAliasKey(file.path) === fileAliasKey(path)) ||
-    [...(gitConflictDraftGuards.current.get(documentScopeId(scope)) ?? [])].some(blocks => blocks(path)),
-  [settingsDocuments, sessionStore]);
+  // Keep root identities for live or retained editors when a different topic
+  // is selected. These are host-provided locations used only to veto a draft;
+  // they never grant the child process permission or supply its working path.
+  const draftRoots = useRef(new Map<string,{scope:AssistantOwner;root:string}>());
+  const assistantFileDirty = useCallback((scope: AssistantOwner, path: string) => {
+    const dirtyIn = (owner: AssistantOwner, relative: string) =>
+      settingsDocuments.hasUnsavedFile(owner, relative) ||
+      getOverviewLeaveFiles(sessionStore, owner).some(file => fileAliasKey(file.path) === fileAliasKey(relative)) ||
+      [...(gitConflictDraftGuards.current.get(documentScopeId(owner)) ?? [])].some(blocks => blocks(relative));
+    if (!path.startsWith("/")) return dirtyIn(scope,path);
+    return externalDraftConflict(path,draftRoots.current,dirtyIn,sessionStore.getSnapshot());
+  }, [settingsDocuments, sessionStore]);
   const assistantWorkspaceDirty = useCallback((scope: AssistantOwner) =>
     settingsDocuments.hasUnsavedFile(scope) ||
     getOverviewLeaveFiles(sessionStore, scope).length > 0 ||
@@ -474,6 +481,12 @@ export function App() {
   const selectedContextRef = useRef(selectedContext);
   selectedContextRef.current = selectedContext;
   const [knownContexts, setKnownContexts] = useState<WorktreeRecord[]>([]);
+  for (const item of projects) if (item.path.startsWith("/"))
+    draftRoots.current.set(item.id,{scope:item.id,root:item.path});
+  for (const record of [...knownContexts,...Object.values(contextSelections)]) if (record?.path.startsWith("/")) {
+    const scope=contextRef(record);
+    draftRoots.current.set(documentScopeId(scope),{scope,root:record.path});
+  }
   const [contextsError, setContextsError] = useState("");
   const [contextsLoading, setContextsLoading] = useState(false);
   const [initialPreparation, setInitialPreparation] = useState<{

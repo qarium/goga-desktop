@@ -1,6 +1,7 @@
+import { usesClaudeEndpoint, usesOpenCodeEndpoint } from "../../shared/assistant";
 import { openCodeDiagnosticsReceipt, openCodeDiagnosticsTool } from "./opencode-responses";
 import { randomUUID } from "node:crypto";
-import { isAssistantSkillId, isAssistantWorkspaceToolName, NATIVE_ASSISTANT_FAILURE, NATIVE_ASSISTANT_INTERRUPTION } from "../../shared/assistant";
+import { isNativeInspectionTool, isAssistantSkillId, isAssistantWorkspaceToolName, NATIVE_ASSISTANT_FAILURE, NATIVE_ASSISTANT_INTERRUPTION } from "../../shared/assistant";
 import type {
   AssistantAPI,
   AssistantChat,
@@ -16,13 +17,14 @@ import { t } from "../../shared/i18n";
 import { parseAssistantQuestion } from "./question-input";
 import { hasKnownAssistantCredential } from "./redaction";
 import { nativeOpenCodeIssue } from "./opencode-issue";
-import { openCodeNativeContextSchema } from "./opencode-vault";
-import { nativePatchReviewBytes, nativeStockExecReviewBytes } from "./opencode-patch-limits";
+import { openCodeNativeContextSchema,openCodeFollowUpsSchema } from "./opencode-vault";
+import { nativePatchReviewBytes, nativeDirectExecReviewBytes } from "./opencode-patch-limits";
 import { isAssistantWorkspacePath, safeWorkspaceToolArgument } from "./workspace-reader";
 
 export type VerifiedOpenCodeReplies = Pick<
   AssistantAPI,
   | "send"
+  | "steer"
   | "cancel"
   | "clear"
   | "beginReset"
@@ -30,6 +32,8 @@ export type VerifiedOpenCodeReplies = Pick<
   | "saveComposer"
   | "permissions"
   | "setLiveAuto"
+  | "backgroundTasks"
+  | "stopBackgroundTask"
   | "decide"
   | "retry"
   | "pendingQuestion"
@@ -51,6 +55,12 @@ export type SavedChatGPT = AssistantConnection & {
   lifetime?: undefined;
 };
 
+export type SavedEndpointProvider = AssistantConnection & { agent: "qwen"|"opencode"|"codex"; auth?: "codex-custom"; lifetime?: undefined };
+export type SavedOpenCodeProvider = SavedChatGPT | SavedEndpointProvider;
+export function savedOpenCodeEndpoint(row: AssistantConnection | undefined): row is SavedEndpointProvider {
+  return !!row && usesOpenCodeEndpoint(row) && row.lifetime === undefined && !!row.model && !!row.endpoint;
+}
+
 export interface OpenCodeReplyRoute {
   /** Main must only inject a qualified native backend. The backend still
    * independently authorizes the connection and workspace at every boundary. */
@@ -64,7 +74,7 @@ export interface OpenCodeReplyRoute {
   /** Host-only opt-in, not a health check; false cannot undo a selection. */
   select(
     scope: ScopeRef | null,
-    connection: Readonly<SavedChatGPT>,
+    connection: Readonly<SavedOpenCodeProvider>,
     purpose?: "app-diagnostics",
   ): Promise<boolean> | boolean;
 }
@@ -130,19 +140,20 @@ function nativeToolActivity(tools: AssistantToolActivity[], { projectedEdits, st
         Number.isSafeInteger(tool.id) &&
         tool.id >= 0 &&
         (allowedNativeTools.has(tool.name) || ((projectedEdits || stockExecution) && tool.name === "patch") ||
-          (stockExecution && isAssistantWorkspaceToolName(tool.name) && tool.state !== "unknown") ||
+          (stockExecution && isAssistantWorkspaceToolName(tool.name)) ||
           (stockExecution && tool.name === "skill" && isAssistantSkillId(tool.argument) &&
             tool.state !== "unknown") ||
           (tool.name === openCodeDiagnosticsTool && tool.state === "completed" && tool.receipt === openCodeDiagnosticsReceipt)) &&
         allowedNativeStates.has(tool.state),
     )
-    .map(({ id, name, state, argument, receipt }) => {
+    .map(({ id, name, state, argument, receipt, background }) => {
       if (isAssistantWorkspaceToolName(name)) {
         const detail = safeWorkspaceToolArgument(name, argument);
         return { id, name, state, ...(detail === undefined ? {} : { argument: detail }) };
       }
       return {
         id, name, state,
+        ...(name==="shell" && background && {background}),
         ...(name !== openCodeDiagnosticsTool && nativeDetail(argument) && { argument }),
         ...(name !== "skill" && nativeDetail(receipt) && { receipt }),
       };
@@ -167,13 +178,13 @@ function nativeConsentRows(rows: AssistantPermission[], binding: Binding) {
     }
     seen.add(row.id);
     if (
-      ((row.mutates === false && allowedNativeTools.has(row.label)) ||
+      ((row.mutates === false && (allowedNativeTools.has(row.label) || (stockExecution && isNativeInspectionTool(row.label)))) ||
         (projectedEdits && row.label === "patch" && row.mutates === true &&
           typeof row.path === "string" && isAssistantWorkspacePath(row.path)) ||
         (stockExecution && row.mutates === true && row.path === undefined &&
           (row.label === "stock_edit" || row.label === "stock_exec"))) &&
       nativeDetail(row.detail, row.label === "patch" || row.label === "stock_edit" ? nativePatchReviewBytes :
-        row.label === "stock_exec" || (stockExecution && row.label === "shell") ? nativeStockExecReviewBytes : undefined)
+        row.label === "stock_exec" || (stockExecution && row.label === "shell") ? nativeDirectExecReviewBytes : undefined)
     )
       accepted.set(row.id, {
         id: row.id, label: row.label, detail: row.detail, mutates: row.mutates,
@@ -213,6 +224,15 @@ export function openCodeChatGPTPrincipal(row: SavedChatGPT) {
     row.model,
     row.reasoningEffort ?? null,
   ]);
+}
+export function savedOpenCodeProvider(row: AssistantConnection | undefined): row is SavedOpenCodeProvider {
+  return savedOpenCodeChatGPT(row) || savedOpenCodeEndpoint(row);
+}
+export function openCodePrincipal(row: SavedOpenCodeProvider) {
+  // Preserve the exact prior ChatGPT principal so installed users keep their sessions.
+  if (row.auth === "chatgpt") return openCodeChatGPTPrincipal(row);
+  if (row.agent === "qwen") return JSON.stringify(["qwen",row.id,row.endpoint,row.model,row.providerRevision ?? null]);
+  return JSON.stringify([row.agent,row.auth ?? null,row.id,row.endpoint,row.model,row.providerRevision ?? null]);
 }
 function logicalKey(scope: ScopeRef | null, connection: string) {
   const address =
@@ -294,6 +314,7 @@ function replyMessage({
   nativeFailure,
   nativeIssue,
   questionExchanges,
+  followUps,
 }: AssistantMessage, binding: Binding): AssistantMessage {
   const tools = Array.isArray(toolActivity)
     ? nativeToolActivity(toolActivity, binding)
@@ -303,9 +324,11 @@ function replyMessage({
   const questions = binding.nativeModes && role === "assistant" ? nativeQuestionHistory(questionExchanges) : undefined;
   const badges = role === "user" && binding.stockExecution && sentContext !== undefined
     ? openCodeNativeContextSchema.safeParse(sentContext) : undefined;
+  const steered=role==="user" && followUps && openCodeFollowUpsSchema.safeParse(followUps);
   return {
     role,
     text,
+    ...(steered && steered.success && {followUps:steered.data}),
     ...(issue && { nativeIssue: issue }),
     ...(attachments === undefined ? {} : { attachments }),
     ...(badges?.success && { sentContext: badges.data }),
@@ -408,7 +431,7 @@ export function createAssistantReplyRouter(
     (await legacy.listConnections()).find((item) => item.id === id);
   const selectedProfile = async (id: string) => {
     const row = await connectionProfile(id);
-    return savedOpenCodeChatGPT(row) ? row : undefined;
+    return savedOpenCodeProvider(row) ? row : undefined;
   };
   const live = (binding: Binding, generation: number) =>
     current.get(binding.logical) === binding &&
@@ -441,7 +464,7 @@ export function createAssistantReplyRouter(
   async function assertPrincipal(binding: Binding) {
     if (binding.kind !== "opencode") return;
     const profile = await selectedProfile(binding.connection);
-    if (!profile || openCodeChatGPTPrincipal(profile) !== binding.principal)
+    if (!profile || openCodePrincipal(profile) !== binding.principal)
       throw connectionChanged();
   }
   async function bindingOf(handle: string, generation: number) {
@@ -521,10 +544,11 @@ export function createAssistantReplyRouter(
       const latest = () => opening.get(logical) === attempt;
       try {
         const row = await connectionProfile(connection);
-        const profile = savedOpenCodeChatGPT(row) ? row : undefined;
+        const profile = savedOpenCodeProvider(row) ? row : undefined;
+        if (usesOpenCodeEndpoint(row) && !profile) throw unsupported();
         if (!latest()) throw viewExpired();
         const previous = choices.get(logical);
-        const wanted = profile && openCodeChatGPTPrincipal(profile);
+        const wanted = profile && openCodePrincipal(profile);
         if (previous !== undefined && !profile) throw connectionChanged();
         if (profile && wanted !== undefined && wanted !== previous) {
           const choice = Object.freeze({ ...profile });
@@ -539,6 +563,8 @@ export function createAssistantReplyRouter(
             retire(old);
             if (old?.kind === "opencode")
               void native.cancel(old.raw, old.generation).catch(() => {});
+          } else if (profile.auth !== "chatgpt") {
+            throw unsupported();
           } else if (previous !== undefined) {
             // Losing qualification is not permission to fall back to Legacy.
             throw connectionChanged();
@@ -551,14 +577,14 @@ export function createAssistantReplyRouter(
           : await native.open(scope, connection, selected);
         if (selected !== undefined) {
           const now = await selectedProfile(connection);
-          if (!now || openCodeChatGPTPrincipal(now) !== selected) throw connectionChanged();
+          if (!now || openCodePrincipal(now) !== selected) throw connectionChanged();
         }
         if (!latest()) throw viewExpired();
         if (!validSnapshot(chat) || choices.get(logical) !== selected) throw changed();
         const desktopDiagnostics = kind === "legacy" && row?.agent === "claude" && chat.desktopDiagnostics === true;
         const claudeLiveActions = kind === "legacy" && row?.agent === "claude" &&
           row.auth === "claude-account" && chat.claudeLiveActions === true;
-        const claudeLiveDiagnostics = kind === "legacy" && scope !== null && row?.auth === "claude-custom" &&
+        const claudeLiveDiagnostics = kind === "legacy" && scope !== null && usesClaudeEndpoint(row) &&
           chat.claudeLiveDiagnostics === true;
         if (purpose && kind === "legacy" && !desktopDiagnostics) throw unsupported();
         const rawOwners = owners.get(kind)!;
@@ -622,6 +648,13 @@ export function createAssistantReplyRouter(
           token,
         );
       }),
+    steer: (h,g,token,id,prompt) => authorized(h,g,async b=>{
+      const host=engine(b);
+      if (!host.steer) return "idle";
+      return host.steer(b.raw,g,token,id,b.kind==="opencode"
+        ? replyPrompt(prompt,b.projectedEdits||b.stockExecution,b.nativeModes,b.stockExecution,true)
+        : withoutNativeContext(prompt,b.desktopDiagnostics));
+    }),
     clear: (h, g) => chatOperation(h, g, (b) => engine(b).clear(b.raw, g), true),
     beginReset: (h, g, immediate) =>
       chatOperation(h, g, (b) => immediate === undefined
@@ -649,10 +682,12 @@ export function createAssistantReplyRouter(
           !live(b, g)
         )
           throw viewExpired();
+        const followUps = b.stockExecution && snapshot?.followUps && openCodeFollowUpsSchema.safeParse(snapshot.followUps);
         return b.kind === "opencode" && snapshot
           ? {
               revision: snapshot.revision,
               text: snapshot.text,
+              ...(followUps && followUps.success && { followUps: followUps.data }),
               // Same validated attachment as the sent row. Not a tool result.
               ...(b.stockExecution && snapshot.errorDetails && { errorDetails: snapshot.errorDetails }),
               ...(typeof snapshot.workspaceReads === "number" &&
@@ -665,6 +700,8 @@ export function createAssistantReplyRouter(
             }
           : snapshot;
       }),
+    backgroundTasks:(h,g)=>authorized(h,g,b=>engine(b).backgroundTasks?.(b.raw,g) ?? Promise.resolve([])),
+    stopBackgroundTask:(h,g,id)=>authorized(h,g,b=>engine(b).stopBackgroundTask?.(b.raw,g,id) ?? Promise.resolve(false)),
     setLiveAuto: (h, g, token, enabled) =>
       authorized(h, g, (b) => {
         if (b.kind === "opencode" ? !b.nativeModes || !b.stockExecution : !b.claudeLiveActions && !b.claudeLiveDiagnostics)

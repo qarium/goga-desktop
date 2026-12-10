@@ -1,4 +1,5 @@
 import { isAssistantGitContext, type AssistantGitContextItem } from "../../shared/assistant-git-context";
+import { NativeBackgroundTasks, settleBackgroundRow } from "./native-background-tasks";
 import { randomUUID } from "node:crypto";
 import type {
   ContentBlock,
@@ -8,6 +9,8 @@ import type {
 } from "@agentclientprotocol/sdk";
 import type {
   AssistantAttachment,
+  AssistantFollowUp,
+  AssistantBackgroundTask,
   AssistantChat,
   AssistantContinuationModes,
   AssistantMessage,
@@ -20,7 +23,7 @@ import type {
   NativeAssistantFailure,
   NativeAssistantIssue,
 } from "../../shared/assistant";
-import { isAssistantSkillId, isAssistantWorkspaceToolName } from "../../shared/assistant";
+import { isAssistantSkillId, isAssistantWorkspaceToolName, isNativeInspectionTool, type NativeInspectionTool } from "../../shared/assistant";
 import { scopeRefSchema, type ScopeRef } from "../../shared/context";
 import { t } from "../../shared/i18n";
 import type { VerifiedOpenCodeReplies } from "./opencode-reply-routing";
@@ -29,8 +32,8 @@ import { openCodeNativeContextSchema, openCodeNativeSourceSchema, openCodeStorag
 import { isAssistantWorkspacePath, safeWorkspaceToolArgument } from "./workspace-reader";
 import { ChatGPTSignInError } from "./siwc";
 import { OpenCodeBundledSkillsUnavailable, OpenCodeTurnError } from "./opencode-issue";
-import { nativePatchReviewBytes, nativeStockExecReviewBytes } from "./opencode-patch-limits";
-import type { OpenCodeSdkPromptResponse, OpenCodeSkillActivity, OpenCodeWorkspaceActivity } from "./opencode-sdk-transport";
+import { nativePatchReviewBytes, nativeDirectExecReviewBytes } from "./opencode-patch-limits";
+import type { OpenCodeSteer, OpenCodeSdkPromptResponse, OpenCodeSkillActivity, OpenCodeWorkspaceActivity } from "./opencode-sdk-transport";
 import { openCodeActionFingerprint } from "./opencode-interaction-record";
 import { parseAssistantQuestionAnswer } from "./question-input";
 import {
@@ -83,6 +86,7 @@ export const desktopErrorBlockPrefix = "Attached Desktop error (recorded evidenc
 export interface OpenCodeSnapshotStore {
   load(key: string): Promise<OpenCodeSnapshot | undefined>;
   save(key: string, snapshot: OpenCodeSnapshot): Promise<void>;
+  settleBackground?(key:string, generation:number, status:AssistantBackgroundTask):Promise<boolean>;
   resetHistory(key: string, generation: number, undo?: OpenCodeResetWindow): Promise<OpenCodeSnapshot>;
   recordToolEvidence(
     key: string,
@@ -97,7 +101,8 @@ export interface OpenCodeSnapshotStore {
 }
 
 interface QualifiedConsent {
-  label: "shell" | "websearch" | "patch" | "webfetch" | "stock_edit" | "stock_exec" | "stock_plan_exec";
+  activityArgument?: string;
+  label: NativeInspectionTool | "shell" | "websearch" | "patch" | "webfetch" | "stock_edit" | "stock_exec" | "stock_plan_exec";
   detail: string;
   bashPreview?: AssistantPermission["bashPreview"];
   path?: string;
@@ -114,6 +119,8 @@ interface QualifiedConsent {
 export type OpenCodeReviewDecision = OpenCodeApprovalActivation | false | undefined;
 
 interface NativeTurnCallbacks {
+  onSteerReady?(handler:OpenCodeSteer):void;
+  backgroundTask?(job: import("./native-background-tasks").NativeBackgroundTask): void;
   update?(notice: SessionNotification): void;
   textSnapshot?(sessionId: string, text: string): void;
   workspaceRead?(): void;
@@ -204,6 +211,10 @@ type Turn = {
   issue?: NativeAssistantIssue;
   flight?: OpenCodeFlight;
   journal: Promise<void>;
+  steerReady:Promise<OpenCodeSteer|undefined>;
+  resolveSteer(handler:OpenCodeSteer|undefined):void;
+  followUps:Map<string,{body:string;result:Promise<"accepted"|"admitted"|"idle">;settled:Promise<"accepted"|"idle">;row?:AssistantFollowUp}>;
+  closingSteers?:boolean;
   done: Promise<void>;
   pending: Map<string, Pending>;
   worker?: QualifiedOpenCodeWorker;
@@ -216,6 +227,7 @@ type Entry = {
   snapshot: OpenCodeSnapshot;
   active?: Turn;
   committing?: boolean;
+  starting?: {token:string;generation:number; ready:Promise<void>};
   stoppedBeforeStart?: { generation: number; tokens: Set<string> };
   resetTimer?: ReturnType<typeof setTimeout>;
   historyWrite?: { job: Promise<void>; draftOnly: boolean };
@@ -405,10 +417,13 @@ function expose(entry: Entry, settled = false): AssistantChat {
 export function createNativeOpenCodeReplies(
   deps: NativeOpenCodeDependencies,
 ): VerifiedOpenCodeReplies & { dispose(): Promise<void> } {
+  const background = new NativeBackgroundTasks();
   const now = deps.now ?? Date.now;
   const entries = new Map<string, Promise<Entry>>();
   const handles = new Map<string, Entry>();
   let disposed = false;
+  let foregroundShutdown: Promise<void[]> | undefined;
+  let shutdown: Promise<void> | undefined;
   function usable() {
     if (disposed) throw changed();
   }
@@ -547,16 +562,15 @@ export function createNativeOpenCodeReplies(
   function evidence(turn: Turn, settled = true): AssistantToolActivity[] {
     return [...turn.tools]
       .filter(
-        ([id, activity]) =>
-          settled ||
+        ([id, activity]) => activity.name !== "question" && (settled ||
           activity.state !== "running" ||
-          turn.authorizedTools.has(id),
+          turn.authorizedTools.has(id) || isAssistantWorkspaceToolName(activity.name)),
       )
       .map(([id, activity]) => ({
         ...activity,
         state:
           activity.state === "running"
-            ? turn.authorizedTools.has(id)
+            ? turn.authorizedTools.has(id) || isAssistantWorkspaceToolName(activity.name)
               ? "unknown"
               : "cancelled"
             : activity.state,
@@ -688,7 +702,7 @@ export function createNativeOpenCodeReplies(
       ) {
         activity.state = update.status;
         const output = update.rawOutput as
-          { metadata?: { exit?: unknown } } | undefined;
+          { metadata?: { exit?: unknown }; output?: unknown; truncated?: unknown } | undefined;
         const status = output?.metadata?.exit;
         const verified =
           activity.name === "shell"
@@ -711,6 +725,9 @@ export function createNativeOpenCodeReplies(
           activity.receipt = JSON.stringify({
             operation: "shell",
             exitCode: status,
+            ...(deps.stockExecution && typeof output?.output === "string" &&
+              Buffer.byteLength(output.output) <= 2048 && { output: output.output }),
+            ...(deps.stockExecution && output?.truncated === true && { truncated: true }),
           });
         turn.revision++;
         void journal(entry, turn);
@@ -761,7 +778,7 @@ export function createNativeOpenCodeReplies(
       }
       const granted = await pending.qualification.prepare(pending.signal);
       await revalidate(entry);
-      if (!granted || !live(entry, turn) || pending.signal.aborted ||
+      if (disposed || !granted || !live(entry, turn) || pending.signal.aborted ||
           turn.pending.get(pending.id) !== pending) throw approvalExpired();
       if (automaticRevision !== undefined && automaticRevision !== turn.autoRevision) {
         // The stock SDK preparation has not run the tool. Once Auto is
@@ -777,7 +794,7 @@ export function createNativeOpenCodeReplies(
       turn.effects.add(pending.fingerprint);
       await journal(entry, turn);
       await revalidate(entry);
-      if (!live(entry, turn) || pending.signal.aborted ||
+      if (disposed || !live(entry, turn) || pending.signal.aborted ||
           turn.pending.get(pending.id) !== pending) throw approvalExpired();
       pending.settle(granted);
     } finally {
@@ -792,7 +809,7 @@ export function createNativeOpenCodeReplies(
   ) {
     const raw = request.toolCall.toolCallId;
     if (
-      !live(entry, turn) ||
+      disposed || !live(entry, turn) ||
       !turn.worker ||
       signal.aborted ||
       request.sessionId !== turn.worker.session.sessionId ||
@@ -811,12 +828,13 @@ export function createNativeOpenCodeReplies(
       if (request.toolCall.kind !== "edit") throw error;
     }
     await revalidate(entry);
-    if (!live(entry, turn) || signal.aborted || turn.tools.has(raw) ||
+    if (disposed || !live(entry, turn) || signal.aborted || turn.tools.has(raw) ||
         turn.tools.size >= 100 || turn.pending.size >= 8) return;
     if (!qualification) {
       recordUnavailableTool(entry, turn, raw, request.toolCall.kind);
       return;
     }
+    const inspection = isNativeInspectionTool(qualification.label);
     const stockPlanExec = qualification.label === "stock_plan_exec";
     const stock = qualification.label === "stock_edit" || qualification.label === "stock_exec";
     const edit = qualification.label === "patch" || qualification.label === "stock_edit";
@@ -827,6 +845,8 @@ export function createNativeOpenCodeReplies(
         qualification.path !== undefined || qualification.mutates !== undefined || qualification.local !== true
         : stock ? deps.stockExecution !== true || qualification.mutates !== true ||
           qualification.path !== undefined || qualification.local !== undefined
+          : inspection ? !deps.stockExecution || !!entry.context.applicationDiagnostics ||
+              qualification.path !== undefined || qualification.mutates !== undefined
           : !["shell", "websearch", "patch", "webfetch"].includes(qualification.label) ||
             (qualification.label === "patch"
               ? qualification.mutates !== true || typeof qualification.path !== "string"
@@ -835,7 +855,7 @@ export function createNativeOpenCodeReplies(
         (qualification.label === "shell" && qualification.local !== true))) ||
       typeof qualification.detail !== "string" ||
       !qualification.detail.trim() ||
-      Buffer.byteLength(qualification.detail) > (edit ? nativePatchReviewBytes : sdkExec ? nativeStockExecReviewBytes : 16_384) ||
+      Buffer.byteLength(qualification.detail) > (edit ? nativePatchReviewBytes : sdkExec ? nativeDirectExecReviewBytes : 16_384) ||
       /[\x00-\x08\x0b-\x1f\x7f]/.test(qualification.detail)
     )
       return;
@@ -846,13 +866,13 @@ export function createNativeOpenCodeReplies(
     });
     if (turn.replayBlock.has(fingerprint)) return;
     const id = randomUUID();
-    const argument = qualification.path ?? qualification.detail;
+    const argument = inspection ? qualification.activityArgument : qualification.path ?? qualification.detail;
     const tool = {
       id: turn.tools.size + 1,
       name: sdkExec ? "shell" : qualification.label === "stock_edit" ? "patch" : qualification.label,
       // Permission cards still show the complete, exact input. The durable
       // transcript only needs a compact label and the observed exit status.
-      argument: argument.length > 512 ? argument.slice(0, 511) + "…" : argument,
+      ...(argument !== undefined && { argument: argument.length > 512 ? argument.slice(0, 511) + "…" : argument }),
       state: "running" as const,
     };
     return new Promise<OpenCodeReviewDecision>((resolve) => {
@@ -865,6 +885,7 @@ export function createNativeOpenCodeReplies(
           allowed
             ? {
                 activate() {
+                  if (disposed) throw approvalExpired();
                   allowed.activate();
                   turn.activatedTools.add(raw);
                 },
@@ -898,19 +919,33 @@ export function createNativeOpenCodeReplies(
       signal.addEventListener("abort", stopped, { once: true });
       turn.revision++;
       if (turn.mode === "auto" &&
-          (stock || qualification.label === "patch" ||
+          (stock || inspection || qualification.label === "patch" ||
           (qualification.label === "shell" && qualification.local === true)))
         void settleConsent(entry, turn, pending, true, stock ? turn.autoRevision : undefined).catch(() => {});
     });
   }
 
+  // Publish the exact ticket before any asynchronous ownership check. Input
+  // arriving while the original send opens its worker must not be mistaken
+  // for a finished turn, nor may it attach itself to the next owner.
+  async function startAttempt(handle:string,generation:number,intent:Parameters<typeof attempt>[2],token?:string) {
+    const entry=boundEntry(handle,generation);
+    if(token===undefined) return attempt(await current(handle,generation),generation,intent);
+    if(entry.starting || entry.active) throw Error(t("assistantHost.busy"));
+    let ready!:()=>void;
+    const opening={generation,token,ready:new Promise<void>(resolve=>{ready=resolve;})};
+    const release=()=>{if(entry.starting===opening) delete entry.starting;ready();};
+    entry.starting=opening;
+    try {return await attempt(await current(handle,generation),generation,intent,token,release);}
+    finally {release();}
+  }
   async function attempt(
     entry: Entry, generation: number,
     intent: { question: string; selectedFile?: string; nativeSource?: AssistantNativeSource; retryId?: string;
       nativeContext?: readonly AssistantNativeContextItem[];
       continuationId?: string; continuationModes?: AssistantContinuationModes;
       operationMode?: AssistantOperationMode; autonomous?: boolean; diagnosticRef?: string },
-    token?: string,
+    token?: string, registered?:()=>void,
   ) {
     await recoverIdle(entry);
     idle(entry);
@@ -967,7 +1002,10 @@ export function createNativeOpenCodeReplies(
     const done = new Promise<void>((resolve) => {
       settle = resolve;
     });
+    let resolveSteer!: (handler:OpenCodeSteer|undefined)=>void;
+    const steerReady=new Promise<OpenCodeSteer|undefined>(resolve=>{resolveSteer=resolve;});
     const turn: Turn = {
+      steerReady,resolveSteer,followUps:new Map(),
       ticket: token ?? randomUUID(),
       abort: new AbortController(),
       revision: 0,
@@ -985,7 +1023,7 @@ export function createNativeOpenCodeReplies(
       done,
       pending: new Map(),
     };
-    entry.active = turn;
+    entry.active = turn; registered?.();
     const signal = turn.abort.signal;
     let removeAbort: (() => void) | undefined;
     let durablePrepared = false;
@@ -1078,6 +1116,25 @@ export function createNativeOpenCodeReplies(
             { type: "text", text: question },
           ],
           {
+            onSteerReady:turn.resolveSteer,
+            backgroundTask: task=>{
+              const activity=turn.tools.get(task.toolCallId);
+              if(!live(entry,turn) || activity?.name!=="shell" || !turn.activatedTools.has(task.toolCallId)){
+                void task.stop().catch(()=>{});return;
+              }
+              activity.background=background.track(entry.key,turn.ticket,task,async status=>{
+                // Persist only after the foreground snapshot committed; do not race a later turn.
+                await writeHistory(entry,async()=>{
+                  const snapshot=structuredClone(entry.snapshot);
+                  if(entry.snapshot.generation!==generation || !settleBackgroundRow(snapshot.messages,status)) return;
+                  if(deps.store.settleBackground) {
+                    if(await deps.store.settleBackground(entry.key,generation,status)) entry.snapshot=snapshot;
+                  } else await save(entry,snapshot);
+                },true);
+              });
+              activity.state="completed";
+              turn.revision++;void journal(entry,turn);
+            },
             update: (notice) => collect(entry, turn, notice),
             textSnapshot: (sessionId, text) => {
               if (live(entry, turn) && sessionId === turn.worker?.session.sessionId)
@@ -1096,6 +1153,10 @@ export function createNativeOpenCodeReplies(
         ),
         stopped,
       ]);
+      turn.closingSteers=true;
+      turn.resolveSteer(undefined);
+      await Promise.allSettled([...turn.followUps.values()].map(item=>item.settled));
+      messages=entry.snapshot.messages;
       await revalidate(entry);
       if (!live(entry, turn)) throw unavailable();
       if (response.stopReason !== "end_turn") {
@@ -1159,6 +1220,7 @@ export function createNativeOpenCodeReplies(
         turn.issue ??= error instanceof OpenCodeTurnError ? error.issue : { kind: "worker" };
       }
     } finally {
+      turn.closingSteers=true; turn.resolveSteer(undefined);
       removeAbort?.();
       turn.abort.abort();
       stopPending(turn);
@@ -1169,6 +1231,7 @@ export function createNativeOpenCodeReplies(
           if (turn.flight && entry.snapshot.interrupted) {
             // An approved but unobserved operation is evidence, not an
             // executable instruction. Never checkpoint the interrupted DB.
+            await Promise.allSettled([...turn.followUps.values()].map(item=>item.settled));
             await turn.journal.catch(() => {});
             await recover(entry, turn);
           } else if (!turn.flight && durablePrepared && claimed && turn.stoppedByUser) {
@@ -1240,11 +1303,77 @@ export function createNativeOpenCodeReplies(
 
     async send(handle, generation, input, token) {
       const prompt = textPrompt(input, true, deps.nativeModes === true, deps.stockExecution === true);
-      return attempt(await current(handle, generation), generation, prompt, token);
+      return startAttempt(handle,generation,prompt,token);
+    },
+    async steer(handle,generation,token,messageId,input) {
+      if(!validSessionId(token)||!validSessionId(messageId)) throw changed();
+      const entry=await current(handle,generation);
+      if(entry.starting?.token===token && entry.starting.generation===generation) await entry.starting.ready;
+      const turn=entry.active;
+      if(!turn || turn.ticket!==token || !live(entry,turn)) return "idle";
+      const body=JSON.stringify(input), known=turn.followUps.get(messageId);
+      if(known){if(known.body!==body) throw changed();return known.result;}
+      if(turn.closingSteers) return "idle";
+      const prompt: AssistantPrompt & {selectedFile?:string}=textPrompt(input,true,deps.nativeModes===true,deps.stockExecution===true);
+      let admit!:()=>void, fail!: (error:unknown)=>void;
+      const admitted=new Promise<"admitted">((resolve,reject)=>{admit=()=>resolve("admitted");fail=reject;});
+      const settled=(async():Promise<"accepted"|"idle">=>{
+        const send=await turn.steerReady, worker=turn.worker;
+        if(!send||!worker||turn.closingSteers||!live(entry,turn)) return "idle";
+        const context=prompt.nativeContext??(prompt.nativeSource && [prompt.nativeSource]);
+        const blocks:ContentBlock[]=context?.map(item=>nativeContextBlock(item,worker))??[];
+        if(context?.some(item=>isAssistantGitContext(item)&&worker.acceptsGitEvidence?.(item)===false)) throw unavailable();
+        if(prompt.selectedFile) blocks.push({type:"text",text:"Selected saved project file: "+JSON.stringify(prompt.selectedFile)});
+        const attachment=prompt.diagnosticRef && entry.context.nativeDiagnostics &&
+          await deps.loadDiagnostic?.(entry.context,prompt.diagnosticRef,turn.abort.signal);
+        if(prompt.diagnosticRef&&!attachment) throw unavailable();
+        if(attachment) blocks.push({type:"text",text:desktopErrorBlockPrefix+attachment.text});
+        blocks.push({type:"text",text:prompt.question});
+        await revalidate(entry);
+        if(turn.closingSteers||!live(entry,turn)) return "idle";
+        const row:AssistantFollowUp={id:messageId,text:prompt.question,...(context&&{sentContext:context}),...(attachment&&{attachments:[attachment]})};
+        // Journal receipts in wire order. A confirmed admission releases the
+        // composer FIFO; only confirmed delivery is presented as consumed.
+        const record=(delivery?:AssistantFollowUp["delivery"])=>{
+          const visible=delivery?{...row,delivery}:row;
+          const write=turn.journal.then(async()=>{
+            const snapshot=entry.snapshot,index=snapshot.messages.map(m=>m.role).lastIndexOf("user");
+            if(!snapshot.interrupted||index<0) throw changed();
+            const prior=snapshot.messages[index]!.followUps??[];
+            const followUps=prior.some(r=>r.id===row.id)
+              ? prior.map(r=>r.id===row.id?visible:r)
+              : [...prior,visible];
+            const messages=snapshot.messages.map((m,i)=>i===index?{...m,followUps}:m);
+            await save(entry,{...snapshot,messages});
+            turn.followUps.get(messageId)!.row=visible;
+            turn.revision++;
+          });
+          turn.journal=write;
+          return write;
+        };
+        let inInbox=false;
+        let status:"idle"|"accepted";
+        try {
+          status=await send(messageId,blocks,()=>{
+            if(inInbox) return;
+            inInbox=true;
+            void record("waiting").then(admit,fail);
+          });
+        }catch(error){
+          if(inInbox) await record("unknown");
+          throw error;
+        }
+        if(status==="accepted") await record();
+        else if(inInbox) await record("notDelivered");
+        return status;
+      })();
+      const result=Promise.race([settled,admitted]);
+      turn.followUps.set(messageId,{body,result,settled});
+      return result;
     },
     async retry(handle, generation, id, token) {
       if (!validSessionId(id)) throw changed();
-      return attempt(await current(handle, generation), generation, { question: "", retryId: id }, token);
+      return startAttempt(handle,generation,{question:"",retryId:id},token);
     },
     async resolveInteraction(handle, generation, id, decision) {
       if (!deps.nativeModes || !validSessionId(id)) throw changed();
@@ -1275,7 +1404,7 @@ export function createNativeOpenCodeReplies(
     },
     async continueInteraction(handle,generation,id,token,continuationModes) {
       if (!deps.nativeModes || !validSessionId(id)) throw changed();
-      return attempt(await current(handle,generation),generation,{question:"",continuationId:id,continuationModes},token);
+      return startAttempt(handle,generation,{question:"",continuationId:id,continuationModes},token);
     },
     async progress(handle, generation, token, revision) {
       const turn = await observeActive(handle, generation,
@@ -1286,6 +1415,7 @@ export function createNativeOpenCodeReplies(
         text: turn.text,
         ...(turn.errorDetails && { errorDetails: turn.errorDetails }),
         ...(turn.workspaceReads > 0 && { workspaceReads: turn.workspaceReads }),
+        ...(turn.followUps.size && {followUps:[...turn.followUps.values()].flatMap(s=>s.row?[s.row]:[])}),
         tools: [...turn.tools.values()],
       });
     },
@@ -1311,6 +1441,8 @@ export function createNativeOpenCodeReplies(
       }
       return true;
     },
+    async backgroundTasks(handle,generation){return background.list((await current(handle,generation)).key);},
+    async stopBackgroundTask(handle,generation,id){return background.stop((await current(handle,generation)).key,id);},
     async permissions(handle, generation) {
       const turn = await observeActive(handle, generation, candidate => candidate.pending.size > 0);
       if (!turn) return [];
@@ -1421,27 +1553,42 @@ export function createNativeOpenCodeReplies(
           : { ...before, composer });
       }, true);
     },
-    async dispose() {
-      if (disposed) return;
+    dispose() {
+      if (shutdown) return shutdown;
       disposed = true;
-      const active: Promise<void>[] = [];
-      for (const entry of handles.values()) {
-        cancelResetTimer(entry);
-        if (entry.historyWrite) active.push(entry.historyWrite.job.catch(() => {}));
-        if (entry.active) {
-          const turn = entry.active;
-          if (deps.stockExecution && [...turn.pending.values()].some((item) => !item.deciding))
-            turn.interruptedOnExit = true;
-          active.push(
-            stop(turn).finally(async () => {
-              if (turn.flight) await turn.done;
-            }),
-          );
+      return shutdown = (async()=>{
+        // A native job may already be running while its model is still
+        // thinking. Do not abort its transport before the native Stop receipt.
+        await background.stopRunning();
+        if (!foregroundShutdown) {
+          const active: Promise<void>[] = [];
+          for (const entry of handles.values()) {
+            cancelResetTimer(entry);
+            if (entry.historyWrite) active.push(entry.historyWrite.job.catch(() => {}));
+            if (entry.active) {
+              const turn = entry.active;
+              if (deps.stockExecution && [...turn.pending.values()].some((item) => !item.deciding))
+                turn.interruptedOnExit = true;
+              active.push(
+                stop(turn).finally(async () => {
+                  if (turn.flight) await turn.done;
+                }),
+              );
+            }
+          }
+          handles.clear();
+          entries.clear();
+          foregroundShutdown = Promise.all(active);
         }
-      }
-      handles.clear();
-      entries.clear();
-      await Promise.all(active);
+        await foregroundShutdown;
+        // A late native observation can finish writing history now that
+        // the interrupted foreground was committed. No operation is replayed.
+        await background.shutdown();
+      })().catch(error => {
+        shutdown=undefined;
+        if(!foregroundShutdown) disposed=false;
+        throw error;
+      });
     },
   };
 }

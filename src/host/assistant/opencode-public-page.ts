@@ -35,10 +35,10 @@ class OpenCodePageFailure extends Error {
 const error = (code:FailureCode) => new OpenCodePageFailure(code);
 
 /** Conservative URL subset. Caller separately verifies exact Exa result and user approval. */
-export function canonicalOpenCodePublicPage(input:unknown): {hostname:string;path:string}|undefined {
+export function canonicalOpenCodePublicPage(input:unknown, reviewedQuery = false): {hostname:string;path:string}|undefined {
   if (typeof input!=="string" || input.length>maxUrl ||
       !/^https:\/\/[a-z0-9.-]+\/[\x21-\x7e]*$/.test(input) ||
-      /[?#\\]/.test(input)) return;
+      /[#\\]/.test(input) || (!reviewedQuery && input.includes("?"))) return;
   try {
     const parsed=new URL(input);
     const path=parsed.pathname, hostname=parsed.hostname;
@@ -53,7 +53,16 @@ export function canonicalOpenCodePublicPage(input:unknown): {hostname:string;pat
     // dot, slash, controls and default delimiters. Admit only valid encoded
     // non-ASCII, excluding format/control characters and non-ASCII spaces.
     if (/[\p{C}\p{Z}]/u.test(decodeURIComponent(path))) return;
-    return { hostname, path };
+    // Preserve query order, repetition and encoding byte-for-byte as reviewed.
+    // Do not reserialize it via URLSearchParams or allow a hidden second
+    // layer of escapes, controls, fragments, or an ambiguous empty query.
+    if (input.includes("?")) {
+      if (!parsed.search || !/^\?[A-Za-z0-9./?!$&'()*+,;=:@_~%\[\]-]+$/.test(parsed.search) ||
+          /%(?![0-9a-f]{2})/i.test(parsed.search)) return;
+      const decoded = decodeURIComponent(parsed.search);
+      if (/[\p{C}\\]/u.test(decoded) || /%[0-9a-f]{2}/i.test(decoded)) return;
+    }
+    return { hostname, path: path + parsed.search };
   } catch {}
 }
 
@@ -201,8 +210,8 @@ export function createOpenCodePublicPageFetcher(deps:Dependencies={
   resolve:hostname=>lookup(hostname,{all:true,verbatim:true}),
   get:makeOpenCodePageNodeTransport(),
 }) {
-  return async (exactApprovedUrl:unknown, options:{signal?:AbortSignal}={})=>{
-    const page=canonicalOpenCodePublicPage(exactApprovedUrl);
+  return async (exactApprovedUrl:unknown, options:{signal?:AbortSignal; reviewedQuery?:boolean}={})=>{
+    const page=canonicalOpenCodePublicPage(exactApprovedUrl,options.reviewedQuery === true);
     if(!page) throw error("invalid-url");
     const timeout=AbortSignal.timeout(maximumMs);
     const signal=options.signal?AbortSignal.any([options.signal,timeout]):timeout;

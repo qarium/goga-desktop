@@ -763,3 +763,49 @@ it.each(["waiting","in-flight","legacy-no-lane"] as const)
     expect(await createOpenCodeVault(root,crypto).load(key)).toEqual(chat);
   }),
 );
+
+it("settles only the exact confirmed background Bash in its saved generation without an editable transcript or executable grant",async()=>home(async(root)=>{
+  const vault=createOpenCodeVault(root,crypto);await checkpoint(vault);
+  const id="afffffff-ffff-4fff-8fff-fffffffffffe", final={id,state:"failed" as const,exitCode:37,output:"exit marker"};
+  const row={id:1,name:"shell",state:"completed" as const,background:{id,state:"running" as const}};
+  await vault.save(key,{...done,messages:[...first.messages,{role:"assistant",text:"Started",toolActivity:[row]}]});
+  expect(await vault.settleBackground!(key,1,final)).toBe(false);
+  expect(await vault.settleBackground!(key,0,{...final,id:"afffffff-ffff-4fff-8fff-fffffffffffd"})).toBe(false);
+  expect(await vault.settleBackground!(key,0,final)).toBe(true);
+  expect(await vault.settleBackground!(key,0,{...final,state:"completed"})).toBe(false);
+  expect((await createOpenCodeVault(root,crypto).load(key))?.messages.at(-1)?.toolActivity?.[0]).toEqual({...row,background:final});
+  expect(await vault.loadNativeProfile(key,sid)).toEqual(profile);
+}));
+
+it("seals only an appended delivered user clarification on the active flight and recovers it without replay",async()=>home(async dir=>{
+  const vault=createOpenCodeVault(dir,crypto);
+  await vault.save(key,first);
+  const correction={id:"steer-one",text:"Check only the test fixture",sentContext:[{kind:"pipeline-catalog" as const}]};
+  const updated:Snapshot={...first,messages:[{...first.messages[0]!,followUps:[correction]}]};
+  await vault.save(key,updated);
+  const flight={sessionId:sid,generation:0,messageCount:1};
+  await vault.recordToolEvidence(key,flight,[{id:1,name:"shell",state:"completed"}]);
+  await expect(vault.save(key,{...updated,messages:[{...updated.messages[0]!,text:"replaced original"}]})).rejects.toThrow();
+  await expect(vault.save(key,{...first})).rejects.toThrow();
+  const reopened=createOpenCodeVault(dir,crypto);
+  const chat=await reopened.recoverInterrupted(key,flight,{role:"assistant",text:"stopped",nativeInterruption:"stopped"});
+  expect(chat.messages[0]).toEqual(updated.messages[0]);
+  expect(chat.messages.at(-1)?.toolActivity).toHaveLength(1);
+}));
+
+it("settles only the delivery status of a waiting follow-up; restart makes remaining inbox receipts unknown",()=>home(async dir=>{
+  const vault=createOpenCodeVault(dir,crypto);await vault.save(key,first);
+  const row={id:"one",text:"change the style",delivery:"waiting" as const};
+  const second={...row,id:"two",text:"keep it short"};
+  const view=(followUps:NonNullable<Snapshot["messages"][number]["followUps"]>):Snapshot=>
+    ({...first,messages:[{...first.messages[0]!,followUps}]});
+  await vault.save(key,view([row]));await vault.save(key,view([row,second]));
+  await expect(vault.save(key,view([{...row,text:"changed",delivery:undefined},second]))).rejects.toThrow();
+  const delivered={id:"one",text:row.text};await vault.save(key,view([delivered,second]));
+  await expect(vault.save(key,view([row,second]))).rejects.toThrow();
+  const reopened=createOpenCodeVault(dir,crypto);
+  const chat=await reopened.recoverInterrupted(key,{sessionId:sid,generation:0,messageCount:1},
+    {role:"assistant",text:"interrupted",nativeInterruption:"interrupted"});
+  expect(chat.messages[0]?.followUps).toEqual([delivered,{...second,delivery:"unknown"}]);
+  expect((await createOpenCodeVault(dir,crypto).load(key))?.messages).toEqual(chat.messages);
+}));

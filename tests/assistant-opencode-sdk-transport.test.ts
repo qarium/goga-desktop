@@ -585,3 +585,179 @@ it("rejects an obsolete private diagnostics frame in any live session", async ()
     await expect(prompt).rejects.toMatchObject({ issue: { kind: "acpProtocol" } });
   } finally { stop(); }
 });
+
+it("observes the bound native job beyond one reply, without model access or reusable approval", async () => {
+  const {open,read,write,stop,relay}=wire();
+  const id="sh_11111111abcdef";
+  try {
+    const opening=open({direct:true,shell:true}); await read(); write({type:"ready",sessionId});
+    const native=await opening;
+    const backgroundTask=vi.fn<(task:import("../src/host/assistant/native-background-tasks").NativeBackgroundTask)=>void>();
+    const activate=vi.fn();
+    const answer=native.prompt([{type:"text",text:"task"}],{approve:async()=>({activate}),backgroundTask});
+    await read();write({type:"permission",id:"approval",request});
+    expect(await read()).toEqual({type:"decision",id:"approval",allow:true});
+    write({type:"backgroundStarted",id,toolCallId:"tool-1",sessionId});
+    write({type:"complete",stopReason:"end_turn"});
+    await answer;
+    expect(activate).toHaveBeenCalledTimes(1); expect(backgroundTask).toHaveBeenCalledTimes(1);
+    const task=backgroundTask.mock.calls[0]![0];
+    const checkpoint=native.checkpoint();await read();write({type:"checkpointed",background:true});
+    await expect(checkpoint).resolves.toBe(true);
+    write({type:"fetch",id:"after-reply",method:"POST",url:"https://model.goga.invalid/v1/responses",body:"{}"});
+    expect(await read()).toEqual({type:"fetchError",id:"after-reply"});expect(relay).not.toHaveBeenCalled();
+    const one=task.stop(), two=task.stop();
+    expect(await read()).toEqual({type:"stopBackground",id,sessionId});
+    write({type:"backgroundStop",id,sessionId,stopped:true});
+    await expect(Promise.all([one,two])).resolves.toEqual([true,true]);
+    write({type:"backgroundResult",id,sessionId,state:"cancelled"});
+    await expect(task.result).resolves.toEqual({state:"cancelled"});await expect(task.stop()).resolves.toBe(false);
+  } finally {stop();}
+});
+it.each(["declined","different call","wrong owner"])("cannot attach a job to a %s shell approval",async reason=>{
+  const {open,read,write,stop}=wire();
+  try {
+    const opening=open({direct:true,shell:true});await read();write({type:"ready",sessionId});const native=await opening;
+    const backgroundTask=vi.fn();
+    const answer=native.prompt([{type:"text",text:"task"}],{approve:async()=>reason==="declined"?false:{activate(){}},backgroundTask});
+    await read();write({type:"permission",id:"approval",request});
+    expect(await read()).toMatchObject({type:"decision",allow:reason!=="declined"});
+    write({type:"backgroundStarted",id:"sh_11111111abcdef",toolCallId:reason==="different call"?"tool-X":"tool-1",sessionId:reason==="wrong owner"?"ses_other":sessionId});
+    await expect(answer).rejects.toMatchObject({issue:{kind:"acpProtocol"}}); expect(backgroundTask).not.toHaveBeenCalled();
+  } finally {stop();}
+});
+
+it("marks genuinely lost native output unknown without replay or invented exit code",async()=>{
+  const {open,read,write,stop,stdout}=wire();
+  try {
+    const opening=open({direct:true,shell:true});await read();write({type:"ready",sessionId});const native=await opening;
+    const backgroundTask=vi.fn<(task:import("../src/host/assistant/native-background-tasks").NativeBackgroundTask)=>void>();
+    const activate=vi.fn();
+    const answer=native.prompt([{type:"text",text:"task"}],{approve:async()=>({activate}),backgroundTask});
+    await read();write({type:"permission",id:"approval",request});await read();
+    write({type:"backgroundStarted",id:"sh_11111111abcdef",toolCallId:"tool-1",sessionId});
+    write({type:"complete",stopReason:"end_turn"});await answer;
+    const task=backgroundTask.mock.calls[0]![0];const captured=native.checkpoint();await read();
+    write({type:"checkpointed",background:true});await captured;stdout.end();
+    await expect(task.result).resolves.toEqual({state:"unknown"});
+    await expect(task.stop()).resolves.toBe(false);expect(activate).toHaveBeenCalledTimes(1);
+  } finally {stop();}
+});
+
+it("steers the same SDK session while the original prompt is open and does not execute an extra turn", async () => {
+  const { open, read, write, stop } = wire();
+  try {
+    const opening = open({direct:true}); await read(); write({type:"ready",sessionId});
+    const native = await opening;
+    const content = [{type:"text" as const,text:"please adjust"}];
+    const call = native.prompt([{type:"text",text:"initial"}]); await read();
+    const admitted=vi.fn();
+    const steering = native.steer("second",content,admitted);
+    expect(await read()).toEqual({type:"steer",sessionId,id:"second",content});
+    const duplicate = native.steer("second",content);
+    write({type:"steered",sessionId,id:"second",status:"admitted"});
+    await vi.waitFor(()=>expect(admitted).toHaveBeenCalledOnce());
+    expect(await Promise.race([steering,Promise.resolve("waiting")])).toBe("waiting");
+    write({type:"steered",sessionId,id:"second",status:"accepted"});
+    await expect(steering).resolves.toBe("accepted");
+    await expect(duplicate).resolves.toBe("accepted");
+    write({type:"complete",stopReason:"end_turn"});
+    await expect(call).resolves.toEqual({stopReason:"end_turn"});
+    await expect(native.steer("third",content)).resolves.toBe("idle");
+    const saved = native.checkpoint(); expect(await read()).toEqual({type:"checkpoint"});
+    write({type:"checkpointed"}); await saved;
+  } finally {stop();}
+});
+
+it("does not strand an admitted correction when the worker ends the turn without its delivery receipt",async()=>{
+  const {open,read,write,stop}=wire();
+  try {
+    const opening=open({direct:true});await read();write({type:"ready",sessionId});const native=await opening;
+    const input=[{type:"text" as const,text:"Change style"}];
+    const original=native.prompt(input);await read();
+    const admitted=vi.fn(), followUp=native.steer("correction",input,admitted);await read();
+    write({type:"steered",id:"correction",sessionId,status:"admitted"});
+    await vi.waitFor(()=>expect(admitted).toHaveBeenCalledOnce());
+    const interrupted=expect(followUp).rejects.toMatchObject({issue:{kind:"acpTransport"}});
+    write({type:"complete",stopReason:"end_turn"});
+    await expect(original).resolves.toEqual({stopReason:"end_turn"});await interrupted;
+  } finally {stop();}
+});
+
+it("does not relaunch an unconsumed or uncertain user input at the SDK turn boundary",async()=>{
+  const { open, read, write, stop }=wire();
+  try{
+    const opening=open({direct:true});await read();write({type:"ready",sessionId});const native=await opening;
+    const content=[{type:"text" as const,text:"adjust the plan"}];
+    const original=native.prompt(content);await read();
+    const late=native.steer("late",content);await read();
+    write({type:"steered",id:"late",sessionId,status:"idle"});
+    await expect(late).resolves.toBe("idle");
+    const uncertain=native.steer("unknown",content);await read();
+    write({type:"steered",id:"unknown",sessionId,status:"unknown"});
+    await expect(uncertain).rejects.toMatchObject({issue:{kind:"acpTransport"}});
+    await expect(native.steer("unknown",content)).rejects.toMatchObject({issue:{kind:"acpTransport"}});
+    write({type:"complete",stopReason:"end_turn"});await original;
+    const snapshot=native.checkpoint();expect(await read()).toEqual({type:"checkpoint"});write({type:"checkpointed"});await snapshot;
+  } finally {stop();}
+});
+
+it.each(["responses","chat/completions"] as const)("delivers a large native Read image to the matching model gate (%s), not a generic tool frame", async route => {
+  const {open,read,write,stop,relay}=wire();
+  try {
+    const opening=open({direct:true,...(route==="chat/completions" && {modelProtocol:"chat-completions"})});
+    await read();write({type:"ready",sessionId});const native=await opening;
+    const prompt=native.prompt([{type:"text",text:"Read the attached fixture"}]);void prompt.catch(()=>{});
+    await read();
+    const url="data:image/png;base64,"+"YWJj".repeat(1_600_000);
+    const body=JSON.stringify(route==="responses" ? {input:[
+      {type:"function_call",name:"read",call_id:"r1",arguments:'{"path":"test.png"}'},
+      {type:"function_call_output",call_id:"r1",output:[{type:"input_text",text:"Image read successfully"},{type:"input_image",image_url:url}]}]} : {messages:[
+      {role:"assistant",tool_calls:[{id:"r1",type:"function",function:{name:"read",arguments:'{"path":"test.png"}'}}]},
+      {role:"tool",tool_call_id:"r1",content:"Image read successfully"},{role:"user",content:[{type:"image_url",image_url:{url}}]}]});
+    write({type:"fetch",id:"fetch_1",url:"https://model.goga.invalid/v1/"+route,method:"POST",contentType:"application/json",body});
+    expect(await Promise.race([read(),prompt])).toMatchObject({type:"fetchHead",status:200});
+    expect(relay).toHaveBeenCalledTimes(1);
+    expect((relay.mock.calls[0][0] as {body:string}).body===body).toBe(true);
+    stop();
+  } finally {stop();}
+});
+
+it("does not raise the size limit for Exa or arbitrary workspace frames", async () => {
+  for (const frame of [
+    {type:"fetch",id:"fetch_1",url:"https://mcp.exa.ai/mcp",method:"POST",body:"s".repeat(2_100_000)},
+    {type:"workspaceActivity",sessionId,callId:"r",name:"read",state:"running",argument:"s".repeat(6_500_000)}
+  ]) {
+    const {open,read,write,stop,relay}=wire();
+    try {
+      const opening=open({direct:true});await read();write({type:"ready",sessionId});const native=await opening;
+      const prompt=native.prompt([{type:"text",text:"Show the page"}]);await read();write(frame);
+      await expect(prompt).rejects.toMatchObject({issue:{kind:"acpProtocol"}});
+      expect(relay).not.toHaveBeenCalled();
+    } finally {stop();}
+  }
+});
+
+it("does not exhaust the session by counting already delivered native model requests with tool results", async () => {
+  const {open,read,write,stop}=wire();
+  try {
+    let calls=0;
+    const opening=open({direct:true},{fetch:async()=>{calls++;return new Response(null,{status:204});}});
+    await read();write({type:"ready",sessionId});const native=await opening;
+    const turn=native.prompt([{type:"text",text:"Inspect the evidence"}]);
+    await read();
+    // A short series of individually valid requests exceeds the old lifetime
+    // budget because each follow-up carries the native conversation history.
+    const modelBody=JSON.stringify({input:[{type:"function_call_output",call_id:"r1",
+      output:[{type:"input_text",text:"Image read successfully"},
+        {type:"input_image",image_url:"data:image/png;base64,"+"AAAA".repeat(2*1024*1024)}]}]});
+    for(let i=0;i<17;i++){
+      const id="fetch_"+i;
+      write({type:"fetch",id,url:"https://model.goga.invalid/v1/responses",method:"POST",body:modelBody});
+      expect(await Promise.race([turn,read()])).toMatchObject({type:"fetchHead",id,status:204});
+      expect(await Promise.race([turn,read()])).toMatchObject({type:"fetchEnd",id});
+    }
+    write({type:"complete",stopReason:"end_turn"});expect(await turn).toEqual({stopReason:"end_turn"});
+    expect(calls).toBe(17);
+  } finally{stop();}
+});

@@ -48,8 +48,15 @@ export function assistantWebInputProtected(
   if (protect(argument) !== argument) return false;
   try {
     if (name === "web_fetch") {
-      const path = decodeURIComponent(new URL(argument).pathname);
+      const url = new URL(argument);
+      const path = decodeURIComponent(url.pathname);
       if (protect(path) !== path || /%[0-9a-f]{2}/i.test(path)) return false;
+      if (url.search) {
+        for (const source of [url.search, url.search.replace(/\+/g," ")]) {
+          const decoded = decodeURIComponent(source);
+          if (protect(decoded) !== decoded || /%[0-9a-f]{2}/i.test(decoded)) return false;
+        }
+      }
     } else if (/%[0-9a-f]{2}/i.test(argument)) {
       const decoded = decodeURIComponent(argument);
       if (protect(decoded) !== decoded || /%[0-9a-f]{2}/i.test(decoded)) return false;

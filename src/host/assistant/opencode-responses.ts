@@ -1,3 +1,4 @@
+import { isNativeReadImageData } from "./native-read-image-format";
 import { desktopDiagnosticReadRequestSchema, desktopDiagnosticToolName } from "../../shared/desktop-diagnostics";
 
 export const openCodeDiagnosticsTool = desktopDiagnosticToolName;
@@ -128,6 +129,20 @@ function skillId(args: unknown): string | undefined {
   } catch {}
 }
 
+// The pinned SDK converts a failed stock call to ToolResultPart(error,
+// content), then serializes that value in every model dialect. Rejection is
+// a receipt, not a loaded skill; it has no revision header or instructions.
+const skillDeclined = "The user rejected this action. Do not repeat it or work around the rejection.";
+const declinedSkillResult = JSON.stringify({error:{type:"permission.rejected",message:skillDeclined},content:[]});
+function isDeclinedSkillResult(output: unknown) {
+  const text = typeof output === "string" ? output
+    : Array.isArray(output) && output.length === 1 && object(output[0]) &&
+      output[0].type === "input_text" ? output[0].text : undefined;
+  // Match the entire stock receipt. No agent/user-provided content or extra
+  // output blocks may be smuggled past the revision check via error text.
+  return text === declinedSkillResult;
+}
+
 function currentSkillResult(output: unknown, skill: string, digest: string) {
   // Only the stock tool's result for this exact call has this trusted
   // revision stamp. No scanning or stripping of user/assistant messages.
@@ -137,16 +152,91 @@ function currentSkillResult(output: unknown, skill: string, digest: string) {
   return typeof first === "string" && first.startsWith(prefix);
 }
 
-function resultText(value: unknown) {
+const readImageReceipt = "Image read successfully";
+const readImageResponseKeys = new Set(["type", "image_url"]);
+const readImageChatURLKeys = new Set(["url"]);
+function inlineReadImage(value: unknown): boolean {
+  if (typeof value !== "string" || !value.startsWith("data:image/")) return false;
+  const at = value.indexOf(";base64,", 5);
+  return at > 5 && at < 22 && isNativeReadImageData(value.slice(5, at), value.slice(at + 8));
+}
+function readsFile(name: unknown, args: unknown) {
+  if (name !== "read" || typeof args !== "string") return false;
+  try {
+    const input: unknown = JSON.parse(args);
+    return object(input) && typeof input.path === "string" && input.path.length > 0;
+  } catch { return false; }
+}
+function successText(value: unknown, type: "text" | "input_text") {
+  return object(value) && only(value, textFields) && value.type === type && value.text === readImageReceipt;
+}
+/** Identity set for the gateway's traversal of this parsed request, not an
+ * image or URL allowance. The stock Read produces one receipt and one image.
+ * Chat Completions lifts tool media to the next synthetic user message; it
+ * does NOT carry a tool_call_id there, so pair the immediately preceding
+ * completed batch and match its exact media count or admit none. */
+export function openCodeReadImageParts(body: Record<string, unknown>, dialect: "responses" | "chat"): Set<object> {
+  const parts = new Set<object>(), seen = new Set<string>(), pending = new Map<string,boolean>();
+  if (dialect === "responses") {
+    if (!Array.isArray(body.input)) return parts;
+    for (const item of body.input) {
+      if (!object(item)) continue;
+      if (item.type === "function_call" && id(item.call_id)) {
+        if (seen.has(item.call_id)) return new Set();
+        seen.add(item.call_id);
+        pending.set(item.call_id,localCall(item) && (item.status === undefined || item.status === "completed") &&
+          readsFile(item.name,item.arguments));
+      } else if (item.type === "function_call_output" && id(item.call_id)) {
+        const read = pending.get(item.call_id);
+        if (read === undefined) return new Set();
+        pending.delete(item.call_id);
+        if (!read || !only(item,resultFields) || !(item.status === undefined || item.status === "completed") ||
+            !Array.isArray(item.output) || item.output.length !== 2 || !successText(item.output[0],"input_text")) continue;
+        const image = item.output[1];
+        if (object(image) && only(image,readImageResponseKeys) && image.type === "input_image" &&
+            inlineReadImage(image.image_url)) parts.add(image);
+      }
+    }
+    return parts;
+  }
+  if (!Array.isArray(body.messages)) return parts;
+  let count = 0;
+  for (const m of body.messages) {
+    if (!object(m)) return new Set();
+    if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
+      count = 0; pending.clear();
+      for (const call of m.tool_calls) {
+        if (!object(call) || call.type !== "function" || !id(call.id) || seen.has(call.id) || !object(call.function)) return new Set();
+        seen.add(call.id);
+        pending.set(call.id,readsFile(call.function.name,call.function.arguments));
+      }
+    } else if (m.role === "tool") {
+      if (!id(m.tool_call_id) || !pending.has(m.tool_call_id)) return new Set();
+      if (pending.get(m.tool_call_id) && (m.content === readImageReceipt ||
+          Array.isArray(m.content) && m.content.length === 1 && successText(m.content[0],"text"))) ++count;
+      pending.delete(m.tool_call_id);
+    } else {
+      if (m.role === "user" && count && !pending.size && Array.isArray(m.content)) {
+        const images = m.content.slice(0,count);
+        if (images.length === count && images.every(p => object(p) && only(p,readImageResponseKeys) &&
+              p.type === "image_url" && object(p.image_url) && only(p.image_url,readImageChatURLKeys) && inlineReadImage(p.image_url.url)) &&
+            m.content.slice(count).every(p => object(p) && only(p,textFields) && p.type === "text" && typeof p.text === "string"))
+          for (const image of images) parts.add(image);
+      }
+      count = 0; pending.clear();
+    }
+  }
+  return parts;
+}
+
+function resultText(value: unknown, readImages: ReadonlySet<object>) {
   return (
     typeof value === "string" ||
     (Array.isArray(value) &&
       value.every(
         (part) =>
-          object(part) &&
-          only(part, textFields) &&
-          part.type === "input_text" &&
-          typeof part.text === "string",
+          object(part) && (readImages.has(part) ||
+          only(part, textFields) && part.type === "input_text" && typeof part.text === "string"),
       ))
   );
 }
@@ -157,6 +247,8 @@ function resultText(value: unknown) {
 export function projectOpenCodeResponses(
   payload: Record<string, unknown>,
   mode?: NativeOpenCodeResponses,
+  dialect: "siwc"|"standard" = "siwc",
+  readImages: ReadonlySet<object> = mode?.direct ? openCodeReadImageParts(payload, "responses") : new Set(),
 ): ReadonlySet<string> | undefined {
   if (!Array.isArray(payload.input)) return;
   const direct = mode?.native === true && mode.direct === true;
@@ -192,7 +284,7 @@ export function projectOpenCodeResponses(
         !pending.has(item.call_id) ||
         (item.id !== undefined && !id(item.id)) ||
         (item.status !== undefined && item.status !== "completed") ||
-        !resultText(item.output)
+        !resultText(item.output,readImages)
       )
         return;
       const matched = pending.get(item.call_id)!;
@@ -205,7 +297,7 @@ export function projectOpenCodeResponses(
       }
       if (matched.skill) {
         const digest = skills?.get(matched.skill);
-        if (!digest || !currentSkillResult(item.output,matched.skill,digest)) {
+        if (!digest || !(isDeclinedSkillResult(item.output) || currentSkillResult(item.output,matched.skill,digest))) {
           retired.add(matched.item);
           retired.add(item);
         }
@@ -223,6 +315,11 @@ export function projectOpenCodeResponses(
     const history = retired.size ? original.filter(item => !retired.has(item)) : original;
     calls.forEach(stripLocalCallMetadata);
     delete payload.tools;
+    if (dialect === "standard") {
+      if (definitions.length) payload.tools = definitions;
+      payload.input = history;
+      return declared;
+    }
     payload.input = definitions.length
       ? [{ type: "additional_tools", role: "developer", tools: definitions }, ...history]
       : history;
@@ -273,6 +370,52 @@ export function projectOpenCodeResponses(
   }
   // SIWC developer additional_tools admits local callbacks, not hosted tools.
   return finish(declared, definitions);
+}
+
+/** The same stock registry and checkpoint-history rules, rendered as OpenAI
+ * Chat Completions functions instead of SIWC developer additional_tools.
+ * Only the ephemeral model packet is projected; never mutate the SDK session. */
+export function projectOpenCodeChat(payload:Record<string,unknown>, mode:NativeOpenCodeResponses): boolean {
+  if (!Array.isArray(payload.messages) || (payload.tools !== undefined && !Array.isArray(payload.tools))) return false;
+  const normalized:Record<string,unknown>[]=[];
+  const origin=new Map<object,Record<string,unknown>>();
+  const remember=(wire:object, item:Record<string,unknown>)=>{origin.set(wire,item); normalized.push(item);};
+  for (const msg of payload.messages) {
+    if (!object(msg) || !["developer","system","user","assistant","tool"].includes(String(msg.role))) return false;
+    if (msg.role === "assistant" && msg.tool_calls !== undefined) {
+      if (!Array.isArray(msg.tool_calls)) return false;
+      for (const call of msg.tool_calls) {
+        if (!object(call) || call.type !== "function" || !object(call.function)) return false;
+        remember(call,{type:"function_call",call_id:call.id,name:call.function.name,arguments:call.function.arguments});
+      }
+    } else if (msg.role === "tool") {
+      const content=Array.isArray(msg.content) ? msg.content.map(part=>object(part) && part.type==="text"
+        ? {type:"input_text",text:part.text} : part) : msg.content;
+      remember(msg,{type:"function_call_output",call_id:msg.tool_call_id,output:content});
+    } else if (msg.tool_calls !== undefined || msg.tool_call_id !== undefined) return false;
+  }
+  const tools=[];
+  for(const def of (payload.tools ?? []) as unknown[]) {
+    if (!object(def) || def.type!=="function" || !object(def.function) ||
+      "type" in def.function || Object.keys(def).some(k=>k!=="function" && k!=="type")) return false;
+    tools.push({type:"function",...def.function});
+  }
+  const packet:Record<string,unknown>={input:normalized,tools};
+  if (!projectOpenCodeResponses(packet,mode) || !Array.isArray(packet.input)) return false;
+  const retained=new Set(packet.input);
+  const current=packet.input[0]?.type==="additional_tools" ? packet.input[0].tools : [];
+  if (current.length) payload.tools=current.map(({type,...fn}:Record<string,unknown>)=>({type,function:fn}));
+  else { delete payload.tools; delete payload.tool_choice; }
+  payload.messages=payload.messages.flatMap(msg=>{
+    if (msg.role==="assistant" && msg.tool_calls) {
+      const calls=msg.tool_calls.filter((c:object)=>retained.has(origin.get(c)));
+      if (!calls.length && !msg.content) return [];
+      const clean={...msg}; if (calls.length) clean.tool_calls=calls; else delete clean.tool_calls;
+      return [clean];
+    }
+    return msg.role==="tool" && !retained.has(origin.get(msg)) ? [] : [msg];
+  });
+  return true;
 }
 
 /** Takes a parsed event after credential checks. Admits only registered

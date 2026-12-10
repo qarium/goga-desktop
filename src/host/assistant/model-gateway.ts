@@ -11,11 +11,15 @@ import type { ClaudeNativeWebSearchLease } from "./claude-native-web-search";
 import type { ClaudeNativeWebFetchMessagesLease } from "./claude-native-web-fetch-messages";
 import { codexToolNamespace } from "./tool-names";
 import { assistantModelRoundLimit } from "./work-budget";
+import {nativeImageRequestLimit} from "./native-read-image-format";
+import type {claudeReadImageTurn} from "./claude-read-images";
 import {
   openCodeCredentialStream,
   admitOpenCodeResponsesEvent,
   openCodeSkillStream,
   projectOpenCodeResponses,
+  projectOpenCodeChat,
+  openCodeReadImageParts,
   type NativeOpenCodeResponses,
 } from "./opencode-responses";
 import {
@@ -256,6 +260,62 @@ export async function openCodeChatGPTModelGateway(
   );
 }
 
+const qwenLocalEndpoint = /^http:\/\/(?:localhost|127\.0\.0\.1):([0-9]{1,5})\/v1\/?$/;
+function qwenOrigin(endpoint: string) {
+  if (endpoint.replace(/\/$/, "") === "https://api.openai.com/v1") return "api";
+  const match = qwenLocalEndpoint.exec(endpoint);
+  if (match && Number(match[1]) >= 1024 && Number(match[1]) <= 65535)
+    return "http://127.0.0.1:" + Number(match[1]) + "/v1";
+}
+
+/** The settings check and the actual inference bind agree without contacting
+ * the server or importing a credential from a different account. */
+export function validOpenCodeQwenConnection(model: string, endpoint: string, secret: string): boolean {
+  return validOpenCodeEndpointConnection(model,{kind:"qwen",endpoint},secret);
+}
+
+type OpenCodeEndpoint = {kind:"qwen"|"opencode"|"codex";endpoint:string;custom?:boolean};
+export function validOpenCodeEndpointConnection(model:string, target:OpenCodeEndpoint, secret:string):boolean {
+  if (target.custom) {
+    if (target.kind !== "codex" || !/^[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}$/.test(model) ||
+        (secret && !/^[!-~]{1,4096}$/.test(secret))) return false;
+    try { customCodexEndpoint(target.endpoint); return true; } catch { return false; }
+  }
+  const origin=qwenOrigin(target.endpoint);
+  return origin !== undefined && (origin !== "api" || secret.length > 0) &&
+    /^[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,180}$/.test(model) &&
+    (!secret || /^[!-~]{1,8192}$/.test(secret));
+}
+/** Standard Responses and Chat Completions keep their existing endpoint and
+ * credential ownership. Neither is permitted to fall back to ChatGPT OAuth. */
+export function openCodeEndpointGateway(
+  model:string, target:OpenCodeEndpoint, secret:string, signal:AbortSignal,
+  upstream:typeof fetch|undefined, before:(signal:AbortSignal)=>Promise<void>,
+  failure:(issue:NativeAssistantIssue)=>void, tools:NativeOpenCodeResponses,
+) {
+  if (!tools.direct || !validOpenCodeEndpointConnection(model,target,secret))
+    throw Error(t("assistantHost.agentFailed"));
+  const origin = target.custom ? customCodexEndpoint(target.endpoint) : qwenOrigin(target.endpoint)!;
+  const mode = target.custom ? "custom" : origin === "api" ? "api" : "local";
+  // "opencode" denotes the common Responses harness; "qwen" denotes its
+  // Chat Completions wire dialect, independently of the selected model name.
+  return bindRelay({agent:target.kind === "codex" ? "opencode" : "qwen",model},"openai",secret,signal,
+    upstream ?? (target.custom ? requestCustomCodex : modelInferenceFetch),mode,emptyCodexTools,
+    origin === "api" ? undefined : origin,before,failure,tools);
+}
+
+/** Qwen is a model configuration of the direct OpenCode harness. Keep the
+ * selected credential in Main, pinned to the previously supported Qwen origins. */
+export function openCodeQwenModelGateway(
+  model: string, endpoint: string, secret: string, signal: AbortSignal,
+  upstream: typeof fetch | undefined,
+  before: (signal: AbortSignal) => Promise<void>,
+  failure: (issue: NativeAssistantIssue) => void,
+  tools: NativeOpenCodeResponses,
+) {
+  return openCodeEndpointGateway(model,{kind:"qwen",endpoint},secret,signal,upstream,before,failure,tools);
+}
+
 export async function modelGateway(
   p: AssistantConnection,
   provider: Provider,
@@ -316,6 +376,7 @@ export async function customClaudeModelGateway(
   diagnosticCatalogue?: ClaudeDiagnosticCatalogue,
   nativeWebSearch?: Pick<ClaudeNativeWebSearchLease, "consume">,
   nativeWebFetch?: Pick<ClaudeNativeWebFetchMessagesLease, "consume">,
+  readImages?:ReturnType<typeof claudeReadImageTurn>["parts"],
 ) {
   if (
     p.agent !== "claude" ||
@@ -329,8 +390,28 @@ export async function customClaudeModelGateway(
   if (keyed && !/^[!-~]{1,4096}$/.test(secret ?? "")) throw Error(t("assistantHost.gatewayKey"));
   return bindRelay(
     { agent: p.agent, model: p.model, claudeCustomAuth: p.claudeCustomAuth }, "anthropic", secret, signal,
-    upstream, "custom", emptyCodexTools, base, undefined, undefined, undefined, diagnosticCatalogue, nativeWebSearch, nativeWebFetch,
+    upstream, "custom", emptyCodexTools, base, undefined, undefined, undefined, diagnosticCatalogue, nativeWebSearch, nativeWebFetch,readImages,
   );
+}
+
+/** Preserve the selected Anthropic Messages transport while all three Claude
+ * endpoint forms use the same pinned native workspace tool catalog. */
+export async function claudeEndpointModelGateway(
+  p: AssistantConnection, env:Record<string,string>, signal:AbortSignal, upstream?:typeof fetch,
+  catalogue?:ClaudeDiagnosticCatalogue,
+  search?:Pick<ClaudeNativeWebSearchLease,"consume">, page?:Pick<ClaudeNativeWebFetchMessagesLease,"consume">,
+  readImages?:ReturnType<typeof claudeReadImageTurn>["parts"],
+) {
+  if (p.auth === "claude-custom") return customClaudeModelGateway(p,env,signal,upstream,catalogue,search,page,readImages);
+  const cloud = cloudProvider(p) === "anthropic";
+  const base = cloud ? "https://api.anthropic.com/v1" : qwenOrigin(p.endpoint);
+  if (p.agent!=="claude" || p.auth !== undefined || !base || base === "api" ||
+      !/^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]{0,180}$/.test(p.model))
+    throw Error(t("assistantHost.agentFailed"));
+  const key=env.ANTHROPIC_API_KEY ?? "";
+  if ((cloud || p.envKeys.includes("ANTHROPIC_API_KEY")) && !key) throw Error(t("assistantHost.gatewayKey"));
+  return bindRelay({agent:"claude",model:p.model},"anthropic",key,signal,upstream ?? modelInferenceFetch,
+    "custom",emptyCodexTools,base,undefined,undefined,undefined,catalogue,search,page,readImages);
 }
 
 /** Unlike a remote custom backend, the local endpoint has a fixed scheme,
@@ -351,6 +432,7 @@ export type ChatGPTFailureReason =
   | "planUsageLimit" | "planUsageUnavailable" | "planUserUnavailable"
   | "planEligibility" | "planCapability" | "planRoute" | "planIdentity" | "planGrant";
 type PlanFailure =
+  | { kind: "localImage" }
   | { kind: "http"; status: number; reason?: ChatGPTFailureReason }
   | { kind: "provider"; reason?: ChatGPTFailureReason }
   | { kind: "media"; claudeIssue?: ClaudeResponseIssue }
@@ -769,6 +851,90 @@ function verifyClaudeStream(secrets: readonly string[]) {
   };
 }
 
+/** Chat Completions may split a secret across tool arguments as well as text.
+ * Forward inspected data envelopes, never the upstream event metadata. */
+function verifyChatCompletionsStream(secrets: readonly string[]) {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const credential = openCodeCredentialStream(secrets);
+  let pending = "", data: string[] = [], size = 0, heldSize = 0, held: string[] = [];
+  let terminal = false, finishedChoice = false;
+  let failure: ObservedFailure | undefined;
+  function finishFrame(ready: string[]) {
+    const json = data.join("\n");
+    data = [];
+    size = 0;
+    if (!json) return;
+    let frame: string;
+    if (json === "[DONE]") {
+      if (!finishedChoice) throw Error();
+      credential.inspect({}, "response.completed");
+      terminal = true;
+      frame = "data: [DONE]\n\n";
+    } else {
+      const value: unknown = JSON.parse(json);
+      if (!isObject(value) || value.error !== undefined || !Array.isArray(value.choices) ||
+          secrets.some(key => key && echoesCredential(value, key))) throw Error();
+      for (const choice of value.choices) {
+        if (!isObject(choice) || !isObject(choice.delta) || !Number.isSafeInteger(choice.index)) throw Error();
+        const delta = choice.delta;
+        const inspect = (field: string, value: unknown, tool?: unknown) => {
+          if (typeof value === "string") credential.inspect({
+            delta: value, output_index: choice.index, content_index: tool,
+          }, field + ".delta");
+        };
+        for (const field of ["content", "reasoning_content", "reasoning", "refusal"])
+          inspect(field, delta[field]);
+        if (Array.isArray(delta.tool_calls)) for (const call of delta.tool_calls) {
+          if (!isObject(call) || !Number.isSafeInteger(call.index)) throw Error();
+          inspect("tool_id", call.id, call.index);
+          if (isObject(call.function)) {
+            inspect("tool_name", call.function.name, call.index);
+            inspect("tool_arguments", call.function.arguments, call.index);
+          }
+        }
+        if (typeof choice.finish_reason === "string") finishedChoice = true;
+      }
+      frame = "data: " + JSON.stringify(value) + "\n\n";
+    }
+    if (credential.pending) {
+      heldSize += Buffer.byteLength(frame);
+      if (heldSize > eventFrameLimit) throw new RelayResponseLimitError();
+      held.push(frame);
+    } else {
+      for (const part of held) ready.push(part);
+      ready.push(frame);
+      held = []; heldSize = 0;
+    }
+  }
+  return {
+    get failure() { return failure; },
+    get atTerminal() { return terminal; },
+    add(chunk: Uint8Array) {
+      const ready: string[] = [];
+      try {
+        pending += decoder.decode(chunk, { stream: true });
+        let end: number;
+        while (!terminal && (end = pending.indexOf("\n")) >= 0) {
+          const line = pending.slice(0, end).replace(/\r$/, "");
+          pending = pending.slice(end + 1);
+          if (!line) { finishFrame(ready); continue; }
+          if ((size += line.length) > eventFrameLimit) throw new RelayResponseLimitError();
+          if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+        }
+        if (!terminal && size + pending.length > eventFrameLimit) throw new RelayResponseLimitError();
+      } catch (error) {
+        if (error instanceof RelayResponseLimitError) throw error;
+        failure = { kind: "media" };
+      }
+      return ready;
+    },
+    finish(): ObservedFailure | undefined {
+      return failure ?? (terminal || (finishedChoice && !credential.pending && !pending.trim() && !data.length)
+        ? undefined : { kind: "incomplete" });
+    },
+  };
+}
+
 const codexPrelude = new Set([
   "response.metadata",
   "codex.response.metadata",
@@ -1082,6 +1248,7 @@ async function bindRelay(
   diagnosticCatalogue?: ClaudeDiagnosticCatalogue,
   nativeWebSearch?: Pick<ClaudeNativeWebSearchLease, "consume">,
   nativeWebFetch?: Pick<ClaudeNativeWebFetchMessagesLease, "consume">,
+  readImages?:ReturnType<typeof claudeReadImageTurn>["parts"],
 ) {
   if (
     ((mode === "chatgpt" || mode === "api") && !secret) ||
@@ -1114,7 +1281,8 @@ async function bindRelay(
   // A fixed endpoint and credential cannot recover from a 401/403 in this
   // turn. Stop the adapter rather than entering its sign-in/retry flow.
   const claudeAuthorization = claudeCustom ? new AbortController() : undefined;
-  const openCode = mode === "chatgpt" && p.agent === "opencode";
+  const openCode = p.agent === "opencode" && (mode === "chatgpt" || openCodeResponses?.direct === true);
+  const nativeChat=p.agent==="qwen" && openCodeResponses?.direct === true;
   let openCodeInferenceFailed = false;
   // Keep only the last foreground boundary, never the message, tool data,
   // provider body or stock background title requests.
@@ -1230,10 +1398,11 @@ async function bindRelay(
       res.once("close", cancel);
       try {
         const chunks: Buffer[] = [];
+        const acceptsReadImage=!!readImages || (!!openCodeResponses?.direct && (openCode || nativeChat));
         let total = 0;
         for await (const chunk of req) {
           total += chunk.length;
-          if (total > limit) return no(413);
+          if (total > (acceptsReadImage ? nativeImageRequestLimit : limit)) return no(413);
           chunks.push(Buffer.from(chunk));
         }
         const requestBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -1253,7 +1422,7 @@ async function bindRelay(
         const body = hosted ?? fetched ?? requestBody;
         // Only the qualified foreground request declares local tools. Do not
         // retire a chat because the optional stock title request was rejected.
-        openCodeForeground = openCode && isObject(body) &&
+        openCodeForeground = (openCode || nativeChat) && isObject(body) &&
           Array.isArray(body.tools) && body.tools.length > 0;
         if (
           !isObject(body) ||
@@ -1293,38 +1462,41 @@ async function bindRelay(
         }
         // This is an inference-only route; do not give cloud providers URL-fetch,
         // file-id, computer, hosted tool, or previous conversation capabilities.
-        const complex = (v: unknown): boolean =>
-          !!v &&
-          typeof v === "object" &&
-          Object.entries(v).some(
-            ([k, x]) =>
-              [
-                "image_url",
-                "file_id",
-                "file_url",
-                "audio_url",
-                "previous_response_id",
-                "mcp_servers",
-              ].includes(k) ||
-              (k === "type" &&
-                [
-                  "url",
-                  "input_file",
-                  "input_image",
-                  "image",
-                  "computer_screenshot",
-                  "item_reference",
-                ].includes(String(x))) ||
-              complex(x),
-          );
+        const images = !auxiliary && readImages && claudeCustom ? readImages(body.messages) :
+          openCodeResponses?.direct && (openCode || nativeChat) ? openCodeReadImageParts(body,openCode ? "responses" : "chat") : new Set<object>();
+        if(total>limit){
+          let mediaBytes=0;
+          for(const image of images) {
+            if(!isObject(image)) continue;
+            const data=isObject(image.source) ? image.source.data : undefined;
+            const uri=isObject(image.image_url) ? image.image_url.url : image.image_url;
+            mediaBytes+=typeof data==="string" ? data.length : typeof uri==="string" ? uri.length-uri.indexOf(",")-1 : 0;
+          }
+          if(total-mediaBytes>limit)return no(413);
+        }
+        function blockedPart(value:unknown):"image"|"other"|undefined {
+          if (!value || typeof value !== "object" || images.has(value)) return;
+          for (const [key,field] of Object.entries(value)) {
+            if (key === "image_url" || (key === "type" && ["image","input_image","image_url"].includes(String(field))))
+              return "image";
+            if (["file_id","file_url","audio_url","previous_response_id","mcp_servers"].includes(key) ||
+                (key === "type" && ["url","input_file","computer_screenshot","item_reference"].includes(String(field))))
+              return "other";
+            const nested=blockedPart(field);
+            if (nested) return nested;
+          }
+        }
         // Check both wire dialects and separate system-prompt content. Tools
         // contain JSON schemas; field names in those describe data, not calls.
-        if (
-          [body.messages, body.input, body.system, body.instructions].some(
-            complex,
-          )
-        )
+        const blocked=blockedPart([body.messages,body.input,body.system,body.instructions]);
+        if (blocked) {
+          if (blocked === "image" && claudeCustom && !auxiliary) {
+            claudeForwarding=true;
+            report({kind:"localImage"});
+            return no(400);
+          }
           return rejectOpenCode();
+        }
         const choice = body.tool_choice;
         if (claudeCustom) {
           if (!allowedClaudeToolChoice(choice, body.tools)) return no(403);
@@ -1344,8 +1516,8 @@ async function bindRelay(
         if (!payload) return rejectOpenCode();
         let openCodeDeclared: ReadonlySet<string> | undefined;
         if (openCode) {
-          if (echoesCredential(body, secret) || echoesCredential(body, token)) return rejectOpenCode();
-          openCodeDeclared = projectOpenCodeResponses(payload, openCodeResponses);
+          if ((secret && echoesCredential(body, secret)) || echoesCredential(body, token)) return rejectOpenCode();
+          openCodeDeclared = projectOpenCodeResponses(payload, openCodeResponses, mode === "chatgpt" ? "siwc" : "standard",images);
           if (!openCodeDeclared) return rejectOpenCode();
           // The qualified stock foreground configuration declares native
           // tools; optional title/prelude requests do not. Leave those alone.
@@ -1353,6 +1525,9 @@ async function bindRelay(
           markOpenCode("gateway");
           if (openCodeForeground && openCodeInferenceFailed) return no(403);
         }
+        if (nativeChat && (!Array.isArray(payload.messages) || payload.input !== undefined || payload.instructions !== undefined ||
+            (secret && echoesCredential(body,secret)) || echoesCredential(body,token) ||
+            !projectOpenCodeChat(payload,openCodeResponses!))) return rejectOpenCode();
         if (p.agent === "codex" && Array.isArray(payload.tools)) {
           payload.tools = codexInferenceTools(payload.tools, access);
           if (isObject(choice)) {
@@ -1385,7 +1560,7 @@ async function bindRelay(
           headers["anthropic-version"] = anthropicMessagesVersion;
         }
         const dest = customBase
-          ? customBase + (claudeCustom ? route.slice("/v1".length) : "/responses")
+          ? customBase + (claudeCustom || nativeChat ? route.slice("/v1".length) : "/responses")
           : (provider === "openai"
               ? "https://api.openai.com"
               : "https://api.anthropic.com") + route;
@@ -1414,7 +1589,7 @@ async function bindRelay(
         // response. Its failure must not invalidate a working account or turn.
         claudeForwarding = claudeCustom && !auxiliary;
         for (let attempt = 0; ; attempt++) {
-          if (openCode) {
+          if (openCode || nativeChat) {
             if (signal.aborted || ac.signal.aborted || res.destroyed) return no(403);
             try {
               const active = AbortSignal.any([signal, ac.signal]);
@@ -1494,7 +1669,7 @@ async function bindRelay(
             !r.ok ||
             !r.body ||
             (mode === "chatgpt" && !stream && !headerless) ||
-            (mode === "custom" &&
+            ((mode === "custom" || nativeChat) &&
               !stream &&
               (payload.stream === true || rawMedia !== "application/json")) ||
             (claudeCustom && stream && route !== "/v1/messages")
@@ -1547,7 +1722,7 @@ async function bindRelay(
                 stream || headerless ? "text/event-stream" : "application/json",
               "cache-control": "no-store",
             });
-          if (claudeCustom && !stream) {
+          if ((claudeCustom || nativeChat) && !stream) {
             const parts: Buffer[] = [];
             let size = 0;
             for await (const bytes of readVerifiedBody(r.body)) {
@@ -1560,16 +1735,17 @@ async function bindRelay(
             try { message = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
             catch { /* Invalid provider response, do not forward the raw body. */ }
             const valid = isObject(message) &&
-              (route === "/v1/messages/count_tokens"
+              (nativeChat ? Array.isArray(message.choices) && message.error === undefined
+                : route === "/v1/messages/count_tokens"
                 ? typeof message.input_tokens === "number" && Number.isSafeInteger(message.input_tokens) &&
                   message.input_tokens >= 0
                 : message.type === "message" && Array.isArray(message.content));
             if (!valid) {
-              report(claudeMedia(bytes.length ? "jsonShape" : "empty"));
+              report(claudeCustom ? claudeMedia(bytes.length ? "jsonShape" : "empty") : {kind:"media"});
               return no(502);
             }
             if ((secret && echoesCredential(message, secret)) || echoesCredential(message, token)) {
-              report(claudeMedia("credential"));
+              report(claudeCustom ? claudeMedia("credential") : {kind:"media"});
               return no(502);
             }
             if (ac.signal.aborted) return no(502);
@@ -1588,9 +1764,10 @@ async function bindRelay(
                 ? undefined
                 : { capability: token, declared: openCodeDeclared, retryReasoning, skills: openCodeResponses?.skills })
             : undefined;
-          const claudeStream = claudeCustom && stream ? verifyClaudeStream([secret, token]) : undefined;
+          const providerStream = !stream ? undefined : claudeCustom ? verifyClaudeStream([secret, token])
+            : nativeChat ? verifyChatCompletionsStream([secret, token]) : undefined;
           const observed =
-            reportFailure && stream && !verified && !claudeStream ? observePlanStream() : undefined;
+            reportFailure && stream && !verified && !providerStream ? observePlanStream() : undefined;
           const write = async (part: Uint8Array | string) => {
             if (!res.write(part)) await once(res, "drain", { signal: ac.signal });
           };
@@ -1611,9 +1788,9 @@ async function bindRelay(
             prelude.length = 0;
             for (const part of parts) await write(part);
           };
-          if (mode !== "chatgpt" && !verified && !claudeStream) begin();
+          if (mode !== "chatgpt" && !verified && !providerStream) begin();
           const typedChatGPT = mode === "chatgpt" && observed;
-          const replyChunks = verified || typedChatGPT || claudeStream
+          const replyChunks = verified || typedChatGPT || providerStream
             ? readVerifiedBody(r.body)
             : r.body as unknown as AsyncIterable<Uint8Array>;
           try {
@@ -1622,15 +1799,15 @@ async function bindRelay(
               if (!chunk.byteLength) continue;
               count += chunk.byteLength;
               if (count > 12 * 1024 * 1024) throw new RelayResponseLimitError();
-              if (claudeStream) {
-                const frames = claudeStream.add(chunk);
-                if (claudeStream.failure) {
-                  streamFailure = claudeStream.failure.kind === "media"
-                    ? claudeMedia("sseFraming") : claudeStream.failure;
+              if (providerStream) {
+                const frames = providerStream.add(chunk);
+                if (providerStream.failure) {
+                  streamFailure = claudeCustom && providerStream.failure.kind === "media"
+                    ? claudeMedia("sseFraming") : providerStream.failure;
                   break;
                 }
                 await send(frames);
-                if (claudeStream.atTerminal) break;
+                if (providerStream.atTerminal) break;
               } else if (verified) {
                 const frames = verified.add(chunk);
                 if (verified.failure) {
@@ -1663,7 +1840,7 @@ async function bindRelay(
             throw error;
           }
           const observedEnd = !streamFailure && !responseSettled ? observed?.finish() : undefined;
-          streamFailure ??= claudeStream?.finish();
+          streamFailure ??= providerStream?.finish();
           if (mode === "chatgpt" && observedEnd?.kind === "provider") streamFailure = observedEnd;
           if (streamFailure) {
             const reason = streamFailure.kind === "provider" ? streamFailure.reason : undefined;
@@ -1695,7 +1872,8 @@ async function bindRelay(
             // local OpenCode channel closes while receiving its final frame.
             markOpenCode("completed");
             await send([end.completed]);
-          } else if (claudeStream?.atTerminal && !ac.signal.aborted) {
+          } else if (providerStream && !ac.signal.aborted) {
+            if (nativeChat) markOpenCode("completed");
             responseSettled = true;
             report(undefined);
           } else if (observed && !responseSettled) {
@@ -1719,7 +1897,7 @@ async function bindRelay(
                 : "incomplete",
           });
         if (!res.destroyed) {
-          if (res.headersSent && (mode === "chatgpt" || claudeCustom)) res.destroy();
+          if (res.headersSent && (mode === "chatgpt" || claudeCustom || nativeChat)) res.destroy();
           else no(502);
         }
       } finally {

@@ -537,6 +537,52 @@ it.skipIf(
 
 it.skipIf(process.env.GOGA_ASSISTANT_SECONDARY_FIXTURE !== "1" ||
     !process.env.GOGA_ASSISTANT_STANDALONE_CLAUDE_FIXTURE || process.platform !== "darwin" || process.arch !== "arm64")(
+  "delivers a follow-up through the shipped CLAUDE steering extension before the original Desktop prompt finishes",
+  async () => {
+    const app = process.env.GOGA_ASSISTANT_PACKAGED_FIXTURE;
+    const root = await mkdtemp(path.join(await realpath(tmpdir()), "goga-claude-live-steer-"));
+    const runtimeRoot = path.join(root, "runtimes");
+    const first = "Start synthetic active turn";
+    const follow = "Synthetic follow-up during active turn";
+    let steer: ((msg: {messageId:string;text:string}) => Promise<string>) | undefined;
+    let finished = false, sent = 0, observed = false;
+    try {
+      await stagedStandaloneClaude(runtimeRoot, process.env.GOGA_ASSISTANT_STANDALONE_CLAUDE_FIXTURE!);
+      await withAssistantModel([], async port => {
+        const upstream: typeof fetch = async (url, init) => {
+          if (String(url).endsWith("/count_tokens")) return Response.json({input_tokens:12});
+          const content = JSON.stringify(JSON.parse(String(init?.body)).messages);
+          if (content.includes(follow)) {
+            expect(finished).toBe(false);
+            observed = true;
+          } else if (content.includes(first) && !sent) {
+            // Hold the original model response. No parallel session/prompt, cancel
+            // or other delivery mechanism is available to this test.
+            sent++;
+            expect(await steer?.({messageId:"synthetic-1",text:follow})).toBe("accepted");
+          }
+          return fetch("http://127.0.0.1:" + port + "/messages",init);
+        };
+        const runtime = new ManagedACP(
+          app ? path.join(app,"Contents/Resources/assistant-runtimes/qwen") : source("node_modules/@qwen-code/qwen-code"),
+          app ? path.join(app,"Contents/MacOS/Goga Desktop") : source("node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"),
+          runtimeRoot, undefined, false, undefined, undefined, upstream,
+        );
+        const answer = await runtime.ask({...info("claude"),auth:"claude-custom",endpoint:"https://models.example.org/anthropic"},
+          {question:first, intent:"screen.help", attachments:[], onSteerReady:handler=>{steer=handler;}},
+          [],AbortSignal.timeout(30_000));
+        finished = true;
+        expect(answer).toContain("synthetic desktop reply");
+        expect(sent).toBe(1);
+        expect(observed).toBe(true);
+        expect(await steer?.({messageId:"synthetic-2",text:"Not delivered after end"})).toBe("idle");
+      });
+    } finally { await rm(root,{recursive:true,force:true}); }
+  }, 60_000,
+);
+
+it.skipIf(process.env.GOGA_ASSISTANT_SECONDARY_FIXTURE !== "1" ||
+    !process.env.GOGA_ASSISTANT_STANDALONE_CLAUDE_FIXTURE || process.platform !== "darwin" || process.arch !== "arm64")(
   "Claude Custom can read, resolve and stage a real Git conflict using only Bash, leaving the merge open",
   async () => {
     const { assistantExecutor } = await import("../src/host/assistant/tools");

@@ -1,7 +1,8 @@
 import { ConversationHistory } from "./ConversationHistory";
 import { AssistantMarkdown } from "./AssistantMarkdown";
 import { QuestionExchangeHistory } from "./UserQuestionCard";
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
+import { FollowUpMessages } from "./ConversationReset";
 import type { AssistantAPI, AssistantChat } from "../../shared/assistant";
 import { t } from "../../shared/i18n";
 import { cleanEvidence } from "./compose";
@@ -110,15 +111,18 @@ export function AssistantArchives({ api }: { api: AssistantAPI }) {
               messages={view.messages}
             >
               {(m, i) => (
-                <article key={i}>
-                  <strong>
-                    {m.role === "user"
-                      ? t("assistant.you")
-                      : t("assistant.name")}
-                  </strong>
-                  <QuestionExchangeHistory exchanges={m.questionExchanges} />
-                  <AssistantMarkdown text={m.text} />
-                </article>
+                <Fragment key={i}>
+                  <article>
+                    <strong>
+                      {m.role === "user"
+                        ? t("assistant.you")
+                        : t("assistant.name")}
+                    </strong>
+                    <QuestionExchangeHistory exchanges={m.questionExchanges} />
+                    <AssistantMarkdown text={m.text} />
+                  </article>
+                  <FollowUpMessages messages={m.followUps} />
+                </Fragment>
               )}
             </ConversationHistory>
           )}

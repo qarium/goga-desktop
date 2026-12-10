@@ -557,6 +557,20 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
       ? service.continueInteraction(h, g, id)
       : service.continueInteraction(h, g, id, token);
   });
+  handle("assistant-background-tasks",(...raw:unknown[])=>{
+    const [h,g]=pendingQuestionArgs.parse(raw);return assistant().backgroundTasks?.(h,g) ?? [];
+  });
+  handle("assistant-stop-background-task",(...raw:unknown[])=>{
+    const [h,g,id]=z.tuple([questionId,questionGeneration,questionId]).parse(raw);
+    return assistant().stopBackgroundTask?.(h,g,id) ?? false;
+  });
+  const steerAddress = z.tuple([questionId, questionGeneration, questionId, questionId]);
+  handle("assistant-steer", (...raw: unknown[]) => {
+    if (raw.length !== 5) throw Error(t("assistantHost.invalid"));
+    const address = steerAddress.parse(raw.slice(0,4));
+    // Each engine validates its own native prompt shape, just like assistant-send.
+    return assistant().steer?.(...address,raw[4] as import("../shared/assistant").AssistantPrompt) ?? "idle";
+  });
   const liveAutoArgs = z.tuple([questionId, questionGeneration, questionId, z.boolean()]);
   handle("assistant-set-live-auto", (...raw: unknown[]) => {
     const [h, g, token, enabled] = liveAutoArgs.parse(raw);

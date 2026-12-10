@@ -162,6 +162,25 @@
   border: 0;
   border-radius: 0;
 }
+/* A modal dialog covers the title bar visually, but that alone does not
+   release Electron's native window-drag region. The expanded toolbar owns
+   the chrome until the dialog closes. Only its empty leading gutter drags. */
+.app-shell:has(.demo-full[open]) > .titlebar {
+  -webkit-app-region: no-drag;
+}
+.demo-full[open] > .demo-bar {
+  padding-left: var(--window-controls-left-inset);
+  /* AppKit owns the top-right resize corner even in non-draggable regions. */
+  padding-right: var(--window-chrome-right-inset);
+  -webkit-app-region: no-drag;
+}
+.demo-full[open] > .demo-bar::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--window-controls-left-inset);
+  -webkit-app-region: drag;
+}
 .demo-full::backdrop {
   background: var(--bg);
 }

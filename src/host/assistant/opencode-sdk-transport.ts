@@ -1,9 +1,11 @@
+import { nativeImageRequestLimit } from "./native-read-image-format";
 import type { OpenCodeBundledSkill } from "./opencode-bundled-skills.mjs";
 import type { ContentBlock, PromptResponse, RequestPermissionRequest, SessionNotification } from "@agentclientprotocol/sdk";
 import { zPromptResponse, zRequestPermissionRequest, zSessionNotification } from "@agentclientprotocol/sdk/dist/schema/zod.gen.js";
 import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 import { isAssistantSkillId, isAssistantWorkspaceToolArgument, type AssistantQuestionSpec } from "../../shared/assistant";
+import type { NativeBackgroundTask } from "./native-background-tasks";
 import type { OpenCodeReviewDecision } from "./opencode-native-replies";
 import { OpenCodeTurnError } from "./opencode-issue";
 import type { OpenCodeProjectShell } from "./opencode-runtime";
@@ -12,6 +14,10 @@ import { parseAssistantQuestion } from "./question-input";
 const maxBody = 2 * 1024 * 1024;
 const maxFrame = 6 * 1024 * 1024; // JSON escaping is bounded before parse, body again after.
 const maxResponse = 12 * 1024 * 1024;
+const responsesModelURL = "https://model.goga.invalid/v1/responses";
+const chatModelURL = "https://model.goga.invalid/v1/chat/completions";
+const isModelPost = (f: {method:string;url:string}) =>
+  f.method === "POST" && (f.url === responsesModelURL || f.url === chatModelURL);
 const maxRequests = 1024;
 const maxActiveRequests = 6;
 const maxActivityCalls = 100;
@@ -43,11 +49,12 @@ const workspaceActivity = z.strictObject({
 const fetchRequest = z.strictObject({
   type: z.literal("fetch"), id, url: z.string().max(4096), method: z.enum(["GET", "POST", "DELETE"]),
   contentType: z.string().regex(/^[\x20-\x7e]{1,128}$/).optional(),
-  body: z.string().refine(body => Buffer.byteLength(body) <= maxBody).optional(),
-});
+  body: z.string().optional(),
+}).refine(f => f.body === undefined || Buffer.byteLength(f.body) <= (isModelPost(f) ? nativeImageRequestLimit : maxBody));
 const inbound = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("ready"), sessionId: id }),
   z.strictObject({ type: z.literal("failed") }),
+  z.strictObject({ type:z.literal("steered"), sessionId:id, id, status:z.enum(["admitted","accepted","idle","unknown"]) }),
   z.strictObject({ type: z.literal("complete"), stopReason: zPromptResponse.shape.stopReason }),
   z.strictObject({ type: z.literal("parkedQuestion"), sessionId: id,
     question: z.strictObject({
@@ -61,7 +68,11 @@ const inbound = z.discriminatedUnion("type", [
   workspaceActivity,
   skillActivity,
   z.strictObject({ type: z.literal("permission"), id, request: zRequestPermissionRequest }),
-  z.strictObject({ type: z.literal("checkpointed") }),
+  z.strictObject({type:z.literal("backgroundStarted"),sessionId:id,id:id.regex(/^sh_[A-Za-z0-9]{8,128}$/),toolCallId:id}),
+  z.strictObject({type:z.literal("backgroundResult"),sessionId:id,id,state:z.enum(["completed","failed","unknown","cancelled"]),exitCode:z.number().int().min(0).max(255).optional(),
+    output:z.string().refine(value=>Buffer.byteLength(value)<=2048).optional(),truncated:z.literal(true).optional()}),
+  z.strictObject({type:z.literal("backgroundStop"),sessionId:id,id,stopped:z.boolean()}),
+  z.strictObject({ type: z.literal("checkpointed"), background:z.literal(true).optional() }),
   z.strictObject({ type: z.literal("fetchCancel"), id }),
   fetchRequest,
 ]);
@@ -70,6 +81,7 @@ const wireIssue = (kind: "acpTransport" | "acpProtocol" | "worker" | "checkpoint
 export type OpenCodeSdkStart = {
   type: "start";
   model: string;
+  modelProtocol?: "chat-completions";
   resumeSessionId?: string;
   /** Native worker uses its launch cwd and executes the original stock tool. */
   direct?: true;
@@ -98,7 +110,10 @@ export type OpenCodeSdkPromptResponse = PromptResponse & { question?: OpenCodeSd
 export type OpenCodeSdkFetch = z.infer<typeof fetchRequest>;
 export type OpenCodeSkillActivity = Pick<z.infer<typeof skillActivity>, "callId" | "skillId" | "state">;
 export type OpenCodeWorkspaceActivity = Pick<z.infer<typeof workspaceActivity>, "callId" | "name" | "state" | "argument">;
+export type OpenCodeSteer = (messageId:string,content:ContentBlock[],onAdmission?:()=>void)=>Promise<"accepted"|"idle">;
 type Callbacks = {
+  onSteerReady?(handler:OpenCodeSteer):void;
+  backgroundTask?(job: NativeBackgroundTask):void;
   update?(notice: SessionNotification): void;
   textSnapshot?(sessionId: string, text: string): void;
   workspaceRead?(): void;
@@ -119,6 +134,7 @@ type Turn = {
   readonly abort: AbortController;
   readonly approvalIds: Set<string>;
   readonly permissions: Set<string>;
+  readonly allowedShellCalls:Set<string>;
   readonly workspaceCalls: Map<string, Pick<OpenCodeWorkspaceActivity, "name" | "state">>;
   readonly skillCalls: Map<string, Omit<OpenCodeSkillActivity, "callId">>;
   cancelled: boolean;
@@ -142,13 +158,17 @@ export async function connectOpenCodeSdkWorker(
     start.direct && !start.applicationDiagnostics ? start.skills?.map(skill => skill.id) : [],
   );
   const startup = deferred<string>();
+  const steers = new Map<string,{ ack:ReturnType<typeof deferred<"accepted"|"idle">>; body:string; onAdmission?:()=>void; admitted?:true; settled?:true }>();
   let sessionId: string | undefined;
   let current: Turn | undefined;
   let capturing: ReturnType<typeof deferred<void>> | undefined;
   let ended: Error | undefined;
   let promptUsed = false;
-  let closeReady = false;
-  let totalFrames = 0, totalBytes = 0;
+  let closeReady = false, jobSnapshot = false;
+  const liveJobs = new Map<string,ReturnType<typeof deferred<Awaited<NativeBackgroundTask["result"]>>>>();
+  const reportedJobs = new Set<string>();
+  const stops = new Map<string,ReturnType<typeof deferred<boolean>>>();
+  let controlFrames = 0, controlBytes = 0;
   let pendingBytes = 0;
   const activeRequests = new Map<string, AbortController>();
   const requestIds = new Set<string>();
@@ -162,8 +182,12 @@ export async function connectOpenCodeSdkWorker(
     signal.removeEventListener("abort", gone);
     current?.abort.abort();
     current?.output.reject(error);
+    for (const item of steers.values()) item.ack.reject(error);
     startup.reject(error);
     capturing?.reject(error);
+    for (const pending of liveJobs.values()) pending.resolve({state:"unknown"});
+    for (const pending of stops.values()) pending.resolve(false);
+    liveJobs.clear(); stops.clear();
     for (const request of activeRequests.values()) request.abort();
   }
   async function send(frame: object) {
@@ -182,6 +206,16 @@ export async function connectOpenCodeSdkWorker(
         });
       });
     } finally { pendingBytes -= bytes; }
+  }
+  // closeSteers in the worker flushes every *admitted* item's receipt before
+  // a terminal frame. A lost receipt cannot prove delivery or license replay.
+  // A request still racing admission may legitimately receive idle afterwards.
+  function settleMissingReceipts() {
+    for (const receipt of steers.values()) {
+      if (!receipt.admitted || receipt.settled) continue;
+      receipt.settled=true;
+      receipt.ack.reject(wireIssue("acpTransport"));
+    }
   }
   function usable(turn: Turn) {
     return !ended && current === turn && !turn.cancelled && !turn.abort.signal.aborted;
@@ -215,6 +249,7 @@ export async function connectOpenCodeSdkWorker(
       }
       else unavailable = true;
     } catch { /* A failed owner check cannot grant a tool or continue via feedback. */ }
+    if (allow && start.direct && item.request.toolCall.kind === "execute") turn.allowedShellCalls.add(tool);
     if (usable(turn)) await send({
       type:"decision", id:item.id, allow,
       ...(unavailable && { reason:"unavailable" }),
@@ -270,12 +305,23 @@ export async function connectOpenCodeSdkWorker(
   }
 
   function frame(bytes: Uint8Array) {
-    if (++totalFrames > 32_768 || (totalBytes += bytes.byteLength) > 128 * 1024 * 1024)
-      throw wireIssue("acpProtocol");
     let item: z.infer<typeof inbound>;
     try {
       item = inbound.parse(JSON.parse(new TextDecoder("utf-8", { fatal:true }).decode(bytes)));
     } catch { throw wireIssue("acpProtocol"); }
+    if ((bytes.byteLength > maxFrame || item.type === "fetch" && item.body && Buffer.byteLength(item.body) > maxBody) &&
+        (!start.direct || item.type !== "fetch" || item.method !== "POST" ||
+          item.url !== (start.modelProtocol === "chat-completions" ? chatModelURL : responsesModelURL)))
+      throw wireIssue("acpProtocol");
+    // Result notifications and model follow-ups have already passed this
+    // frame's validation. Do not charge finished tool output (including the
+    // same image carried forward in history) against a lifetime byte budget.
+    const dataFrame=start.direct && (
+      item.type==="fetch" && isModelPost(item) ||
+      item.type==="workspaceActivity" || item.type==="skillActivity" || item.type==="backgroundResult" ||
+      item.type==="update" && item.notice.update.sessionUpdate==="tool_call_update");
+    if (!dataFrame && (++controlFrames > 32_768 || (controlBytes += bytes.byteLength) > 128*1024*1024))
+      throw wireIssue("acpProtocol");
     switch (item.type) {
       case "ready":
         if (sessionId || (start.resumeSessionId !== undefined && start.resumeSessionId !== item.sessionId))
@@ -284,6 +330,19 @@ export async function connectOpenCodeSdkWorker(
         clearTimeout(startupTimer);
         startup.resolve(sessionId);
         break;
+      case "steered": {
+        const itemAck = steers.get(item.id);
+        if (!itemAck || item.sessionId !== sessionId || itemAck.settled) throw wireIssue("acpProtocol");
+        if (item.status === "admitted") {
+          if(itemAck.admitted) throw wireIssue("acpProtocol");
+          itemAck.admitted=true;itemAck.onAdmission?.();
+          break;
+        }
+        itemAck.settled=true;
+        if (item.status === "unknown") itemAck.ack.reject(wireIssue("acpTransport"));
+        else itemAck.ack.resolve(item.status);
+        break;
+      }
       case "failed":
         // The SDK worker sends this frame without a cause. A refusal is a
         // separate, explicit "complete" outcome; don't invent one here.
@@ -296,6 +355,7 @@ export async function connectOpenCodeSdkWorker(
         try { spec = parseAssistantQuestion(item.question.spec); }
         catch { throw wireIssue("acpProtocol"); }
         current = undefined;
+        settleMissingReceipts();
         turn.abort.abort();
         turn.output.resolve(turn.cancelled ? { stopReason:"cancelled" } :
           { stopReason:"end_turn", question:{ ...item.question, spec } });
@@ -305,6 +365,7 @@ export async function connectOpenCodeSdkWorker(
         const turn = current;
         if (!turn) throw wireIssue("acpProtocol");
         current = undefined;
+        settleMissingReceipts();
         turn.abort.abort();
         if (!turn.cancelled && item.stopReason === "refusal" && turn.userDeclined)
           turn.output.reject(new OpenCodeTurnError({ kind:"approvalDeclined" }));
@@ -360,9 +421,44 @@ export async function connectOpenCodeSdkWorker(
       case "permission": void permission(item).catch(gone); break;
       case "fetch": void fetchOne(item).catch(gone); break;
       case "fetchCancel": activeRequests.get(item.id)?.abort(); break;
+      case "backgroundStarted": {
+        const turn=current;
+        if (!start.direct || !turn || !usable(turn) || item.sessionId !== sessionId ||
+            !turn.allowedShellCalls.delete(item.toolCallId) || reportedJobs.has(item.id) || reportedJobs.size >= 256)
+          throw wireIssue("acpProtocol");
+        reportedJobs.add(item.id);
+        const pending=deferred<Awaited<NativeBackgroundTask["result"]>>();
+        liveJobs.set(item.id,pending);
+        const task: NativeBackgroundTask = {id:item.id,toolCallId:item.toolCallId,result:pending.promise,
+          async stop() {
+            if (ended || !liveJobs.has(item.id)) return false;
+            const prior=stops.get(item.id); if (prior) return prior.promise;
+            const ack=deferred<boolean>(); stops.set(item.id,ack);
+            try {await send({type:"stopBackground",sessionId,id:item.id}); return await ack.promise;}
+            catch {return false;}
+          }};
+        if (turn.callbacks?.backgroundTask) turn.callbacks.backgroundTask(task);
+        else void task.stop();
+        break;
+      }
+      case "backgroundResult": {
+        const job=liveJobs.get(item.id);
+        if (!job || item.sessionId !== sessionId || item.state==="completed" && item.exitCode!==0 ||
+            item.state==="failed" && item.exitCode===0 || ["cancelled","unknown"].includes(item.state) && item.exitCode!==undefined)
+          throw wireIssue("acpProtocol");
+        liveJobs.delete(item.id);
+        job.resolve({state:item.state,...(item.exitCode!==undefined && {exitCode:item.exitCode}),...(item.output && {output:item.output}),...(item.truncated && {truncated:true})});
+        break;
+      }
+      case "backgroundStop": {
+        const ack = stops.get(item.id);
+        if (!ack || item.sessionId!==sessionId) throw wireIssue("acpProtocol");
+        ack.resolve(item.stopped); break;
+      }
       case "checkpointed":
-        if (!capturing || closeReady || current) throw wireIssue("acpProtocol");
+        if (!capturing || closeReady || current || Boolean(item.background) !== (reportedJobs.size>0)) throw wireIssue("acpProtocol");
         closeReady = true;
+        jobSnapshot = item.background === true;
         capturing.resolve();
         break;
     }
@@ -370,7 +466,12 @@ export async function connectOpenCodeSdkWorker(
   io.stdin.on("error", gone);
   signal.addEventListener("abort", gone, { once:true });
   void (async () => {
-    let parts: Buffer[] = [], size = 0;
+    let parts: Buffer[] = [], size = 0, largeModel = false;
+    // Read only enough of the sealed worker's canonical header to decide the
+    // framing budget; parsed method, destination and body are checked again.
+    const prefixSize = 256;
+    const prefix = Buffer.alloc(prefixSize);
+    const expectedRoute = start.modelProtocol === "chat-completions" ? chatModelURL : responsesModelURL;
     try {
       for await (const data of io.stdout) {
         if (ended) return;
@@ -378,17 +479,27 @@ export async function connectOpenCodeSdkWorker(
         let from = 0;
         while (from < data.length) {
           const end = data.indexOf(10, from), to = end < 0 ? data.length : end;
+          const prior = size;
           size += to - from;
-          if (size > maxFrame || parts.length >= 8192) throw wireIssue("acpProtocol");
+          if (prior < prefixSize)
+            data.copy(prefix, prior, from, from + Math.min(prefixSize - prior, to - from));
+          if (size > maxFrame && !largeModel) {
+            const header = prefix.toString("ascii");
+            const id = /^\{"type":"fetch","id":"fetch_[0-9]+",/.exec(header);
+            if (!start.direct || !id || !header.startsWith('"url":' + JSON.stringify(expectedRoute) + ',"method":"POST",', id[0].length))
+              throw wireIssue("acpProtocol");
+            largeModel = true;
+          }
+          if (size > nativeImageRequestLimit + maxFrame || parts.length >= 8192) throw wireIssue("acpProtocol");
           parts.push(data.subarray(from, to));
           from = to + 1;
           if (end >= 0) {
             frame(Buffer.concat(parts, size));
-            parts = []; size = 0;
+            parts = []; size = 0; largeModel = false;
           }
         }
       }
-      if (!closeReady) fail(wireIssue(size ? "acpProtocol" : "acpTransport"));
+      if (!closeReady || liveJobs.size || [...stops.values()].length) fail(wireIssue(size ? "acpProtocol" : "acpTransport"));
     } catch (error) {
       fail(error instanceof OpenCodeTurnError ? error : wireIssue("acpTransport"));
     }
@@ -396,6 +507,22 @@ export async function connectOpenCodeSdkWorker(
   try {
     await send(start);
     const bound = await startup.promise;
+    const steer:OpenCodeSteer = async (messageId, content, onAdmission) => {
+        if (!id.safeParse(messageId).success || !validPromptParts(content,start.direct===true))
+          throw wireIssue("acpProtocol");
+        const body=JSON.stringify(content), previous=steers.get(messageId);
+        if (previous) {
+          if(previous.body!==body) throw wireIssue("acpProtocol");
+          return previous.ack.promise;
+        }
+        if (!current || !usable(current)) return "idle";
+        const ack=deferred<"accepted"|"idle">();
+        steers.set(messageId,{ack,body,onAdmission});
+        try { await send({type:"steer",sessionId:bound,id:messageId,content}); }
+        catch(error){ ack.reject(error); }
+        return ack.promise;
+      };
+
     return {
       sessionId: bound,
       async prompt(content: ContentBlock[], callbacks?: Callbacks) {
@@ -404,15 +531,17 @@ export async function connectOpenCodeSdkWorker(
         promptUsed = true;
         const turn: Turn = {
           callbacks, output: deferred<OpenCodeSdkPromptResponse>(), abort: new AbortController(),
-          approvalIds: new Set<string>(), permissions: new Set<string>(),
+          approvalIds: new Set<string>(), permissions: new Set<string>(), allowedShellCalls:new Set(),
           workspaceCalls: new Map(), skillCalls: new Map(), cancelled:false, userDeclined:false,
         };
         current = turn;
         try {
           await send({ type:"prompt", content });
+          callbacks?.onSteerReady?.(steer);
           return await turn.output.promise;
         } finally { turn.abort.abort(); }
       },
+      steer,
       async cancel() {
         if (!current || current.cancelled || ended) return;
         current.cancelled = true;
@@ -424,7 +553,7 @@ export async function connectOpenCodeSdkWorker(
         capturing = deferred<void>();
         await send({ type:"checkpoint" });
         const timeout = setTimeout(() => fail(wireIssue("checkpoint")), 15_000).unref();
-        try { await capturing.promise; }
+        try { await capturing.promise; return jobSnapshot; }
         finally { clearTimeout(timeout); }
       },
     };

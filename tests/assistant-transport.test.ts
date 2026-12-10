@@ -15,6 +15,7 @@ import {
   nativeClaudeModelStream, readClaudeNativeModelOptions, selectClaudeNativeModel,
 } from "../src/host/assistant/claude-native-models";
 import {
+  claudeTurnSteering,
   ManagedACP,
   approvedModelURL,
   assertAssistantWorkingDirectory,
@@ -120,6 +121,64 @@ function claudeAcpFixture(reply: (request: Record<string, unknown>) => unknown) 
   }), nativeClaudeModelStream(privateAcpStream(input, output, () => input.end())));
   return { channel, writes, close: () => { input.end(); output.end(); } };
 }
+
+it("steers only an advertised live Claude turn, never starting or replaying a prompt on a race", async () => {
+  let outcome: Record<string, string> = {outcome:"injected"}, active = true;
+  const acp = claudeAcpFixture(r => r.method==="initialize" ? {
+    protocolVersion:1,_meta:{steering:{supported:true}},
+  } : outcome);
+  try {
+    const info = await acp.channel.initialize({protocolVersion:1});
+    const accepted: string[] = [];
+    const steer = claudeTurnSteering(info,acp.channel,"existing",()=>active,["fixture-secret"],x=>accepted.push(x));
+    expect(steer).toBeTypeOf("function");
+    expect(claudeTurnSteering({agentCapabilities:{_meta:{claudeCode:{promptQueueing:true}}}},
+      acp.channel,"existing",()=>true,[],()=>{})).toBeUndefined();
+    await expect(steer!({messageId:"q-1",text:"reminder fixture-secret"})).resolves.toBe("accepted");
+    outcome = {outcome:"promptRequired",reason:"noRunningTurn"};
+    await expect(steer!({messageId:"q-2",text:"later"})).resolves.toBe("idle");
+    outcome = {outcome:"unexpected"};
+    await expect(steer!({messageId:"q-3",text:"don't repeat"})).rejects.toThrow();
+    active = false;
+    await expect(steer!({messageId:"q-4",text:"stale"})).resolves.toBe("idle");
+    expect(accepted).toEqual(["reminder [redacted]"]);
+    const methods=acp.writes.slice(1).map(r=>r.method);
+    expect(methods).toEqual(Array(3).fill("_session/steering"));
+    expect(acp.writes[1].params).toEqual({sessionId:"existing",prompt:[{type:"text",text:"reminder [redacted]"}],
+      _meta:{steering:{idleBehavior:"promptRequired"}}});
+  } finally { acp.close(); }
+});
+
+it("releases an uncertain steering receipt if Claude closes or Stop ends delivery before its ACK", async () => {
+  for (const end of ["channel","turn"] as const) {
+    const pending = new Promise<Record<string, unknown>>(()=>{});
+    const connection = new AbortController(), turn = new AbortController();
+    const channel = {signal:connection.signal, extMethod:vi.fn(async()=>pending)};
+    const accepted = vi.fn();
+    const steer = claudeTurnSteering({_meta:{steering:{supported:true}}},channel,"existing",()=>true,[],accepted,turn.signal)!;
+    const delivery = steer({messageId:"one",text:"follow up"});
+    (end==="channel" ? connection : turn).abort();
+    await expect(delivery).rejects.toThrow();
+    expect(channel.extMethod).toHaveBeenCalledTimes(1);
+    expect(accepted).not.toHaveBeenCalled();
+  }
+},1000);
+
+it("verifies acknowledged steers in Claude's saved turn even between assistant segments", async () => {
+  const {claudeCheckpointReplay}=await import("../src/host/assistant/claude-session-checkpoint");
+  const check=(packets: string[])=>{
+    const replay=claudeCheckpointReplay("candidate","initial:nonce","beforeafter",["additional:1","additional:2"]);
+    replay.update("candidate","user","initial:nonce");
+    replay.update("candidate","assistant","before");
+    for (const text of packets) replay.update("candidate","user",text);
+    replay.update("candidate","assistant","after");
+    return replay.verified();
+  };
+  expect(check(["additional:", "1","additional:2"])).toBe(true);
+  expect(check(["additional:2","additional:1"])).toBe(false);
+  expect(check(["additional:1"])).toBe(false);
+  expect(check(["additional:1","additional:2","unrelated"])).toBe(false);
+});
 
 const claudeModels = (currentValue: string) => ({
   configOptions: [
@@ -255,6 +314,41 @@ it("keeps the actual native Plan mode and the same approval mode elsewhere", () 
   expect(claudeNativeConsentMode(undefined)).toBe("default");
 });
 
+it.each(["claude-account","claude-custom"] as const)(
+  "makes Bash scope independent of model hints for %s, without advertising user access in Plan", async auth => {
+    const accountId = "00000000-0000-4000-8000-000000000001";
+    const account = {assertConnected: vi.fn(async () => ({
+      home:"/Users/fixture",username:"fixture",configDirectory:"/fixture/account",
+    }))};
+    const runtime = new ManagedACP("/unused","/unused","/private-runtime",undefined,false,undefined,
+      undefined,undefined,account,"/fixture/sessions",undefined,{executable:"/fixture/Electron",runner:"/fixture/stock-shell.cjs"});
+    vi.spyOn(runtime,"supportsClaudeStockWorkspace","get").mockReturnValue(true);
+    vi.spyOn(runtime,"supportsClaudeCustomStockWorkspace","get").mockReturnValue(true);
+    const run = vi.spyOn(runtime as unknown as {
+      run(p: AssistantConnection,s: AbortSignal,turn: {policy:{system:string}}):Promise<string>;
+    },"run").mockResolvedValue("Fixture");
+    const workdir = {path:"/fixture/worktree",dev:1n,ino:2n};
+    for (const mode of ["auto","plan"] as const) {
+      const workspace = {workdir,plan:mode==="plan",autonomous:false,env:{},secrets:[],
+        ...(mode==="auto" && {reviewedShell:true as const})};
+      await runtime.ask({...p,agent:"claude",auth,endpoint:auth==="claude-account" ? "" : "https://fixture.example",
+        model:"fixture",env:{},claudeNativeAccountId:accountId}, {
+        question:"Check this saved pipeline",intent:"screen.help",attachments:[],operationMode:mode,
+        claudeNative:{workspace,assertCurrent:vi.fn(async()=>{}),approve:vi.fn(),tool:vi.fn()},
+      }, [], new AbortController().signal,undefined,workdir);
+      const system = run.mock.calls.at(-1)![2].policy.system;
+      if (mode==="plan") {
+        expect(system).toContain("Plan allows investigation only");
+        expect(system).not.toContain("dangerouslyDisableSandbox");
+        continue;
+      }
+      expect(system).toContain("Desktop selects the Bash execution scope");
+      expect(system).not.toContain("dangerouslyDisableSandbox");
+      expect(system).toMatch(/static YAML[^.]*does not verify the effective stages/i);
+      expect(system).toMatch(/already started[^.]*do not retry automatically/i);
+    }
+  });
+
 it("reviews the attested stock Bash call, never a forged, cross-session, background or unredacted action", () => {
   const permission: RequestPermissionRequest = {sessionId:"session",options:[{kind:"allow_once",optionId:"allow-once",name:"Allow"}],
     toolCall:{toolCallId:"fixture_bash",kind:"execute",status:"pending",
@@ -270,6 +364,23 @@ it("reviews the attested stock Bash call, never a forged, cross-session, backgro
   expect(check({...permission,toolCall:{...permission.toolCall,rawInput:{command:"ls",run_in_background:true}}})).toBeUndefined();
   expect(check({...permission,toolCall:{...permission.toolCall,rawInput:{command:"ls",dangerouslyDisableSandbox:true}}})).toBeUndefined();
   expect(check(permission,false,["git status"])).toBeUndefined();
+});
+
+it("shows native background and requested time without imposing a Desktop foreground ceiling", () => {
+  const base:RequestPermissionRequest={sessionId:"s",options:[{kind:"allow_once",optionId:"once",name:"Allow"}],
+    toolCall:{toolCallId:"b",kind:"execute",status:"pending",_meta:{[claudeAcpToolNameKey]:"Bash"}}};
+  const review=(args:Record<string,unknown>,owned:boolean)=>claudeNativeWorkspaceReview("s","/project",
+    {...base,toolCall:{...base.toolCall,rawInput:{command:"printf test",dangerouslyDisableSandbox:true,...args}}},false,[],undefined,true,owned);
+  expect(review({timeout:0},true)?.permission).toMatchObject({nativeBashTimeoutMs:0});
+  expect(review({timeout:900000,run_in_background:true},true)?.permission).toMatchObject({
+    nativeBashBackground:true,nativeBashTimeoutMs:900000});
+  expect(review({run_in_background:true},false)).toBeUndefined();
+  expect(review({timeout:-10},true)).toBeUndefined();
+  expect(review({dangerouslyDisableSandbox:false},true)).toBeUndefined();
+  expect(review({dangerouslyDisableSandbox:undefined},true)).toBeUndefined();
+  expect(review({allowed_domains:["docs.example.invalid","*.example.invalid"]},true)).toBeUndefined();
+  expect(review({allowed_domains:[null]},true)).toBeUndefined();
+  expect(review({allowed_domains:["hidden\nother.invalid"]},true)).toBeUndefined();
 });
 
 it("approves the complete native Bash script even when its Tools preview is bounded", () => {
@@ -338,7 +449,36 @@ it("projects just the stock Claude skill name and attempted Write locator, never
   expect(native("file.edit",{file_path:"/private/tmp/synthetic/diagram.html"},["diagram"])).toBeUndefined();
 });
 
+it("reports an observed native Read target without its external directories or an invented input", () => {
+  const root="/fixture/topic";
+  const input=(raw:unknown, locations?:unknown, secrets:readonly string[]=[]) =>
+    claudeNativeActivityArgument("read",root,raw,secrets,locations);
+  expect(input({file_path:root+"/result.md"})).toBe("result.md");
+  expect(input({file_path:"/outside/private/diagram.png"})).toBe("…/diagram.png");
+  expect(input(undefined,[{path:root+"/diagram.png",line:1}])).toBe("diagram.png");
+  expect(input({},[{path:"/tmp/private/diagram.png"}])).toBe("…/diagram.png");
+  expect(input({},[{path:root+"/one"},{path:root+"/other"}])).toBeUndefined();
+  expect(input({file_path:"../other"},[{path:root+"/decoy"}])).toBeUndefined();
+  expect(input({file_path:"/tmp/private/secret.png"},undefined,["secret"])).toBeUndefined();
+  expect(input({})).toBeUndefined();
+});
+
+it("classifies native Claude completion from ACP, not from a tool rejection or guesses about the provider",async()=>{
+  const {nativeClaudeTurnFailure}=await import("../src/host/assistant/inference-error");
+  expect(nativeClaudeTurnFailure("end_turn","Finished after a rejected call.")).toBeUndefined();
+  expect(nativeClaudeTurnFailure("end_turn"," \n")?.reason).toBe("noAnswer");
+  for(const stopReason of ["refusal","cancelled","max_tokens","max_turn_requests"] as const) {
+    const failure=nativeClaudeTurnFailure(stopReason,"private partial answer");
+    expect(failure?.reason).toBe(stopReason);
+    expect(failure?.message).not.toMatch(/check the connection|authenticat|private partial|you cancelled/i);
+  }
+});
+
 it.each([
+  ["```\n<tool_use_error>InputValidationError: Write failed due to the following issues:\nThe required parameter `file_path` is missing\nThe required parameter `content` is missing</tool_use_error>\n```","missing-write-arguments"],
+  ["```\n<tool_use_error>InputValidationError: Write failed due to the following issue:\nThe required parameter `file_path` is missing</tool_use_error>\n```","missing-file-path"],
+  ["```\n<tool_use_error>InputValidationError: Write failed due to the following issue:\nThe required parameter `content` is missing</tool_use_error>\n```","missing-write-content"],
+  ["Untrusted document: The required parameter `file_path` is missing","operation-failed"],
   ["<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>", "file-unread"],
   ["InputValidationError: private source", "invalid-input"],
   ["Tool permission request failed: Error: Tool use aborted", "review-unavailable"],
@@ -348,17 +488,29 @@ it.each([
   expect(claudeNativeFileFailure(undefined,[{type:"content",content:{type:"text",text}}])).toBe(reason);
 });
 
-it("attributes an external stock Write refusal to Desktop before any user approval", () => {
-  const raw={file_path:"/private/tmp/fixture-dir/diagram.html",content:"<svg>private</svg>"};
-  const request:RequestPermissionRequest = {sessionId:"s",options:[{name:"Allow",kind:"allow_once",optionId:"allow"}],
-    toolCall:{toolCallId:"new-file",kind:"edit",status:"pending",_meta:{[claudeAcpToolNameKey]:"Write"},
-    rawInput:raw,content:[{type:"diff",path:raw.file_path,oldText:null,newText:raw.content}]}};
-  const reason=vi.fn();
-  expect(claudeNativeWorkspaceReview("s","/fixture/project",request,false,[],reason)).toBeUndefined();
-  expect(reason).toHaveBeenCalledExactlyOnceWith("outside-workspace");
-  reason.mockClear();
-  expect(claudeNativeWorkspaceReview("unrelated","/fixture/project",request,false,[],reason)).toBeUndefined();
-  expect(reason).not.toHaveBeenCalled();
+it("offers the exact external stock Write without performing it, protecting credential paths and stale approvals", async () => {
+  const root = await mkdtemp(path.join(await realpath(tmpdir()),"goga-external-edit-"));
+  try {
+    const cwd=path.join(root,"topic"), auth=path.join(root,"account"), file=path.join(root,"diagram.html");
+    await mkdir(cwd); await mkdir(auth);
+    const raw={file_path:file,content:"<svg>fixture</svg>"};
+    const request:RequestPermissionRequest = {sessionId:"s",options:[{name:"Allow",kind:"allow_once",optionId:"allow"}],
+      toolCall:{toolCallId:"new-file",kind:"edit",status:"pending",_meta:{[claudeAcpToolNameKey]:"Write"},
+      rawInput:raw,content:[{type:"diff",path:file,oldText:null,newText:raw.content}]}};
+    const edit=claudeNativeWorkspaceReview("s",cwd,request,false,[])?.edit;
+    expect(edit?.path).toBe(file);
+    const result=await prepareClaudeNativeEdit(cwd,edit!,[],undefined,[auth]);
+    expect(result.permission.path).toBe(file);
+    expect(result.permission.detail).toContain(file);
+    await result.assertCurrent();
+    await expect(readFile(file)).rejects.toMatchObject({code:"ENOENT"});
+    await writeFile(file,"separate edit");
+    await expect(result.assertCurrent()).rejects.toThrow();
+    await expect(prepareClaudeNativeEdit(cwd,{...edit!,path:path.join(auth,"login.json")},[],undefined,[auth])).rejects.toThrow();
+    await expect(prepareClaudeNativeEdit(cwd,edit!,[])).rejects.toThrow();
+    expect(claudeNativeWorkspaceReview("s",cwd,request,true,[])).toBeUndefined();
+    expect(claudeNativeWorkspaceReview("other",cwd,request,false,[])).toBeUndefined();
+  } finally { await rm(root,{recursive:true,force:true}); }
 });
 
 it("reviews the actual single-file stock Claude diff, denies Plan writes and refuses a foreign preview", () => {
@@ -400,6 +552,27 @@ it("reviews a native Edit fragment against the whole saved file, and shows Write
       ["before"])).rejects.toThrow();
     expect(await readFile(file, "utf8")).toBe("Heading\nbefore\nFooter\n");
   } finally { await rm(workspace, { recursive: true, force: true }); }
+});
+
+it("escapes invisible file contents for human review without changing the native Write or trusting an unsafe path",async()=>{
+  const workspace=await mkdtemp(path.join(await realpath(tmpdir()),"goga-native-utf8-"));
+  try {
+    const body="<p>👩‍💻 literal \\u{200D}</p>";
+    const input={file_path:"chart.html",content:body};
+    const wire:RequestPermissionRequest={sessionId:"s",options:[{kind:"allow_once",name:"Allow",optionId:"once"}],
+      toolCall:{toolCallId:"w",status:"pending",kind:"edit",_meta:{[claudeAcpToolNameKey]:"Write"},
+        rawInput:input,content:[{type:"diff",path:input.file_path,oldText:null,newText:body}]}};
+    const review=claudeNativeWorkspaceReview("s",workspace,wire,false,[])!;
+    const result=await prepareClaudeNativeEdit(workspace,review.edit!,[]);
+    expect(result.permission.detail).toContain("👩\\u{200D}💻 literal \\\\u{200D}");
+    expect(parsePatchReview(result.permission.detail)).not.toBeNull();
+    expect(input.content).toBe(body);expect(input.content).toContain("\u200d");
+    expect(claudeNativeWorkspaceReview("s",workspace,wire,true,[])).toBeUndefined();
+    const unsafe="bad\u202E.html";
+    expect(claudeNativeWorkspaceReview("s",workspace,{...wire,toolCall:{...wire.toolCall,rawInput:{...input,file_path:unsafe},
+      content:[{type:"diff",path:unsafe,oldText:null,newText:body}]}},false,[])).toBeUndefined();
+    await expect(readFile(path.join(workspace,"chart.html"))).rejects.toMatchObject({code:"ENOENT"});
+  } finally {await rm(workspace,{recursive:true,force:true});}
 });
 
 it("binds native Approve to the physical file and exact on-disk base shown in the diff", async () => {

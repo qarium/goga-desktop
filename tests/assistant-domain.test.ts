@@ -12,6 +12,7 @@ import {
 } from "../src/host/assistant/domain";
 import type { ScopeRef } from "../src/shared/context";
 import { assistantExecutor } from "../src/host/assistant/tools";
+import { AssistantToolLedger } from "../src/host/assistant/turn-tool-activity";
 import { assistantTransportTurnPolicy, encodeAssistantACPPrompt } from "../src/host/assistant/transport";
 import { createDeferredActionExecutor } from "../src/host/assistant/deferred-actions";
 import { createToolServer } from "../src/host/assistant/tool-server";
@@ -2270,6 +2271,52 @@ it("keeps safe native file outcomes and qualified skill names after reopening, n
     expect(JSON.parse(rows[3].receipt!)).toEqual({operation:"file.edit",path:"docs/diagram.html",completed:true});
     expect(JSON.stringify(rows)).not.toMatch(/PRIVATE|private\/tmp/);
   } finally {domain.dispose();}
+});
+
+it("persists a native job exit during final ownership verification, not the old running snapshot", async () => {
+  const scope = copy("native-job-race");
+  const { dev, ino } = await lstat(dir, { bigint: true });
+  let resolveJob!: (r: {state:"failed";exitCode:number;output:string})=>void;
+  const result = new Promise<{state:"failed";exitCode:number;output:string}>(r=>{resolveJob=r;});
+  let reached!: ()=>void, release!: ()=>void;
+  const atVerification = new Promise<void>(r=>{reached=r;});
+  const resume = new Promise<void>(r=>{release=r;});
+  let modelReturned=false, pauseOwner=false;
+  const original=AssistantToolLedger.prototype.settleRunning;
+  const finish=vi.spyOn(AssistantToolLedger.prototype,"settleRunning").mockImplementation(function(this:AssistantToolLedger,state) {
+    original.call(this,state);
+    if(modelReturned) pauseOwner=true;
+  });
+  const owner=async()=>{
+    if(pauseOwner){pauseOwner=false;reached();await resume;}
+    return "native-job-race";
+  };
+  const ask=vi.fn<AgentTransport["ask"]>(async(_profile,wire)=>{
+    const native=wire.claudeNative!;
+    native.tool({toolCallId:"job-call",name:"bash",state:"running",argument:"fixture"});
+    native.backgroundTask!({id:"job",toolCallId:"job-call",result,stop:async()=>false});
+    native.tool({toolCallId:"job-call",name:"bash",state:"completed"});
+    modelReturned=true;
+    return "Started.";
+  });
+  const domain=new AssistantDomain(dir,crypto,owner,{
+    ask,supportsClaudeCustomStockWorkspace:true,supportsUserQuestions:true,probe:async()=>({available:true,message:"ok"}),
+  },undefined,undefined,undefined,undefined,async()=>({path:dir,dev,ino}),undefined,
+  {prepare:vi.fn(),execute:vi.fn()},undefined,undefined,undefined,{shell:async()=>({env:{},secrets:[]}),demo:async()=>undefined});
+  let send:Promise<AssistantChat>|undefined;
+  try {
+    const profile=await domain.saveConnection(customClaude),chat=await domain.open(scope,profile.id);
+    send=domain.send(chat.handle,chat.generation,input("Start the fixture."));
+    await Promise.race([atVerification,send.then(()=>{throw Error("No final ownership check");})]);
+    const expected={state:"failed",exitCode:37,output:"fixture-result"} as const;
+    resolveJob(expected);
+    await vi.waitFor(async()=>expect(await domain.backgroundTasks(chat.handle,chat.generation)).toEqual([expect.objectContaining(expected)]));
+    release();
+    await send;
+    const saved=await domain.open(scope,profile.id);
+    expect(saved.messages.at(-1)?.toolActivity?.[0].background).toMatchObject(expected);
+    expect(ask).toHaveBeenCalledTimes(1);
+  } finally {release();await send?.catch(()=>{});finish.mockRestore();domain.dispose();}
 });
 
 it("retains a native Bash failure without inventing its command or exit status", async () => {
@@ -5813,4 +5860,299 @@ it("persists the broker's safe failed pipeline tool reason without inventing a c
   } finally {
     domain.dispose();
   }
+});
+
+it("releases only the selected Qwen model credential in Main and never to a retargeted endpoint", async () => {
+  const d=new AssistantDomain(dir,crypto,async()=>"fixture",{} as AgentTransport);
+  try {
+    const p=await d.saveConnection({...base,env:{OPENAI_API_KEY:"fixture-key-one",UNRELATED:"other-key"}});
+    const a=new AbortController();
+    expect(await d.qwenOpenCodeCredential(p,a.signal)).toBe("fixture-key-one");
+    const p2=await d.saveConnection({...base,id:p.id,name:"Cosmetic change"});
+    expect(p2.providerRevision).toBe(p.providerRevision);
+    const p3=await d.saveConnection({...base,id:p.id,envPatch:{OPENAI_API_KEY:"fixture-key-two"}});
+    expect(p3.providerRevision).not.toBe(p.providerRevision);
+    await expect(d.qwenOpenCodeCredential(p,a.signal)).rejects.toThrow();
+    expect(await d.qwenOpenCodeCredential(p3,a.signal)).toBe("fixture-key-two");
+    const local=await d.saveConnection({...base,id:p.id,endpoint:"http://127.0.0.1:9888/v1"});
+    expect(await d.qwenOpenCodeCredential(local,a.signal)).toBeUndefined();
+    await expect(d.qwenOpenCodeCredential({...local,endpoint:p.endpoint},a.signal)).rejects.toThrow();
+    await expect(d.qwenOpenCodeCredential({...local,model:"other"},a.signal)).rejects.toThrow();
+    a.abort();
+    await expect(d.qwenOpenCodeCredential(local,a.signal)).rejects.toThrow();
+    expect(JSON.stringify(await d.listConnections())).not.toMatch(/fixture-key|other-key/u);
+  } finally {d.dispose();}
+});
+
+it.each([claudeAccount, customClaude])("keeps each simultaneous native $auth read vote after switching to Auto", async connection => {
+  const scope = copy("parallel-reads");
+  const {dev,ino} = await lstat(dir,{bigint:true});
+  const decisions:boolean[]=[];
+  const token=randomUUID();
+  const ask:AgentTransport["ask"]=async (_profile,prompt,_history,signal) => {
+    const grant=(label:string,detail:string,id:string) =>
+      prompt.claudeNative!.approve({label,detail,mutates:false},signal,id);
+    decisions.push(...await Promise.all([grant("read",'{ "file_path": "alpha.txt" }',"read1"),
+      grant("grep",'{ "pattern": "fixture" }',"grep1")]));
+    // In-flight approvals remain human decisions. A subsequent normal read
+    // uses the current Auto preference without consuming either earlier vote.
+    decisions.push(await grant("glob",'{ "pattern": "*.ts" }',"glob1"));
+    return "Checked the recorded files.";
+  };
+  const domain=new AssistantDomain(dir,crypto,async()=>"parallel-reads",{
+    ask,supportsClaudeStockWorkspace:true,supportsClaudeCustomStockWorkspace:true,supportsUserQuestions:true,
+    probe:async()=>({available:true,message:"ok"}),
+  },undefined,undefined,undefined,undefined,async()=>({path:dir,dev,ino}),undefined,
+  {prepare:vi.fn(),execute:vi.fn()},undefined,async()=>true,undefined,
+  {shell:async()=>({env:{},secrets:[]}),demo:async()=>undefined});
+  try {
+    const profile=await domain.saveConnection(connection);
+    const {handle,generation}=await domain.open(scope,profile.id);
+    const done=domain.send(handle,generation,input("Check file and search in parallel."),token);
+    const votes=await vi.waitFor(async()=>{
+      const cards=await domain.permissions(handle,generation);
+      expect(cards.map(c=>c.label).sort()).toEqual(["grep","read"]);
+      return cards;
+    });
+    expect(await domain.setLiveAuto(handle,generation,token,true)).toBe(true);
+    expect((await domain.permissions(handle,generation)).map(c=>c.id)).toEqual(votes.map(c=>c.id));
+    for (const c of votes) await domain.decide(handle,generation,c.id,c.label==="grep");
+    await done;
+    expect(decisions).toEqual([false,true,true]);
+  } finally {domain.dispose();}
+});
+
+it.each([claudeAccount,customClaude])("holds separate simultaneous native $auth Bash approvals without silently denying or sharing a vote", async connection => {
+  const scope=copy("parallel-bash"), {dev,ino}=await lstat(dir,{bigint:true});
+  const decisions:boolean[]=[];
+  const ask:AgentTransport["ask"]=async (_profile,prompt,_history,signal) => {
+    const grant=(name:string)=>prompt.claudeNative!.approve({label:"bash",bashPreview:"command",
+      nativeBashUserScope:true,mutates:true,detail:"Working directory: "+JSON.stringify(dir)+"\n\n"+name},signal,name);
+    decisions.push(...await Promise.all([grant("alpha"),grant("beta")]));
+    return "Both decisions were recorded.";
+  };
+  const domain=new AssistantDomain(dir,crypto,async()=>"parallel-bash",{
+    ask,supportsClaudeStockWorkspace:true,supportsClaudeCustomStockWorkspace:true,supportsUserQuestions:true,
+    probe:async()=>({available:true,message:"ok"}),
+  },undefined,undefined,undefined,undefined,async()=>({path:dir,dev,ino}),undefined,
+  {prepare:vi.fn(),execute:vi.fn()},undefined,async()=>true,undefined,
+  {shell:async()=>({env:{},secrets:[]}),demo:async()=>undefined});
+  try {
+    const profile=await domain.saveConnection(connection);
+    const {handle,generation}=await domain.open(scope,profile.id);
+    const done=domain.send(handle,generation,input("Run the two proposed commands."),randomUUID());
+    void done.catch(()=>{});
+    const cards=await vi.waitFor(async()=>{
+      const result=await domain.permissions(handle,generation);
+      expect(result).toHaveLength(2); return result;
+    });
+    const beta=cards.find(c=>c.detail.endsWith("beta"))!, alpha=cards.find(c=>c.detail.endsWith("alpha"))!;
+    expect(alpha.id).not.toBe(beta.id);
+    await domain.decide(handle,generation,beta.id,true);
+    expect(await domain.permissions(handle,generation)).toMatchObject([{id:alpha.id}]);
+    await domain.decide(handle,generation,alpha.id,false);
+    await done;
+    expect(decisions).toEqual([false,true]);
+  } finally {domain.dispose();}
+});
+
+it.each([claudeAccount,customClaude])("uses the current mode for each native $auth Bash call and never reuses a pending vote", async connection => {
+  const owner="live-bash", scope=copy(owner), {dev,ino}=await lstat(dir,{bigint:true});
+  const runs:string[]=[];
+  const commands=["make first","make check","make third","make fourth"];
+  const domain=new AssistantDomain(dir,crypto,async()=>owner,{
+    ask:async (_profile,prompt,_history,signal) => {
+      expect(prompt.claudeNative!.workspace.reviewedShell).toBe(true);
+      for(const command of commands){
+        const approved=await prompt.claudeNative!.approve({label:"bash",bashPreview:"command",
+          nativeBashUserScope:true,mutates:true,detail:"Working directory: "+JSON.stringify(dir)+"\n\n"+command},signal,command);
+        if(approved) runs.push(command);
+      }
+      return "Completed.";
+    },
+    supportsClaudeStockWorkspace:true,supportsClaudeCustomStockWorkspace:true,supportsUserQuestions:true,
+    probe:async()=>({available:true,message:"ok"}),
+  },undefined,undefined,undefined,undefined,async()=>({path:dir,dev,ino}),undefined,
+  {prepare:vi.fn(),execute:vi.fn()},undefined,async()=>true,undefined,
+  {shell:async()=>({env:{},secrets:[]}),demo:async()=>undefined});
+  try {
+    const profile=await domain.saveConnection(connection);
+    const {handle,generation}=await domain.open(scope,profile.id), token=randomUUID();
+    const sent=domain.send(handle,generation,input("Run each native command"),token);
+    void sent.catch(()=>{});
+    const card=(command:string)=>vi.waitFor(async()=>{
+      const cards=await domain.permissions(handle,generation);
+      expect(cards).toHaveLength(1);
+      expect(cards[0].detail).toContain(command);
+      return cards[0];
+    });
+    const first=await card(commands[0]);
+    expect(first.automatic).toBeUndefined();
+    await domain.setLiveAuto(handle,generation,token,true);
+    expect(await domain.permissions(handle,generation)).toEqual([first]);
+    expect(runs).toEqual([]);
+    await domain.decide(handle,generation,first.id,false);
+    const second=await card(commands[1]);
+    expect(second.automatic).toBe(true); // renderer veto; no user-facing question
+    expect(runs).toEqual([]);
+    await domain.decide(handle,generation,second.id,true);
+    const third=await card(commands[2]);
+    expect(third.automatic).toBe(true);
+    await domain.setLiveAuto(handle,generation,token,false);
+    await expect(domain.decide(handle,generation,third.id,true)).rejects.toThrow();
+    const fresh=await card(commands[2]);
+    expect(fresh.id).not.toBe(third.id);
+    expect(fresh.automatic).toBeUndefined();
+    await domain.decide(handle,generation,fresh.id,true);
+    const fourth=await card(commands[3]);
+    expect(fourth.automatic).toBeUndefined();
+    const stopped=expect(sent).rejects.toThrow();
+    await domain.cancel(handle,generation,token);
+    await stopped;
+    await expect(domain.decide(handle,generation,fourth.id,true)).rejects.toThrow();
+    await expect(domain.decide(handle,generation,fresh.id,true)).rejects.toThrow();
+    expect(runs).toEqual([commands[1],commands[2]]);
+  } finally {domain.dispose();}
+});
+
+it.each([claudeAccount,customClaude])("never promotes an automatic $auth file ticket to a human decision without the real diff", async connection=>{
+  const owner="lazy-file-diff", scope=copy(owner), {dev,ino}=await lstat(dir,{bigint:true});
+  const base={label:"file.edit",nativePatch:true as const,path:"diagram.html",detail:"diagram.html",mutates:true};
+  const manual=vi.fn(()=>({...base,detail:'["diagram.html"]\n\n--- /dev/null\n+++ diagram.html\n@@ -0,0 +1,1 @@\n+diagram'}));
+  const results:boolean[]=[];
+  const domain=new AssistantDomain(dir,crypto,async()=>owner,{
+    ask:async (_p,wire,_history,signal)=>{
+      results.push(await wire.claudeNative!.approve(base,signal,"first",manual));
+      results.push(await wire.claudeNative!.approve(base,signal,"second",manual));
+      return "Done.";
+    },
+    supportsClaudeStockWorkspace:true,supportsClaudeCustomStockWorkspace:true,supportsUserQuestions:true,
+    probe:async()=>({available:true,message:"ok"}),
+  },undefined,undefined,undefined,undefined,async()=>({path:dir,dev,ino}),undefined,
+    {prepare:vi.fn(),execute:vi.fn()},undefined,async()=>true,undefined,
+    {shell:async()=>({env:{},secrets:[]}),demo:async()=>undefined});
+  try{
+    const p=await domain.saveConnection(connection), {handle,generation}=await domain.open(scope,p.id), token=randomUUID();
+    const done=domain.send(handle,generation,{...input("Write a diagram"),operationMode:"auto"},token);
+    void done.catch(()=>{});
+    const card=(skip?:string)=>vi.waitFor(async()=>{
+      const cards=await domain.permissions(handle,generation); expect(cards).toHaveLength(1);
+      expect(cards[0].id).not.toBe(skip); return cards[0];
+    });
+    const first=await card(); expect(first.automatic).toBe(true); expect(manual).not.toHaveBeenCalled();
+    await domain.decide(handle,generation,first.id,false); // veto from an unsaved editor
+    const second=await card(first.id);expect(second.automatic).toBe(true);
+    expect(await domain.setLiveAuto(handle,generation,token,false)).toBe(true);
+    const human=await card(second.id); expect(human.automatic).toBeUndefined();
+    expect(human.detail).toContain("+diagram");expect(manual).toHaveBeenCalledOnce();
+    await expect(domain.decide(handle,generation,second.id,true)).rejects.toThrow();
+    await domain.decide(handle,generation,human.id,true);await done;
+    expect(results).toEqual([false,true]);
+  }finally{domain.dispose();}
+});
+
+it.each([claudeAccount, customClaude])("delivers a follow-up once inside the active $auth turn and keeps it on reopen", async connection => {
+  const {dev,ino} = await lstat(dir, {bigint:true});
+  const secret = "secret-steering-marker";
+  let release!:()=>void;
+  const gate = new Promise<void>(r=>{release=r});
+  const delivered = vi.fn(async (_message:{messageId:string;text:string}) => "accepted" as const);
+  const ask = vi.fn<AgentTransport["ask"]>(async (_p, wire) => {
+    wire.onSteerReady!(delivered);
+    await gate;
+    return "one final answer";
+  });
+  const domain = new AssistantDomain(dir,crypto,async () => "steer-owner", {
+    ask,supportsClaudeStockWorkspace:true,supportsClaudeCustomStockWorkspace:true,probe:async()=>({available:true,message:"ok"}),
+  },undefined,undefined,undefined,undefined,async()=>({path:dir,dev,ino}),undefined,
+  {prepare:vi.fn(),execute:vi.fn()},undefined,async()=>true,undefined,{
+    shell:async()=>({env:{},secrets:[secret]}),demo:async()=>undefined
+  });
+  const scope = copy("steer-owner");
+  try {
+    const conn=await domain.saveConnection(connection);
+    const {handle,generation}=await domain.open(scope,conn.id);
+    const token=randomUUID(), messageId=randomUUID();
+    const turn=domain.send(handle,generation,input("initial"),token);
+    const p={...input("step two " + secret),attachments:[{kind:"fragment",title:"notes",text:"use this evidence"}]};
+    const send=()=>domain.steer(handle,generation,token,messageId,p);
+    try {
+      expect(await domain.steer(handle,generation,randomUUID(),randomUUID(),p)).toBe("idle");
+      expect(await Promise.all([send(),send()])).toEqual(["accepted","accepted"]);
+      expect(delivered).toHaveBeenCalledTimes(1);
+      expect(delivered.mock.calls[0][0].text).toContain("step two");
+      expect(delivered.mock.calls[0][0].text).toContain("use this evidence");
+      expect(delivered.mock.calls[0][0].text).not.toContain(secret);
+    } finally { release(); await turn; }
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect((await domain.open(scope,conn.id)).messages).toMatchObject([
+      {role:"user",text:"initial",followUps:[{id:messageId,text:"step two [redacted]"}]},
+      {role:"assistant",text:"one final answer"}
+    ]);
+    expect(await domain.steer(handle,generation,token,randomUUID(),p)).toBe("idle");
+  } finally {release();domain.dispose();}
+});
+
+it("settles early input, a racing final answer, and uncertain delivery without starting or replaying a turn", async () => {
+  const {LiveFollowUps} = await import("../src/host/assistant/live-follow-ups");
+  const endedBeforeStart = new LiveFollowUps<string>();
+  const early = endedBeforeStart.submit("first","early");
+  await endedBeforeStart.finish();
+  expect(await early).toBe("idle");
+
+  let accept!:()=>void;
+  const delivery = new Promise<void>(r=>{accept=r});
+  const input = new LiveFollowUps<string>();
+  const native = vi.fn(async (id:string)=>{await delivery; if(id==="lost") throw Error("no receipt"); return "accepted" as const;});
+  const first = input.submit("first","keep this"), duplicate=input.submit("first","keep this");
+  input.bind(native);
+  await vi.waitFor(()=>expect(native).toHaveBeenCalledTimes(1));
+  await expect(input.submit("first","different")).rejects.toThrow();
+  const next=input.submit("next","too late");
+  let closed=false;
+  const final = input.finish().then(()=>{closed=true});
+  await Promise.resolve();
+  expect(closed).toBe(false);
+  accept();
+  expect(await Promise.all([first,duplicate,next])).toEqual(["accepted","accepted","idle"]);
+  await final;
+  expect(native).toHaveBeenCalledTimes(1);
+  const lost=new LiveFollowUps<string>();
+  lost.bind(native);
+  await expect(lost.submit("lost","help")).rejects.toThrow("no receipt");
+  await expect(lost.submit("lost","help")).rejects.toThrow("no receipt");
+  await lost.finish();
+  expect(native).toHaveBeenCalledTimes(2);
+});
+
+it.each(["endpointAuth", "localImage", "noAnswer", "runtimeClosed", "runtimeLimit", "runtimeStream"] as const)("saves the Claude turn failure %s with its original tool outcome, without retrying", async reason => {
+  const cancelled = reason==="noAnswer" || reason.startsWith("runtime");
+  const scope = copy("native-failed-turn");
+  const { dev, ino } = await lstat(dir, { bigint:true });
+  const {ClaudeTurnFailure} = await import("../src/host/assistant/inference-error");
+  const ask = vi.fn<AgentTransport["ask"]>(async (_profile,wire) => {
+    wire.claudeNative!.tool(cancelled ? {toolCallId:"declined",name:"bash",state:"cancelled"}
+      : {toolCallId:"already-executed",name:"bash",state:"completed",exitCode:0,result:"fixture output"});
+    wire.claudeNative!.tool({toolCallId:"read-pending",name:"read",state:"running",argument:"figure.png"});
+    throw new ClaudeTurnFailure(reason);
+  });
+  const domain = new AssistantDomain(dir,crypto,async () => "native-failed-turn", {
+    ask,supportsClaudeCustomStockWorkspace:true,supportsUserQuestions:true,probe:async () => ({available:true,message:"ok"}),
+  },undefined,undefined,undefined,undefined,async () => ({path:dir,dev,ino}),undefined,
+  {prepare:vi.fn(),execute:vi.fn()},undefined,undefined,undefined,{shell:async () => ({env:{},secrets:[]}),demo:async () => undefined});
+  try {
+    const connection=await domain.saveConnection(customClaude);
+    const chat=await domain.open(scope,connection.id);
+    const reply=await domain.send(chat.handle,chat.generation,input("Show the test page"));
+    for (const view of [reply,await domain.open(scope,connection.id)]) {
+      expect(view.messages).toHaveLength(2);
+      expect(view.messages[1]).toMatchObject({role:"assistant",text:new ClaudeTurnFailure(reason).message,
+        claudeFailure:reason,toolActivity:[{name:"bash",state:cancelled?"cancelled":"completed"},
+          {name:"read",state:"unknown",argument:"figure.png"}]});
+      if(reason==="noAnswer") expect(view.messages[1].text).toBe((await import("../src/shared/i18n")).t("assistantHost.claudeStop.noAnswer"));
+      expect(view.retry).toBeUndefined();
+      expect(view.recovery).toBeUndefined();
+    }
+    expect(ask).toHaveBeenCalledTimes(1);
+  } finally {domain.dispose();}
 });

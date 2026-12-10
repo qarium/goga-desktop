@@ -828,7 +828,7 @@ test("keeps the native prompt editable when startup failed before the host saved
   ));
 });
 
-const beforeStart = "OpenCode couldn’t start. Check that Docker Desktop is running, then retry.";
+const beforeStart = "OpenCode couldn’t start. Check the selected connection in Assistant settings, then try again.";
 const interrupted = "Connection lost. Earlier actions will not be repeated automatically.";
 const userQuestion = { role: "user", text: "The original request" } as const;
 const completedActivity = [{ id: 1, name: "Bash", state: "completed" as const }];
@@ -998,7 +998,7 @@ test("shows the specific native failure once with safe model metadata and preser
   fireEvent.click(screen.getByRole("button", { name: "Include selection" }));
   const alert = await screen.findByRole("alert");
   const row = within(alert.closest("article")!);
-  expect(alert.textContent).toContain("ChatGPT rejected the request because the usage limit was reached.");
+  expect(alert.textContent).toContain("The model server rejected the request because the usage limit was reached.");
   expect(alert.textContent).toContain("HTTP 429 · Model request 2 · Reference: " + requestId);
   expect(alert.textContent).toContain("Earlier actions will not be repeated automatically.");
   expect(screen.queryByText(/Connection lost/)).toBeNull();
@@ -1337,7 +1337,7 @@ test("refreshes an already stale native chat on Clear without retrying a destruc
   expect(api.send).toHaveBeenCalledExactlyOnceWith("chat", 1, expect.objectContaining({ question: "Do not lose this draft" }));
 });
 
-test("an ACP failure shows the verified ChatGPT stage in the affected reply and offers a draft, not automatic replay", async () => {
+test("an ACP failure shows the verified model request stage in the affected reply and offers a draft, not automatic replay", async () => {
   const api = show(true, [userQuestion, {
     role: "assistant", text: "", nativeInterruption: "disconnected",
     nativeIssue: { kind: "acpRequest", modelPhase: "completed", round: 2 },
@@ -1345,7 +1345,7 @@ test("an ACP failure shows the verified ChatGPT stage in the affected reply and 
   fireEvent.click(screen.getByRole("button", { name: "Include selection" }));
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toContain("OpenCode rejected the assistant request.");
-  expect(alert.textContent).toContain("Desktop received a complete ChatGPT response");
+  expect(alert.textContent).toContain("Desktop received a complete model response");
   expect(alert.textContent).toContain("Model request 2");
   expect(screen.queryByRole("button", { name: "Retry request" })).toBeNull();
   fireEvent.click(within(alert.closest("article")!).getByRole("button", { name: "Use as draft" }));
@@ -1400,7 +1400,7 @@ test.each([
   ].join("\n");
   const api = show(true, [], undefined, true);
   api.permissions.mockResolvedValue([{
-    id: "bash-review", label, mutates, detail: "Working directory: " + JSON.stringify(directory) + "\n\n" + command,
+    id: "bash-review", label, mutates, detail: "Working directory: " + JSON.stringify(directory) + (label === "stock_exec" ? '\nShell options: {"timeout":250001,"background":false}' : "") + "\n\n" + command,
   }]);
   let finish!: () => void;
   api.send.mockImplementationOnce(async () => {
@@ -1415,6 +1415,10 @@ test.each([
     const heading = await screen.findByRole("heading", { name: "Run Bash command?" });
     const card = heading.closest<HTMLElement>("section.assistant-approval")!;
     const review = within(card);
+    if (label === "stock_exec") {
+      expect(review.getByText("Requested timeout: 250001 ms")).toBeTruthy();
+      expect(review.getByText("Foreground")).toBeTruthy();
+    } else expect(review.queryByText("Foreground")).toBeNull();
     const folder = review.getByRole("region", { name: "Working directory" });
     expect(within(folder).getByText("…/tools/schema-check")).toBeTruthy();
     const path = within(folder).getByRole("button", { name: "Full path" });

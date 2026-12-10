@@ -105,11 +105,11 @@ it("keeps only one bounded verified receipt per call and freezes it after finish
   const verified = row("workspace_read", { path: "safe.txt", read: true });
   running.record(verified);
   running.record(row("workspace_read", { path: "different.txt", read: true }));
-  tools.cancelRunning();
+  tools.settleRunning("cancelled");
   running.finish("failed");
   running.complete({});
   running.record(row("workspace_read", { path: "stamp.txt", read: true }));
-  tools.cancelRunning();
+  tools.settleRunning("cancelled");
   expect(changed).toHaveBeenCalledTimes(3);
   expect(tools.snapshot()).toEqual([
     { id: 1, name: "workspace_read", state: "cancelled", receipt: verified },
@@ -123,12 +123,12 @@ it("declines user-question and unadmitted operation names, bounds a turn, and re
   for (let index = 0; index < 101; index++) tools.start("git_status");
   expect(tools.snapshot()).toHaveLength(100);
   expect(tools.snapshot().at(-1)?.id).toBe(100);
-  tools.cancelRunning();
+  tools.settleRunning("cancelled");
   expect(tools.snapshot().every(({ state }) => state === "cancelled")).toBe(
     true,
   );
   const unused = new AssistantToolLedger(() => {});
-  unused.cancelRunning();
+  unused.settleRunning("cancelled");
   expect(unused.start("git_status")).toBeUndefined();
 });
 
@@ -180,7 +180,7 @@ it("retains a verified effect produced at interruption without incrementing the 
   call.finish("cancelled");
   call.record(verified);
   call.complete({ replaced: true });
-  tools.cancelRunning();
+  tools.settleRunning("cancelled");
   expect(tools.snapshot()).toEqual([
     { id: 1, name: "workspace_replace", state: "cancelled", receipt: verified },
   ]);

@@ -78,7 +78,8 @@ export async function createDesktopAssistant(deps: DesktopAssistantDependencies)
     diagnostics && createFocusedDesktopDiagnosticReader(diagnostics),
     (id) => nativeClaude.has(id),
     (scope, owner, directory, signal) => service.assistantProjectSecretValues(scope, owner, directory, signal),
-    { shell: (scope, owner, directory, signal) => service.assistantProjectShell(scope, owner, directory, signal),
+    { shell: (scope, owner, directory, signal, observe) => service.assistantProjectShell(scope, owner, directory, signal, observe),
       demo: deps.demoAccess ?? (async () => undefined) },
+    true, // The shared SDK owns Qwen chat. Never execute it via the legacy ACP domain.
   );
 }

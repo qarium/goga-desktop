@@ -1,4 +1,4 @@
-import { useId, type ReactNode, type RefObject } from "react";
+import { Fragment, useId, type ReactNode, type RefObject } from "react";
 import { Trash2, Undo2 } from "lucide-react";
 import type { AssistantMessage } from "../../shared/assistant";
 import { t } from "../../shared/i18n";
@@ -8,6 +8,24 @@ import { ConversationHistory } from "./ConversationHistory";
 import { ToolActivity } from "./ToolReceipt";
 import { QuestionExchangeHistory } from "./UserQuestionCard";
 
+type FollowUp = NonNullable<AssistantMessage["followUps"]>[number];
+export function FollowUpMessages({ messages, badges }: {
+  messages?: AssistantMessage["followUps"];
+  badges?: (message: FollowUp) => ReactNode;
+}) {
+  return messages?.map(message => (
+    <article key={message.id} className="assistant-message user">
+      <header className="assistant-message-heading"><small>{t("assistant.you")}</small></header>
+      <AssistantMarkdown text={message.text} />
+      {badges?.(message)}
+      {message.delivery && <small className="muted" role="status">
+        {t(message.delivery === "waiting" ? "assistant.steerWaiting"
+          : message.delivery === "notDelivered" ? "assistant.steerNotDelivered" : "assistant.steerUnknown")}
+      </small>}
+    </article>
+  ));
+}
+
 /** The grace-period transcript is visible, but its old actions are no longer live. */
 export function PreviousConversation({ messages, atBoundary }: {
   messages: AssistantMessage[];
@@ -16,14 +34,17 @@ export function PreviousConversation({ messages, atBoundary }: {
   return (
     <ConversationHistory messages={messages} atBoundary={atBoundary}>
       {(m, i) => (
-        <article key={i} className={"assistant-message " + m.role}>
-          <header className="assistant-message-heading">
-            <small>{t(m.role === "user" ? "assistant.you" : "assistant.name")}</small>
-          </header>
-          <QuestionExchangeHistory exchanges={m.questionExchanges} />
-          <AssistantMarkdown text={m.text} />
-          <ToolActivity activity={m.toolActivity} receipts={m.receipts} />
-        </article>
+        <Fragment key={i}>
+          <article className={"assistant-message " + m.role}>
+            <header className="assistant-message-heading">
+              <small>{t(m.role === "user" ? "assistant.you" : "assistant.name")}</small>
+            </header>
+            <QuestionExchangeHistory exchanges={m.questionExchanges} />
+            <AssistantMarkdown text={m.text} />
+            <ToolActivity activity={m.toolActivity} receipts={m.receipts} />
+          </article>
+          <FollowUpMessages messages={m.followUps} />
+        </Fragment>
       )}
     </ConversationHistory>
   );

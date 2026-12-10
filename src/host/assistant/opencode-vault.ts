@@ -56,6 +56,10 @@ const desktopError = z.strictObject({
   text: z.string().min(1).refine(value =>
     Buffer.byteLength(value) <= 12 * 1024 && !value.includes("\0") && !hasKnownAssistantCredential(value)),
 });
+const backgroundTaskSchema=z.strictObject({
+  id:z.uuidv4(),state:z.enum(["running","completed","failed","cancelled","unknown"]),
+  exitCode:z.number().int().optional(),output:z.string().refine(s=>Buffer.byteLength(s)<=2048).optional(),truncated:z.literal(true).optional(),
+});
 const toolEvidence = z
   .array(
     z.strictObject({
@@ -64,14 +68,16 @@ const toolEvidence = z
       state: z.enum(["running", "completed", "failed", "cancelled", "unknown"]),
       argument: z.string().max(16_384).optional(),
       receipt: z.string().max(16_384).optional(),
+      background:backgroundTaskSchema.optional(),
     }).refine((tool) => {
+      if(tool.background && tool.name!=="shell") return false;
       if (isAssistantWorkspaceToolName(tool.name))
         return tool.receipt === undefined && (tool.argument === undefined ||
           safeWorkspaceToolArgument(tool.name, tool.argument) !== undefined) &&
-          (tool.state === "completed" || tool.state === "failed" || tool.state === "cancelled");
+          (tool.state === "completed" || tool.state === "failed" || tool.state === "cancelled" || tool.state === "unknown");
       if (tool.name === "skill")
         return isAssistantSkillId(tool.argument) && tool.receipt === undefined &&
-          (tool.state === "completed" || tool.state === "failed" || tool.state === "cancelled");
+          (tool.state === "completed" || tool.state === "failed" || tool.state === "cancelled" || tool.state === "unknown");
       return tool.name !== openCodeDiagnosticsTool ||
         (tool.state === "completed" && tool.argument === undefined && tool.receipt === openCodeDiagnosticsReceipt);
     }),
@@ -155,12 +161,17 @@ export const openCodeNativeContextSchema = z.array(z.union([
   }
   return true;
 });
+export const openCodeFollowUpsSchema=z.array(z.strictObject({
+  id:identifier,text,sentContext:openCodeNativeContextSchema.optional(),attachments:z.tuple([desktopError]).optional(),
+  delivery:z.enum(["waiting","notDelivered","unknown"]).optional(),
+})).refine(items=>new Set(items.map(item=>item.id)).size===items.length);
 const assistantText = z
   .strictObject({
     role: z.enum(["user", "assistant"]),
     text,
     attachments: z.tuple([desktopError]).optional(),
     sentContext: openCodeNativeContextSchema.optional(),
+    followUps:openCodeFollowUpsSchema.optional(),
     nativeInterruption: z
       .enum(["stopped", "disconnected", "interrupted"])
       .optional(),
@@ -178,7 +189,7 @@ const assistantText = z
       ((!message.nativeInterruption && !message.nativeFailure) || message.role === "assistant") &&
       (!message.nativeIssue || (message.role === "assistant" &&
         message.nativeInterruption === "disconnected" && !message.nativeFailure)) &&
-      ((!message.attachments && !message.sentContext) || message.role === "user") &&
+      ((!message.attachments && !message.sentContext && !message.followUps) || message.role === "user") &&
       (!message.questionExchanges || message.role === "assistant"),
   );
 const prepared = z.strictObject({
@@ -582,6 +593,28 @@ function advance(
       throw invalid();
     return { ...state, chat: next, phase: randomUUID() };
   }
+  // Only append a follow-up or settle exactly one admission receipt. Never
+  // allow transcript rewrites via a delivery transition.
+  if (prior.interrupted && next.interrupted && state.phase) {
+    const index=prior.messages.map(m=>m.role).lastIndexOf("user");
+    const before=prior.messages[index], after=next.messages[index], added=after?.followUps?.at(-1);
+    if(before && added && (added.delivery===undefined || added.delivery==="waiting") && !before.followUps?.some(item=>item.id===added.id) &&
+       Buffer.byteLength(JSON.stringify(next))<=userIntentBytes &&
+       same(next,{...prior,messages:prior.messages.map((m,i)=>i===index
+         ? {...m,followUps:[...(m.followUps??[]),added]} : m)}))
+      return {...state,chat:next};
+    const rows=before?.followUps;
+    if(rows && after?.followUps?.length===rows.length) {
+      const j=rows.findIndex((r,n)=>!same(r,after.followUps![n]));
+      const replacement=after.followUps[j], original=rows[j];
+      if(original?.delivery==="waiting" && replacement && replacement.delivery!=="waiting") {
+        const {delivery: _old,...fields}=original;
+        if(same(replacement,{...fields,...(replacement.delivery&&{delivery:replacement.delivery})}) &&
+           same(next,{...prior,messages:prior.messages.map((m,n)=>n===index?
+             {...m,followUps:rows.map((r,k)=>k===j?replacement:r)}:m)})) return {...state,chat:next};
+      }
+    }
+  }
   if (prior.interrupted && !next.interrupted) {
     if (
       !state.phase ||
@@ -761,6 +794,19 @@ export function createOpenCodeVault(
         const { prepared: _, ...tombstoned } = chat;
         return { value: { ...tombstoned, interrupted: true } };
       }),
+    async settleBackground(key,generation,raw){
+      const status=backgroundTaskSchema.parse(raw);
+      if(status.state==="running") throw invalid();
+      return use(key,state=>{
+        const chat=state.chat;
+        if(!chat || state.forgotten || chat.generation!==generation) return {value:false};
+        const rows=chat.messages.flatMap(m=>(m.toolActivity??[]).filter(row=>row.background?.id===status.id));
+        if(rows.length!==1 || rows[0].name!=="shell") return {value:false};
+        if(rows[0].background?.state!=="running") return {value:same(rows[0].background,status)};
+        rows[0].background=status;
+        return {value:true,next:{...state,chat:parseView(chat)}};
+      });
+    },
     save: async (key, snapshot) => {
       const next = parseView(snapshot);
       if (next.diagnosticLane || next.prepared?.diagnosticRef || next.waitingQuestion?.diagnosticRef)
@@ -848,7 +894,11 @@ export function createOpenCodeVault(
           ...old,
           interrupted: false,
           ...(committed && { sessionId: committed.sessionId }),
-          messages: [...prior.messages, ending],
+          // A persisted admission survives a process crash. Without a delivery
+          // receipt, never turn it into either success or a replay instruction.
+          messages: [...prior.messages.map(m=>m.followUps?.some(row=>row.delivery==="waiting")
+            ? {...m,followUps:m.followUps.map(row=>row.delivery==="waiting"?{...row,delivery:"unknown" as const}:row)}
+            : m), ending],
         };
         const size = () => Buffer.byteLength(JSON.stringify(candidate));
         if (size() > chatBytes) {

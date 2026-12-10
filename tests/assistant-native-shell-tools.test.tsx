@@ -5,7 +5,7 @@ import { AssistantApprovalCard } from "../src/renderer/assistant/AssistantApprov
 import { ToolActivity } from "../src/renderer/assistant/ToolReceipt";
 import { setLocale } from "../src/shared/i18n";
 
-test("Tools displays the exact approved native Bash command and its actual exit code", () => {
+test("Tools displays the exact approved native Bash command, captured output and its actual exit code", () => {
   setLocale("en");
   const command = "source ./verify.sh";
   render(
@@ -19,6 +19,7 @@ test("Tools displays the exact approved native Bash command and its actual exit 
           receipt: JSON.stringify({
             operation: "shell",
             exitCode: 7,
+            output: "explanation from the command",
             ignored: "never render this",
           }),
         },
@@ -39,6 +40,7 @@ test("Tools displays the exact approved native Bash command and its actual exit 
   expect(within(row).getByText(command)).toBeTruthy();
   expect(within(row).getByText("Exit code")).toBeTruthy();
   expect(within(row).getByText("7")).toBeTruthy();
+  expect(within(row).getByText("explanation from the command")).toBeTruthy();
   expect(within(row).queryByText("never render this")).toBeNull();
 });
 
@@ -154,6 +156,20 @@ test.each([
   expect(row.textContent).not.toContain("No result was recorded.");
 });
 
+test("explains a Write without the required file path or content instead of implying Tools lost the input", () => {
+  setLocale("en");
+  const panel=render(<ToolActivity activity={[{id:1,name:"file.edit",state:"failed",receipt:JSON.stringify({
+    operation:"file.edit",tool:"Write",reason:"missing-write-arguments",content:"PRIVATE SYNTHETIC FILE",
+  })}]} />);
+  const tools=within(panel.container).getByText("Tools · 1").closest("details")!;
+  tools.open=true; fireEvent(tools,new Event("toggle"));
+  const row=within(tools).getByRole("listitem"), call=row.querySelector("details")!;
+  call.open=true; fireEvent(call,new Event("toggle"));
+  expect(within(row).getByText("Not supplied")).toBeTruthy();
+  expect(within(row).getByText("Write did not run: the file path and content were missing.")).toBeTruthy();
+  expect(row.textContent).not.toMatch(/No input was recorded|PRIVATE SYNTHETIC/);
+});
+
 test("never renders a native file payload as a raw receipt", () => {
   setLocale("en");
   const panel=render(<ToolActivity activity={[{id:1,name:"file.edit",state:"failed",receipt:"DO NOT SHOW RAW DATA"}]} />);
@@ -260,8 +276,20 @@ test.each([
   const tool = row.querySelector("details")!;
   tool.open = true;
   fireEvent(tool, new Event("toggle"));
-  expect(within(row).getByText("No input was recorded.")).toBeTruthy();
+  expect(within(row).getByText(name==="read" ? "No file path was recorded." : "No input was recorded.")).toBeTruthy();
   expect(within(row).queryAllByText(/Tool response|UNEXPECTED PRIVATE OUTPUT|should-not-render/)).toEqual([]);
+});
+
+test("shows a read with an unconfirmed outcome without attributing it to the user", () => {
+  setLocale("en");
+  const panel=render(<ToolActivity activity={[{id:1,name:"read",state:"unknown",argument:"…/diagram.png"}]}/>);
+  const tools=panel.container.querySelector("details")!;
+  tools.open=true;fireEvent(tools,new Event("toggle"));
+  const row=within(tools).getByRole("listitem"), details=row.querySelector("details")!;
+  details.open=true;fireEvent(details,new Event("toggle"));
+  expect(within(row).getByText("…/diagram.png")).toBeTruthy();
+  expect(within(row).getByText("Desktop did not receive a final status for this read.")).toBeTruthy();
+  expect(within(row).queryByText("Cancelled")).toBeNull();
 });
 
 test.each([
@@ -389,4 +417,132 @@ test("shows known inputs and safe outcomes for Desktop workspace tools", () => {
   expect(within(failed).getByText("File not found in this workspace.")).toBeTruthy();
   expect(within(glob).getByText("**/*.yml")).toBeTruthy();
   expect(within(glob).getByText(".goga")).toBeTruthy();
+});
+
+test("background Bash stays one row; Stop uses only the public job ID; exit is not inferred from dispatch",async()=>{
+  setLocale("en");
+  const id="12345678-0000-4000-8000-111111111111", calls:string[]=[];
+  const data={id,state:"running" as const};
+  const rows=[{id:4,name:"shell",state:"completed" as const,argument:"start-service",background:data}];
+  const actions={onStopBackground:async(id:string)=>{calls.push(id);return true;}};
+  const el=render(<ToolActivity activity={rows} backgroundTasks={[data]} {...actions}/>);
+  const pane=within(el.container);
+  const tools=pane.getByText("Tools · 1").closest("details")!; tools.open=true; fireEvent(tools,new Event("toggle"));
+  const detail=pane.getByText("Bash").closest("details")!;detail.open=true;fireEvent(detail,new Event("toggle"));
+  expect(pane.queryByText("Exit code")).toBeNull();
+  await act(async()=>{fireEvent.click(pane.getByRole("button",{name:"Stop command"}));});
+  expect(calls).toEqual([id]);
+  el.rerender(<ToolActivity activity={rows} backgroundTasks={[{id,state:"failed",exitCode:37,output:"native exit"}]} {...actions}/>);
+  expect(pane.getByText("Failed")).toBeTruthy(); expect(pane.getByText("37")).toBeTruthy();
+  expect(pane.getByText("native exit")).toBeTruthy();expect(pane.queryByRole("button",{name:"Stop command"})).toBeNull();
+});
+
+const readFixturePath = "/fixture/topic/.goga/workflows/postmortems:report.yml";
+
+function showReadApproval(detail: string, mutates = false) {
+  const decisions: boolean[] = [];
+  const {container} = render(<AssistantApprovalCard
+    permission={{id:"fixture-read",label:"read",detail,mutates}}
+    scopeLabel="Fixture topic" title="read" stockPatch={false}
+    busy={false} approveDisabled={false} decide={allow => decisions.push(allow)}
+  />);
+  return {container, card:within(container), decisions};
+}
+
+test.each([
+  ["Claude", JSON.stringify({file_path:readFixturePath}, null, 2), "en", "Read this file?"],
+  ["OpenCode", "read\n" + JSON.stringify({path:readFixturePath}), "ru", "Прочитать файл?"],
+] as const)("read approval (%s) shows the filename and exact path without opening raw arguments", (_route, detail, locale, heading) => {
+  setLocale(locale);
+  try {
+    const {container, card, decisions} = showReadApproval(detail);
+    expect(card.getByRole("heading", {name:heading})).toBeTruthy();
+    const name = card.getByText("postmortems:report.yml", {exact:true});
+    expect(name.closest("details")).toBeNull();
+    const fullPath = card.getByText((_s, el) => !!el && el.textContent === readFixturePath &&
+      !Array.from(el.children).some(child => child.textContent === readFixturePath));
+    expect(fullPath.closest("details")).toBeNull();
+    expect(card.queryAllByRole("term")).toHaveLength(0);
+    const raw = container.querySelector("details")!;
+    expect(raw.open).toBe(false);
+    fireEvent.click(raw.querySelector("summary")!);
+    expect(raw.open).toBe(true);
+    expect(within(raw).getByRole("region").textContent).toBe(detail.replace(/^read\n/,""));
+    expect(decisions).toEqual([]);
+  } finally { setLocale("en"); }
+});
+
+test.each(["Approve", "Reject"] as const)("read approval shows requested ranges before %s and keeps the decision unchanged", (action) => {
+  setLocale("en");
+  const {card, container, decisions} = showReadApproval(JSON.stringify({
+    file_path:"/fixture/topic/review.pdf", offset:12, limit:43, pages:"7-9",
+  }));
+  expect(card.getByRole("heading", {name:"Read this file?"})).toBeTruthy();
+  const collapsed = container.cloneNode(true) as HTMLElement;
+  collapsed.querySelectorAll("details").forEach(node => node.remove());
+  for (const value of ["12","43","7-9"]) expect(collapsed.textContent).toContain(value);
+  expect(decisions).toEqual([]);
+  fireEvent.click(card.getByRole("button", {name:action}));
+  expect(decisions).toEqual([action === "Approve"]);
+});
+
+test.each([
+  ["invalid path", '{"file_path":17}', false],
+  ["unrecognized option", '{"file_path":"/fixture/topic/file","newOption":"retain me"}', false],
+  ["malformed JSON", 'read\n{"path":', false],
+  ["mutating request", '{"file_path":"/fixture/topic/file"}', true],
+] as const)("read approval retains the full generic preview for %s", (_reason, detail, mutates) => {
+  setLocale("en");
+  const {card, container} = showReadApproval(detail,mutates);
+  expect(card.getByRole("heading", {name:"Approve this action?"})).toBeTruthy();
+  expect(container.querySelector("pre")?.textContent).toBe(detail);
+});
+
+function showSearchApproval(label: "grep" | "glob",detail:string,mutates=false) {
+  const votes:boolean[]=[];
+  const {container}=render(<AssistantApprovalCard permission={{id:"fixture-search", label, detail, mutates}}
+    scopeLabel="Fixture topic" title={label} stockPatch={false} busy={false} approveDisabled={false}
+    decide={allow=>votes.push(allow)} />);
+  return {container, card:within(container), votes};
+}
+
+test.each([
+  ["Claude Account / Custom", ""],["Codex / Qwen", "grep\n"],
+])("search approval (%s) explains every supplied argument before the decision",(_route,prefix)=>{
+  setLocale("en");
+  const raw=JSON.stringify({pattern:"(?i)agenda",path:"/fixture/topic",output_mode:"files_with_matches",head_limit:100});
+  const {container, card, votes}=showSearchApproval("grep",prefix+raw);
+  expect(card.getByRole("heading",{name:"Search file contents?"})).toBeTruthy();
+  const visible=container.cloneNode(true) as HTMLElement;
+  visible.querySelectorAll("details").forEach(node=>node.remove());
+  for(const text of ["(?i)agenda","/fixture/topic","Matching files","Result limit","100"])
+    expect(visible.textContent).toContain(text);
+  expect(visible.querySelector("pre")).toBeNull();
+  expect(container.querySelector("details pre")?.textContent).toBe(raw);
+  expect(votes).toEqual([]);
+  fireEvent.click(card.getByRole("button",{name:"Reject"}));
+  expect(votes).toEqual([false]);
+});
+
+test.each(["", "glob\n"])("shows the same localized filename search without a raw JSON wall",prefix=>{
+  setLocale("ru");
+  try {
+    const {card,votes,container}=showSearchApproval("glob",prefix+'{"pattern":"**/*.yml","path":".goga"}');
+    expect(card.getByRole("heading",{name:"Найти файлы по маске?"})).toBeTruthy();
+    expect(card.getByText("**/*.yml").closest("details")).toBeNull();
+    expect(container.querySelector("details")?.open).toBe(false);
+    fireEvent.click(card.getByRole("button",{name:"Утвердить"}));expect(votes).toEqual([true]);
+  } finally {setLocale("en");}
+});
+
+test.each([
+  ["grep\n{bad",false],
+  ['glob\n{"pattern":"*.js"}',false],
+  ['{"pattern":"text","unknown":{"nested":true}}',false],
+  ['{"pattern":"text"}',true],
+] as const)("never hides an unrepresented search request from the voter", (detail,mutates)=>{
+  setLocale("en");
+  const {card,container}=showSearchApproval("grep",detail,mutates);
+  expect(card.getByRole("heading",{name:"Approve this action?"})).toBeTruthy();
+  expect(container.querySelector("pre")?.textContent).toBe(detail);
 });

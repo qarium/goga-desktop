@@ -15,6 +15,8 @@ const req = createRequire(import.meta.url),
   repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 // Optional path to a freshly packaged app; never address a running instance.
 const packaged = process.env.GOGA_SMOKE_PACKAGED_EXECUTABLE;
+const artifacts =
+  process.env.GOGA_SMOKE_ARTIFACT_DIR || path.join(repo, "work/demonstrations-desktop");
 if (packaged && !path.isAbsolute(packaged))
   throw Error("Expected absolute packaged executable");
 const { _electron, chromium } = req(
@@ -70,7 +72,7 @@ let app,
   panel,
   phase = "prepare";
 try {
-  for (const d of [localBin, userData, hostTmp, path.join(home, ".goga")])
+  for (const d of [localBin, userData, hostTmp, path.join(home, ".goga"), artifacts])
     await fs.mkdir(d, { recursive: true, mode: 0o700 });
   await fs.writeFile(path.join(home, ".goga/config.yml"), "{}\n");
   // Scope the Russian smoke locators to this disposable Desktop profile.
@@ -371,7 +373,7 @@ esac
   };
   phase = "settings";
   await btn("Настройки").click();
-  await btn("Демонстрации").click();
+  await btn("Демонстрация").click();
   await panel.getByTestId("demo-port").fill(String(port));
   await panel.getByTestId("demo-port-save").click();
   await until(async () => (await query()).port === port);
@@ -465,8 +467,8 @@ esac
     assert.equal(overflow, false);
     await panel.screenshot({
       path: path.join(
-        repo,
-        "work/demonstrations-desktop/compact-desktop-" + width + ".png",
+        artifacts,
+        "compact-desktop-" + width + ".png",
       ),
     });
   }
@@ -537,7 +539,7 @@ esac
       (await tabScroller.evaluate((el) => el.scrollLeft)) > beforeScroll,
   );
   await panel.screenshot({
-    path: path.join(repo, "work/demonstrations-desktop/compact-many-tabs.png"),
+    path: path.join(artifacts, "compact-many-tabs.png"),
   });
   await btn("Развернуть показ").click();
   const full = panel.getByRole("dialog", {
@@ -573,9 +575,46 @@ esac
   assert.equal((await query()).access.owner, a.showId);
   assert.equal((await query()).access.phase, "connected");
   await panel.screenshot({
-    path: path.join(repo, "work/demonstrations-desktop/compact-expanded.png"),
+    path: path.join(artifacts, "compact-expanded.png"),
   });
-  await panel.getByTestId("demo-collapse").click();
+  phase = "expanded window controls";
+  // CDP sends clicks straight to Chromium, bypassing the native macOS title
+  // bar. Check its drag policy too: DOM hit testing alone passed the old bug.
+  const titleBar = panel.locator(".app-shell > .titlebar");
+  const dragRegion = (el) => getComputedStyle(el).getPropertyValue("app-region");
+  const safe = await titleBar.evaluate((el) => {
+    const r = el.getBoundingClientRect(), css = getComputedStyle(el);
+    return {
+      left: r.left + parseFloat(css.paddingLeft),
+      right: r.right - parseFloat(css.paddingRight),
+    };
+  });
+  assert(safe.left > 0, "The ordinary title bar must reserve space for window controls");
+  const points = [[1, 0], [0, 0], [0, 1], [1, 1], [0.5, 0.5]];
+  for (const [index, [dx, dy]] of points.entries()) {
+    await full.waitFor({ state: "visible" });
+    assert.notEqual(await titleBar.evaluate(dragRegion), "drag",
+      "The covered window title bar intercepts clicks on the expanded toolbar");
+    assert.notEqual(await full.locator(".demo-bar").evaluate(dragRegion), "drag");
+    const tabs = await full.locator(".demo-tabs").boundingBox();
+    assert(tabs && tabs.x >= safe.left,
+      "The expanded tab strip overlaps the system window controls");
+    const collapse = full.getByTestId("demo-collapse");
+    const bounds = await collapse.boundingBox();
+    assert(bounds && bounds.width > 6 && bounds.height > 6);
+    // AppKit captures the top-right resize corner even with no drag region.
+    // On macOS the renderer must keep the whole button out of that corner.
+    if (process.platform === "darwin")
+      assert(bounds.x + bounds.width <= safe.right,
+        "The system window-resize corner intercepts part of the collapse button");
+    await collapse.click({
+      position: { x: 3 + dx * (bounds.width - 6), y: 3 + dy * (bounds.height - 6) },
+    });
+    await full.waitFor({ state: "detached" });
+    assert.equal(await titleBar.evaluate(dragRegion), "drag",
+      "Collapsing must restore dragging the ordinary title bar");
+    if (index < points.length - 1) await btn("Развернуть показ").click();
+  }
   phase = "narrow address overlay";
   // Exercise the extra narrow component breakpoint without changing the real
   // application's minimum window size. This is only our synthetic test DOM.
@@ -619,7 +658,7 @@ esac
   phase = "change default engine without disturbing an active show";
   const ownerBefore = (await query()).access;
   await btn("Настройки").click();
-  await btn("Демонстрации").click();
+  await btn("Демонстрация").click();
   const engineChoice = panel.getByRole("combobox", {
     name: "Браузер демонстрации",
   });
@@ -776,7 +815,7 @@ esac
   await stop();
   assert.equal((await query()).shows.length, 0);
   await fs.writeFile(
-    path.join(repo, "work/demonstrations-desktop/compact-geometry.json"),
+    path.join(artifacts, "compact-geometry.json"),
     JSON.stringify(geometry, null, 2),
   );
   console.log(
@@ -799,8 +838,8 @@ esac
     await panel
       .screenshot({
         path: path.join(
-          repo,
-          "work/demonstrations-desktop/tabs-desktop-failure.png",
+          artifacts,
+          "tabs-desktop-failure.png",
         ),
       })
       .catch(() => {});

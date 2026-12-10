@@ -1,7 +1,11 @@
+import { usesOpenCodeEndpoint } from "../shared/assistant";
 import type { BrowserWindow, IpcMain } from "electron";
 import path from "node:path";
 import { mkdir, lstat, realpath } from "node:fs/promises";
 import type { AssistantAPI } from "../shared/assistant";
+import { savedOpenCodeEndpoint, type SavedEndpointProvider } from "../host/assistant/opencode-reply-routing";
+import { validOpenCodeEndpointConnection } from "../host/assistant/model-gateway";
+import { t } from "../shared/i18n";
 import type { ScopeRef } from "../shared/context";
 import type { AssistantDemoAccess } from "../host/assistant/demo-access";
 import type { HostService } from "../host/service";
@@ -23,14 +27,14 @@ import { registerOpenCodePublicationIPC } from "./opencode-publication-ipc";
 
 // Qualified by the combined signed Desktop managed-topic acceptance for Bash,
 // reviewed edits, Exa, page reads and interrupted session recovery. Main still
-// requires packaged pinned assets and admits only a saved linked ChatGPT.
+// requires packaged pinned assets; only the direct shared SDK admits endpoint providers.
 export const desktopOpenCodeChatGPTQualified = true;
 
 export { desktopNativeOpenCodeManifestSHA } from "./opencode-native-build-seal";
 
 /** Install only for a deliberately qualified, signed Desktop build. This is
- * the same AssistantAPI and panel. No other connection goes through OpenCode. */
-export function mountOpenCodeChatGPT(input: {
+ * the same AssistantAPI, panel and runtime for every admitted model provider. */
+export function mountDesktopOpenCode(input: {
   ipc: IpcMain;
   window: BrowserWindow;
   shellURL: string;
@@ -43,7 +47,12 @@ export function mountOpenCodeChatGPT(input: {
   demoAccess?(scope: ScopeRef): Promise<AssistantDemoAccess | undefined>;
   runtime: { type:"docker"; resources:string } |
     { type:"sdk"; resources:string; manifestSha256:string; direct?:true };
-  account: {
+  /** Main-only injectable network transport (never IPC). Defaults to the endpoint-specific pinned fetch. */
+  providerUpstream?: typeof fetch;
+  providerCredential?(profile: Readonly<SavedEndpointProvider>, signal: AbortSignal): Promise<string | undefined>;
+  /** @deprecated use providerCredential */
+  qwenCredential?(profile: Readonly<SavedEndpointProvider>, signal: AbortSignal): Promise<string | undefined>;
+  account?: {
     accessToken(id: string, signal: AbortSignal): Promise<string>;
     list(): Promise<readonly { id: string; connected: boolean; planPermission: boolean }[]>;
   };
@@ -78,7 +87,7 @@ export function mountOpenCodeChatGPT(input: {
   const runtimeLifetime = new AbortController();
   let staging: ReturnType<typeof stageOpenCodeSDKRuntime> | undefined;
   let disposal: Promise<void> | undefined;
-  const startSDK: OpenCodeRuntimeFactory = async (worker, signal) => {
+  const prepareRuntime = () => {
     if (runtime.type !== "sdk") throw Error("Native OpenCode runtime unavailable");
     // Verify and stage one immutable worker bundle per window lifetime.
     if (!staging) {
@@ -90,11 +99,15 @@ export function mountOpenCodeChatGPT(input: {
       staging = attempt;
       void attempt.catch(() => { if (staging === attempt) staging = undefined; });
     }
-    const staged = await staging;
+    return staging;
+  };
+  const startSDK: OpenCodeRuntimeFactory = async (worker, signal) => {
+    const staged = await prepareRuntime();
     signal.throwIfAborted();
     return (direct ? startDirectOpenCodeSDKChat : startOpenCodeSDKChat)({
       ...worker, prepare:staged.prepare, exa:globalThis.fetch,
-      web:(url, active) => fetchOpenCodePublicPage(url,{signal:active}),
+      ...(input.providerUpstream && worker.provider && {inference:input.providerUpstream}),
+      web:(url, active) => fetchOpenCodePublicPage(url,{signal:active,reviewedQuery:direct}),
     }, signal);
   };
   const mounted = composeOpenCodeAssistant(input.legacy, {
@@ -103,9 +116,13 @@ export function mountOpenCodeChatGPT(input: {
     nativeModes: runtime.type === "sdk",
     demoAccess: input.demoAccess,
     owner: scope => bindOpenCodeTopic(input.service, scope),
-    accessToken: (id, signal) => input.account.accessToken(id, signal),
-    accountLinked: async id => (await input.account.list()).some(row => row.id === id && row.connected && row.planPermission),
-    // The composition checks managed topic + exact saved linked ChatGPT.
+    providerCredential: input.providerCredential ?? input.qwenCredential,
+    accessToken: (id, signal) => {
+      if (!input.account) throw Error(t("assistantHost.unsupported"));
+      return input.account.accessToken(id,signal);
+    },
+    accountLinked: async id => !!input.account && (await input.account.list()).some(row => row.id === id && row.connected && row.planPermission),
+    // The projected runtime only admits a saved linked ChatGPT profile.
     select: () => true,
     ...(direct && {direct: {
       bind: scope => bindOpenCodeContext(input.service, scope),
@@ -181,16 +198,39 @@ export function mountOpenCodeChatGPT(input: {
       }
     },
   });
+  const legacyCheck = mounted.assistant.checkConnection;
+  mounted.assistant.checkConnection = async (id) => {
+    const row = (await input.legacy.listConnections()).find(p => p.id === id);
+    if (!usesOpenCodeEndpoint(row)) return legacyCheck(id);
+    try {
+      const credential=input.providerCredential ?? input.qwenCredential;
+      if (!direct || !credential) throw Error("Direct OpenCode unavailable");
+      if (!savedOpenCodeEndpoint(row) || !validOpenCodeEndpointConnection(row.model, {kind:row.agent, endpoint:row.endpoint,custom:row.auth === "codex-custom"},
+          await credential(row, runtimeLifetime.signal) ?? ""))
+        return {available:false,message:t("assistantHost.openCodeProviderConfiguration")};
+      await prepareRuntime(); // Same pinned app bits as Send; no inference and no legacy fallback.
+      return {available:true,message:t("assistantHost.openCodeComponentReady")};
+    } catch {return {available:false,message:t("assistantHost.unsupported")};}
+  };
   return {
     assistant: mounted.assistant,
     dispose() {
       return disposal ??= (async () => {
         publication?.dispose();
-        const closing = mounted.dispose();
+        // An approved native job can outlive its turn. Keep its worker and
+        // event channel alive until it confirms Stop and persists the receipt.
+        await mounted.dispose();
         runtimeLifetime.abort();
-        try { await closing; }
-        finally { await staging?.then(runtime => runtime.close(), () => {}); }
-      })();
+        await staging?.then(runtime => runtime.close(), () => {});
+      })().catch(error => {
+        // A failed quit leaves the window open; retry must observe the job
+        // again, not replay a command or reuse the previous rejected Promise.
+        disposal=undefined;
+        throw error;
+      });
     },
   };
 }
+
+// Backwards-compatible import name for existing build qualification scripts.
+export { mountDesktopOpenCode as mountOpenCodeChatGPT };

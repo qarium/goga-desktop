@@ -1,10 +1,10 @@
-# Managed ACP runtimes
+# Assistant runtimes and model connections
 
-An assistant connection is not a terminal command. Desktop launches a known ACP runtime, not a binary from the user's PATH. Choosing an agent or opening an assistant entry point does not download or launch a runtime. Use the connection check in Settings to exercise its ACP handshake; this does not send a prompt.
+An assistant connection is not a terminal command. Desktop starts the harness assigned to the connection, not a command from the user's PATH. Choosing an agent or opening an assistant entry point does not download or launch a runtime. The connection check in Settings checks runtime availability without sending a chat message.
 
 ## Supported configurations
 
-- **Qwen Code:** the packaged JavaScript adapter runs in Electron's Node runtime.
+- **Qwen Code (Apple Silicon):** the Qwen connection uses the same bundled direct OpenCode SDK as linked ChatGPT, with an OpenAI-compatible Chat Completions backend. It does not launch Qwen CLI or expose its legacy Desktop tool catalog.
 - **Codex (ACP 2.1.1, runner 0.159.3)** and **OpenCode (1.18.34):** pinned npm distributions on Apple Silicon macOS. Packaging installs them using separate checked-in lockfiles before collecting resources. For a development checkout run `npm run assistant:stage`. The application never downloads them at runtime.
 - **Claude Code (ACP 0.109.1, SDK 0.3.330):** public Desktop builds do not contain Claude Code. On Apple Silicon, install the pinned standalone release directly from Claude Code settings. No global executable or existing Claude profile is used.
 - **Cursor:** a reserved connection type, not a bundled or authenticated transport. No fallback to an installed Cursor command.
@@ -12,9 +12,20 @@ An assistant connection is not a terminal command. Desktop launches a known ACP 
 
 The end-to-end verified configuration for these drivers is a trusted loopback model endpoint (HTTP on localhost with an explicit nonprivileged port, ending in `/v1`). Qwen and OpenCode use the OpenAI chat format, Codex needs Responses with namespaced tool-call support, and Claude needs the Anthropic Messages endpoint at the same origin. A successful protocol check is not proof that every model supports tools or that an online subscription works. Desktop does not discover or reuse logins, Keychain entries, CLI configuration or API keys from the shell.
 
-The following describes the broker-backed adapters, not the native Claude Code account or Custom server workspace routes described below. In a project or topic, Desktop starts the adapter in the actual working directory of that context. General conversations use a private scratch directory. Each turn still gets a private HOME and scratch space. The adapter may include this directory path in its model context. The adapter can inspect the working directory itself (including its immediate entry names), but the grant does not allow direct reading or writing of project file contents. When the user sends a question in a project or topic, the agent can use the Desktop broker to read eligible files and local Git state in that workspace without a copy. The broker does not provide general shell access, and operations with side effects require a separate confirmation. Runtime access to files, executables and network destinations remains restricted; only the chosen loopback model, scoped Desktop tool endpoint and (for OpenCode) its own authenticated loopback listener may be reachable.
+The following describes the broker-backed adapters, not the direct OpenCode workspace route or native Claude Code account and Custom server routes described below. In a project or topic, Desktop starts the adapter in the actual working directory of that context. General conversations use a private scratch directory. Each turn still gets a private HOME and scratch space. The adapter may include this directory path in its model context. The adapter can inspect the working directory itself (including its immediate entry names), but the grant does not allow direct reading or writing of project file contents. When the user sends a question in a project or topic, the agent can use the Desktop broker to read eligible files and local Git state in that workspace without a copy. The broker does not provide general shell access, and operations with side effects require a separate confirmation. Runtime access to files, executables and network destinations remains restricted; only the chosen loopback model, scoped Desktop tool endpoint and (for OpenCode) its own authenticated loopback listener may be reachable.
 
-## Codex with a linked ChatGPT account on Apple Silicon
+## One OpenCode harness, two model connections (Apple Silicon)
+
+The project/topic chat, working directory, tool catalog, approvals, shell execution, activity receipts and stop/resume behavior belong to OpenCode. Choosing a different model backend must not select a second agent loop, a differently restricted Bash or a replacement MCP catalog. Connections keep separate chat and authorization identities; selecting Qwen never sends a ChatGPT conversation or token to the Qwen endpoint.
+
+| Connection | Model transport and authentication |
+| --- | --- |
+| Codex with ChatGPT | The selected ChatGPT account, model and Responses transport. |
+| Qwen Code | The saved connection’s model, permitted endpoint and optional API key (Chat Completions). No ChatGPT account is needed. |
+
+Cursor is a reserved choice in Settings. It has no configured model endpoint, authorization or executable route in Desktop. It must not silently fall back to another provider. A future Cursor **model backend** for this group must use the same OpenCode harness and pass the same packaged checks; an API that runs a separate remote agent is not equivalent.
+
+### Codex with a linked ChatGPT account
 
 In the public Apple Silicon build starting with v0.0.18, a saved **Codex**
 connection linked to a ChatGPT account uses the bundled native OpenCode
@@ -41,6 +52,22 @@ supported Claude turn, switching between **Auto** and **With approval**
 changes future permission requests without restarting the turn. A manual
 approval already requested still needs a decision. This does not grant
 Auto to older queued messages or change a running **Plan** turn.
+
+**Clarifying an active request.** A follow-up belongs to the original chat
+and turn. On the direct OpenCode routes, Desktop distinguishes the native
+inbox accepting it from the agent consuming it. On acceptance it appears
+beside the original user message; a pending label remains until delivery.
+A request already sent to the model cannot be edited in flight. The native
+harness supplies the clarification at its next step without rerunning the
+previous tools. An uncertain delivery is not retried automatically. Claude's
+native injection acknowledgment uses the same conversation display.
+
+**Reviewing a search.** File-content and filename searches have the same
+approval card for Claude and OpenCode regardless of model or sign-in method.
+The pattern and supplied scope, filters and result options are visible before
+approving. Expand the parameters to inspect the exact arguments. If the
+request cannot be summarized faithfully, Desktop displays the full request.
+
 **Plan** retains stock file reads,
 workspace search, and foreground Bash in the actual project or topic. A Bash
 command still requires approval. The macOS process policy blocks user-file
@@ -142,6 +169,19 @@ lets Claude Code execute that request once. Desktop does not substitute
 its own list, read or shell tools. The connection continues to use the
 configured Messages server through the same gateway.
 
+In **With approval**, the workspace shell runs as the current macOS user only
+after the user approves the exact invocation. It is the **displayed command**, not the session
+or the Docker daemon, that receives one approval. The next call needs its own
+decision, even if the command is identical. Reject does not start a process.
+This does not elevate the operating-system user or install a permanent grant.
+
+For example, `goga pipeline postmortems:agenda --info` and `docker version`
+are both ordinary Bash commands. The project’s configured Goga executable
+is also available as `"$GD_GOGA_BIN"`. Goga may build an image or invoke
+project hooks; the info command does not run pipeline stages. Tools reports
+the actual output and exit code, including a nonzero result; a working Docker
+installation and the user's access to it are still needed. Auto uses the same shell without a manual vote; Plan retains its separate restrictions.
+
 The Custom server key is used by the gateway, not passed to the shell.
 Native reads return file contents to Claude Code: text saved in an ordinary
 project file can enter the model request and Claude Code's own history. Do
@@ -149,9 +189,10 @@ not rely on masking in Desktop's **Tools** view to prevent that.
 
 For a running [Desktop demonstration](demonstrations.md#use-a-demonstration-from-assistant)
 in the same project or topic, Bash uses the packaged Playwright connector.
-The connector uses the proxy already provided by Claude Code. It does not
-change the session's network permissions or expose the whole loopback
-interface. In **With approval**, rejecting the command leaves the browser alone.
+Desktop selects the transport for the shell: the ordinary workspace shell
+connects to the current show's private address; a proxy-restricted shell
+uses its existing proxy. Neither needs a proxy configured by the user.
+In **With approval**, rejecting the command leaves the browser alone.
 
 #### Web access in a project or topic
 
@@ -197,12 +238,20 @@ On Apple Silicon, a Claude Code account connection uses Claude Code’s built-in
 Read, Grep, Glob, Bash, file editing, skills and question tools in the selected
 project or topic. No test flags or disposable profile are required. Desktop
 shows native approvals and tool activity; it does not substitute a Desktop file
-or Git tool. Continuing a saved answer uses the same native tools. Old actions
+or Git tool. As with Custom, each approved Bash request executes once and
+Tools shows its reported output and exit code. The same one-command approval
+semantics apply to the project’s Goga executable, the Docker client, and
+ordinary shell commands. Reject never launches the command. A command that did not
+start, is still running, or was interrupted does not get a fabricated exit
+code. If Claude reports an interpreted result instead of a numeric status
+(for example, a search with no matches), Tools preserves that result
+rather than treating it as exit 0. Continuing a saved answer uses the same native tools. Old actions
 are not automatically replayed when migrating the visible conversation.
 
 If a demonstration is already running in the same workspace, its private
 CDP address is available to Bash as `$GD_DEMO_CDP` (not sent as chat text).
-The bundled Playwright client connects through Claude's own restricted proxy.
+The bundled Playwright connector uses the transport Desktop selected for
+this shell. There is no user proxy setup.
 In **With approval**, the card shows the exact command and working directory.
 Rejecting it does not connect to the browser. **Plan** does not grant
 demonstration access. There is no separate browser tool or MCP service.
@@ -277,4 +326,54 @@ When Desktop has verified tool results, choose **Finish from collected results**
 
 Recovery evidence is bounded and held only in memory. Starting a new turn, clearing the chat, changing the connection, or quitting Desktop invalidates it. It is not shared between projects or topics.
 
-An Intel build running under Rosetta on Apple Silicon can use Qwen. Desktop verifies Apple’s signature on the one translation library the isolated process must map. A translated Electron build was tested with a Qwen handshake, a local model response and a Desktop tool call; this is not a qualification on native Intel hardware. Use the native Apple Silicon build for Codex, OpenCode and a privately imported Claude runtime.
+Earlier qualifications of the isolated Qwen ACP adapter under Rosetta do not qualify the native OpenCode route on Intel. The shared SDK is currently supplied on Apple Silicon; where unavailable, Desktop must report that rather than start the old Qwen adapter.
+
+
+### Background Bash lifecycle
+After one approved native background launch, finishing a reply or leaving a project does not stop the command. The chat stays available. Tools follows the original job until a real exit or an explicit Stop; an acknowledged dispatch or a stop request is not an exit code. Goga stops live jobs on quit and never replays them after restart. A native runtime limitation that conflicts with this contract must be explicitly agreed; do not silently replace the tool or add a deadline.
+
+**Known Claude SDK limitation.** The bundled component stopped a background
+command after 30 minutes with `timeout: 0`, without a user stop or an app
+quit. The [upstream timeout settings](https://code.claude.com/docs/en/tools-reference#time-limit-for-background-commands)
+can increase the duration but do not document an unlimited SDK mode. Passing
+the short lifecycle tests does not establish support for indefinite jobs.
+Desktop must not restart a timed-out command on the user's behalf.
+
+**Shell permissions follow the selected mode.** Auto and With approval use
+the same native shell and project environment. The difference is who decides
+when the command starts: Auto proceeds without asking; With approval waits
+for one Approve or Reject for the exact command and working directory.
+Scripts, Makefiles and child programs inherit the command's permissions.
+The model need not choose a scope flag or ask separately to use Docker.
+This does not elevate the macOS user, expose model credentials, or grant the
+model process access to the Docker daemon. Plan remains separate.
+
+**Reading an image.** The native file reader can return the image itself, not
+just its filename or a text receipt. With approval, approving the read allows
+those bytes to be sent to the model selected for this chat. Reject sends no
+image; Auto uses the same reader without a second prompt. This applies to
+Claude Code, Codex and Qwen, for account and custom-server connections where
+available. The Desktop gateway does not download images from external URLs.
+Whether the selected model understands images depends on the provider.
+A temporary screenshot outside the project is shown in Tools by filename,
+not by its private parent directory. Image bytes are for the model, not for
+the Tools card. Native tool output is not subject to a per-result or
+cumulative byte quota on the Claude UI event stream. Desktop extracts a
+bounded preview while it reads the event; it does not buffer raw screenshots
+for display. On the direct OpenCode route, tool receipts and model follow-ups
+also do not consume a lifetime byte budget: including a previous image in a
+later request does not count it twice against the session. A permission
+request is not an output preview and is never approved from truncated input.
+These rules do not change the accepted size
+of a full HTTP request to a model or the model's context window.
+If the connection closes before Desktop receives the tool
+result, this is an unknown outcome, not a user rejection. Nothing is replayed.
+
+**Writing Unicode files.** A format character in file content (for example
+the zero-width joiner in an emoji) is not an invalid tool argument. The
+native file tool writes the original text. In a human review, format
+characters in the changed lines are shown as visible escapes, such as
+`\u{200D}`; a literal escape is distinguished from the character itself.
+Auto requires no human review. The editor can still veto an overwrite of
+unsaved work. A rejected call must not create the file. These rules apply
+to both native harnesses, irrespective of the selected model connection.

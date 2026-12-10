@@ -33,6 +33,19 @@ test("hands only the exact hostname, origin-form path and selected public addres
   expect(reply.close).toHaveBeenCalledOnce();
 });
 
+test("passes only the exact explicitly reviewed query, pinned to the public host",async()=>{
+  const {fetch,dns,get}=fixture();
+  const url=page+"?ref=one%20two&lang=ru&lang=en";
+  for (const suffix of ["?", "?v=%0d%0a", "?v=%00", "?v=%ff", "?v=%2", "?v=%252f", "?v=x#fragment"]) {
+    await expect(fetch(page+suffix,{reviewedQuery:true})).rejects.toMatchObject({code:"invalid-url"});
+  }
+  expect(dns).not.toHaveBeenCalled();
+  expect(get).not.toHaveBeenCalled();
+  await fetch(url,{reviewedQuery:true});
+  expect(get).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({hostname:"docs.example.org",address:publicAddress.address,
+    path:"/reference/a.html?ref=one%20two&lang=ru&lang=en"}));
+});
+
 describe("only unambiguous canonical public HTTPS URLs",()=>{
   for (const input of [" https://docs.example.org/a", "https://docs.example.org", "https://DOCS.example.org/",
     "http://docs.example.org/a", "https://docs.example.org:443/a", "https://docs.example.org:8443/a",

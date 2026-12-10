@@ -18,8 +18,8 @@ export function assistantDemoEnvironment(access: AssistantDemoAccess): Record<st
   };
 }
 
-/** Both Claude routes use stock Bash with a preconfigured, lease-scoped proxy.
- * Keep the capability in its environment, never in model instructions. */
+/** The shell's launcher selects the transport; the model only gets usage
+ * instructions, not the private address or a network policy to configure. */
 export function claudeDemoInstructions(access: AssistantDemoAccess | undefined, plan: boolean, reason?: AssistantDemoUnavailable): string {
   if (plan || !access) {
     // The decision is made for this turn, not inferred from missing Shell
@@ -37,7 +37,7 @@ export function claudeDemoInstructions(access: AssistantDemoAccess | undefined, 
       " Availability is checked on the next message in this chat. Never guess a port or switch control automatically. Do not write a fallback file unless the user asks.";
   }
   return [
-    "If the user asks to use this demonstration, use ordinary native Bash. Omit allowed_domains: the selected demonstration is already covered by the configured allowlist. Do not request wider network access or an unsandboxed command.",
+    "If the user asks to use this demonstration, use ordinary native Bash. Omit allowed_domains: Desktop supplies the connection for this workspace. Do not read shell profiles, configure a proxy or change network permissions.",
     "Run a Node script via ELECTRON_RUN_AS_NODE=1 \"$GD_PLAYWRIGHT_NODE\". In the script use const {connectClaudeDemo}=require(process.env.GD_PLAYWRIGHT_CONNECT); const browser=await connectClaudeDemo();",
     "Use the existing browser context and create a page if needed. Disconnect after use; do not shut down the demonstration. Never print its address, guess a port, switch leases or bypass a denial.",
   ].join("\n");

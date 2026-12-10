@@ -89,6 +89,21 @@ it("does not open the page after a denied domain check and revokes reviewed but 
   } finally {await f.close();}
 });
 
+it("only reads the approved Claude URL including its exact query, with unchanged domain check", async()=>{
+  const f=await fixture(true), target="/public/?q=hello%20world&lang=en", page="https://"+host+target;
+  try {
+    const decision=await f.egress.review(page,"query-call");
+    expect(await f.request(host,target)).toContain("403");
+    decision.activate();
+    expect(await f.request(safetyHost,domainInfo)).toContain("200 OK");
+    expect(await f.request(host,target.replace("lang=en","lang=fr"))).toContain("403");
+    expect(f.readPage).not.toHaveBeenCalled();
+    expect(await f.request(host,target)).toContain("200 OK");
+    expect(await f.request(host,target)).toContain("403");
+    expect(f.readPage).toHaveBeenCalledExactlyOnceWith(page,expect.any(AbortSignal));
+  } finally {await f.close();}
+});
+
 it("checks the confirmed hostname through the pinned host transport and accepts only a real JSON decision", async () => {
   const { createClaudeWebFetchDomainCheck } = await import("../src/host/assistant/opencode-public-page");
   const close = vi.fn();

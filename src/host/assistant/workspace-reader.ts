@@ -1,4 +1,5 @@
 import { z } from "zod";
+import path from "node:path";
 import { isAssistantWorkspaceToolArgument, type AssistantWorkspaceReadFailure, type AssistantWorkspaceToolName } from "../../shared/assistant";
 import { isAssistantWorkspaceLocatorPath } from "../../shared/assistant-workspace-path";
 import { t } from "../../shared/i18n";
@@ -51,6 +52,17 @@ export function safeWorkspaceToolArgument(name: AssistantWorkspaceToolName, valu
   if (variants.some(text => hasAssistantSecret(text, secrets) ||
     hasAssistantSecret(text, secrets.map(secret => secret.normalize("NFKC"))))) return;
   return value;
+}
+/** Receipt only, not a path to execute. Preserve an observed external file name
+ * without persisting its parent directories or treating it as a project path. */
+export function nativeReadActivityArgument(root:string, value:unknown, secrets:readonly string[] = []) {
+  if (typeof value!=="string" || !value || value.length>4096 ||
+      /[\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\uFFFD]/u.test(value) ||
+      /^[a-z][a-z0-9+.-]*:/i.test(value) || path.normalize(value)!==value ||
+      value.split("/").some(part=>part===".." || part.normalize("NFKC").toLowerCase()===".git")) return;
+  const relative=path.isAbsolute(value) ? path.relative(root,value) : value;
+  const external=relative===".." || relative.startsWith("../");
+  return safeWorkspaceToolArgument("read",external ? "…/"+path.basename(value) : relative || ".",secrets);
 }
 const directory = z
   .string()

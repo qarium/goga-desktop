@@ -9,6 +9,7 @@ import {
   isAssistantWorkspaceReadFailure,
   isAssistantWorkspaceToolName,
   type AssistantToolActivity,
+  type AssistantBackgroundTask,
 } from "../../shared/assistant";
 import { t } from "../../shared/i18n";
 import { isAssistantWorkspaceLocatorPath } from "../../shared/assistant-workspace-path";
@@ -149,6 +150,7 @@ function receiptState(
 }
 
 type Item = {
+  background?: AssistantBackgroundTask;
   key: string;
   name?: string;
   state?: AssistantToolActivity["state"];
@@ -164,10 +166,10 @@ function activityRows(
 ): Item[] {
   const correlated = new Map<string, number>();
   const items: Item[] = activity.map(
-    ({ id, name, state, argument, receipt, pipelineCreateFailure, readFailure }) => {
+    ({ id, name, state, argument, receipt, background, pipelineCreateFailure, readFailure }) => {
       if (receipt !== undefined)
         correlated.set(receipt, (correlated.get(receipt) ?? 0) + 1);
-      return { key: "call-" + id, name, state, argument, receipt, pipelineCreateFailure, readFailure };
+      return { key: "call-" + id, name, state, argument, receipt, background, pipelineCreateFailure, readFailure };
     },
   );
   receipts.forEach((receipt, index) => {
@@ -268,7 +270,15 @@ function StructuredToolDetails({ name, item, row, state }: {
     const directory = text(shellResult?.workingDirectory, 4_096);
     if (directory) fields.push({ label: t("assistant.bashWorkingDirectory"), value: directory });
     if (command) fields.push({ label: t("assistant.toolCommand"), value: command });
-    if (shellResult) {
+    if (item.background) {
+      const bg = item.background;
+      result = <>
+        <p>{t("assistant.backgroundCommand")}</p>
+        {typeof bg.exitCode==="number" && <Fields fields={[{label:t("assistant.toolExitCode"),value:String(bg.exitCode)}]}/>}
+        {bg.output && <BashOutput label={t("assistant.toolCommandOutput")} output={bg.output}/>}
+        {bg.truncated && <p>{t("assistant.partialReceipt")}</p>}
+      </>;
+    } else if (shellResult) {
       const code = exitCode(shellResult.exitCode);
       const stdout = text(shellResult.stdout, 16_384);
       const stderr = text(shellResult.stderr, 16_384);
@@ -283,8 +293,13 @@ function StructuredToolDetails({ name, item, row, state }: {
         </>;
     } else if (name === "shell" && !info) {
       const code = exitCode(receipt?.exitCode);
-      if (code !== undefined)
-        result = <Fields fields={[{ label: t("assistant.toolExitCode"), value: code }]} />;
+      const output = text(receipt?.output, 2048);
+      if (code !== undefined || output || receipt?.truncated === true)
+        result = <>
+          {code !== undefined && <Fields fields={[{ label: t("assistant.toolExitCode"), value: code }]} />}
+          {output && <BashOutput label={t("assistant.toolCommandOutput")} output={output} />}
+          {receipt?.truncated === true && <p>{t("assistant.partialReceipt")}</p>}
+        </>;
     } else if (info) {
       const { ids, diagnostic, reason } = pipelineInfo(info);
       const code = exitCode(info.exitCode);
@@ -337,6 +352,9 @@ const fileResultMessages = {
   "review-changed": "assistant.nativeFileReviewChanged",
   "not-approved": "assistant.nativeFileNotApproved",
   "invalid-input": "assistant.nativeFileInvalidInput",
+  "missing-write-arguments": "assistant.nativeWriteMissingArgs",
+  "missing-file-path": "assistant.nativeWriteMissingPath",
+  "missing-write-content": "assistant.nativeWriteMissingContent",
   "file-unread": "assistant.nativeFileUnread",
   "operation-failed": "assistant.nativeFileFailed",
 } as const satisfies Record<ClaudeFileActivityReason,string>;
@@ -352,7 +370,9 @@ function NativeFileDetails({item,row,state}:{item: Item; row?: Receipt; state?: 
     ? t(fileResultMessages[reason as ClaudeFileActivityReason])
     : receipt?.completed === true && state === "completed" ? t("assistant.nativeFileCompleted") : undefined;
   return <ToolDetails state={state}
-    fields={path ? [{label:t(outside ? "assistant.nativeFileName" : "assistant.toolPath"),value:path}] : []}
+    fields={path ? [{label:t(outside ? "assistant.nativeFileName" : "assistant.toolPath"),value:path}]
+      : reason==="missing-file-path" || reason==="missing-write-arguments"
+        ? [{label:t("assistant.toolPath"),value:t("assistant.nativeFileNotSupplied")}] : []}
     result={message && <span className="assistant-tool-hint">{message}</span>} />;
 }
 
@@ -435,7 +455,7 @@ function ToolState({ state = "unknown" }: { state?: Item["state"] }) {
   </span>;
 }
 
-function ToolActivityItem({ item }: { item: Item }) {
+function ToolActivityItem({ item, onStopBackground }: { item: Item; onStopBackground?: (id:string)=>Promise<boolean> }) {
   const [open, setOpen] = useState(false);
   const workspaceTool = isAssistantWorkspaceToolName(item.name) ? item.name : undefined;
   // Native reads/searches show call metadata only, never result or receipt bytes.
@@ -467,9 +487,9 @@ function ToolActivityItem({ item }: { item: Item }) {
       : name || t("assistant.receipt");
   const created = workspaceTool ? undefined : createdWorkspacePath(item.receipt);
   const info = legacyInfo ?? modernInfo ?? nativeInfo;
-  const state = item.state === "cancelled" || item.state === "running" ? item.state
+  const state = item.background?.state ?? (item.state === "cancelled" || item.state === "running" ? item.state
     : info ? (info.ids ? "completed" : "failed")
-      : item.state ?? (created ? "completed" : receiptState(row));
+      : item.state ?? (created ? "completed" : receiptState(row)));
   const structured = name === "shell" || name === "bash" || name === "web_search" || name === "web_fetch";
   const argument = workspaceTool && isAssistantWorkspaceToolArgument(workspaceTool, item.argument) ? item.argument : undefined;
   return (
@@ -483,11 +503,13 @@ function ToolActivityItem({ item }: { item: Item }) {
             : <span className="assistant-tool-name">{label}</span>}
           <ToolState state={state} />
         </summary>
+        {open && item.background?.state==="running" && onStopBackground && <StopBackgroundButton taskId={item.background.id} stop={onStopBackground}/>}
         {open && (workspaceTool
           ? <div className="assistant-tool-details">
-              {argument === undefined ? <p>{t("assistant.toolNoInput")}</p> : (
+              {argument === undefined ? <p>{t(workspaceTool === "read" ? "assistant.toolReadNoPath" : "assistant.toolNoInput")}</p> : (
                 <Fields fields={[{ label: t(nativeWorkspaceTools[workspaceTool].argumentLabel), value: argument }]} />
               )}
+              {workspaceTool === "read" && state === "unknown" && <p>{t("assistant.toolReadUnconfirmed")}</p>}
             </div>
           : structured
           ? <StructuredToolDetails name={name} item={item} row={row} state={state} />
@@ -498,10 +520,23 @@ function ToolActivityItem({ item }: { item: Item }) {
   );
 }
 
+export function StopBackgroundButton({taskId,stop}:{taskId:string;stop:(id:string)=>Promise<boolean>}) {
+  const [pending,setPending]=useState(false),[failed,setFailed]=useState(false);
+  return <><button type="button" disabled={pending} onClick={async()=>{
+    setPending(true);setFailed(false);
+    try { if(!await stop(taskId)) setFailed(true); } catch { setFailed(true); }
+    finally { setPending(false); }
+  }}>{t(pending?"assistant.stopping":"assistant.stopBackgroundCommand")}</button>
+    {failed && <p role="alert">{t("assistant.backgroundStopUnconfirmed")}</p>}</>;
+}
+
 export function ToolActivity({
   activity = [],
   receipts = [],
+  backgroundTasks, onStopBackground,
 }: {
+  backgroundTasks?: readonly AssistantBackgroundTask[];
+  onStopBackground?: (id:string)=>Promise<boolean>;
   activity?: readonly AssistantToolActivity[];
   receipts?: readonly string[];
 }) {
@@ -520,7 +555,10 @@ export function ToolActivity({
       {open && (
         <ul className="assistant-tools-list">
           {rows.map((item) => (
-            <ToolActivityItem key={item.key} item={item} />
+            <ToolActivityItem key={item.key} item={item.background ? {
+              ...item,background:backgroundTasks?.find(task=>task.id===item.background?.id) ??
+                (item.background.state==="running" ? {...item.background,state:"unknown"} : item.background)
+            }:item} onStopBackground={onStopBackground} />
           ))}
         </ul>
       )}

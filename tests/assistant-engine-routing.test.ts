@@ -24,7 +24,7 @@ const auth: SavedChatGPT = {
 const other: AssistantConnection = {
   ...auth,
   id: "local",
-  agent: "qwen",
+  agent: "claude",
   auth: undefined,
 };
 const temporary: AssistantConnection = {
@@ -442,6 +442,16 @@ describe("native read-only consent", () => {
     detail: "site:istqb.org CTFL",
     mutates: false,
   };
+
+  it("preserves an unconfirmed native Read in the visible stock chat, without returning its payload", async () => {
+    const {native,route}=fixture(false,true);
+    const chat=await route.open(topic,auth.id);
+    const row={id:1,name:"read",state:"unknown" as const,argument:"…/diagram.png"};
+    native.send.mockResolvedValueOnce({...makeChat(),messages:[
+      {role:"assistant",text:"interrupted",toolActivity:[{...row,receipt:"PRIVATE FILE CONTENT"}]},
+    ]});
+    expect((await route.send(chat.handle,0,textPrompt)).messages[0].toolActivity).toEqual([row]);
+  });
 
   it("keeps only native Shell/Exa receipts and omits legacy draft/activity metadata", async () => {
     const { native, route } = fixture();

@@ -3,9 +3,40 @@ import assert from "node:assert/strict";
 import {
   createVerificationRoot,
   validateMetadata,
+  verifyInstalledOpenCodeSkills,
   verifyPackagedNavigation,
   withMountedDmg,
 } from "../verify-dmg.mjs";
+import { createHash } from "node:crypto";
+import { appendFile, cp, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { readOpenCodeSkillTree } from "../../src/host/assistant/opencode-bundled-skills.mjs";
+
+test("the signed SDK must contain the exact skills from this checkout, not a consistent older seal", async (t) => {
+  const root = await createVerificationRoot();
+  t.after(() => rm(root,{recursive:true,force:true}));
+  const skills = join(root,"skills");
+  await cp(new URL("../../resources/assistant/skills/",import.meta.url), skills, {recursive:true});
+  const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+  async function reseal() {
+    const {assets} = await readOpenCodeSkillTree(skills);
+    const files = [...assets].map(([path,bytes]) => ({path,bytes:bytes.length,sha256:hash(bytes)}));
+    const seal = JSON.stringify({files});
+    await writeFile(join(root,"integrity.json"),seal);
+    return hash(seal);
+  }
+  const seal = await reseal();
+  const registry = JSON.parse(await readFile(join(skills,"registry.json"),"utf8"));
+  assert.deepEqual(await verifyInstalledOpenCodeSkills(root,seal), registry.skills.map(x=>x.id));
+  const id = "goga-demonstration";
+  await appendFile(join(skills,id,"SKILL.md"), "\nOlder but correctly sealed instructions.\n");
+  await assert.rejects(verifyInstalledOpenCodeSkills(root,await reseal()),/release source/);
+  await rm(join(skills,id),{recursive:true});
+  registry.skills = registry.skills.filter(x=>x.id!==id);
+  await writeFile(join(skills,"registry.json"),JSON.stringify(registry)+"\n");
+  await assert.rejects(verifyInstalledOpenCodeSkills(root,await reseal()),/release source/);
+});
+
 const correct = {
   arch: "arm64",
   version: "1.2.3-rc.1",
@@ -288,19 +319,29 @@ test("mounted app verification cannot pass with a Go same-file fallback", async 
 });
 
 test("direct OpenCode release smoke must exercise the mounted application and failures propagate", async () => {
-  const { verifyMountedOpenCodeChatGPT } = await import("../verify-dmg.mjs");
+  const { verifyMountedOpenCodeProviders } = await import("../verify-dmg.mjs");
   const app = "/private/tmp/release-fixture/mount/Goga Desktop.app";
   const root = "/private/tmp/release-fixture", env = { HOME: root };
   let calls = 0;
   const failing = async (file,args,options) => {
     calls++;
     assert.equal(file, process.execPath);
-    assert.equal(args.length, 2);
+    assert.equal(args.length, 3);
     assert.match(args[0], /\/scripts\/smoke-opencode-chatgpt\.mjs$/);
     assert.equal(args[1], app);
-    assert.deepEqual(options, {cwd:root, env, timeout:90_000});
+    assert.deepEqual(options, {cwd:root, env, timeout:180_000});
     throw Error("offline smoke failed");
   };
-  await assert.rejects(verifyMountedOpenCodeChatGPT(app, root, env, failing), /offline smoke failed/);
+  await assert.rejects(verifyMountedOpenCodeProviders(app, root, env, failing), /offline smoke failed/);
   assert.equal(calls, 1);
+  const providers = [];
+  await assert.rejects(verifyMountedOpenCodeProviders(app,root,env,async (file,args,options) => {
+    assert.equal(file,process.execPath);
+    assert.equal(args[1],app);
+    assert.equal(options.cwd,root);
+    providers.push(args.slice(2));
+    if(args[2]==="opencode-local") throw Error("Qwen did not use OpenCode");
+  }), /Qwen did not use OpenCode/);
+  const {openCodeRoutes}=await import("../native-tool-contract-routes.mjs");
+  assert.deepEqual(providers,openCodeRoutes.map(id=>[id]));
 });

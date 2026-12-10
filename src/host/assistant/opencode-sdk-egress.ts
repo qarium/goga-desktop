@@ -2,10 +2,12 @@ import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import { ExaWireAdmission, prepareOpenCodeExaApproval } from "./exa-wire-admission";
 import type { OpenCodePage } from "./opencode-page-egress";
 import type { OpenCodeSdkFetch } from "./opencode-sdk-transport";
-import { OpenCodeWebFetchAdmission } from "./opencode-webfetch-admission";
+import { OpenCodeWebFetchAdmission, type OpenCodeWebFetchSource } from "./opencode-webfetch-admission";
+import { assistantWebInputProtected } from "./assistant-web-scope";
 import { hasAssistantSecret, maskAssistantSecrets } from "./env-secret-values";
 
 export const openCodeSdkModelEndpoint = "https://model.goga.invalid/v1/responses";
+const chatEndpoint = "https://model.goga.invalid/v1/chat/completions";
 const exaEndpoint = "https://mcp.exa.ai/mcp";
 const json = /^application\/json(?:; ?charset=utf-8)?$/i;
 const maxExaResponse = 128 * 1024;
@@ -59,9 +61,11 @@ function protectModelBody(body: string, secrets: readonly string[]) {
 export function createOpenCodeSdkEgress(options: {
   sessionId(): string | undefined;
   owner(signal: AbortSignal): Promise<void>;
+  modelProtocol?: "chat-completions";
   model(body: string, signal: AbortSignal): Promise<Response>;
   secrets?: readonly string[];
   exa?: typeof globalThis.fetch;
+  webSource?: OpenCodeWebFetchSource;
   web?(url: string, signal: AbortSignal): Promise<OpenCodePage>;
 }) {
   const worker = Object.freeze({});
@@ -70,7 +74,7 @@ export function createOpenCodeSdkEgress(options: {
     await options.owner(signal);
     return !signal.aborted;
   });
-  const pages = new OpenCodeWebFetchAdmission();
+  const pages = new OpenCodeWebFetchAdmission(undefined, undefined, options.webSource);
   let turn: { signal: AbortController; page?: symbol } | undefined;
   let used = false;
   return {
@@ -94,7 +98,9 @@ export function createOpenCodeSdkEgress(options: {
       const { kind, rawInput } = request.toolCall;
       if (kind === "fetch" && options.web) {
         const url = pages.candidate(worker, active, sessionId, request);
-        if (!url) return;
+        if (!url || (options.secrets?.length && !assistantWebInputProtected("web_fetch",url,
+            value => maskAssistantSecrets(value,options.secrets!)))) return;
+        let activated = false;
         return {
           label:"webfetch" as const, detail:url,
           async prepare(user: AbortSignal) {
@@ -102,9 +108,10 @@ export function createOpenCodeSdkEgress(options: {
             await options.owner(signal);
             if (signal.aborted || turn !== active) return false as const;
             return { activate() {
-              if (signal.aborted || turn !== active) throw Error("Page approval expired");
+              if (activated || signal.aborted || turn !== active) throw Error("Page approval expired");
               const grant = pages.issue(worker, active, url);
               if (!grant) throw Error("Page approval unavailable");
+              activated = true;
               active.page = grant;
             } };
           },
@@ -127,7 +134,7 @@ export function createOpenCodeSdkEgress(options: {
       const active = turn;
       if (!active || caller.aborted) return new Response(null, { status:403 });
       const signal = AbortSignal.any([active.signal.signal, caller]);
-      if (req.url === openCodeSdkModelEndpoint) {
+      if (req.url === (options.modelProtocol === "chat-completions" ? chatEndpoint : openCodeSdkModelEndpoint)) {
         if (req.method !== "POST" || !req.body || !json.test(req.contentType ?? ""))
           return new Response(null,{ status:403 });
         await options.owner(signal);

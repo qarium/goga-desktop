@@ -3,51 +3,54 @@ import { once } from "node:events";
 import { parseClaudeStockProxy } from "../host/assistant/claude-native-stock-shell";
 
 
-/** A client library for the standard Bash tool; not an agent tool or a server.
- * Playwright's string overload does not use the native shell's HTTP proxy for
- * CDP WebSockets. Supply a ConnectionTransport using the bundled ws instead.
- * The native sandbox proxy is still responsible for the exact port policy. */
+/** A client for stock Bash, using exactly the transport and live browser
+ * capability issued together by Desktop. Never discover a port, follow a
+ * redirect, change routes after a refusal, or include a capability in errors. */
 export async function connectClaudeDemo(): Promise<unknown> {
   const core = process.env.GD_PLAYWRIGHT_CORE;
   const endpoint = process.env.GD_DEMO_CDP;
-  const proxy = parseClaudeStockProxy(process.env.HTTP_PROXY || process.env.http_proxy);
-  const failed = () => Error("The Desktop demonstration connection is unavailable");
-  if (!core || !path.isAbsolute(core) ||
-      !endpoint || !/^ws:\/\/127\.0\.0\.1:[1-9][0-9]{3,4}\/devtools\/browser\/[0-9a-f]{48}$/.test(endpoint) ||
-      !proxy)
-    throw failed();
+  const route = process.env.GD_DEMO_TRANSPORT;
+  const match = endpoint?.match(/^ws:\/\/127\.0\.0\.1:([1-9][0-9]{3,4})\/devtools\/browser\/[0-9a-f]{48}$/);
+  if (!core || !path.isAbsolute(core) || !match || Number(match[1]) < 1024 || Number(match[1]) > 65535 ||
+      (route !== "direct" && route !== "proxy"))
+    throw Error("Desktop did not provide a valid demonstration connection for this command.");
+  const proxy = route === "proxy" ? parseClaudeStockProxy(process.env.HTTP_PROXY || process.env.http_proxy) : undefined;
+  if (route === "proxy" && !proxy)
+    throw Error("The Claude network proxy required for this demonstration is unavailable.");
 
   // Pin the companion import to the same app-owned Playwright distribution;
   // no lookup in the project or installation at runtime.
-  const { chromium } = require(core);
-  const { ws, HttpsProxyAgent } = require(path.join(path.dirname(core),"lib/utilsBundle.js"));
-  const socket = new ws(endpoint, {
-    agent:new HttpsProxyAgent(proxy.raw),
-    handshakeTimeout:5_000,
-    followRedirects:false,
-  });
-  const transport: {
-    send(message:unknown):void;
-    close():void;
-    onmessage?: (message:unknown) => void;
-    onclose?: () => void;
-  } = {
-    send(message) { socket.send(JSON.stringify(message)); },
-    close() { socket.close(); },
-  };
-  socket.on("message", (bytes: Buffer) => {
-    let message;
-    try { message = JSON.parse(bytes.toString("utf8")); }
-    catch { socket.terminate(); return; }
-    transport.onmessage?.(message);
-  });
-  socket.on("close", () => transport.onclose?.());
-  socket.on("error", () => socket.terminate());
+  let terminate: (() => void) | undefined;
   try {
+    const { chromium } = require(core);
+    const { ws, HttpsProxyAgent } = require(path.join(path.dirname(core),"lib/utilsBundle.js"));
+    const socket = new ws(endpoint, {
+      agent:proxy ? new HttpsProxyAgent(proxy.raw) : false,
+      handshakeTimeout:5_000, followRedirects:false,
+    });
+    terminate = () => socket.terminate();
+    const transport: {
+      send(message:unknown):void;
+      close():void;
+      onmessage?: (message:unknown) => void;
+      onclose?: () => void;
+    } = {
+      send(message) { socket.send(JSON.stringify(message)); },
+      close() { socket.close(); },
+    };
+    socket.on("message", (bytes: Buffer) => {
+      let message;
+      try { message = JSON.parse(bytes.toString("utf8")); }
+      catch { socket.terminate(); return; }
+      transport.onmessage?.(message);
+    });
+    socket.on("close", () => transport.onclose?.());
+    socket.on("error", () => socket.terminate());
     await once(socket, "open");
     return await chromium.connectOverCDP(transport, {noDefaults:true,timeout:5_000});
   } catch {
-    socket.terminate();
-    throw failed();
+    terminate?.();
+    throw Error(route === "proxy" ? "Could not connect to the selected demonstration through the Claude network proxy."
+      : "Could not connect to the selected Desktop demonstration using its current local connection.");
   }
 }

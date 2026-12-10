@@ -47,6 +47,7 @@ export interface SecondaryInputs {
   deferredInteractions?: boolean;
   claudeWorkspaceBroker?: true;
   claudeNativeWeb?: {port:number; publicCAPath:string};
+  stockShellHost?: ClaudeNativeShellHost;
   claudeConfigDir?: string;
   guidance: string;
   tools: string[];
@@ -55,6 +56,7 @@ export interface SecondaryInputs {
   nativeQuestions?: boolean;
 }
 type Recipe = {
+  reviewProtectedRoots?: readonly string[];
   executable: string;
   args: string[];
   profile: string;
@@ -91,6 +93,7 @@ export async function prepareNativeClaudeAccount(
   );
   signal.throwIfAborted();
   return {
+    ...(workspace && {reviewProtectedRoots: workspace.reviewProtectedRoots}),
     executable: runtime.entry,
     assertRuntimeCurrent: runtime.assertCurrent,
     args: [],
@@ -352,7 +355,7 @@ export async function prepareSecondary(i: SecondaryInputs, stock?: ClaudeNativeW
     const user = stock && userInfo();
     const workspace = stock && user && await prepareClaudeNativeWorkspace(stock, {
       home: user.homedir, username: user.username, configDirectory: i.claudeConfigDir!,
-    }, i.root, undefined, path.dirname(i.importedClaudeRoot!));
+    }, i.root, stock.reviewedShell ? i.stockShellHost : undefined, path.dirname(i.importedClaudeRoot!), [i.port]);
     if (nativeWeb) {
       if (!standalone || nativeWeb.publicCAPath !== path.join(i.home,"native-web-ca.pem") ||
           await realpath(nativeWeb.publicCAPath) !== nativeWeb.publicCAPath)
@@ -407,6 +410,7 @@ export async function prepareSecondary(i: SecondaryInputs, stock?: ClaudeNativeW
       }),
     });
     return {
+      ...(workspace && {reviewProtectedRoots: workspace.reviewProtectedRoots}),
       executable: standalone ? entry : i.executable,
       ...(imported && {assertRuntimeCurrent: imported.assertCurrent}),
       args: standalone ? [] : [entry],

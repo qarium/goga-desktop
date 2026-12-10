@@ -914,12 +914,20 @@ run("stock Bash runs in the project and topic launch environment without persist
       expect(done.messages.at(-1), JSON.stringify(debug())).toMatchObject({
         text: "The fixture pipeline stages were verified in " + entry.role + ".",
         toolActivity: [
-          { name: "shell", state: "completed", receipt: JSON.stringify({ operation: "shell", exitCode: 0 }) },
+          { name: "shell", state: "completed", receipt: expect.any(String) },
           ...(entry.role === "topic"
-            ? [{ name: "shell", state: "failed", receipt: JSON.stringify({ operation: "shell", exitCode: 23 }) }]
+            ? [{ name: "shell", state: "failed", receipt: expect.any(String) }]
             : []),
         ],
       });
+      for (const [index,row] of done.messages.at(-1)!.toolActivity!.entries()) {
+        const receipt = JSON.parse(row.receipt!);
+        expect(receipt.operation).toBe("shell");
+        expect(receipt.exitCode).toBe(index === 0 ? 0 : 23);
+        expect(receipt.output).toContain("fixture-stages: " + entry.role + " collect summarize publish");
+        expect(receipt.output).toMatch(/stdout marker:.*\[redacted\]/i);
+        expect(receipt.output).toMatch(/stderr marker:.*\[redacted\]/i);
+      }
       assertMasked(JSON.stringify(done), "Desktop Tools and chat");
       const store = createOpenCodeVault(profile, crypto);
       const key = openCodeStorageKey(entry.owner, openCodeChatGPTPrincipal(connection as Parameters<typeof openCodeChatGPTPrincipal>[0]),

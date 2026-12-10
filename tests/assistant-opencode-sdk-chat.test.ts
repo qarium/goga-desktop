@@ -43,12 +43,17 @@ async function fixture() {
           const variant = m.content[0].text.slice(7);
           const execute = variant.endsWith('exec');
           const concealed = variant.startsWith('secret-');
+          const marker=String.fromCodePoint(0x200D), unsafe='bad'+marker+'path';
+          const unicodeDiff='--- first.txt\\n+++ first.txt\\n@@ -1 +1 @@\\n-old\\n+joined'+marker+'emoji';
+          const diff=variant==='formatting-edit'?unicodeDiff:variant==='formatting-header'?unicodeDiff.replace('--- first.txt','--- '+unsafe):
+            variant==='formatting-after-hunk'?unicodeDiff+'\\n+++ '+unsafe:
+            variant==='formatting-malformed'?unicodeDiff.replace('@@ -1 +1 @@','@@ -1,10 +1,10 @@'):undefined;
           write({type:'permission', id:'perm-1', request:{
             sessionId:'ses_example_fixture',
             options:[{optionId:'one',name:'Approve',kind:'allow_once'},{optionId:'no',name:'Reject',kind:'reject_once'}],
-            toolCall:{toolCallId:'tool-1',kind:execute?'execute':'edit',title:'not the preview',rawInput:execute
-              ? {stock:'exec',command:concealed?'echo opaque-key-for-fixture':'echo first\\nmkdir second',workdir:'/different/declared/workdir'}
-              : {stock:'edit',paths:['first.txt','second.txt'],diff:concealed?'@@ + opaque-key-for-fixture':variant==='unknown'?'\\x1b[1mredacted':'@@ first\\n-old\\n+new'},
+            toolCall:{toolCallId:'tool-1',kind:variant.endsWith('read')?'read':execute?'execute':'edit',title:variant.endsWith('read')?'read':'not the preview',rawInput:variant.endsWith('read')?{stock:'inspect',name:'read',args:{path:variant==='external-read'?'/private/external/diagram.png':'file.txt',offset:2}}:execute
+              ? {stock:'exec',command:concealed?'echo opaque-key-for-fixture':'echo first\\nmkdir second',workdir:'/different/declared/workdir',...(variant==='long-exec' && {command:'echo ok #'+ 'x'.repeat(132000),timeout:250001,background:false})}
+              : {stock:'edit',paths:[variant==='formatting-path'?unsafe:'first.txt','second.txt'],diff:diff??(concealed?'@@ + opaque-key-for-fixture':variant==='unknown'?'\\x1b[1mredacted':'@@ first\\n-old\\n+new')},
             },
           }});
           continue;
@@ -108,7 +113,7 @@ async function workerAnswer(events: readonly TextEvent[], limit = 120_000) {
   // Exercise the shipped collector and prompt boundary; no model, native SDK or profile is needed.
   const worker = await readFile(new URL("../src/native/opencode-sdk-worker.mjs", import.meta.url), "utf8");
   const source = ts.createSourceFile("worker.mjs", worker, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
-  const names = ["prompt", "collect", "notice", "recordAnswerText"];
+  const names = ["prompt", "collect", "closeSteers", "notice", "recordAnswerText"];
   const declarations = source.statements.filter(statement =>
     ts.isFunctionDeclaration(statement) && names.includes(statement.name?.text ?? ""));
   const frames: unknown[] = [];
@@ -157,6 +162,17 @@ it("admits shorter, empty and UTF-8 corrections under the visible answer byte li
     .toEqual([chunk("🟠"),chunk("!"),snapshot("🟢!"),snapshot("🟢"),complete]);
   await expect(workerAnswer([["delta",0,"x"],["delta",1,"!!"],["ended",0,"🟢"]],5))
     .rejects.toThrow("invalid worker event");
+});
+
+it("retains only the file name of an external Read in OpenCode's Plan activity", async () => {
+  const worker = await readFile(new URL("../src/native/opencode-sdk-worker.mjs",import.meta.url),"utf8");
+  const source = ts.createSourceFile("worker.mjs",worker,ts.ScriptTarget.Latest,false,ts.ScriptKind.JS);
+  const decl=source.statements.find(node=>ts.isFunctionDeclaration(node) && node.name?.text==="workspaceToolArgument")!;
+  const project=runInNewContext(decl.getText(source)+";workspaceToolArgument",{path,workspace:"/fixture/topic"});
+  expect(project("read",{path:"/tmp/private/diagram.png"})).toBe("…/diagram.png");
+  expect(project("read",{path:"/fixture/topic/diagram.png"})).toBe("diagram.png");
+  for(const target of ["../other","/tmp/.git/private","skill://namespace/id"])
+    expect(project("read",{path:target})).toBeUndefined();
 });
 
 async function emittedDirectInstructions(flags: { questions?: boolean; plan?: boolean;
@@ -321,7 +337,11 @@ it("does not restore a session database into the direct working directory", asyn
 });
 
 it.each([
+  {text:"external-read", decision:{label:"read",detail:'read\n{"path":"/private/external/diagram.png","offset":2}',activityArgument:"…/diagram.png"}},
+  {text:"read", decision:{label:"read",detail:'read\n{"path":"file.txt","offset":2}'}},
   {text:"edit", decision:{label:"stock_edit",detail:'["first.txt","second.txt"]\n\n@@ first\n-old\n+new',mutates:true}},
+  {text:"formatting-edit", decision:{label:"stock_edit",detail:'["first.txt","second.txt"]\n\n--- first.txt\n+++ first.txt\n@@ -1 +1 @@\n-old\n+joined\\u{200D}emoji',mutates:true}},
+  {text:"long-exec",decision:{label:"stock_exec",detail:'Working directory: "/different/declared/workdir"\nShell options: {"timeout":250001,"background":false}\n\necho ok #'+'x'.repeat(132000),mutates:true}},
   {text:"exec", decision:{label:"stock_exec",detail:'Working directory: "/different/declared/workdir"\n\necho first\nmkdir second',mutates:true}},
 ])("forwards exact stock $text consent to the worker without applying it again", async ({text,decision}) => {
   const { lease,input } = await directFixture();
@@ -333,6 +353,10 @@ it.each([
     worker=await startDirectOpenCodeSDKChat(input,active);
     const approve = vi.fn(async (request: RequestPermissionRequest, signal: AbortSignal) => {
       const qualification = await worker?.qualifyPermission(request);
+      if(text==="formatting-edit"){
+        const raw=request.toolCall.rawInput as {diff:string};
+        expect(raw.diff).toContain("+joined\u200Demoji");
+      }
       expect(qualification).toMatchObject(decision);
       expect(qualification).not.toHaveProperty("local");
       expect(qualification).not.toHaveProperty("path");
@@ -345,7 +369,9 @@ it.each([
   } finally { await worker?.close(); await lease.close(); }
 });
 
-it.each([{plan:true,text:"edit"},{plan:false,text:"unknown"}])("keeps Plan non-mutating and rejects unsafe previews ($text)", async ({plan,text})=>{
+it.each([{plan:true,text:"edit"},{plan:true,text:"formatting-edit"},{plan:false,text:"unknown"},
+  {plan:false,text:"formatting-path"},{plan:false,text:"formatting-header"},{plan:false,text:"formatting-after-hunk"},{plan:false,text:"formatting-malformed"},
+])("keeps Plan non-mutating and rejects unsafe previews ($text)", async ({plan,text})=>{
   const { lease,input } = await directFixture();
   let worker: Awaited<ReturnType<typeof startDirectOpenCodeSDKChat>> | undefined;
   try {

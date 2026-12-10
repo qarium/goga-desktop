@@ -25,7 +25,7 @@ export function claudeNativeWebFetchReview(expectedSessionId: string, input: unk
   if (!expectedSessionId || permission?.sessionId !== expectedSessionId || call?.status !== "pending" ||
       call.kind !== "fetch" || source?.[claudeAcpToolNameKey] !== "WebFetch" ||
       !approvedToolId(call.toolCallId) || !raw || Object.keys(raw).some(key => key !== "url" && key !== "prompt") ||
-      typeof raw.url !== "string" || !canonicalOpenCodePublicPage(raw.url) ||
+      typeof raw.url !== "string" || !canonicalOpenCodePublicPage(raw.url,true) ||
       typeof raw.prompt !== "string" || !raw.prompt.trim() ||
       /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\p{Cf}]/u.test(raw.prompt))
     return;
@@ -45,7 +45,7 @@ export function createClaudeNativeWebFetchEgress(options: {
   served?(record: {url:string;toolCallId:string;page:OpenCodePage}): void;
 }) {
   const checkDomain = options.checkDomain ?? createClaudeWebFetchDomainCheck();
-  const readPage = options.readPage ?? ((url,signal) => fetchOpenCodePublicPage(url,{signal}));
+  const readPage = options.readPage ?? ((url,signal) => fetchOpenCodePublicPage(url,{signal,reviewedQuery:true}));
   let pending: Pending | undefined;
   let closed = false;
   const seen = new Set<string>();
@@ -67,7 +67,7 @@ export function createClaudeNativeWebFetchEgress(options: {
       return egress.close();
     },
     async review(url: string, toolCallId: string) {
-      const canonical = canonicalOpenCodePublicPage(url);
+      const canonical = canonicalOpenCodePublicPage(url,true);
       if (!canonical || !approvedToolId(toolCallId) || seen.has(toolCallId) ||
           closed || options.signal.aborted)
         throw unavailable();

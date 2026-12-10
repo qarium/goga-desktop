@@ -46,7 +46,7 @@ export function AssistantQueuePanel({
   onRemove,
   onResume,
 }: {
-  items: readonly { id: string; text: string; context?: ReactNode }[];
+  items: readonly { id: string; text: string; context?: ReactNode; locked?: boolean }[];
   paused: boolean;
   busy: boolean;
   onRemove(id: string): void;
@@ -80,19 +80,20 @@ export function AssistantQueuePanel({
           });
           return (
             <li key={item.id}>
-              <div>
-                <div className="assistant-queue-preview">{item.text}</div>
-                {item.context}
-              </div>
+              <div className="assistant-queue-preview">{item.text}</div>
               <HintButton
                 type="button"
                 className="quiet assistant-queue-remove"
                 hint={remove}
                 aria-label={remove}
+                disabled={item.locked}
                 onClick={() => onRemove(item.id)}
               >
                 <X size={13} aria-hidden="true" />
               </HintButton>
+              {item.context && (
+                <div className="assistant-queue-context">{item.context}</div>
+              )}
             </li>
           );
         })}

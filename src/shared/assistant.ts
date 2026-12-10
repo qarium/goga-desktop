@@ -25,6 +25,8 @@ export type AssistantCodexReasoningEffort =
 export type AssistantConnectionAuth = "chatgpt" | "codex-custom" | "claude-custom" | "claude-account";
 export const LEGACY_CLAUDE_ACCOUNT_ID = "00000000-0000-4000-8000-000000000001";
 export interface AssistantConnection {
+  /** Opaque model endpoint configuration identity, not a credential or credential hash. */
+  providerRevision?: string;
   auth?: AssistantConnectionAuth;
   /** Claude Custom server only. Omit to use the Anthropic x-api-key header. */
   claudeCustomAuth?: "bearer";
@@ -155,10 +157,16 @@ export function isAssistantActivitySkillId(value: unknown): value is string {
 }
 export const CLAUDE_FILE_ACTIVITY_REASONS = [
   "outside-workspace", "review-unavailable", "not-approved", "invalid-input",
+  "missing-write-arguments", "missing-file-path", "missing-write-content",
   "file-unread", "operation-failed", "review-changed",
 ] as const;
 export type ClaudeFileActivityReason = typeof CLAUDE_FILE_ACTIVITY_REASONS[number];
 export const ASSISTANT_WORKSPACE_TOOL_NAMES = ["read", "glob", "grep"] as const;
+export const NATIVE_INSPECTION_TOOLS = [...ASSISTANT_WORKSPACE_TOOL_NAMES, "skill", "question"] as const;
+export type NativeInspectionTool = (typeof NATIVE_INSPECTION_TOOLS)[number];
+export function isNativeInspectionTool(value: unknown): value is NativeInspectionTool {
+  return (NATIVE_INSPECTION_TOOLS as readonly unknown[]).includes(value);
+}
 export type AssistantWorkspaceToolName = (typeof ASSISTANT_WORKSPACE_TOOL_NAMES)[number];
 export function isAssistantWorkspaceToolName(value: unknown): value is AssistantWorkspaceToolName {
   return value === "read" || value === "glob" || value === "grep";
@@ -194,7 +202,16 @@ export type AssistantWorkspaceReadFailure = (typeof ASSISTANT_WORKSPACE_READ_FAI
 export function isAssistantWorkspaceReadFailure(value: unknown): value is AssistantWorkspaceReadFailure {
   return typeof value === "string" && (ASSISTANT_WORKSPACE_READ_FAILURES as readonly string[]).includes(value);
 }
+/** Desktop display metadata, not input to a model or permission to execute. */
+export interface AssistantBackgroundTask {
+  output?: string;
+  truncated?: true;
+  id: string;
+  state: "running" | "completed" | "failed" | "cancelled" | "unknown";
+  exitCode?: number;
+}
 export interface AssistantToolActivity {
+  background?: AssistantBackgroundTask;
   id: number;
   name: string;
   state: AssistantToolState;
@@ -210,6 +227,8 @@ export interface AssistantToolActivity {
 export interface AssistantTurnProgress {
   revision: number;
   text: string;
+  /** Journaled follow-ups for the active turn only. */
+  followUps?: AssistantFollowUp[];
   /** Host-verified, redacted attachment for this exact diagnostic turn. */
   errorDetails?: string;
   /** Presentation only: a proposal is streaming, not validated or actionable yet. */
@@ -218,7 +237,21 @@ export interface AssistantTurnProgress {
   workspaceReads?: number;
   tools: AssistantToolActivity[];
 }
+export interface AssistantFollowUp {
+  id: string;
+  text: string;
+  /** Absent after confirmed delivery. None of these states permits a replay. */
+  delivery?: "waiting"|"notDelivered"|"unknown";
+  attachments?: AssistantAttachment[];
+  sentContext?: readonly AssistantNativeContextItem[];
+}
+export type ClaudeTurnFailureReason = "localImage" | "accountAuth" | "endpointAuth" | "noAnswer"
+  | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" | "runtimeClosed" | "runtimeLimit" | "runtimeStream";
 export interface AssistantMessage {
+  /** Sanitized host observation about this failed native turn, not a retry grant. */
+  claudeFailure?: ClaudeTurnFailureReason;
+  /** User inputs actually accepted during this user row's native turn. Not replay instructions. */
+  followUps?: AssistantFollowUp[];
   /** Main-recorded interruption. This is evidence, never a retry grant. */
   nativeInterruption?: NativeAssistantInterruption;
   /** Main-classified failure only. Never provider text, request payloads, or a retry grant. */
@@ -288,6 +321,11 @@ export interface AssistantPermission {
   detail: string;
   /** Presentation only: identifies a qualified native shell detail. */
   bashPreview?: "command" | "pipeline-info";
+  /** Presentation of the effective workspace Bash scope; not an execution grant. */
+  nativeBashUserScope?: true;
+  nativeBashBackground?: true;
+  nativeBashAllowedDomains?: string[];
+  nativeBashTimeoutMs?: number;
   /** Presentation only: a unified diff from a stock Claude Code edit. */
   nativePatch?: true;
   path?: string;
@@ -403,8 +441,12 @@ export interface AssistantAPI {
     id: string,
     answer: AssistantQuestionAnswer,
   ): Promise<void>;
+  /** Never starts another turn. idle means the native prompt did not consume this input. */
+  steer?(handle:string, generation:number, turnToken:string, messageId:string, prompt:AssistantPrompt): Promise<"admitted"|"accepted"|"idle">;
   /** Applies to future permissions in the exact active turn; no stored approval is changed. */
   setLiveAuto?(handle: string, generation: number, turnToken: string, enabled: boolean): Promise<boolean>;
+  backgroundTasks?(handle: string, generation: number): Promise<AssistantBackgroundTask[]>;
+  stopBackgroundTask?(handle: string, generation: number, id: string): Promise<boolean>;
   permissions(
     handle: string,
     generation: number,
@@ -458,4 +500,16 @@ export interface AssistantAPI {
     generation: number,
     input: AssistantPrompt,
   ): Promise<void>;
+}
+
+
+/** Claude local/API/custom differ in model transport, not in the scope's harness. */
+export const usesClaudeEndpoint = (row: { agent:string; auth?:string } | undefined) =>
+  row?.agent === "claude" && (row.auth === undefined || row.auth === "claude-custom");
+
+export function usesOpenCodeEndpoint(row: Pick<AssistantConnection,"agent"|"auth"> | undefined) {
+  return row !== undefined && (
+    (row.agent === "qwen" || row.agent === "opencode") && row.auth === undefined ||
+    row.agent === "codex" && (row.auth === undefined || row.auth === "codex-custom")
+  );
 }

@@ -21,12 +21,16 @@ const file = fileURLToPath(import.meta.url),
   repo = path.dirname(path.dirname(file)),
   req = createRequire(import.meta.url);
 if (process.argv[2] !== "--isolated-worker") {
-  const core = req.resolve(
-    process.env.GOGA_SMOKE_PLAYWRIGHT_CORE || "playwright-core",
-  );
-  const chrome =
+  // A focused restart smoke needs only the embedded engine and the app's
+  // actual shipped Playwright client; no second browser installation.
+  const appArg = process.argv.indexOf("--claude-app");
+  const claudeApp = appArg < 0 ? undefined : await fs.realpath(process.argv[appArg+1]);
+  if (claudeApp) assert(process.argv.includes("--embedded") && !process.argv.includes("--docker"));
+  const core = claudeApp ? path.join(claudeApp,"Contents/Resources/assistant-runtimes/playwright-core/index.js") :
+    req.resolve(process.env.GOGA_SMOKE_PLAYWRIGHT_CORE || "playwright-core");
+  const chrome = claudeApp ? "" :
     process.env.GOGA_SMOKE_CHROMIUM || req(core).chromium.executablePath();
-  await fs.access(chrome);
+  await fs.access(chrome || core);
   const tmp = await fs.mkdtemp(
     path.join(await fs.realpath(os.tmpdir()), "goga-demo-smoke-"),
   );
@@ -37,7 +41,8 @@ if (process.argv[2] !== "--isolated-worker") {
       absWorkingDir: repo,
       stdin: {
         contents:
-          'export { Demonstrations } from "./src/host/demonstrations/runtime";export { createDemoBrowser } from "./src/main/demo-browser";export { setLocale } from "./src/shared/i18n";',
+          'export { Demonstrations } from "./src/host/demonstrations/runtime";export { createDemoBrowser } from "./src/main/demo-browser";export { setLocale } from "./src/shared/i18n";'+
+          (claudeApp ? 'export {prepareClaudeNativeWorkspace} from "./src/host/assistant/claude-native-workspace";' : ""),
         resolveDir: repo,
       },
       outfile: path.join(tmp, "runtime.cjs"),
@@ -102,8 +107,8 @@ if (process.argv[2] !== "--isolated-worker") {
       await fs.writeFile(
         boot,
         `
-const {app}=require("electron"); app.setAppPath(${JSON.stringify(repo)}); app.dock?.hide();
-process.argv=[process.execPath,...${JSON.stringify(workerArgs)}];
+const {app}=require("electron"); app.setAppPath(${JSON.stringify(claudeApp ? path.join(claudeApp,"Contents/Resources/app.asar") : repo)}); app.dock?.hide();
+process.argv=[process.execPath,...${JSON.stringify(workerArgs)},${JSON.stringify(claudeApp || "")},process.env.GOGA_SMOKE_RESTART || ""];
 app.whenReady().then(()=>import(${JSON.stringify(new URL(import.meta.url).href)})).then(()=>app.exit(0),error=>{console.error(error);app.exit(1)});
 `,
       );
@@ -114,22 +119,27 @@ app.whenReady().then(()=>import(${JSON.stringify(new URL(import.meta.url).href)}
         boot,
       ];
     }
-    const out = spawnSync(embedded ? req("electron") : process.execPath, args, {
-      cwd: tmp,
-      timeout: 100000,
-      stdio: "inherit",
-      env: {
-        HOME: home,
-        CFFIXED_USER_HOME: home,
-        TMPDIR: path.join(tmp, "temp"),
-        XDG_CONFIG_HOME: path.join(home, "config"),
-        XDG_CACHE_HOME: path.join(home, "cache"),
-        LANG: "en_US.UTF-8",
-        PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
-      },
-    });
-    if (out.error || out.status !== 0)
-      throw Error("Не прошла изолированная проверка демонстраций.");
+    // Quit the first Electron host with a live show, then start a new host
+    // with the same *synthetic* profile, not a second runtime in one process.
+    for (const phase of claudeApp ? ["before","after"] : [""]) {
+      const out = spawnSync(embedded ? req("electron") : process.execPath, args, {
+        cwd: tmp,
+        timeout: 100000,
+        stdio: "inherit",
+        env: {
+          ...(phase && {GOGA_SMOKE_RESTART:phase}),
+          HOME: home,
+          CFFIXED_USER_HOME: home,
+          TMPDIR: path.join(tmp, "temp"),
+          XDG_CONFIG_HOME: path.join(home, "config"),
+          XDG_CACHE_HOME: path.join(home, "cache"),
+          LANG: "en_US.UTF-8",
+          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+        },
+      });
+      if (out.error || out.status !== 0)
+        throw Error("Не прошла изолированная проверка демонстраций.");
+    }
   } finally {
     await fs.rm(tmp, {
       recursive: true,
@@ -138,6 +148,15 @@ app.whenReady().then(()=>import(${JSON.stringify(new URL(import.meta.url).href)}
       retryDelay: 150,
     });
   }
+} else if (process.env.GOGA_SMOKE_RESTART) {
+  const [tmp,core,,,,engine,claudeApp,phase] = process.argv.slice(3);
+  assert.equal(engine,"embedded");
+  assert.equal(process.env.HOME,path.join(tmp,"home"));
+  assert.equal(process.cwd(),tmp);
+  const {Demonstrations,prepareClaudeNativeWorkspace:prepare}=req(path.join(tmp,"runtime.cjs"));
+  const rt=new Demonstrations({settingsFile:path.join(tmp,"port.json")});
+  try { await checkClaudeDemoRestart({rt,tmp,core,claudeApp,phase,prepare}); }
+  finally { await rt.close(); }
 } else {
   const [tmp, core, chrome, cli, imageID, engine] = process.argv.slice(3);
   assert.equal(process.env.HOME, path.join(tmp, "home"));
@@ -863,6 +882,55 @@ app.whenReady().then(()=>import(${JSON.stringify(new URL(import.meta.url).href)}
       }
     }
   }
+}
+
+async function checkClaudeDemoRestart({rt,tmp,core,claudeApp,phase,prepare}) {
+  const scope = "fixture-claude", previous = path.join(tmp,"previous-test-endpoint");
+  const program = path.join(claudeApp,"Contents/MacOS/Goga Desktop");
+  const runner = path.join(claudeApp,"Contents/Resources/app.asar/dist-electron/claude-stock-shell.cjs");
+  assert.deepEqual(await rt.assistantEndpointResolution(scope),{unavailable:"not-open"});
+  if (phase === "before") {
+    const reserve=net.createServer();
+    reserve.listen(0,"127.0.0.1"); await once(reserve,"listening");
+    const port=reserve.address().port; await new Promise(resolve=>reserve.close(resolve));
+    await rt.execute({action:"port",port});
+  } else { assert.equal(phase,"after"); }
+  await rt.execute({action:"open",scope});
+  const issued=(await rt.assistantEndpointResolution(scope)).address;
+  assert.ok(issued);
+  if (phase === "before") {
+    await fs.writeFile(previous,issued.endpoint,{mode:0o600,flag:"wx"});
+  } else {
+    const old=await fs.readFile(previous,"utf8");
+    assert(old!==issued.endpoint,"Restart reused a revoked demonstration capability");
+    const ws=new WebSocket(old);
+    await once(ws,"error",{signal:AbortSignal.timeout(3000)});
+  }
+  const workdir=await fs.mkdtemp(path.join(tmp,"topic-"));
+  const runtime=await fs.mkdtemp(path.join(tmp,"shell-"));
+  const account={home:process.env.HOME,configDirectory:path.join(tmp,"account"),username:"fixture"};
+  await fs.mkdir(account.configDirectory,{recursive:true,mode:0o700});
+  const {dev,ino}=await fs.lstat(workdir,{bigint:true});
+  const shell=await prepare({workdir:{path:workdir,dev,ino},env:{PATH:"/usr/bin:/bin"},secrets:[],
+    plan:false,autonomous:false,reviewedShell:true,demo:{...issued,playwright:core,node:program}},
+    account,runtime,{executable:program,runner});
+  const title="Synthetic demonstration "+phase;
+  for(const action of ["create","read"]) {
+    // Use the same packaged client, Bash prefix and credential guard as the
+    // application. Do not inject HTTP_PROXY, the endpoint or a client mode.
+    const body=`(async()=>{const assert=require("node:assert/strict");
+      assert(!process.env.HTTP_PROXY && !process.env.http_proxy);
+      const b=await require(process.env.GD_PLAYWRIGHT_CONNECT).connectClaudeDemo();
+      try {const c=b.contexts()[0], pages=c.pages();
+        ${action==="create" ? 'assert.equal(pages.length,0); const p=await c.newPage(); await p.setContent('+JSON.stringify("<title>"+title+"</title>")+')' : 'assert.equal(pages.length,1); assert.equal(await pages[0].title(),'+JSON.stringify(title)+')'};
+      } finally {await b.close();}
+    })().catch(e=>{console.error(e.message);process.exitCode=1;});`;
+    const command='ELECTRON_RUN_AS_NODE=1 "$GD_PLAYWRIGHT_NODE" <<\'NODE\'\n'+body+'\nNODE';
+    await runFile(shell.env.CLAUDE_CODE_SHELL_PREFIX,[command],{
+      cwd:workdir,env:{PATH:"/usr/bin:/bin",HOME:account.home,TMPDIR:process.env.TMPDIR,...shell.env},timeout:15000});
+    assert.equal((await rt.state()).shows[0].tabs.length,1,"Client disconnected but removed the embedded tab");
+  }
+  console.log("OK: native Claude demo client created, disconnected and listed its embedded tab ("+phase+" restart).");
 }
 
 // One ordinary broker client, with no host capabilities or upstream address.

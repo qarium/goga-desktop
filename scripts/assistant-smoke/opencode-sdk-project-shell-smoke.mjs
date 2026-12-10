@@ -3,6 +3,7 @@
 // there is no Desktop, account, network request, or user checkout in the fixture.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { once } from "node:events";
 import { access, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -58,6 +59,17 @@ function modelResponse(output) {
 }
 
 
+// Native OpenCode uses the same inbox and tool loop for Qwen's Chat
+// Completions transport as for Codex's Responses transport.
+function qwenResponse(output) {
+  const call=typeof output!=="string" && {index:0,id:output.call_id,type:"function",
+    function:{name:output.name,arguments:output.arguments}};
+  const frames=[{delta:{role:"assistant",...(call?{tool_calls:[call]}:{content:output})},finish_reason:null},
+    {delta:{},finish_reason:call?"tool_calls":"stop"}];
+  return frames.map(choice=>"data: "+JSON.stringify({id:"chatcmpl-"+(++responseCount),object:"chat.completion.chunk",
+    created:1,model,choices:[{index:0,...choice}]})+"\n\n").join("")+"data: [DONE]\n\n";
+}
+
 const root = await mkdtemp(join(await realpath(tmpdir()), "goga-sdk-project-shell-smoke-"));
 const entry = join(root, "worker.mjs");
 try {
@@ -70,7 +82,7 @@ try {
     bundle: true, platform: "node", format: "esm", outfile: bundle,
   });
   const { connectOpenCodeSdkWorker } = await import(pathToFileURL(bundle).href);
-  for (const scenario of ["project", "topic", "cancel"]) {
+  for (const scenario of ["project", "topic", "qwen", "auto", "cancel"]) {
     const privateRoot = join(root, "worker-state-" + scenario);
     const home = join(privateRoot, "home");
     const workspace = join(root, "work", scenario);
@@ -127,9 +139,12 @@ try {
     const deadline = setTimeout(() => child.kill("SIGKILL"), 30_000);
     try {
       const activity = [];
-      let rounds = 0, asks = 0, text = "";
+      let rounds = 0, asks = 0, text = "", followUp;
+      const addition = "Consider this correction before your second model step.";
       const session = await connectOpenCodeSdkWorker(child, {
         type: "start", model, direct: true, shell: true, exa: false, web: false,
+        ...(scenario==="qwen" && {modelProtocol:"chat-completions"}),
+        ...(scenario==="auto" && {auto:true}),
         projectShell: { env: {
           GD_GOGA_BIN: configuredGoga, PATH: helpers + ":/usr/bin:/bin",
           PROJECT_EXPECTED_CWD: workspace, PROJECT_SCOPE: scenario,
@@ -139,7 +154,7 @@ try {
       }, {
         signal: new AbortController().signal,
         async fetch(frame) {
-          assert.equal(frame.url, "https://model.goga.invalid/v1/responses");
+          assert.equal(frame.url,"https://model.goga.invalid/v1/"+(scenario==="qwen"?"chat/completions":"responses"));
           assert.equal(frame.method, "POST");
           masked(frame.body);
           const request = JSON.parse(frame.body);
@@ -152,7 +167,11 @@ try {
                 reply = tool(command, "project_shell");
                 break;
               case 2: {
-                const output = request.input?.find(i => i.type === "function_call_output" && i.call_id === "project_shell")?.output;
+                if(scenario!=="cancel" && scenario!=="auto"){
+                  const users=(request.input??request.messages).filter(item=>item.role==="user" && JSON.stringify(item.content).includes(addition));
+                  assert.equal(users.length,1,"one actual user message delivered before the second model step");
+                }
+                const output = request.input?.find(i => i.type === "function_call_output" && i.call_id === "project_shell")?.output ?? request.messages?.find(i=>i.role==="tool" && i.tool_call_id==="project_shell")?.content;
                 const body = JSON.stringify(output ?? "");
                 assert.match(body, /stages: collect publish/);
                 assert.match(body, /diagnostic/);
@@ -160,7 +179,7 @@ try {
                 assert.match(body, /Overlap: \[redacted\]!/);
                 assert.match(body, /partial=\[redacted\]/);
                 assert.equal(body.match(/\[redacted\]/g)?.length, 4);
-                reply = tool(deny, "deny_shell");
+                reply = scenario==="auto" ? answer : tool(deny, "deny_shell");
                 break;
               }
               case 3:
@@ -169,7 +188,7 @@ try {
               default: assert.fail("Unexpected additional model request");
             }
           }
-          return new Response(modelResponse(reply), { headers: { "content-type": "text/event-stream" } });
+          return new Response(scenario==="qwen"?qwenResponse(reply):modelResponse(reply), { headers: { "content-type": "text/event-stream" } });
         },
       });
       const turn = session.prompt([{ type: "text", text: marker }], {
@@ -185,6 +204,20 @@ try {
           assert.equal(request.toolCall.rawInput.workdir, workspace);
           if (asks === 1) await assert.rejects(access(invocation), { code: "ENOENT" });
           else { assert.equal(asks, 2); return false; }
+          if (scenario !== "cancel" && scenario !== "auto") {
+            // The approval is still open: input must not count as a decision,
+            // must not fork the prompt, and must reach the very next model step.
+            followUp = session.steer("second-user-message",[{type:"text",text:addition}]);
+            void followUp.catch(()=>{});
+            const observed=new DatabaseSync(database,{readOnly:true});
+            try {
+              const pending=observed.prepare("SELECT 1 FROM session_inbox WHERE delivery='steer' AND instr(payload,?)>0");
+              const until=Date.now()+5000;
+              while(!pending.get(addition) && Date.now()<until) await wait(10);
+              assert.ok(pending.get(addition),"SDK must admit the clarification while the original vote is still pending");
+              await assert.rejects(access(invocation),{code:"ENOENT"});
+            } finally {observed.close();}
+          }
           return { activate() {} };
         },
       });
@@ -213,14 +246,18 @@ try {
         continue;
       }
       assert.equal(stopReason, "end_turn");
+      if (scenario!=="auto") assert.equal(await followUp,"accepted");
       await session.checkpoint();
       child.stdin.end();
       assert.deepEqual(await exited, [0, null]);
-      assert.equal(rounds, 3);
-      assert.equal(asks, 2);
+      assert.equal(rounds, scenario==="auto"?2:3);
+      // Native permission still reaches the host once. The signed-app gate
+      // verifies that Desktop settles that decision in Auto without a click.
+      assert.equal(asks, scenario==="auto"?1:2);
       assert.equal(text, answer);
-      assert.deepEqual(activity.find(entry => entry.toolCallId === "project_shell" && entry.sessionUpdate === "tool_call_update")?.rawOutput,
-        { metadata: { exit: scenario === "topic" ? 17 : 0 } });
+      const shown=activity.find(entry=>entry.toolCallId==="project_shell" && entry.sessionUpdate==="tool_call_update")?.rawOutput;
+      assert.deepEqual(shown?.metadata,{exit:scenario==="topic"?17:0});
+      assert.match(shown?.output,/stages: collect publish/);
       assert.equal(await readFile(invocation, "utf8"), "pipeline task-summary --info\n");
       await assert.rejects(access(join(workspace, "never-ran")), { code: "ENOENT" });
       const files = await readdir(privateRoot, { recursive: true, withFileTypes: true });
@@ -232,7 +269,7 @@ try {
       await exited.catch(() => {});
     }
   }
-  console.log(`OpenCode SDK ${sdkVersion}: project and topic Bash environment, output masking, native approvals, exit codes and cancellation passed.`);
+  console.log(`OpenCode SDK ${sdkVersion}: project and topic Bash environment, output masking, native approvals, exit codes, Responses/Chat-Completions in-turn steering and cancellation passed.`);
 } finally {
   await rm(root, { recursive: true, force: true });
 }

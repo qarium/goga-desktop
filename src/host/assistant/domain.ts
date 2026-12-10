@@ -1,3 +1,6 @@
+import { LiveFollowUps } from "./live-follow-ups";
+import { NativeBackgroundTasks, settleBackgroundRow, type NativeBackgroundTask } from "./native-background-tasks";
+import { usesClaudeEndpoint, usesOpenCodeEndpoint } from "../../shared/assistant";
 import { assistantGitEvidenceAvoids, parseAssistantGitAttachment } from "./git-context-evidence";
 import { isAssistantHeaderIntent } from "../../shared/assistant-guidance";
 import { isAssistantApiCredentialName, isAssistantConnectionVariable } from "../../shared/assistant-environment";
@@ -21,7 +24,7 @@ import {
 } from "./question-input";
 import { assistantConnectionSecretValues, hasKnownAssistantCredential, scrub } from "./redaction";
 import { hasAssistantSecret, maskAssistantSecrets } from "./env-secret-values";
-import { AssistantInferenceError, AssistantRequestNotSentError } from "./inference-error";
+import { AssistantInferenceError, AssistantRequestNotSentError, ClaudeTurnFailure } from "./inference-error";
 import { readAssistantClosedAnswer, type AssistantPreviewListener } from "./live-answer";
 import { AssistantTurnEvidence } from "./turn-evidence";
 import { AssistantToolLedger, verifiedReceipt, workspaceActivityArgument } from "./turn-tool-activity";
@@ -295,6 +298,27 @@ function sanitized(raw: AssistantPrompt, source: "composer" | "send" | "continua
       })), ...evidence],
   };
 }
+function protectUserInput(prompt: AssistantPrompt, activitySecrets: readonly string[], hasWorkspace: boolean) {
+  const gitEvidence = prompt.attachments.filter(a => a.kind === "git-commit" || a.kind === "git-conflict");
+  if (gitEvidence.length) {
+    const item = parseAssistantGitAttachment(gitEvidence[0].kind, gitEvidence[0].text);
+    if (!hasWorkspace || gitEvidence.length !== 1 || !item || !assistantGitEvidenceAvoids(item, activitySecrets))
+      return fail("invalid");
+  }
+  prompt.question = maskAssistantSecrets(prompt.question, activitySecrets);
+  if (!prompt.question.trim()) return fail("invalid");
+  prompt.attachments = prompt.attachments.map(evidence => {
+    const title = maskAssistantSecrets(evidence.title, activitySecrets);
+    // These formats have been validated structurally. Do not rewrite their
+    // encoded syntax or silently turn an altered field into a write base.
+    if (["git-commit", "git-conflict", "desktop-error", "profile"].includes(evidence.kind)) {
+      if ((evidence.kind === "desktop-error" || evidence.kind === "profile") &&
+          hasSerializedAssistantSecret(evidence.text, activitySecrets)) return fail("invalid");
+      return { ...evidence, title };
+    }
+    return { ...evidence, title, text: maskAssistantSecrets(evidence.text, activitySecrets) };
+  });
+}
 const legacyDiagnosticAttachment = /^(?:error(?:\.help)?|errors\.visible|runs\.failure|topics\.operation-error|terminal)$/;
 /** Old renderer packets and saved composers may contain capability switches.
  * They no longer influence authority, regardless of their value. */
@@ -454,6 +478,7 @@ function summary(p: Profile): AssistantConnection {
   return {
     id: p.id,
     name: p.name,
+    ...(usesOpenCodeEndpoint(p) && { providerRevision: p.identity }),
     agent: p.agent,
     model: p.model,
     endpoint: p.endpoint,
@@ -540,6 +565,8 @@ export type FocusedDesktopDiagnostic = {
 };
 
 export type AssistantRuntimePrompt = AssistantPrompt & {
+  /** Bound by the adapter after the original native prompt starts. Never serialised. */
+  onSteerReady?: (send:(message:{text:string;messageId:string})=>Promise<"accepted"|"idle">)=>void;
   /** Main-only output masking. Never part of the encoded ACP prompt. */
   protectedValues?: readonly string[];
   /** Host-only wiring for approved stock web calls; never added to model context. */
@@ -551,10 +578,11 @@ export type AssistantRuntimePrompt = AssistantPrompt & {
   };
   /** Host-only access to Claude Code's own tool permission and activity events. */
   claudeNative?: {
+    backgroundTask?: (task: NativeBackgroundTask)=>void;
     workspace: ClaudeNativeWorkspaceLaunch;
     assertCurrent(): Promise<void>;
     approve(request: Omit<AssistantPermission, "id" | "automatic">, signal: AbortSignal,
-      toolCallId?: string): Promise<boolean>;
+      toolCallId?: string, manualPatch?:()=>Omit<AssistantPermission,"id"|"automatic">): Promise<boolean>;
     tool(activity: { toolCallId: string; name: string; state: "running" | "completed" | "failed" | "cancelled";
       argument?: string; result?: string; exitCode?: number; fileReason?: ClaudeFileActivityReason;
       nativeFileTool?: "Edit" | "Write" }): void;
@@ -611,6 +639,7 @@ class LiveAssistantTurn {
   private errorDetails?: string;
   private phase?: AssistantTurnProgress["phase"];
   readonly tools = new AssistantToolLedger(() => { this.revision++; });
+  readonly followUps = new LiveFollowUps<AssistantPrompt>();
   constructor(readonly token: string) {}
   preview(text: string, phase?: AssistantTurnProgress["phase"]) {
     if (typeof text !== "string" || text.length > 65_536) return;
@@ -1031,6 +1060,18 @@ type ResetWindow = NonNullable<AssistantChat["resetUndo"]> & {
 type RestoredCatalogue = { profiles: Profile[]; accounts?: BrowserAccount[] };
 
 export class AssistantDomain implements AssistantAPI {
+  private readonly background = new NativeBackgroundTasks();
+  async backgroundTasks(h:string, g:number) {
+    const {b}=await this.binding(h);
+    await this.chat(b,s=>{this.current(s,g);return {value:undefined};});
+    return this.background.list(b.key);
+  }
+  async stopBackgroundTask(h:string,g:number,taskId:string) {
+    const {b}=await this.binding(h);
+    await this.chat(b,s=>{this.current(s,g);return {value:undefined};});
+    return this.background.stop(b.key,taskId);
+  }
+  shutdownBackgroundTasks(){return this.background.shutdown();}
   private unlocked = false;
   private restoreBlocked = false;
   private catalogueRestore?: Promise<RestoredCatalogue | undefined>;
@@ -1125,10 +1166,11 @@ export class AssistantDomain implements AssistantAPI {
       scope: ScopeRef, owner: string, workdir: AssistantWorkingDirectory, signal: AbortSignal,
     ) => Promise<readonly string[]>,
     private readonly claudeWorkspace?: {
-      shell(scope: ScopeRef, owner: string, workdir: AssistantWorkingDirectory, signal: AbortSignal):
+      shell(scope: ScopeRef, owner: string, workdir: AssistantWorkingDirectory, signal: AbortSignal, observeSettings?: (revision:string) => void):
         Promise<Pick<ClaudeNativeWorkspaceLaunch, "env" | "secrets">>;
       demo(scope: ScopeRef): Promise<AssistantDemoResolution | undefined>;
     },
+    private readonly requireOpenCodeForEndpoint = false,
   ) {}
   private async turnSecrets(p: Profile, binding: Bound, signal: AbortSignal, workdir?: AssistantWorkingDirectory) {
     const connection = connectionSecrets(p);
@@ -1892,9 +1934,24 @@ export class AssistantDomain implements AssistantAPI {
       return { value };
     }, lifetime);
   }
+  /** Main-only. Never expose through AssistantAPI/preload. Re-read the saved
+   * private identity before releasing a key to its original endpoint. */
+  /** @deprecated retained only for existing in-process integrations. */
+  qwenOpenCodeCredential(selected:Readonly<AssistantConnection>,signal:AbortSignal) {
+    return this.openCodeEndpointCredential(selected,signal);
+  }
+  async openCodeEndpointCredential(selected: Readonly<AssistantConnection>, signal: AbortSignal): Promise<string|undefined> {
+    signal.throwIfAborted();
+    const p = await this.profile(id.parse(selected.id));
+    signal.throwIfAborted();
+    if (!usesOpenCodeEndpoint(p) || p.agent !== selected.agent || p.auth !== selected.auth || p.lifetime || p.identity !== selected.providerRevision ||
+        p.model !== selected.model || p.endpoint !== selected.endpoint) return fail("changed");
+    return p.env.OPENAI_API_KEY || undefined;
+  }
   async checkConnection(conn: string) {
     const p = await this.profile(id.parse(conn)),
       controller = new AbortController();
+    if (this.requireOpenCodeForEndpoint && usesOpenCodeEndpoint(p)) return {available:false,message:t("assistantHost.unsupported")};
     const account =
       p.auth === "chatgpt" && !p.lifetime ? p.chatGPTRegistration : undefined;
     const claudeNativeAccount = storedClaudeNativeAccountId(p);
@@ -1946,8 +2003,9 @@ export class AssistantDomain implements AssistantAPI {
       this.owner(s),
       this.profile(id.parse(conn)),
     ]);
+    if (this.requireOpenCodeForEndpoint && usesOpenCodeEndpoint(p)) return fail("unsupported");
     const desktopDiagnostics = p.agent === "claude" && this.transport.supportsDesktopDiagnosticTools === true &&
-      (p.auth === "claude-custom" || p.auth === "claude-account") && !!this.readFocusedDesktopDiagnostic;
+      (usesClaudeEndpoint(p) || p.auth === "claude-account") && !!this.readFocusedDesktopDiagnostic;
     if (purpose !== undefined && !desktopDiagnostics) return fail("unsupported");
     const key = createHash("sha256")
       .update(JSON.stringify([owner, p.id, p.identity]))
@@ -1963,7 +2021,7 @@ export class AssistantDomain implements AssistantAPI {
     const h = this.keys.get(key) ?? randomUUID();
     const stockWorkspace = s !== null && this.resolveWorkdir && this.claudeWorkspace &&
       (p.auth === "claude-account" && this.transport.supportsClaudeStockWorkspace === true ||
-       p.auth === "claude-custom" && this.transport.supportsClaudeCustomStockWorkspace === true);
+       usesClaudeEndpoint(p) && this.transport.supportsClaudeCustomStockWorkspace === true);
     const b: Bound = this.handles.get(h) ?? {
       scope: s,
       owner,
@@ -1975,8 +2033,8 @@ export class AssistantDomain implements AssistantAPI {
       ...(stockWorkspace && { claudeStockWorkspace: true as const }),
       ...(p.auth === "claude-account" && s !== null && (stockWorkspace ||
         this.transport.supportsClaudeNativeSessions && this.deferredActions) && { claudeLiveActions: true as const }),
-      ...(p.auth === "claude-custom" && s !== null &&
-        (stockWorkspace || this.transport.supportsClaudeCustomDiagnostics && this.resolveWorkdir && this.deferredActions) &&
+      ...(usesClaudeEndpoint(p) && s !== null &&
+        (stockWorkspace || p.auth === "claude-custom" && this.transport.supportsClaudeCustomDiagnostics && this.resolveWorkdir && this.deferredActions) &&
         { claudeLiveDiagnostics: true as const }),
       key,
       lifetime: p.lifetime,
@@ -2388,13 +2446,14 @@ export class AssistantDomain implements AssistantAPI {
     requestSignal?: AbortSignal,
     onDecision?: (allow: boolean) => void,
     revocableAuto = false,
+    manualPresentation?:()=>Omit<AssistantPermission,"id"|"automatic">,
   ) {
     const signal = requestSignal
       ? AbortSignal.any([controller.signal, requestSignal])
       : controller.signal;
     if (signal.aborted || this.flights.get(h)?.controller !== controller)
       return Promise.resolve(false);
-    return new Promise<boolean>((r) => {
+    return new Promise<boolean>((r,reject) => {
       let key = randomUUID();
       let timer: ReturnType<typeof setTimeout> | undefined;
       const abort = () => resolve(false),
@@ -2407,12 +2466,22 @@ export class AssistantDomain implements AssistantAPI {
         };
       const register = (automatic: boolean) => {
         const registeredKey = key;
+        let presentation = show;
+        if (!automatic && manualPresentation) {
+          try { presentation=manualPresentation(); }
+          catch(error) {
+            if(timer) clearTimeout(timer);
+            signal.removeEventListener("abort",abort);
+            reject(error);
+            return;
+          }
+        }
         this.grants.set(key, {
           handle: h,
           generation: g,
           turnId,
           controller,
-          show: { ...show, id: key, ...(automatic && { automatic: true }) },
+          show: { ...presentation, id: key, ...(automatic && { automatic: true }) },
           decide: (value) => {
             if (key === registeredKey) resolve(value, true);
           },
@@ -2431,8 +2500,8 @@ export class AssistantDomain implements AssistantAPI {
       // Auto waits for a renderer veto, not a person. Keep that handshake
       // bounded, while the visible review has no user-decision timeout.
       if (automatic) timer = setTimeout(abort, 120000);
-      register(automatic);
       signal.addEventListener("abort", abort, { once: true });
+      register(automatic);
     });
   }
   async resolveInteraction(h: string, g: number, requested: string, decision: AssistantInteractionDecision): Promise<AssistantChat> {
@@ -2603,8 +2672,22 @@ export class AssistantDomain implements AssistantAPI {
       return await this.sendTurn(h, g, prompt, controller, live, row);
     } finally {
       controller.abort();
+      await live?.followUps.finish();
       if (this.flights.get(h)?.controller === controller) this.flights.delete(h);
     }
+  }
+  async steer(h:string,g:number,token:string,messageId:string,input:AssistantPrompt):Promise<"accepted"|"idle"> {
+    id.parse(h); id.parse(token); id.parse(messageId);
+    const bound = this.handles.get(h);
+    const flight = this.flights.get(h);
+    if (!bound || !flight?.live || flight.live.token !== token || flight.generation !== g ||
+        flight.controller.signal.aborted) return "idle";
+    const prompt = sanitized(input,"send");
+    if (!prompt.question.trim()) return fail("invalid");
+    // New draft bindings require a new turn; a follow-up never changes the
+    // existing turn's permissions or the target of an editor action.
+    if (prompt.draftRef) return "idle";
+    return flight.live.followUps.submit(messageId,prompt);
   }
   async progress(h: string, g: number, token: string, lastRevision = 0) {
     const handle = id.parse(h);
@@ -2662,6 +2745,7 @@ export class AssistantDomain implements AssistantAPI {
       return await this.sendTurn(h, g, prompt, controller, live);
     } finally {
       controller.abort();
+      await live?.followUps.finish();
       if (this.flights.get(h)?.controller === controller)
         this.flights.delete(h);
     }
@@ -2686,6 +2770,7 @@ export class AssistantDomain implements AssistantAPI {
       return await this.sendTurn(h, g, prompt, controller, live, undefined, row);
     } finally {
       controller.abort();
+      await live?.followUps.finish();
       if (this.flights.get(h)?.controller === controller) this.flights.delete(h);
     }
   }
@@ -2865,51 +2950,35 @@ export class AssistantDomain implements AssistantAPI {
       ...(stockWorkspace.demo ? [stockWorkspace.demo.endpoint, stockWorkspace.demo.endpoint.split("/").at(-1)!] : []),
     ])] : baseSecrets;
     if (controller.signal.aborted || this.handles.get(h) !== b) return fail("changed");
-    const gitEvidence = prompt.attachments.filter(a => a.kind === "git-commit" || a.kind === "git-conflict");
-    if (gitEvidence.length) {
-      const item = parseAssistantGitAttachment(gitEvidence[0].kind, gitEvidence[0].text);
-      if (!b.scope || gitEvidence.length !== 1 || !item || !assistantGitEvidenceAvoids(item, activitySecrets))
-        return fail("invalid");
-    }
-    prompt.question = maskAssistantSecrets(prompt.question, activitySecrets);
-    if (!prompt.question.trim()) return fail("invalid");
-    prompt.attachments = prompt.attachments.map(evidence => {
-      const title = maskAssistantSecrets(evidence.title, activitySecrets);
-      // These formats have been validated structurally. Do not rewrite their
-      // encoded syntax or silently turn an altered field into a write base.
-      if (["git-commit", "git-conflict", "desktop-error", "profile"].includes(evidence.kind)) {
-        if ((evidence.kind === "desktop-error" || evidence.kind === "profile") &&
-            hasSerializedAssistantSecret(evidence.text, activitySecrets)) return fail("invalid");
-        return { ...evidence, title };
-      }
-      return { ...evidence, title, text: maskAssistantSecrets(evidence.text, activitySecrets) };
-    });
+    protectUserInput(prompt, activitySecrets, b.scope !== null);
     const attachedError = diagnosticRef !== undefined;
     const nativeClaude = p.auth === "claude-account";
     const claudeNativeLive = b.claudeLiveActions === true;
-    const claudeCustomLive = p.auth === "claude-custom" && b.claudeLiveDiagnostics === true;
+    const claudeCustomLive = usesClaudeEndpoint(p) && b.claudeLiveDiagnostics === true;
     const sessionPrincipal = claudeNativeLive && this.transport.supportsClaudeNativeSessions ? b.claudeNativeAccountId
       : claudeCustomLive && this.transport.supportsClaudeCustomSessions ? b.connection : undefined;
     // The error is input to the session, not another capability profile.
     const claudeLive = claudeNativeLive || claudeCustomLive;
     const claudePlan = claudeLive && prompt.operationMode === "plan";
     const claudeReadOnlyShell = claudePlan;
-    let selectedError: Awaited<ReturnType<FocusedDesktopDiagnostic>>;
-    if (attachedError) {
-      if (!b.desktopDiagnostics || p.agent !== "claude" || !this.readFocusedDesktopDiagnostic || resume || retry)
+    const resolveError = async (ref:string) => {
+      if (!b.desktopDiagnostics || p.agent !== "claude" || !this.readFocusedDesktopDiagnostic)
         return fail("unsupported");
       const scope = b.scope;
-      selectedError = await this.readFocusedDesktopDiagnostic(scope, b.owner, diagnosticRef, controller.signal);
+      const error = await this.readFocusedDesktopDiagnostic(scope, b.owner, ref, controller.signal);
       await this.binding(h);
       if (controller.signal.aborted || this.flights.get(h)?.controller !== controller ||
           JSON.stringify(b.scope) !== JSON.stringify(scope)) return fail("changed");
-      if (!selectedError?.isCurrent() || Buffer.byteLength(selectedError.text) > 12 * 1024 ||
-          hasKnownAssistantCredential(selectedError.text) ||
-          hasSerializedAssistantSecret(selectedError.text, activitySecrets))
+      if (!error?.isCurrent() || Buffer.byteLength(error.text) > 12 * 1024 ||
+          hasKnownAssistantCredential(error.text) || hasSerializedAssistantSecret(error.text, activitySecrets))
         throw Error(t("assistantErrors.diagnoseMissing"));
-      prompt.attachments = [...prompt.attachments, {
-        kind: "desktop-error", title: t("assistantErrors.diagnosisAttachment"), text: selectedError.text,
-      }];
+      return error;
+    };
+    const errorAttachment = (text:string) => ({kind:"desktop-error",title:t("assistantErrors.diagnosisAttachment"),text});
+    if (attachedError && (resume || retry)) return fail("unsupported");
+    const selectedError = diagnosticRef ? await resolveError(diagnosticRef) : undefined;
+    if (selectedError) {
+      prompt.attachments = [...prompt.attachments,errorAttachment(selectedError.text)];
       live?.attachErrorDetails(selectedError.text);
     }
     const durable = this.deferredActions;
@@ -3084,6 +3153,8 @@ export class AssistantDomain implements AssistantAPI {
           !controller.signal.aborted && flight?.controller === controller && flight.live === live
         ? { enabled: prompt.operationMode === "auto" } : undefined;
       if (flight && liveAuto) flight.liveAuto = liveAuto;
+      if (stockWorkspace && !stockWorkspace.plan)
+        stockWorkspace = {...stockWorkspace,reviewedShell:true};
       // The managed transport knows the final model and its instructions only
       // at dispatch. Do not summarize speculatively against the fallback first.
       const memory = this.transport.supportsContextWindowBudget
@@ -3921,7 +3992,40 @@ export class AssistantDomain implements AssistantAPI {
         ...publicPrompt,
         ...(activitySecrets.length > 0 && { protectedValues: activitySecrets }),
       };
+      if (p.agent === "claude" && live) {
+        wire.onSteerReady = nativeSend => live.followUps.bind(async (messageId, next) => {
+          await verify();
+          protectUserInput(next,activitySecrets,b.scope !== null);
+          const error = next.diagnosticRef ? await resolveError(next.diagnosticRef) : undefined;
+          if (error) next.attachments = [...next.attachments,errorAttachment(error.text)];
+          // Carry context as evidence, never as fresh tool/mode authority.
+          const text = next.attachments.length
+            ? JSON.stringify({question:next.question, intent:next.intent, attachments:next.attachments})
+            : next.question;
+          await this.chat(b,s=>{
+            if (s.pending?.id !== turnId || this.flights.get(h)?.controller !== controller) return fail("changed");
+            if (Buffer.byteLength(JSON.stringify(s))+Buffer.byteLength(text)>8*1024*1024) return fail("limit");
+            return {value:undefined};
+          });
+          if (controller.signal.aborted || (error && !error.isCurrent())) return fail("changed");
+          const outcome = await nativeSend({messageId,text});
+          if (outcome !== "accepted") return outcome;
+          // Keep the assistant row, its pending approvals and receipt indices
+          // in place. The harness accepted this as input, not as a new turn.
+          await this.chat(b,s=>{
+            this.current(s,g);
+            if (s.pending?.id !== turnId) return fail("changed");
+            const user = s.messages[s.pending.index-1];
+            if (user?.role !== "user") return fail("changed");
+            (user.followUps ??= []).push({id:messageId,text:next.question,
+              ...(next.attachments.length && {attachments:next.attachments})});
+            return {value:undefined,change:true};
+          });
+          return "accepted";
+        });
+      }
       if (stockWorkspace && stockScope !== null && workdir) {
+        const stockPlan = stockWorkspace.plan;
         const nativeCalls = new Map<string, {
           tracked: NonNullable<ReturnType<AssistantToolLedger["startNative"]>>;
           name: string; argument?: string;
@@ -3934,36 +4038,69 @@ export class AssistantDomain implements AssistantAPI {
           controller.signal.throwIfAborted();
         };
         wire.claudeNative = {
+          backgroundTask: (task) => {
+            const call=nativeCalls.get(task.toolCallId);
+            if(!call || call.name!=="bash" || controller.signal.aborted || transportEnded){
+              void task.stop().catch(()=>{}); return;
+            }
+            const row=this.background.track(b.key,turnId,task,async status=>{
+              call.tracked.background(status);
+              await this.chat(b,s=>({value:undefined,change:settleBackgroundRow(s.messages,status)}));
+            });
+            unknownClaudeEffects.delete(call.tracked.id);
+            call.tracked.background(row);
+          },
           workspace: stockWorkspace,
           assertCurrent,
-          approve: async (request, requestSignal, toolCallId) => {
+          approve: async (request, requestSignal, toolCallId, manualPatch) => {
             const signal = AbortSignal.any([modelSignal, requestSignal]);
             const { label, detail, path, bashPreview, mutates } = request;
             const isBash = label === "bash" && bashPreview === "command" && path === undefined &&
               detail.startsWith("Working directory: " + JSON.stringify(workdir.path) + "\n\n");
             const isEdit = label === "file.edit" && request.nativePatch === true &&
-              mutates && gitFilePathSchema.safeParse(path).success;
-            if ((!isBash && !isEdit) || request.check || request.followUpCheck ||
-                (stockWorkspace.plan && mutates) || !detail.trim() ||
+              mutates && typeof path === "string" && gitFilePathSchema.safeParse(path.replace(/^\//,"")).success;
+            const isRead = !mutates && path === undefined && ["read","glob","grep","skill"].includes(label);
+            if ((!isBash && !isEdit && !isRead) || (manualPatch && !isEdit) || request.check || request.followUpCheck ||
+                (stockPlan && mutates) || !detail.trim() ||
                 Buffer.byteLength(detail) > nativeClaudeApprovalDetailBytes || protect(detail) !== detail ||
                 (path && protect(path) !== path) || signal.aborted) return false;
             await assertCurrent();
-            if (signal.aborted || transportEnded || liveReview || this.questions.has(h)) return false;
-            liveReview = true;
+            if (signal.aborted || transportEnded) return false;
+            if (isRead) {
+              // Parallel read/search operations each own their own exact vote;
+              // a pending Read is not a reason to reject the next one silently.
+              if (liveAuto?.enabled ?? prompt.operationMode === "auto") return true;
+              const accepted = await this.grant(h, g, request, controller, turnId, false, signal);
+              if (!accepted || signal.aborted || transportEnded) return false;
+              await assertCurrent();
+              return !signal.aborted && !transportEnded;
+            }
+            // The same one-shot operation can lose its automatic decision
+            // when the mode changes. Build and validate the full diff only
+            // when registering a human ticket; never downgrade it to a path.
+            const humanPatch = manualPatch && (() => {
+              const full=manualPatch();
+              if(full.path!==path || full.label!=="file.edit" || !full.nativePatch || !full.mutates ||
+                  !full.detail.trim() || Buffer.byteLength(full.detail)>nativeClaudeApprovalDetailBytes ||
+                  protect(full.detail)!==full.detail) throw Error("Native patch review unavailable");
+              return full;
+            });
+            // Native ACP binds each outstanding permission to its own call ID and signal.
+            // Never reject, combine, or consume another concurrent action's decision.
             activeTools++;
             let held = true;
             const release = () => {
               if (!held) return;
               held = false;
               activeTools--;
-              liveReview = false;
               signal.removeEventListener("abort", release);
             };
             signal.addEventListener("abort", release, { once: true });
             let approved = false;
             try {
               approved = await this.grant(h, g, request, controller, turnId,
-                mutates && (liveAuto?.enabled ?? prompt.operationMode === "auto"), signal, undefined, true);
+                mutates && (liveAuto?.enabled ?? prompt.operationMode === "auto"),
+                signal, undefined, true,humanPatch);
               if (!approved) return false;
               approved = false;
               await assertCurrent();
@@ -4018,7 +4155,7 @@ export class AssistantDomain implements AssistantAPI {
           },
         };
       }
-      if (p.auth === "claude-custom" && b.scope !== null && workdir && !textOnly && !reviewPath) {
+      if ((p.auth === "claude-custom" || usesClaudeEndpoint(p) && stockWorkspace) && b.scope !== null && workdir && !textOnly && !reviewPath) {
         const nativeWebTools = new Map<string, ReturnType<AssistantToolLedger["start"]>>();
         wire.claudeNativeWeb = {
           assertCurrent: verify,
@@ -4169,6 +4306,9 @@ export class AssistantDomain implements AssistantAPI {
         detached.then((action) => ({ kind: "detached" as const, action })),
         userWait.then((chat) => ({ kind: "waiting" as const, chat })),
       ]);
+      // Close input before committing the final snapshot. A slow native ACK
+      // must not race the final answer and disappear from the transcript.
+      await live?.followUps.finish();
       if (registration && !deferredChat) await registration.catch(() => {});
       if (outcome.kind === "waiting" || deferredChat) {
         const view = outcome.kind === "waiting" ? outcome.chat : deferredChat!;
@@ -4235,10 +4375,7 @@ export class AssistantDomain implements AssistantAPI {
       if (reply.profilePatch && hasSerializedAssistantSecret(JSON.stringify(reply.profilePatch), activitySecrets)) delete reply.profilePatch;
       if (reply.operations && hasSerializedAssistantSecret(JSON.stringify(reply.operations), activitySecrets)) delete reply.operations;
       if (receipts.length) reply.receipts = receipts;
-      turnTools?.cancelRunning();
-      const activity = claudeLive ? liveClaudeActivity() :
-        (modelRepairCycle ? turnTools : live?.tools)?.snapshot();
-      if (activity?.length) reply.toolActivity = activity;
+      turnTools?.settleRunning(stockWorkspace ? "unknown" : "cancelled");
       await this.binding(h);
       return await this.chat(b, (s) => {
         this.current(s, g);
@@ -4248,6 +4385,12 @@ export class AssistantDomain implements AssistantAPI {
         )
           return fail("changed");
         if (s.pending?.id !== turnId) return fail("changed");
+        // A native job can finish while ownership or the transcript lock is
+        // awaited. Read its ledger only inside the transaction that replaces
+        // the pending row; a later exit then queues behind this write.
+        const activity = claudeLive ? liveClaudeActivity() :
+          (modelRepairCycle ? turnTools : live?.tools)?.snapshot();
+        if (activity?.length) reply.toolActivity = activity;
         if (stagedClaudeCheckpoint && !claudeHistoryOmitted && !interrupted &&
             !activity?.some(tool => tool.state === "unknown") && s.restoredPrefix === claudeRestoredPrefix &&
             JSON.stringify(s.claudeCheckpoint) === JSON.stringify(storedClaudeCheckpoint)) {
@@ -4281,17 +4424,19 @@ export class AssistantDomain implements AssistantAPI {
         return { value: { ...this.liveChat(s, h), ...(recovery && { recovery }) }, change: true };
       });
     } catch (error) {
-      turnTools?.cancelRunning();
-      const activity = claudeLive ? liveClaudeActivity() :
-        (modelRepairCycle ? turnTools : live?.tools)?.snapshot();
+      // A missing terminal update is not a cancellation. Explicit Reject/Stop
+      // already has its own evidence; preserve known terminal outcomes and paths.
+      turnTools?.settleRunning(stockWorkspace && !controller.signal.aborted ? "unknown" : "cancelled");
       // A tool may already have completed even if the model errors or the user
       // stops a subsequent step. Keep genuine receipts with the old conversation;
       // never backfill into a cleared generation or a new account/copy.
-      let safeRetry: AssistantChat | undefined;
+      let failedChat: AssistantChat | undefined;
       if (!this.closed && (!b.lifetime || this.handles.has(h)))
-        safeRetry = await this.chat<AssistantChat | undefined>(b, (s) => {
+        failedChat = await this.chat<AssistantChat | undefined>(b, (s) => {
           if (s.generation !== g || s.pending?.id !== turnId)
             return { value: undefined };
+          const activity = claudeLive ? liveClaudeActivity() :
+            (modelRepairCycle ? turnTools : live?.tools)?.snapshot();
           if (error instanceof AssistantRequestNotSentError && !resume &&
               !s.deferred && !workspaceTouched && !receipts.length && !activity?.length &&
               !controller.signal.aborted && this.handles.get(h) === b &&
@@ -4311,16 +4456,26 @@ export class AssistantDomain implements AssistantAPI {
           if (activity?.length)
             s.messages[s.pending.index].toolActivity = retainToolActivity
               ? mergeCycleTools(activity) : activity;
+          if (error instanceof ClaudeTurnFailure && stockWorkspace && !controller.signal.aborted &&
+              this.handles.get(h) === b && this.flights.get(h)?.controller === controller && !s.deferred) {
+            // Keep the already recorded calls and this turn's trusted failure together.
+            const message = s.messages[s.pending.index];
+            message.claudeFailure = error.reason;
+            message.text = error.message;
+            delete s.pending;
+            return { value: this.liveDeferredChat(s, h), change: true };
+          }
           delete s.pending;
           return { value: undefined, change: true };
         });
-      if (safeRetry) return safeRetry;
+      if (failedChat) return failedChat;
       if (questionExpired)
         throw new PrivateFileError(t("assistantHost.questionTimeout"));
       throw error;
     }
   }
   dispose() {
+    void this.shutdownBackgroundTasks().catch(()=>{});
     this.closed = true;
     this.accountSignIn?.abort();
     for (const controller of this.accountLinks.values()) controller.abort();

@@ -76,6 +76,19 @@ it("reports workspace reads live without adding them to durable action receipts"
   expect(f.recordToolEvidence).not.toHaveBeenCalled();
 });
 
+it("preserves the unknown outcome of a Plan Read after the worker disconnects",async()=>{
+  const f=fixture(), native=f.make(undefined,true,true);
+  f.nativePrompt.mockImplementationOnce(async (_prompt,cb)=>{
+    cb!.workspaceActivity!({callId:"r1",name:"read",state:"running",argument:"…/diagram.png"});
+    throw Error("synthetic lost connection");
+  });
+  const chat=await native.open(topic,"connection");
+  await native.send(chat.handle,0,{...prompt("Inspect"),operationMode:"plan"},"read-interrupted").catch(()=>{});
+  const reopened=await native.open(topic,"connection");
+  expect(reopened.messages.at(-1)?.toolActivity).toEqual([{id:1,name:"read",state:"unknown",argument:"…/diagram.png"}]);
+  expect(f.nativePrompt).toHaveBeenCalledTimes(1);
+});
+
 it("records each native workspace read and search as one safe, ordered tool row", async () => {
   const f = fixture();
   const native = f.make(undefined, true, true);
@@ -2431,4 +2444,53 @@ it("retries a proved not-sent error message without looking up the old reference
     expect.stringContaining("Attached Desktop error"), "Analyze the selected error.",
   ]);
   expect(resumed.messages.filter(message => message.role === "user")).toEqual([result.messages[0]]);
+});
+
+it("delivers a scoped follow-up before the original turn finishes and keeps it on reopen",async()=>{
+  const f=fixture(), native=f.make(undefined,true,true), chat=await native.open(topic,"connection");
+  const active=deferred<NonNullable<Parameters<QualifiedOpenCodeWorker["session"]["prompt"]>[1]>>();
+  const final=deferred<{stopReason:"end_turn"}>();
+  f.nativePrompt.mockImplementationOnce(async(_,cb)=>{active.resolve(cb!);return final.promise;});
+  const send=native.send(chat.handle,chat.generation,prompt("inspect"),"live");
+  const delivery=vi.fn(async()=> "accepted" as const);
+  const badge={kind:"pipeline-catalog" as const};
+  const follow={...prompt("only inspect review"),nativeContext:[badge]};
+  const joined=native.steer!(chat.handle,chat.generation,"live","message-2",follow);
+  const twice=native.steer!(chat.handle,chat.generation,"live","message-2",follow);
+  const hooks=await active.promise;
+  hooks.onSteerReady!(delivery);
+  expect(await joined).toBe("accepted"); expect(await twice).toBe("accepted");
+  expect(delivery).toHaveBeenCalledTimes(1);
+  expect(delivery).toHaveBeenCalledWith("message-2",[{type:"text",text:expect.stringContaining("pipeline-catalog")},{type:"text",text:"only inspect review"}],expect.any(Function));
+  await expect(native.steer!(chat.handle,chat.generation,"other","message-3",follow)).resolves.toBe("idle");
+  hooks.textSnapshot!("native-s1","done"); final.resolve({stopReason:"end_turn"});
+  const settled=await send;
+  expect(settled.messages[0]?.followUps).toEqual([{id:"message-2",text:follow.question,sentContext:[badge]}]);
+  expect((await f.make(undefined,true,true).open(topic,"connection")).messages).toEqual(settled.messages);
+  expect(f.nativePrompt).toHaveBeenCalledTimes(1);
+});
+
+it("records native inbox admission during the blocked model step, but only delivery settles the visible status",async()=>{
+  const f=fixture(), native=f.make(undefined,true,true), chat=await native.open(topic,"connection");
+  const active=deferred<NonNullable<Parameters<QualifiedOpenCodeWorker["session"]["prompt"]>[1]>>();
+  const final=deferred<{stopReason:"end_turn"}>();
+  f.nativePrompt.mockImplementationOnce(async(_,cb)=>{active.resolve(cb!);return final.promise;});
+  const send=native.send(chat.handle,chat.generation,prompt("inspect"),"live");
+  const hooks=await active.promise, results=new Map<string,ReturnType<typeof deferred<"accepted"|"idle">>>();
+  hooks.onSteerReady!(async(id,_blocks,admitted)=>{
+    const result=deferred<"accepted"|"idle">();results.set(id,result);admitted!();const status=await result.promise;if(id==="s3") throw Error("wire closed after admission");return status;
+  });
+  for(const id of ["s1","s2","s3"]){
+    expect(await native.steer!(chat.handle,chat.generation,"live",id,prompt(id))).toBe("admitted");
+  }
+  const progress=await native.progress!(chat.handle,chat.generation,"live",undefined);
+  expect(progress?.followUps?.map(r=>[r.id,r.delivery])).toEqual([["s1","waiting"],["s2","waiting"],["s3","waiting"]]);
+  results.get("s1")!.resolve("accepted");
+  results.get("s2")!.resolve("idle");
+  results.get("s3")!.resolve("idle");
+  hooks.textSnapshot!("native-s1","done");final.resolve({stopReason:"end_turn"});
+  const saved=await send;
+  expect(saved.messages[0].followUps?.map(r=>[r.id,r.delivery])).toEqual([["s1",undefined],["s2","notDelivered"],["s3","unknown"]]);
+  expect((await f.make(undefined,true,true).open(topic,"connection")).messages).toEqual(saved.messages);
+  expect(f.nativePrompt).toHaveBeenCalledOnce();
 });

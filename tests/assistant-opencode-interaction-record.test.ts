@@ -61,3 +61,11 @@ it("rejects malformed and oversized identities without exposing the input", () =
   expect(isOpenCodeActionFingerprint(openCodeActionFingerprint({ label: "shell", detail: boundary }))).toBe(true);
   invalid("shell", boundary + "x");
 });
+
+it("keeps every command byte and the native timeout in the direct Bash decision identity", () => {
+  const command = "true #" + "x".repeat(132_000);
+  const hash = (timeout: number, suffix: string) => openCodeActionFingerprint({
+    label:"stock_exec",detail:'Working directory: "/fixture"\nShell options: ' + JSON.stringify({timeout}) + "\n\n" + command + suffix,
+  });
+  expect(new Set([hash(0,"A"),hash(0,"B"),hash(100,"A")]).size).toBe(3);
+});

@@ -6,6 +6,9 @@
   background: #0a0e1a;
   font-size: 13px;
   font-synthesis: none;
+  /* Native macOS controls stay on the left with a hiddenInset title bar. */
+  --window-controls-left-inset: 88px;
+  --window-chrome-right-inset: 22px;
   --bg: #0a0e1a;
   --text: #e4ebf6;
   --surface: #10162a;
@@ -179,7 +182,7 @@ small {
   height: 52px;
   display: flex;
   align-items: center;
-  padding: 0 22px 0 88px;
+  padding: 0 var(--window-chrome-right-inset) 0 var(--window-controls-left-inset);
   justify-content: space-between;
   border-bottom: 1px solid var(--line);
   background: #0d1323;

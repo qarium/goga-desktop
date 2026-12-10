@@ -278,7 +278,7 @@ jobs:
   claude-packaged-contract:
     runs-on: macos-15
     # Reuse the same signed app: cold gopls provisioning adds up to ten minutes.
-    timeout-minutes: 35
+    timeout-minutes: 48
     env:
       EXPECTED_ARCH: arm64
       GOGA_BUILD_NATIVE_OPENCODE: "1"
@@ -306,15 +306,30 @@ jobs:
       - name: Build the normal Apple Silicon app bundle
         run: |
           npm exec -- electron-builder --mac dir --arm64 --publish never "--config.directories.output=$RUNNER_TEMP/goga-claude-contract"
-      - name: Require native tools on both ordinary packaged Claude routes
+      - name: Verify every selectable native connection on the signed app
+        shell: bash
         run: |
           APP="$RUNNER_TEMP/goga-claude-contract/mac-arm64/Goga Desktop.app"
           /usr/bin/codesign --verify --deep --strict "$APP"
-          node scripts/smoke-claude-contract.mjs "$APP"
-      - name: Verify two ChatGPT turns in the normal direct OpenCode route
+          # Report all failed routes in one run, but never mark a missing route green.
+          failed=0
+          node scripts/smoke-claude-contract.mjs "$APP" > "$RUNNER_TEMP/claude-bash.json" || failed=1
+          node scripts/smoke-demo.mjs --embedded --claude-app "$APP" || failed=1
+          mkdir "$RUNNER_TEMP/opencode-bash"
+          for provider in chatgpt codex-api codex-local codex-custom qwen-api qwen-local opencode-api opencode-local; do
+            node scripts/smoke-opencode-chatgpt.mjs "$APP" "$provider" > "$RUNNER_TEMP/opencode-bash/$provider.json" || failed=1
+          done
+          exit "$failed"
+      - name: Require fresh decisions and process results on every selectable connection
+        run: |
+          node scripts/verify-native-bash-evidence.mjs "$RUNNER_TEMP/claude-bash.json" "$RUNNER_TEMP/opencode-bash/"*.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify native background commands on every selectable connection
+        shell: bash
         run: |
           APP="$RUNNER_TEMP/goga-claude-contract/mac-arm64/Goga Desktop.app"
-          node scripts/smoke-opencode-chatgpt.mjs "$APP"
+          node scripts/smoke-native-background.mjs "$APP" --all > "$RUNNER_TEMP/native-background-jobs.json"
+          node scripts/smoke-assistant-background-quit.mjs "$APP" > "$RUNNER_TEMP/native-background-quit.json"
+          node scripts/smoke-assistant-background-quit.mjs "$APP" --claude-local > "$RUNNER_TEMP/native-background-claude-quit.json"
       - name: Install the Go SDK for the navigation test project
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:

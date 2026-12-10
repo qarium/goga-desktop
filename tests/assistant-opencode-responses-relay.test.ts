@@ -212,3 +212,44 @@ describe("retired diagnostic Responses compatibility", () => {
     ]) expect(admitOpenCodeResponsesEvent(event,staleCatalogue)).toBe(false);
   });
 });
+
+describe("native Read image wire projection", () => {
+  const url="data:image/png;base64,iVBORw0KGgo=";
+  const call=(name="read",id="read-1")=>({type:"function_call",name,call_id:id,arguments:'{"path":"demo.png"}'});
+  const image=(link=url)=>({type:"input_image",image_url:link});
+  const result=(item:object,id="read-1")=>({type:"function_call_output",call_id:id,output:[
+    {type:"input_text",text:"Image read successfully"},item]});
+  const mode={native:true,direct:true} as const;
+  it("permits only inline raster data in the matching successful native read output", async () => {
+    const {openCodeReadImageParts,projectOpenCodeResponses}=await import("../src/host/assistant/opencode-responses");
+    const part=image(), packet={input:[call(),result(part)]};
+    expect([...openCodeReadImageParts(packet,"responses")]).toEqual([part]);
+    expect(projectOpenCodeResponses(packet,mode)).toEqual(new Set());
+    for(const bad of [
+      {input:[call("shell"),result(part)]},{input:[result(part),call()]},
+      {input:[call(),result(part,"other")]},{input:[call(),result(image("https://example.org/a.png"))]},
+      {input:[call(),result({...part,file_id:"file-1"})]},{input:[call(),result(image("data:image/svg+xml;base64,YQ=="))]},
+      {input:[call(),{...result(part),output:[part]}]},{input:[{role:"user",content:[part]}]},
+      {input:[call(),call(),result(part)]},
+    ]) expect(openCodeReadImageParts(bad,"responses").size).toBe(0);
+    expect(projectOpenCodeResponses({input:[call(),result(image("https://example.org/a.png"))]},mode)).toBeUndefined();
+    expect(projectOpenCodeResponses({input:[call(),result(part)]},{native:true})).toBeUndefined();
+  });
+  it("accepts Qwen's detached media only for a contiguous batch with unique matched Read receipts and exact image count", async () => {
+    const {openCodeReadImageParts,projectOpenCodeChat}=await import("../src/host/assistant/opencode-responses");
+    const calls=(names:string[])=>({role:"assistant",content:null,tool_calls:names.map((name,i)=>({id:"t"+i,type:"function",function:{name,arguments:'{"path":"demo.png"}'}}))});
+    const done=(i:number,content="Image read successfully")=>({role:"tool",tool_call_id:"t"+i,content});
+    const part={type:"image_url",image_url:{url}}, media=(...content:object[])=>({role:"user",content});
+    const batch={messages:[calls(["read","read"]),done(1),done(0),media(part,{...part})]};
+    expect(openCodeReadImageParts(batch,"chat").size).toBe(2);
+    expect(projectOpenCodeChat(batch,mode)).toBe(true);
+    for(const messages of [
+      [media(part)],[calls(["read"]),done(1),media(part)],[calls(["shell"]),done(0),media(part)],
+      [calls(["read"]),done(0,"denied"),media(part)],[calls(["read"]),done(0),media(part,{...part})],
+      [calls(["read"]),done(0),{role:"assistant",content:"unrelated"},media(part)],
+      [calls(["read"]),done(0),done(0),media(part)],[calls(["read"]),media(part),done(0)],
+      [calls(["read"]),done(0),media({type:"image_url",image_url:{url:"https://example.org/a.png"}})],
+      [calls(["read"]),done(0),media({...part,image_url:{url,extra:"no"}})],
+    ]) expect(openCodeReadImageParts({messages},"chat").size).toBe(0);
+  });
+});

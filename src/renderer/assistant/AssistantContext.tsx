@@ -7,11 +7,12 @@ import {
 } from "./ConversationHistory";
 import { DraftConflictReview } from "./DraftConflictReview";
 import { ProfilePatchReview } from "./ProfilePatchReview";
-import { createdWorkspacePath, ToolActivity } from "./ToolReceipt";
+import { createdWorkspacePath, StopBackgroundButton, ToolActivity } from "./ToolReceipt";
 import { QuestionExchangeHistory, UserQuestionCard, questionAnswerLabel } from "./UserQuestionCard";
-import type { AssistantPrompt } from "../../shared/assistant";
+import type { AssistantBackgroundTask, AssistantPrompt } from "../../shared/assistant";
 import {
   createContext,
+  Fragment,
   useCallback,
   useContext,
   useEffect,
@@ -31,7 +32,7 @@ import { AssistantMarkdown } from "./AssistantMarkdown";
 import { AssistantContextBadge } from "./AssistantContextBadge";
 import { AssistantApprovalCard } from "./AssistantApprovalCard";
 import { parseStockBashReview } from "./AssistantBashReview";
-import { ConversationResetControl, PreviousConversation } from "./ConversationReset";
+import { ConversationResetControl, FollowUpMessages, PreviousConversation } from "./ConversationReset";
 import { AssistantSmoothReply } from "./AssistantSmoothReply";
 import { PipelineAssistantHint } from "./PipelineAssistantHint";
 import { AssistantModePicker, type ActionMode } from "./AssistantModePicker";
@@ -273,12 +274,14 @@ function usesClaudeLiveActions(chat: AssistantChat | null | undefined,
   connection: AssistantConnection | undefined, owner: ScopeRef | null) {
   return !!owner && connection?.agent === "claude" &&
     (connection.auth === "claude-account" && chat?.claudeLiveActions === true ||
-      connection.auth === "claude-custom" && chat?.claudeLiveDiagnostics === true);
+      (connection.auth === "claude-custom" || connection.auth === undefined) && chat?.claudeLiveDiagnostics === true);
 }
 
 function canReviewLivePermission(p: AssistantPermission, mode: TurnModes["operationMode"],
   nativeModes: boolean, claudeLive: boolean, scopedOwner: boolean) {
   if (p.automatic === true || (mode === "plan" && p.mutates)) return false;
+  if (claudeLive && !p.mutates && ["read", "grep", "glob", "skill"].includes(p.label))
+    return scopedOwner; // A pending manual vote remains visible after a live switch to Auto.
   if (isLiveBashCandidate(p))
     // Only the host can mark the exact permission read-only.
     return claudeLive && scopedOwner && isExactClaudeBash(p);
@@ -327,9 +330,31 @@ function queuedModes(prepared: PreparedSend, current: ChatModes): TurnModes {
     ...(sent.autonomous ? { autonomous: true } : {}),
   };
 }
-function queuedPrompt(prepared: PreparedSend, current: ChatModes): AssistantPrompt {
+function outboundPrompt(
+  prepared: PreparedSend, current: AssistantChat, route: string, key: string, modes: ChatModes,
+): AssistantPrompt {
   const { operationMode: _oldMode, autonomous: _oldAutonomy, ...base } = prepared.prompt;
-  return { ...base, ...queuedModes(prepared, current) };
+  const queued = { ...base, ...queuedModes(prepared, modes) };
+  if (!nativeExa(current)) return queued;
+  const sentContext = current.nativeStockExecution && prepared.nativeContextView?.route === route &&
+    prepared.nativeContextView.key === key ? queued.nativeContext : undefined;
+  return {
+    ...nativeTextPrompt(queued.question, queued.locale,
+      current.nativeSelectedFile ? queued.draftRef : undefined, current.nativeModes ? queued : undefined, sentContext),
+    ...(queued.diagnosticRef && { diagnosticRef: queued.diagnosticRef }),
+  };
+}
+type FollowUp = NonNullable<AssistantMessage["followUps"]>[number];
+
+// A progress receipt can arrive before the admission reply across IPC. Keep one
+// row per message and never downgrade a known terminal delivery to waiting.
+function mergeFollowUps(current: FollowUp[] = [], incoming: FollowUp[]): FollowUp[] {
+  const rows = new Map(current.map(row => [row.id, row]));
+  for (const row of incoming) {
+    const known = rows.get(row.id);
+    if (!known || known.delivery === "waiting" || row.delivery !== "waiting") rows.set(row.id, row);
+  }
+  return [...rows.values()];
 }
 
 type SendFlight = {
@@ -347,9 +372,14 @@ type SendFlight = {
   ownerKey: string;
   modes: TurnModes;
   liveAutoSwitchable?: true;
+  steerIdle?: true;
+  followUps?: FollowUp[];
+  followUpDiagnostics?: Set<string>;
   liveAutoRequest?: { enabled: boolean; applied: boolean };
   syncingLiveAuto?: Promise<void>;
   submittedPermissions: Set<string>;
+  visiblePermissionPoll?: true;
+  voteAutomatic?: (permission: AssistantPermission, visible: () => boolean) => Promise<void>;
   dispatched: boolean;
   cancelled: boolean;
   latestQuestionId?: string;
@@ -357,6 +387,10 @@ type SendFlight = {
   turnToken?: string;
   question: string;
 };
+function flightAutoEnabled(flight: SendFlight) {
+  return flight.liveAutoRequest ? flight.liveAutoRequest.enabled && flight.liveAutoRequest.applied
+    : flight.modes.operationMode === "auto";
+}
 function manualApprovalMode(flight: SendFlight) {
   // A live-capable host can leave manual cards open or issue new ones in
   // either mode. Its per-card automatic flag, not the old prompt, controls them.
@@ -424,7 +458,7 @@ function failure(err: unknown) {
 const nativeRequestReference = /^(?:req_[a-f0-9]{16,64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
 const verifiedFileSave = (tools?: AssistantMessage["toolActivity"]) =>
   tools?.some(tool => tool.name === "patch" && tool.state === "completed") === true;
-function NativeInterruptionNotice({ message }: { message: AssistantMessage }) {
+function NativeInterruptionNotice({ message, chatGPTAccount }: { message: AssistantMessage; chatGPTAccount: boolean }) {
   const state = message.nativeInterruption;
   if (!state) return null;
   const stopped = state === "stopped";
@@ -444,7 +478,8 @@ function NativeInterruptionNotice({ message }: { message: AssistantMessage }) {
     <p className={stopped ? "assistant-native-interruption" : "assistant-native-interruption assistant-native-error"}
       role={stopped ? "status" : "alert"}>
       {specific
-        ? <>{t(`assistant.nativeIssue.${specific.kind}`)}{" "}{t("assistant.nativeIssue.noReplay")}</>
+        ? <>{t(specific.kind === "authorization" && chatGPTAccount
+            ? "assistant.nativeIssue.chatGPTAuthorization" : `assistant.nativeIssue.${specific.kind}`)}{" "}{t("assistant.nativeIssue.noReplay")}</>
         : t(`assistant.nativeInterruption.${state}`)}
       {details && <span className="assistant-native-error-meta">{details}</span>}
       {verifiedFileSave(message.toolActivity) &&
@@ -599,7 +634,9 @@ export function AssistantProvider({
   const resolvingInteraction = !!(
     chat && interaction && resolvingInteractions.current.has(localViewKey(chat) + ":" + interaction.id)
   );
-  const [, refreshQueue] = useState(0);
+  const [queueRevision, refreshQueue] = useState(0);
+  const steering = useRef(new Map<string, string>());
+  const unconfirmedSteering = useRef(new Map<string, FollowUp[]>());
   const [sendQueue] = useState(
     () => new AssistantSendQueue<PreparedSend>(() => refreshQueue((version) => version + 1)),
   );
@@ -628,6 +665,7 @@ export function AssistantProvider({
   function moveResetView(before: string, next: AssistantChat) {
     const key = localViewKey(next), saved = localViews.current.get(before);
     continuationFailures.current.delete(before);
+    unconfirmedSteering.current.delete(before);
     if (saved) {
       if (!localViews.current.has(key))
         localViews.current.set(key, { ...saved, last: null, applied: false });
@@ -1297,9 +1335,15 @@ export function AssistantProvider({
       ? candidate : null;
   // A message remains in the FIFO until dispatch, but shouldn't appear
   // both as the pending response and as a removable queued item.
-  const waitingMessages = visibleFlight && !visibleFlight.dispatched
-    ? queue.items.filter((item) => item.id !== visibleFlight.messageId)
-    : queue.items;
+  const steeringMessage = steering.current.get(queueKey);
+  const recordedFollowUp = (id: string) =>
+    visibleFlight?.followUps?.some(row => row.id === id) ||
+    chat?.messages.some(message => message.followUps?.some(row => row.id === id));
+  const waitingMessages = queue.items.filter(item =>
+    !(visibleFlight && !visibleFlight.dispatched && item.id === visibleFlight.messageId) &&
+    !(item.id === steeringMessage && recordedFollowUp(item.id)));
+  const unconfirmedFollowUps = unconfirmedSteering.current.get(queueKey)
+    ?.filter(row => !recordedFollowUp(row.id));
   const turnPending = sending || !!chat?.interaction || (!queue.paused && queue.items.length > 0);
   const liveFlight = visibleFlight?.turnToken ? visibleFlight : null;
   const visibleProgress = progressView?.flight === liveFlight ? progressView.snapshot : null;
@@ -1315,28 +1359,58 @@ export function AssistantProvider({
     : visibleProgress?.text.trim() ? "assistant.stillWorking"
     : "assistant.waiting";
   const turnStatusLabel = turnStatus ? t(turnStatus, { count: String(workspaceReads) }) : null;
+  const liveFollowUps = liveFlight?.followUps;
   const displayed = useMemo<AssistantMessage[]>(() => {
     const messages = chat?.messages ?? [];
     if (!liveFlight) return messages;
-    if (liveFlight.recoveryIndex !== undefined)
-      return messages.map((m, i) =>
-        i === liveFlight.recoveryIndex
-          ? { ...m, text: visibleProgress?.text ?? "",
-              ...(nativeOpenCode && { toolActivity: visibleProgress?.tools }) }
-          : m,
-      );
+    if (liveFlight.recoveryIndex !== undefined) {
+      let userIndex = liveFlight.recoveryIndex - 1;
+      while (userIndex >= 0 && messages[userIndex]?.role !== "user") userIndex--;
+      return messages.map((m, i) => {
+        if (i === userIndex && liveFollowUps)
+          return { ...m, followUps: mergeFollowUps(m.followUps, liveFollowUps) };
+        if (i === liveFlight.recoveryIndex)
+          return { ...m, text: visibleProgress?.text ?? "",
+            ...(nativeOpenCode && { toolActivity: visibleProgress?.tools }) };
+        return m;
+      });
+    }
     // Keep the provisional pair at its eventual absolute positions so the
     // final text and confirmed Tools replace them without remounting the reply.
     return [
       ...messages,
-      { role: "user", text: liveFlight.question, sentContext: liveFlight.sentContext,
+      { role: "user", text: liveFlight.question, sentContext: liveFlight.sentContext, followUps: liveFollowUps,
         attachments: liveFlight.diagnosticRef ? [
           ...(liveFlight.attachments ?? []),
           {kind:"desktop-error",title:t("assistantErrors.diagnosisAttachment"),text:visibleProgress?.errorDetails ?? ""},
         ] : liveFlight.attachments },
       { role: "assistant", text: visibleProgress?.text ?? "", toolActivity: visibleProgress?.tools },
     ];
-  }, [chat?.messages, liveFlight, visibleProgress, nativeOpenCode]);
+  }, [chat?.messages, liveFlight, visibleProgress, nativeOpenCode, liveFollowUps]);
+  const backgroundIds=displayed.flatMap(m=>(m.toolActivity??[]).flatMap(tool=>tool.background?[tool.background.id]:[]));
+  const backgroundKey=backgroundIds.join(":");
+  const [backgroundView,setBackgroundView]=useState<{handle:string;generation:number;tasks:AssistantBackgroundTask[]}|null>(null);
+  const [backgroundRefresh,refreshBackground]=useState(0);
+  const handle=chat?.handle, generation=chat?.generation;
+  useEffect(()=>{
+    if(!open || !api?.backgroundTasks || !handle || generation===undefined) return;
+    let active=true,timer:ReturnType<typeof setTimeout>|undefined;
+    const read=async()=>{
+      try {
+        const tasks=await api.backgroundTasks!(handle,generation);
+        if(!active) return;
+        setBackgroundView({handle,generation,tasks});
+        if(tasks.some(task=>task.state==="running")) timer=setTimeout(read,800);
+      }catch {if(active && backgroundKey) timer=setTimeout(read,2000);}
+    };
+    void read();
+    return ()=>{active=false; clearTimeout(timer);};
+  },[open,api,handle,generation,backgroundKey,backgroundRefresh]);
+  const backgroundTasks=backgroundView?.handle===handle && backgroundView?.generation===generation
+    ? backgroundView?.tasks : undefined;
+  const stopBackground=api?.stopBackgroundTask && handle && generation!==undefined ? async(id:string)=>{
+    try {return await api.stopBackgroundTask!(handle,generation,id);} finally {refreshBackground(n=>n+1);}
+  }:undefined;
   const followNewest = useCallback(() => {
     const pane = transcript.current;
     if (pane && followTranscript.current) pane.scrollTop = pane.scrollHeight;
@@ -1388,54 +1462,14 @@ export function AssistantProvider({
       token: ReturnType<typeof setTimeout>,
       previewToken: ReturnType<typeof setTimeout> | undefined;
     const current = () => live && currentFlight(key, flight);
-    const autoEnabled = () => flight.liveAutoRequest
-      ? flight.liveAutoRequest.enabled && flight.liveAutoRequest.applied
-      : flight.modes.operationMode === "auto";
-    const decideAutomatically = async (p: AssistantPermission) => {
-      const bash = isLiveBashCandidate(p);
-      if (
-        !autoEnabled() ||
-        p.automatic !== true ||
-        (claudeLiveActions && p.label === "bash_check") ||
-        (bash && (!claudeLiveActions || p.mutates !== true || !isExactClaudeBash(p))) ||
-        !p.id ||
-        !current() ||
-        flight.submittedPermissions.has(p.id)
-      )
-        return;
-      flight.submittedPermissions.add(p.id);
-      const currentContext = mutationContext.current;
-      let allow = false;
-      try {
-        // A command has no single path to inspect. Only a clean whole
-        // workspace can grant it; never infer that from the per-file veto.
-        allow = !!(
-          p.mutates &&
-          currentContext.owner &&
-          currentContext.ownerId === flight.ownerKey &&
-          (bash ? currentContext.workspaceDirty?.(currentContext.owner) === false
-            : p.path && currentContext.dirty?.(currentContext.owner, p.path) === false)
-        );
-      } catch {
-        // Fail closed; inability to inspect a draft must never become consent.
-      }
-      if (!current()) return;
-      try {
-        await api.decide(handle, generation, p.id, allow);
-        if (!allow && current()) setError(t("assistant.autoBlocked"));
-      } catch (error) {
-        // Revocation replaces an unsettled automatic veto on the host with
-        // a new manual card. Its previous ticket is intentionally stale.
-        if (current() && autoEnabled()) setError(failure(error));
-      }
-    };
+    flight.visiblePermissionPoll = true;
     const pollPermissions = async () => {
       readingPermissions = true;
       try {
         const list = await api.permissions(handle, generation);
         if (!current()) return;
-        if (autoEnabled()) {
-          for (const permission of list) void decideAutomatically(permission);
+        if (flightAutoEnabled(flight)) {
+          for (const permission of list) void flight.voteAutomatic?.(permission,current);
         }
         const context = mutationContext.current;
         const scopedOwner = !!context.owner && context.ownerId === flight.ownerKey;
@@ -1489,6 +1523,8 @@ export function AssistantProvider({
         if (!current() || !snapshot || (revision !== undefined && snapshot.revision <= revision))
           return;
         revision = snapshot.revision;
+        if (snapshot.followUps?.length)
+          flight.followUps = mergeFollowUps(flight.followUps, snapshot.followUps);
         setProgressView({ flight, snapshot });
       } catch {
         // An unavailable preview never prevents the final response from loading.
@@ -1518,6 +1554,7 @@ export function AssistantProvider({
     if (flight.turnToken && api.progress) pollPreview();
     return () => {
       live = false;
+      delete flight.visiblePermissionPoll;
       clearTimeout(token);
       clearTimeout(previewToken);
     };
@@ -1928,12 +1965,14 @@ export function AssistantProvider({
     }
     const key = localViewKey(chat);
     const previousQueue = sendQueue.get(key);
-    if (errorSource && (inFlight.current.get(key)?.diagnosticRef === errorSource.ref ||
+    const activeFlight = inFlight.current.get(key);
+    if (errorSource && (activeFlight?.diagnosticRef === errorSource.ref ||
+        activeFlight?.followUpDiagnostics?.has(errorSource.ref) ||
         previousQueue.items.some(item => item.payload.prompt.diagnosticRef === errorSource.ref))) return;
-    const enqueue = !!chat.interaction || working || confirmClear?.key === key || inFlight.current.has(key) ||
-      previousQueue.paused || previousQueue.items.length > 0;
+    const enqueue = !!chat.interaction || working || confirmClear?.key === key || !!activeFlight ||
+      steering.current.has(key) || previousQueue.paused || previousQueue.items.length > 0;
     const message: AssistantQueuedMessage<PreparedSend> = {
-      id: String(++nextMessageId.current),
+      id: globalThis.crypto?.randomUUID?.() ?? String(++nextMessageId.current),
       text: prompt.question,
       payload: { prompt, source, autoGrant: modes.autoGrant,
         ...(!errorSource && { submittedComposer: {
@@ -1947,6 +1986,8 @@ export function AssistantProvider({
       setError(t("assistant.queueFull"));
       return;
     }
+    // This live region reports the Clear action, not the outcome of the new turn.
+    setResetNotice(null);
     if (errorSource) {
       setError("");
       if (!enqueue) void execute(message, chat);
@@ -1986,7 +2027,8 @@ export function AssistantProvider({
     const { handle: h, generation: g } = current,
       where = active.current,
       flightKey = localViewKey(current);
-    if (inFlight.current.has(flightKey) || resetting.current.has(flightKey)) return;
+    if (inFlight.current.has(flightKey) || resetting.current.has(flightKey) ||
+        ("payload" in job && steering.current.has(flightKey))) return;
     const recovery = "recovery" in job ? job.recovery : undefined;
     const retry = "retry" in job ? job.retry : undefined;
     const continuation = "continuation" in job ? job.continuation : undefined;
@@ -2027,16 +2069,7 @@ export function AssistantProvider({
     // not the currently selected source or a binding reconstructed from history.
     const retrySource = retry && origin?.at === retry.messageIndex &&
       origin.handle === h && origin.gen === g ? origin : null;
-    const queued = prepared && queuedPrompt(prepared, modes);
-    const sentContext = current.nativeStockExecution && prepared?.nativeContextView?.route === where &&
-      prepared.nativeContextView.key === flightKey ? queued?.nativeContext : undefined;
-    const outbound = queued && (nativeExa(current)
-      ? {
-        ...nativeTextPrompt(queued.question, queued.locale,
-          current.nativeSelectedFile ? queued.draftRef : undefined, current.nativeModes ? queued : undefined, sentContext),
-        ...(queued.diagnosticRef && {diagnosticRef:queued.diagnosticRef}),
-      }
-      : queued);
+    const outbound = prepared && outboundPrompt(prepared, current, where, flightKey, modes);
     const parked = interviewBinding.current;
     const interview = continuation?.kind === "question" && parked?.key === flightKey &&
       parked.id === continuation.id && parked.at === continuation.messageIndex &&
@@ -2070,7 +2103,8 @@ export function AssistantProvider({
       ...(liveAutoSwitchable && { liveAutoSwitchable: true as const }),
       submittedPermissions: new Set(),
       question: outbound?.question ?? "",
-      ...((api.progress || liveAutoSwitchable) && typeof globalThis.crypto?.randomUUID === "function"
+      ...((api.progress || liveAutoSwitchable || api.steer) &&
+        typeof globalThis.crypto?.randomUUID === "function"
         ? { turnToken: globalThis.crypto.randomUUID() } : {}),
       dispatched: false,
       cancelled: false,
@@ -2082,6 +2116,43 @@ export function AssistantProvider({
       active.current === where &&
       currentChat.current?.handle === h &&
       currentChat.current.generation === g;
+    const liveFlight = () => mounted.current && !flight.cancelled && inFlight.current.get(flightKey) === flight;
+    const claudePermissions = usesClaudeLiveActions(current,selectedConnection,owner);
+    // The chat owns the veto for this exact host ticket. Ask the current editor
+    // store about its ORIGINAL project/topic, not the route currently visible.
+    flight.voteAutomatic = async (p,visible) => {
+      const bash = isLiveBashCandidate(p);
+      if (!liveFlight() || !flightAutoEnabled(flight) || p.automatic !== true || !p.id ||
+          flight.submittedPermissions.has(p.id) || (claudePermissions && p.label === "bash_check") ||
+          (bash && (!claudePermissions || !p.mutates || !isExactClaudeBash(p))) ||
+          (!visible() && !(bash && p.nativeBashUserScope === true))) return;
+      flight.submittedPermissions.add(p.id);
+      const editors = mutationContext.current;
+      let allow = false;
+      try {
+        allow = !!(p.mutates && owner && (bash
+          ? editors.workspaceDirty?.(owner) === false
+          : p.path && editors.dirty?.(owner,p.path) === false));
+      } catch { /* No reliable editor state: reject, never silently allow. */ }
+      if (!liveFlight()) return;
+      try {
+        await api.decide(h,g,p.id,allow);
+        if (!allow && visible()) setError(t("assistant.autoBlocked"));
+      } catch (error) {
+        // An automatic ticket revoked by a manual mode switch is stale.
+        if (visible() && flightAutoEnabled(flight)) setError(failure(error));
+      }
+    };
+    let checkingHidden = false;
+    const hiddenBashPoll = claudePermissions && owner && setInterval(async () => {
+      if (checkingHidden || !liveFlight() || !flight.dispatched || flight.visiblePermissionPoll || !flightAutoEnabled(flight)) return;
+      checkingHidden = true;
+      try {
+        for (const p of await api.permissions(h,g))
+          if (p.nativeBashUserScope && isExactClaudeBash(p)) await flight.voteAutomatic?.(p,()=>false);
+      } catch { /* A subsequent poll can still find an unsettled ticket. */ }
+      finally { checkingHidden = false; }
+    },300);
     function notRecorded(next: AssistantChat) {
       return next.handle === h && next.generation === g &&
         next.messages.length >= current.messages.length &&
@@ -2205,7 +2276,7 @@ export function AssistantProvider({
       flight.reply = reply;
       // A write can succeed while its answer is interrupted. A queued send
       // would discard the checkpoint before the user could finish that answer.
-      if ((reply.recovery || reply.retry || reply.interaction ||
+      if ((reply.recovery || reply.retry || reply.interaction || reply.messages.at(-1)?.claudeFailure ||
           (nativeExa(current) &&
             (reply.messages.at(-1)?.nativeInterruption || reply.messages.at(-1)?.nativeFailure))) &&
           sendQueue.get(flightKey).items.length)
@@ -2279,6 +2350,7 @@ export function AssistantProvider({
             : reason);
       }
     } finally {
+      if (hiddenBashPoll) clearInterval(hiddenBashPoll);
       if (inFlight.current.get(flightKey) === flight) {
         if ((recovery || retry || continuation) && sendQueue.get(flightKey).items.length) sendQueue.pause(flightKey);
         inFlight.current.delete(flightKey);
@@ -2358,14 +2430,94 @@ export function AssistantProvider({
     }
     enqueueComposerTurn(diagnosisLaunch);
   }, [diagnosisLaunch, ownerId, open, api, chat, connection, queueKey, route, sendQueue, modes, working]);
+  async function steerActive(
+    queued: AssistantQueuedMessage<PreparedSend>, view: AssistantChat, flight: SendFlight,
+    prompt: AssistantPrompt,
+  ) {
+    const key = localViewKey(view);
+    const token = flight.turnToken;
+    if (!api?.steer || !token || steering.current.has(key)) return;
+    // A normal send cannot pass this lock, even if the active turn settles
+    // while the bridge is still deciding whether it accepted this message.
+    steering.current.set(key, queued.id);
+    refreshQueue(version => version + 1);
+    try {
+      const evidence = queued.payload.gitContext;
+      if (evidence) {
+        try {
+          if (evidence.route !== flight.route || evidence.key !== key) throw Error("changed");
+          for (const verify of evidence.verify) await verify();
+        } catch {
+          if (currentFlight(key, flight)) {
+            sendQueue.pause(key);
+            setError(t("assistantErrors.gitContextStale"));
+          }
+          return;
+        }
+      }
+      if (!mounted.current || !currentFlight(key, flight) || sendQueue.peek(key)?.id !== queued.id) return;
+      const followUp = { id: queued.id, text: queued.text, attachments: prompt.attachments,
+        sentContext: prompt.nativeContext };
+      try {
+        const status = await api.steer(view.handle, view.generation, token, queued.id, prompt);
+        if (status === "idle") {
+          // This exact turn cannot accept another message. Keep the head in
+          // the queue, respecting a pause that occurred while we waited.
+          flight.steerIdle = true;
+          return;
+        }
+        if (status !== "accepted" && status !== "admitted") throw Error("Unconfirmed steering");
+        if (sendQueue.remove(key, queued.id)) {
+          flight.followUps = mergeFollowUps(flight.followUps, [
+            status === "admitted" ? { ...followUp, delivery: "waiting" } : followUp,
+          ]);
+          if (prompt.diagnosticRef)
+            (flight.followUpDiagnostics ??= new Set()).add(prompt.diagnosticRef);
+        }
+      } catch {
+        // Disconnection does not prove the runtime never saw this prompt.
+        // Preserve its text locally, but never replay it as a new turn.
+        if (mounted.current && sendQueue.remove(key, queued.id)) {
+          const previous = unconfirmedSteering.current.get(key) ?? [];
+          unconfirmedSteering.current.set(key, [...previous, followUp]);
+          if (sendQueue.get(key).items.length) sendQueue.pause(key);
+        }
+      }
+    } finally {
+      steering.current.delete(key);
+      if (mounted.current) refreshQueue(version => version + 1);
+    }
+  }
   useEffect(() => {
-    if (!open || !api || !chat || chat.interaction || sending || working ||
+    if (!open || !api || !chat || chat.interaction || working ||
         confirmClear?.key === queueKey || active.current !== route || currentChat.current !== chat ||
-        inFlight.current.has(queueKey))
+        steering.current.has(queueKey))
       return;
     const next = sendQueue.peek(queueKey);
-    if (next) void execute(next, chat);
-  }, [api, open, chat, sending, working, confirmClear, queueKey, queue, route, modes, sendQueue]);
+    if (!next) return;
+    const flight = inFlight.current.get(queueKey);
+    if (!flight) {
+      if (!sending) void execute(next, chat);
+      return;
+    }
+    if (!api.steer || !flight.dispatched || !flight.turnToken || flight.steerIdle ||
+        !currentFlight(queueKey, flight) || (visibleQuestion && "question" in visibleQuestion))
+      return;
+    const outbound = outboundPrompt(next.payload, chat, route, queueKey, modes);
+    // A typed proposal belongs to its own editor callback and future plan.
+    // Likewise a changed mode is for the next turn, not a hidden live grant.
+    const { operationMode, autonomous, ...prompt } = outbound;
+    const liveMode = flight.liveAutoRequest?.applied
+      ? flight.liveAutoRequest.enabled ? "auto" : undefined
+      : flight.modes.operationMode;
+    const boundProposal = next.payload.source?.source.applyDraft &&
+      (outbound.draftRef || assistantCatalogDocumentKind(outbound.intent));
+    if (outbound.draftRef?.mode === "profile-add" || boundProposal ||
+        operationMode !== liveMode || Boolean(autonomous) !== Boolean(flight.modes.autonomous))
+      return;
+    void steerActive(next, chat, flight, prompt);
+  }, [api, open, chat, sending, working, confirmClear, queueKey, queue, queueRevision, route, modes, sendQueue,
+    visibleQuestion]);
   function stop() {
     const stopping = currentChat.current;
     if (!stopping || !inFlight.current.has(localViewKey(stopping))) return;
@@ -2392,7 +2544,7 @@ export function AssistantProvider({
           document.activeElement !== headerClearDuringUndo.current ? "composer" : placement;
         setResetWindow(null);
         setHelpView(previous => previous.beforeReset ? { ...previous, beforeReset: undefined } : previous);
-        setResetNotice("clearExpired");
+        setResetNotice(notice => notice === "clearStarted" ? "clearExpired" : null);
       } else {
         tickResetClock(v => v + 1);
         timer = setTimeout(tick, remaining % 1000 || 1000);
@@ -2850,6 +3002,11 @@ export function AssistantProvider({
                 )}
               </div>
             )}
+            {stopBackground && backgroundTasks?.filter(task=>task.state==="running" && !backgroundIds.includes(task.id)).map(task=>
+              <div key={task.id} className="assistant-tool-details">
+                <span>{t("assistant.backgroundCommand")} · {task.id.slice(0,8)}</span>
+                <StopBackgroundButton taskId={task.id} stop={stopBackground}/>
+              </div>)}
             {resetPending && visibleReset && (
               <PreviousConversation key={visibleReset.token} messages={visibleReset.previousMessages}
                 atBoundary={count => helpAt(helpView.beforeReset, count)} />
@@ -2862,7 +3019,8 @@ export function AssistantProvider({
                   && helpAt(helpView.rows, count)}
               >
                 {(m, i) => (
-                  <article key={i} className={"assistant-message " + m.role}>
+                  <Fragment key={i}>
+                  <article className={"assistant-message " + m.role}>
                     <header className="assistant-message-heading">
                       <small>
                         {m.role === "user"
@@ -2938,6 +3096,8 @@ export function AssistantProvider({
                         )}
                         {turnStatusLabel && !m.proposal && !m.profilePatch && <TurnStatus label={turnStatusLabel} />}
                       </>
+                    ) : m.role === "assistant" && m.claudeFailure ? (
+                      <p className="assistant-native-error" role="alert">{m.text}</p>
                     ) : !(nativeOpenCode && m.nativeFailure) && <AssistantMarkdown text={continuationError && readyInteraction?.kind === "question" &&
                       readyInteraction.messageIndex === i && m.role === "assistant"
                       ? t("assistant.interactionAnswerSaved") : m.text} />}
@@ -2949,9 +3109,9 @@ export function AssistantProvider({
                       </p>
                     )}
                     {nativeOpenCode && m.role === "assistant" && m.nativeInterruption && (
-                      <NativeInterruptionNotice message={m} />
+                      <NativeInterruptionNotice message={m} chatGPTAccount={selectedConnection?.auth === "chatgpt"} />
                     )}
-                    <ToolActivity activity={m.toolActivity} receipts={m.receipts} />
+                    <ToolActivity activity={m.toolActivity} receipts={m.receipts} backgroundTasks={backgroundTasks} onStopBackground={stopBackground} />
                     {nativeDraftFor(i) && (
                       <div className="assistant-recovery">
                         <button type="button"
@@ -3154,6 +3314,9 @@ export function AssistantProvider({
                         </div>
                       )}
                   </article>
+                    <FollowUpMessages messages={m.followUps}
+                      badges={followUp => <MessageBadges message={followUp} />} />
+                  </Fragment>
                 )}
               </ConversationHistory>
             )}
@@ -3240,9 +3403,20 @@ export function AssistantProvider({
               {error && error !== chat?.recovery?.reason && error !== retryReason && <p role="alert">{error}</p>}
               {attemptError && !hasRecoveryErrorInReply && !hasRetryErrorInReply &&
                 <p role="alert">{attemptError.text}</p>}
+              {!!unconfirmedFollowUps?.length && (
+                <section className="assistant-queue">
+                  <p role="alert">{t("assistant.steerDeliveryUnknown")}</p>
+                  <FollowUpMessages messages={unconfirmedFollowUps}
+                    badges={followUp => <MessageBadges message={followUp} />} />
+                  <button type="button" onClick={() => {
+                    unconfirmedSteering.current.delete(queueKey);
+                    refreshQueue(version => version + 1);
+                  }}>{t("assistant.steerDismissNotice")}</button>
+                </section>
+              )}
               <AssistantQueuePanel
                 items={waitingMessages.map(({ id, text, payload }) => ({
-                  id, text,
+                  id, text, locked: id === steeringMessage,
                   context: <MessageBadges message={{
                     sentContext: payload.prompt.nativeContext, attachments: payload.prompt.attachments,
                   }} />,
@@ -3250,6 +3424,7 @@ export function AssistantProvider({
                 paused={queue.paused}
                 busy={sending || working || !!interaction}
                 onRemove={(id) => {
+                  if (steering.current.get(queueKey) === id) return;
                   if (sendQueue.remove(queueKey, id) && !sendQueue.get(queueKey).items.length)
                     sendQueue.resume(queueKey);
                 }}

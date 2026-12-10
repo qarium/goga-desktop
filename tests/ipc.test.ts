@@ -1358,3 +1358,22 @@ it("does not rebind a failed read to the replacement registered under the same p
     scope, "readOverviewSchema", error, undefined, undefined, generation, "original physical workspace",
   );
 });
+
+it("binds live user input to its main frame, generation, turn and message ID", () => {
+  const handlers = new Map<string, Function>();
+  const assistant = { steer: vi.fn(() => "accepted") };
+  const url = "file:///app/index.html";
+  registerIPC({handle:(key:string,fn:Function)=>handlers.set(key,fn)} as any,
+    {assistant,window:{webContents:{id:1}},shellURL:url} as any);
+  const shell = {sender:{id:1},senderFrame:{url,parent:null}};
+  const handle=crypto.randomUUID(), token=crypto.randomUUID(), msg=crypto.randomUUID();
+  const prompt={question:"also check the second line",intent:"screen.help",attachments:[]};
+  const steer=handlers.get("goga:assistant-steer")!;
+  expect(()=>steer({...shell,senderFrame:{url,parent:{}}},handle,0,token,msg,prompt)).toThrow("IPC");
+  expect(()=>steer(shell,handle,-1,token,msg,prompt)).toThrow();
+  expect(()=>steer(shell,handle,0,token,"not-an-id",prompt)).toThrow();
+  expect(()=>steer(shell,handle,0,token,msg,prompt,true)).toThrow();
+  expect(assistant.steer).not.toHaveBeenCalled();
+  expect(steer(shell,handle,0,token,msg,prompt)).toBe("accepted");
+  expect(assistant.steer).toHaveBeenCalledExactlyOnceWith(handle,0,token,msg,prompt);
+});

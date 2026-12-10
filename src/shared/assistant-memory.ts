@@ -164,6 +164,10 @@ export function assistantConversationOriginals(
       precedingUser = message;
       const text = safeOriginal(message.text);
       if (text !== undefined) rows.push({ source, role: "user", text });
+      for (const input of message.followUps ?? []) {
+        const followUp = safeOriginal(input.text);
+        if (followUp !== undefined) rows.push({source, role:"user", text:followUp});
+      }
       for (const entry of answers.get(source) ?? []) {
         const answer = safeOriginal(entry.answer);
         if (!answer) continue;
@@ -192,6 +196,7 @@ export function assistantConversationOriginals(
     if (
       proposal &&
       isAssistantHistoryPublicPrompt(previous) &&
+      !previous.followUps?.some(input => input.attachments?.length || input.sentContext?.length) &&
       !message.workspaceRead && !message.receipts?.length && !message.toolActivity?.length &&
       !message.operations?.length && !message.profilePatch && !message.draftRef &&
       !message.attachments?.length && !message.sources?.length &&

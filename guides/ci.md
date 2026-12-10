@@ -8,6 +8,37 @@ Pushes to `main` and pull requests run the full Vitest suite on macOS arm64, the
 
 The full Intel suite runs only by manual dispatch and does not replace the ARM gate. Release packaging and smoke checks still run on **both** native architectures; see [Releases](releases.md). Pin Actions by full SHA, give CI/build jobs read-only repository access, and never persist checkout credentials. CI must not use personal projects, real pipelines or Docker.
 
+### Native tool acceptance
+
+All selectable Apple Silicon project/topic connections must pass the same With approval gate on the **same packaged app**. The matrix includes Claude Account, Custom, API and Local; ChatGPT/Codex; Codex API, Local and Custom; Qwen API and Local; OpenCode API and Local. Cursor has no usable connection and is explicitly outside this matrix. The model wire protocol or an authentication failure is not a reason to substitute another harness.
+
+The test provides a disposable project, local model responses and a synthetic Docker client/Unix socket. It checks a plain shell command, a direct `docker version` request that must reach that socket, and `goga pipeline postmortems:agenda --info`. It also requests the literal `make check`: real make reads the Makefile and starts Docker as a child, without a tool argument identifying Docker. For every connection, the gate requires zero launches after Reject, exactly one after Approve, and exactly one without a question in Auto. The unique daemon response must reach the model and saved Tools. Each With approval branch must observe zero effects before consent and after Reject and one execution after a single Approve. Verify both successful and nonzero exits, the actual Tools output, and no repeat on reopening. Also verify that native reads deliver no content to the model before approval and file writes make no change before approval. The smoke tests are not a live subscription or real Docker Engine test.
+
+The Claude rows also attach to a real embedded demonstration in a disposable profile using the bundled Playwright connector through stock Bash. Reject must leave it untouched. Approve and Auto must each read the original tab title, disconnect without closing the tab, and retain the result in Tools. No user-configured proxy or live account is needed for the test.
+
+The same signed-app gate reads synthetic PNG files through each of the 12 connections' native Read tools.
+Reject must send no image; one Approve or Auto must send the native image result (potentially optimized by the harness) as image input and save the final reply.
+The local test endpoint inspects the connection's own protocol: an Anthropic tool result for Claude, a Responses
+function result for ChatGPT/Codex, or the attachment following the tool result for Qwen/OpenCode Chat Completions.
+Reopening the conversation must not rerun the tool or prompt again. Neither visible Tools nor chat messages
+may contain the encoded image. The evidence check rejects a missing connection, skipped scenario, wrong format
+or a text placeholder in place of the image.
+
+A separate end-to-end assertion makes the agent draw a diagram in the embedded
+demonstration, take a screenshot of that tab, read the captured file and finish
+in the same turn. The local model endpoint verifies the pixels, including a
+marker generated inside the browser. A tab title, a stand-alone image read
+or a final answer without the matching screenshot is not a pass.
+
+All eight direct OpenCode connections must also accept two follow-ups while
+the model's first HTTP response is still held open. In a primary project in
+Auto, both instructions must already appear in the active chat as pending,
+not as an extra turn. The next model step must contain both, once and in
+order, along with the single native Bash result. Reopening must preserve the
+final answer and both delivered instructions without replaying the tool.
+
+The gate fails on a missing or skipped connection or missing native permission evidence. A previously green test which explicitly expected a direct Docker request to be blocked after its own Approve is not a valid substitute.
+
 ## Adding or moving a test
 
 1. Add the test to the domain that owns the behavior, including UI regressions: Git workspace, Git conflicts, Git safety, topics/clones, terminal, runs, documents/settings, or shell. Update the domain map, and remove stale entries for renamed or deleted files.

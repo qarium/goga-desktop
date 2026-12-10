@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { createContext, runInContext } from "node:vm";
 import { parseAllDocuments } from "yaml";
 
 const project = new URL("../../", import.meta.url);
@@ -45,10 +46,90 @@ test("the demonstration skill uses only the scoped address and the bundled Playw
   assert.ok(body.includes("require(process.env.GD_PLAYWRIGHT_CORE).chromium"));
   assert.match(body, /connectOverCDP\(process\.env\.GD_DEMO_CDP/);
   assert.ok(body.includes("require(process.env.GD_PLAYWRIGHT_CONNECT).connectClaudeDemo()"));
+  assert.match(body, /do not (?:inspect|read) shell profiles/i);
+  assert.match(body, /(?:set|configure) (?:a |an )?(?:HTTP_)?proxy/i);
   assert.match(body, /If any is missing[\s\S]{0,180}do not guess a port/i);
   assert.match(body, /Never print[\s\S]{0,90}\$GD_DEMO_CDP/);
   assert.doesNotMatch(body, /https?:\/\/|wss?:\/\/|\b(?:npx|npm install)\b|\.launch\(/);
 });
+
+// Execute the example an agent actually reads, not a similar smoke-test script.
+function demoExample() {
+  const blocks = [...skill("goga-demonstration").matchAll(/^```sh\n[^\n]+<<'NODE'\n([\s\S]*?)^NODE\n```$/gm)];
+  assert.equal(blocks.length, 1);
+  return blocks[0][1];
+}
+
+for (const route of ["connector", "core"]) {
+  test(`the demonstration example verifies and shows its own page; reports the failed phase (${route})`, async (t) => {
+    const stages = ["connect", "open page", "render", "verify", "show", "disconnect"];
+    const token = "synthetic-capability-canary", privateText = "private-page-canary";
+    const env = {GD_PLAYWRIGHT_CORE:"/test/core", GD_DEMO_CDP:"ws://example.invalid/"+token,
+      ...(route === "connector" && {GD_PLAYWRIGHT_CONNECT:"/test/connector"})};
+    for (const failed of [[], ...stages.map(x => [x]), ["render","disconnect"], ["prepare"], ["render","location"]]) {
+      await t.test(failed.join(" and ") || "success", async () => {
+        const calls = [], errors = [], stdout = [];
+        function visit(phase) {
+          calls.push(phase);
+          if (failed.includes(phase)) {
+            const err = new ToolTypeError(privateText+" "+env.GD_DEMO_CDP);
+            if (failed.includes("location")) {
+              err.stack = [err.toString(), "    at wire ("+env.GD_DEMO_CDP+":55:66)",
+                "    at box ([stdin]:12:34)", "    at "+privateText+" ([stdin]:20:30)"].join("\n");
+            }
+            throw err;
+          }
+        }
+        const page = {
+          async setContent(html) { assert.match(html, /<[^>]+>/); visit("render"); },
+          locator(selector) {
+            assert.ok(selector && selector.trim());
+            return {async waitFor({state}) { assert.equal(state,"visible"); visit("verify"); }};
+          },
+          async bringToFront() { visit("show"); },
+        };
+        const browser = {
+          contexts:()=>[{pages:()=>[{}], async newPage() { visit("open page"); return page; }}],
+          async close() { visit("disconnect"); },
+        };
+        const proc = {env}, modules = [];
+        const require = (id) => {
+          modules.push(id);
+          if (id === "/test/connector") return {async connectClaudeDemo() { visit("connect"); return browser; }};
+          if (id === "/test/core") return {chromium:{async connectOverCDP(url, options) {
+            assert.equal(url,env.GD_DEMO_CDP); assert.equal(options.noDefaults,true);
+            visit("connect"); return browser;
+          }}};
+          throw Error("The example should use only the supplied client");
+        };
+        let code = demoExample();
+        if (failed[0] === "prepare") {
+          // Substitute a faulty authored payload, just as in the reported call.
+          assert.match(code,/\bconst html\s*=/);
+          code = code.replace(/\bconst html\s*=/,
+            'const lines = ""; lines.map(line => line); const html =');
+        }
+        const vm = createContext({require,process:proc,
+          console:{log:(...x)=>stdout.push(x.join(" ")),error:(...x)=>errors.push(x.join(" "))}});
+        const ToolTypeError = runInContext("TypeError",vm);
+        await runInContext(code,vm);
+        const phase = failed[0];
+        const expectedCalls = !phase ? stages : phase === "prepare" ? [] :
+          [...stages.slice(0,stages.indexOf(phase)+1),
+           ...(phase !== "connect" && phase !== "disconnect" ? ["disconnect"] : [])];
+        assert.deepEqual(calls,expectedCalls,`wrong actions after ${phase ?? "success"}`);
+        assert.deepEqual(modules,phase === "prepare" ? [] : [env.GD_PLAYWRIGHT_CONNECT ?? env.GD_PLAYWRIGHT_CORE]);
+        assert.equal(proc.exitCode ?? 0,phase ? 1 : 0);
+        if (!phase) assert.deepEqual(errors,[]);
+        else if (failed.includes("location")) {
+          assert.deepEqual(errors,["Demonstration render failed (TypeError) at script line 12:34"]);
+        }
+        else assert.match(errors.join("\n"),new RegExp("Demonstration "+phase+" failed \\(TypeError\\)"));
+        assert.doesNotMatch([...stdout,...errors].join("\n"),/synthetic-capability-canary|private-page-canary|example\.invalid/);
+      });
+    }
+  });
+}
 
 test("the conflict skill uses the actual Git operation and verifies the draft and index separately", () => {
   const body = skill("goga-git-conflict-resolution");
@@ -129,4 +210,18 @@ test("legacy JSON snapshots are generated deterministically from the Markdown so
   assert.deepEqual(Object.keys(guide.sections), ["interview", "stages", "topology", "delivery"]);
   assert.ok(guide.sections.interview.some((line) => line.includes("ask_desktop_user")));
   assert.match(guide.contract.storage, /single-choice.*allowCustom: true/);
+});
+
+test("pipeline verification follows the observed outcome, not an assumed Docker denial", () => {
+  const source = skill("goga-pipeline-yaml");
+  const shipped = json("resources/assistant/pipeline-guidance.generated.json")["authoring.checkPipeline"];
+  for (const guidance of [source, shipped]) {
+    for (const rule of [
+      /socket allowlist is not a tool result/i,
+      /explicit Reject[^.]*do not retry/i,
+      /failure before launch is not a user rejection/i,
+      /if the command or Docker build started[^.]*do not repeat it automatically/i,
+      /YAML alone cannot verify the effective stages/i,
+    ]) assert.ok(rule.test(guidance), `missing verification rule: ${rule}`);
+  }
 });

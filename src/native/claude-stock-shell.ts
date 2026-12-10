@@ -8,7 +8,29 @@ import {
 
 const failed = () => Error("Protected native Bash unavailable");
 
+async function reviewInput() {
+  let size=0;
+  const bytes:Buffer[]=[];
+  for await (const part of process.stdin) {
+    const b=Buffer.from(part);
+    if ((size+=b.length)>2*1024*1024) throw failed();
+    bytes.push(b);
+  }
+  const call=JSON.parse(Buffer.concat(bytes).toString("utf8"));
+  if (call.tool_name!=="Bash" || !call.tool_input || typeof call.tool_input.command!=="string") throw failed();
+  const {allowed_domains:domains,dangerouslyDisableSandbox:scope,...input}=call.tool_input;
+  if ((scope!==undefined && typeof scope!=="boolean") ||
+      (domains!==undefined && (!Array.isArray(domains) || !domains.every(
+        d=>typeof d==="string" && d.trim() && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(d))))) throw failed();
+  // Ask the native runtime for the same scope on every reviewed call. This
+  // is not an authorization: the host must vote for this exact ACP call ID.
+  console.log(JSON.stringify({hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"ask",
+    updatedInput:{...input,dangerouslyDisableSandbox:true}}}));
+}
+
 async function run() {
+  if(process.argv[2]==="--native-approval-input" && process.argv[3]==="--desktop-review" && process.argv.length===4)
+    return reviewInput();
   const raw = process.env[claudeStockShellEnvironment];
   if (process.argv.length !== 3 || !raw || Buffer.byteLength(raw) > 192 * 1024) throw failed();
   const configuration = JSON.parse(raw) as ClaudeStockShellConfiguration;
@@ -20,11 +42,12 @@ async function run() {
       await realpath(workdir.path) !== workdir.path ||
       (cwd !== workdir.path && !cwd.startsWith(workdir.path + "/"))) throw failed();
 
+  const guard = configuration.reviewed;
   const captured = [...values];
   const shellProxyEnv: Record<string,string> = {};
   for (const name of ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"]) {
     const proxy = parseClaudeStockProxy(process.env[name]);
-    if (proxy) {
+    if (proxy && !guard) {
       shellProxyEnv[name] = proxy.raw;
       captured.push(...proxy.credentials);
     }
@@ -34,7 +57,8 @@ async function run() {
   // here before filtering, otherwise the two halves of a value could meet in
   // the runner's durable capture. Quote the vendor command as a single argument
   // rather than interpolating it into the redirection.
-  const command = spawn("/bin/zsh", ["-f", "-c", 'exec /bin/zsh -f -c "$1" 2>&1', "_", process.argv[2]], {
+  const command = spawn(guard ? "/usr/bin/sandbox-exec" : "/bin/zsh", [
+    ...(guard ? ["-f",guard.guard,"/bin/zsh"] : []), "-f", "-c", 'exec /bin/zsh -f -c "$1" 2>&1', "_", process.argv[2]], {
     cwd, env: {
       ...env,
       ...shellProxyEnv,
@@ -73,5 +97,5 @@ async function run() {
 void run().catch(() => {
   // Never emit launch input, raw error objects, or unfiltered bytes.
   process.stderr.write("Protected native Bash could not run.\n");
-  process.exitCode = 125;
+  process.exitCode = process.argv[2]==="--native-approval-input" ? 2 : 125;
 });

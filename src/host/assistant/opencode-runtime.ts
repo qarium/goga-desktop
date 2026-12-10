@@ -33,6 +33,8 @@ export type OpenCodeProjectShell = Readonly<{
 
 export interface OpenCodeRuntimeInput {
   model: string;
+  /** Omitted for ChatGPT/Responses. Endpoint and auth remain exclusively in Main. */
+  provider?: Readonly<{kind:"qwen"|"opencode"|"codex";endpoint:string;custom?:boolean}>;
   /** Effective provider catalogue window, qualified in Main for this exact
    * ChatGPT account and model. Omitted when the native SDK must use its default. */
   contextWindowTokens?: number;

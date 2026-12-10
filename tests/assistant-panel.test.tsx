@@ -2587,6 +2587,22 @@ it("clears immediately from the header beside Close even while the pipeline hint
   expect(store.get(handle)?.composer?.question).toBe("Unsent draft");
 });
 
+it("does not announce a previous clear as part of a subsequent failed turn", async () => {
+  const { api, store } = fixture();
+  const handle = scopeKey(owner("B")) + "first";
+  store.set(handle, { handle, generation: 0, messages: [{ role: "user", text: "Old turn" }] });
+  vi.mocked(api.send).mockRejectedValueOnce(Error("Model unavailable"));
+  render(<View />);
+  click("Assistant");
+  await screen.findByText("Old turn");
+  click(t("assistant.clear"));
+  expect(await screen.findByText(t("assistant.clearExpired"))).toBeTruthy();
+  await ask("New turn");
+  await screen.findByText("Model unavailable");
+  expect(screen.queryByText(t("assistant.clearExpired"))).toBeNull();
+  expect(api.beginReset).toHaveBeenCalledTimes(1);
+});
+
 it("keeps the saved draft when reopening the same chat before the header clear response arrives", async () => {
   const { api, store, reply } = fixture();
   const handle = scopeKey(owner("B")) + "first";
@@ -2742,6 +2758,8 @@ it.each(["expire", "undo", "send"] as const)("keeps hint-initiated Undo availabl
       await act(async () => reply("New answer"));
     }
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    if (outcome === "send") expect(screen.queryByText(t("assistant.clearExpired"))).toBeNull();
+    if (outcome === "expire") expect(screen.getByText(t("assistant.clearExpired"))).toBeTruthy();
     expect(intro()).not.toBeNull();
     expect(within(intro()!).queryByRole("button", { name: t("assistant.clear") })).toBeNull();
     if (outcome === "expire") expect(intro()).toBe(guide);
@@ -3543,6 +3561,169 @@ it("sends on Enter, queues during a turn, and preserves the new unsent draft", a
   await act(async () => reply("Third answer"));
   expect(input).toHaveProperty("value", "Still editing this draft");
   expect(screen.queryByRole("region", { name: "Message queue" })).toBeNull();
+});
+
+const directSteeringProfiles = [
+  { name: "Codex Account", agent: "codex", auth: "chatgpt", endpoint: "", chatGPTLinked: true, chatGPTAccountId: "test-account" },
+  { name: "Codex Custom", agent: "codex", auth: "codex-custom", endpoint: "https://models.example.org/v1" },
+  { name: "Qwen", agent: "qwen", endpoint: "http://127.0.0.1:12345/v1" },
+] as const;
+it.each(directSteeringProfiles.flatMap(profile => (["accepted", "idle"] as const).map(result => ({ ...profile, result }))))(
+  "admits two messages into the active $name turn in Auto before the current step finishes ($result)", async ({result, ...profile}) => {
+  const { composeOpenCodeAssistant } = await import("../src/host/assistant/opencode-main-composition");
+  const { mkdtemp, rm, realpath } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { api: legacy } = fixture();
+  vi.mocked(legacy.listConnections).mockResolvedValue([{ ...profile, id: "steer-test", model: "fixture", providerRevision: "revision-one", envKeys: [] }]);
+  const home = await mkdtemp(join(await realpath(tmpdir()), "goga-steer-panel-"));
+  const inbox: { id: string; text: string; deliver(result: "accepted" | "idle"): void }[] = [];
+  const sessionId = "ses_steerFixture";
+  let finish!: () => void, ready = false;
+  const step = new Promise<void>(resolve => { finish = resolve; });
+  const prompt: import("../src/host/assistant/opencode-runtime").OpenCodeRuntimeWorker["session"]["prompt"] = async (_blocks, cb) => {
+    cb?.onSteerReady?.((id, blocks, admit) => new Promise(resolve => {
+      inbox.push({ id, text: blocks.map(b => b.type === "text" ? b.text : "").join(""), deliver: resolve });
+      admit?.();
+    }));
+    ready = true;
+    await step;
+    cb?.update?.({ sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Final diagram" } } });
+    return { stopReason: "end_turn" };
+  };
+  const start: import("../src/host/assistant/opencode-runtime").OpenCodeRuntimeFactory = async () => ({
+    session: { sessionId, prompt, cancel: async () => {} }, captureNativeState: async () => Buffer.from("test state"),
+    close: async () => {}, qualifyPermission: async () => undefined,
+  });
+  // Use Desktop's actual direct routing, message journal, progress and projection.
+  // Only the live model/worker boundary is controlled, so the current step can be held open.
+  const app = composeOpenCodeAssistant(legacy, {
+    home, crypto: { seal: s => s, open: s => s }, accountLinked: async () => true,
+    accessToken: async () => "fixture", qwenCredential: async () => "fixture", nativeModes: true,
+    owner: async () => { throw Error("unexpected fallback"); }, select: () => false, start,
+    direct: { select: () => true, start, bind: async () => ({ owner: "test-project",
+      workdir: { path: home, dev: 1n, ino: 2n }, checkOwner: async () => {} }) },
+  });
+  vi.stubGlobal("goga", { assistant: app.assistant });
+  const send = vi.spyOn(app.assistant, "send");
+  const panel = render(<AssistantProvider owner="test-project" label="Test project" screen="overview"
+    navigate={() => {}} settings={() => {}}><AssistantHeader /></AssistantProvider>);
+  try {
+    click("Assistant");
+    await chooseMode("Auto");
+    await ask("Draw the process");
+    await waitFor(() => expect(ready).toBe(true));
+    const input = screen.getByRole("textbox", { name: "Question for the assistant" });
+    for (const text of ["Use a dark background", "Label the arrows"]) {
+      fireEvent.change(input, { target: { value: text } });
+      fireEvent.keyDown(input, { key: "Enter" });
+    }
+    const transcript = within(document.querySelector<HTMLElement>(".assistant-transcript")!);
+    await waitFor(() => expect(inbox.map(row => row.text)).toEqual(["Use a dark background", "Label the arrows"]));
+    for (const row of inbox) await transcript.findByText(row.text);
+    expect(transcript.getAllByText("Waiting for the agent’s next step")).toHaveLength(2);
+    expect(screen.queryByRole("region", { name: "Message queue" })).toBeNull();
+    await act(async () => { inbox[0]!.deliver("accepted"); inbox[1]!.deliver(result); });
+    await waitFor(() => expect(transcript.queryByText("Waiting for the agent’s next step")).toBeNull());
+    const undelivered = "The agent did not receive this message. It was not sent again.";
+    expect(Boolean(transcript.queryByText(undelivered))).toBe(result === "idle");
+    await act(async () => finish());
+    await transcript.findByText("Final diagram");
+    for (const row of inbox) expect(transcript.getAllByText(row.text)).toHaveLength(1);
+    expect(Boolean(transcript.queryByText(undelivered))).toBe(result === "idle");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(legacy.send).not.toHaveBeenCalled();
+  } finally {
+    panel.unmount();
+    for (const row of inbox) row.deliver("idle");
+    finish();
+    await app.dispose();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("supplies follow-ups to the same native turn in order and renders them before its answer", async () => {
+  const { api, store } = fixture();
+  const handle = scopeKey(owner("B")) + "first";
+  const origin = { handle, generation: 0, claudeLiveActions: true as const, messages: [] };
+  store.set(handle, origin);
+  let finish!: (chat: AssistantChat) => void, ack!: (s: "accepted" | "idle") => void;
+  vi.mocked(api.send).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const steer = vi.fn(async (_h: string, _g: number, _token: string, _id: string, _prompt: AssistantPrompt) =>
+    new Promise<"accepted" | "idle">(resolve => { ack = resolve; }));
+  Object.assign(api, { steer });
+  render(<View />);
+  click("Assistant");
+  await ask("Initial native request");
+  await waitFor(() => expect(api.send).toHaveBeenCalledTimes(1));
+  const input = screen.getByRole("textbox", { name: "Question for the assistant" });
+  for (const text of ["First follow-up", "Second follow-up"]) {
+    fireEvent.change(input, { target: { value: text } });
+    fireEvent.keyDown(input, { key: "Enter" });
+  }
+  await waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+  const token = vi.mocked(api.send).mock.calls[0][3];
+  const firstId = steer.mock.calls[0][3];
+  expect(firstId).toMatch(/^[0-9a-f-]{36}$/);
+  expect(steer.mock.calls[0]).toEqual([handle, 0, token, firstId, expect.objectContaining({ question: "First follow-up" })]);
+  await act(async () => ack("accepted"));
+  await waitFor(() => expect(steer).toHaveBeenCalledTimes(2));
+  const secondId = steer.mock.calls[1][3];
+  expect(secondId).not.toBe(firstId);
+  expect(steer.mock.calls[1]).toEqual([handle, 0, token, secondId, expect.objectContaining({ question: "Second follow-up" })]);
+  const transcript = () => document.querySelector(".assistant-transcript")!;
+  expect(within(transcript() as HTMLElement).getByText("First follow-up")).toBeTruthy();
+  await act(async () => finish({
+    ...origin,
+    messages: [
+      { role: "user", text: "Initial native request", followUps: [
+        { id: firstId, text: "First follow-up" },
+        { id: secondId, text: "Second follow-up" },
+      ] },
+      { role: "assistant", text: "Answer after steering" },
+    ],
+  }));
+  // Main can complete the turn before the steering acknowledgement crosses IPC.
+  expect(api.send).toHaveBeenCalledTimes(1);
+  await act(async () => ack("accepted"));
+  await screen.findByText("Answer after steering");
+  expect(api.send).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("region", { name: "Message queue" })).toBeNull();
+  expect(Array.from(transcript().querySelectorAll("article")).map(el => el.querySelector(".assistant-markdown")?.textContent)).toEqual([
+    "Initial native request", "First follow-up", "Second follow-up", "Answer after steering",
+  ]);
+});
+
+it.each(["idle", "unknown"] as const)("does not duplicate a %s live delivery when the first answer finishes", async (outcome) => {
+  const { api, store, reply } = fixture();
+  const handle = scopeKey(owner("B")) + "first";
+  store.set(handle, { handle, generation: 0, claudeLiveActions: true, messages: [] });
+  let deliver!: () => void;
+  const steer = vi.fn(() => new Promise<"idle">((resolve, reject) => {
+    deliver = () => outcome === "idle" ? resolve("idle") : reject(Error("transport interrupted"));
+  }));
+  Object.assign(api, { steer });
+  render(<View />);
+  click("Assistant");
+  await ask("Running first");
+  await waitFor(() => expect(api.send).toHaveBeenCalledTimes(1));
+  const input = screen.getByRole("textbox", { name: "Question for the assistant" });
+  fireEvent.change(input, { target: { value: "Next prompt" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+  await act(async () => reply("Original answer"));
+  expect(api.send).toHaveBeenCalledTimes(1);
+  await act(async () => deliver());
+  if (outcome === "idle") {
+    await waitFor(() => expect(api.send).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.send).mock.calls[1][2].question).toBe("Next prompt");
+    await act(async () => reply("Follow-up answer"));
+  } else {
+    await screen.findByText(t("assistant.steerDeliveryUnknown"));
+    expect(screen.getByText("Next prompt")).toBeTruthy();
+    expect(api.send).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("region", { name: "Message queue" })).toBeNull();
+  }
 });
 
 it("stops from the composer and preserves queued messages until Resume", async () => {
@@ -5078,6 +5259,40 @@ const previewBadge = (name: string) => t("assistant.contextPreview", { name });
 const badgeInput = () => screen.getByRole("textbox", { name: t("assistant.question") });
 const messageRow = (question: string) => within(screen.getByText(question).closest("article")!);
 
+it("sends a file follow-up to native inbox without deciding an open approval", async () => {
+  const { api, reply } = sdkAssistantFixture(true, true);
+  const permission: AssistantPermission = {
+    id: crypto.randomUUID(), label: "read", path: ".goga/workflows/preview.yml",
+    detail: "Read workflow", mutates: false,
+  };
+  vi.mocked(api.permissions).mockResolvedValue([permission]);
+  const steer = vi.fn(async (_h: string, _g: number, _token: string, _id: string, _prompt: AssistantPrompt) => "accepted" as const);
+  api.steer = steer;
+  render(<BadgeFlowView />);
+  click("Assistant");
+  await ask("Read the first workflow");
+  await waitFor(() => expect(api.send).toHaveBeenCalledOnce());
+  const approve = await screen.findByRole("button", { name: "Approve" });
+  click("Attach first file");
+  await screen.findByRole("button", { name: removeBadge(sentBadgePath) });
+  fireEvent.change(badgeInput(), { target: { value: "Also consider the second file" } });
+  fireEvent.keyDown(badgeInput(), { key: "Enter" });
+  await waitFor(() => expect(steer).toHaveBeenCalledOnce());
+  expect(steer.mock.calls[0][4]).toMatchObject({
+    question: "Also consider the second file",
+    nativeContext: [{ kind: "workspace-file", path: sentBadgePath }],
+  });
+  expect(api.decide).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Approve" })).toBe(approve);
+  expect(messageRow("Also consider the second file").getByRole("button", { name: previewBadge(sentBadgePath) })).toBeTruthy();
+  fireEvent.click(approve);
+  await waitFor(() => expect(api.decide).toHaveBeenCalledExactlyOnceWith(
+    vi.mocked(api.send).mock.calls[0][0], 0, permission.id, true,
+  ));
+  await act(async () => reply("Read the second file"));
+  expect(api.send).toHaveBeenCalledOnce();
+});
+
 it("moves each OpenCode badge from the composer into its own queued message and keeps a later draft", async () => {
   const { api, native, store } = sdkAssistantFixture(true, true);
   const pending: (() => void)[] = [];
@@ -5298,6 +5513,29 @@ it("keeps unrelated OpenCode badges and draft pinned when sending from a Desktop
   expect(row.getByText("Exact failure details")).toBeTruthy();
 });
 
+it.each(["qwen", "codex"] as const)("shows model attempts and a connection-specific authorization recovery for %s", async (agent) => {
+  const { store, native, api } = sdkAssistantFixture();
+  const handle = scopeKey(owner("B")) + "first";
+  if (agent === "codex") vi.mocked(api.listConnections).mockResolvedValue([{
+    id:"first", name:"Codex", agent, auth:"chatgpt", chatGPTLinked:true, chatGPTAccountId:"linked",
+    model:"gpt-test", endpoint:"", envKeys:[],
+  }]);
+  store.set(handle, native({ handle, generation:0, messages:[
+    {role:"user", text:"Hello"},
+    {role:"assistant", text:"", nativeInterruption:"disconnected",
+      nativeIssue:{kind:"authorization", status:401, modelPhase:"forwarded", round:2}},
+  ]}));
+  render(<View />);
+  click("Assistant");
+  const notice = await screen.findByRole("alert");
+  expect(notice.textContent).toContain("HTTP 401");
+  expect(notice.textContent).toContain("Model request 2");
+  if (agent === "qwen") {
+    expect(notice.textContent).toMatch(/API key/i);
+    expect(notice.textContent).not.toMatch(/ChatGPT/);
+  } else expect(notice.textContent).toMatch(/Reconnect.*account/i);
+});
+
 it.each(["completed", "unknown"] as const)(
   "reports that a file was saved after an interrupted reply only with a verified %s action",
   async (state) => {
@@ -5451,6 +5689,71 @@ function liveClaudeFixture(marked = true, auth: "claude-account" | "claude-custo
   store.set(handle, { handle, generation: 0, messages: [], ...(marked && { claudeLiveActions: true }) });
   return { api, handle, reply, store };
 }
+
+// Permissions here are exactly the display formats produced by the two
+// stock hosts. Opening the preview is not a vote in either native session.
+it.each([
+  ["claude-account", "goga-desktop:goga-demonstration", true],
+  ["claude-custom", "goga-desktop:goga-demonstration", false],
+  ["codex", "goga-demonstration", true],
+  ["qwen", "goga-demonstration", false],
+] as const)("renders the live skill review for %s and sends only the user's decision", async (route, id, allow) => {
+  const claude = route === "claude-account" || route === "claude-custom";
+  const { api, reply } = claude ? liveClaudeFixture(true, route) : sdkAssistantFixture(true, true);
+  if (!claude) vi.mocked(api.listConnections).mockResolvedValue([
+    { id: "first", name: "Test connection", agent: route, model: "fixture", endpoint: "", envKeys: [] },
+  ]);
+  const args = claude ? { skill: id, args: "diagram 1" } : { id };
+  const detail = claude ? JSON.stringify(args, null, 2) : "skill\n" + JSON.stringify(args);
+  const permission = {id: "review-one-skill", label: "skill", detail, mutates: false};
+  vi.mocked(api.permissions).mockResolvedValue([permission]);
+  render(<View />);
+  click("Assistant");
+  await ask("Use the demonstration skill");
+  const card = (await screen.findByRole("button", { name: "Approve" })).closest("section")!;
+  const review = within(card);
+  expect(review.getByRole("heading", {name: "Load this skill?"})).toBeTruthy();
+  expect(review.getByText("Goga demonstration")).toBeTruthy();
+  const toggle = review.getByText("Call parameters");
+  const disclosure = toggle.closest("details") as HTMLDetailsElement;
+  expect(disclosure.open).toBe(false);
+  fireEvent.click(toggle);
+  expect(disclosure.open).toBe(true);
+  expect(disclosure.textContent).toContain(id);
+  if (claude) expect(disclosure.textContent).toContain("diagram 1");
+  expect(api.decide).not.toHaveBeenCalled();
+  const decision = review.getByRole("button", {name: allow ? "Approve" : "Reject"});
+  fireEvent.click(decision);
+  fireEvent.click(decision);
+  await waitFor(() => expect(api.decide).toHaveBeenCalledExactlyOnceWith(scopeKey(owner("B"))+"first", 0, permission.id, allow));
+  await act(async () => reply("Done"));
+});
+
+it.each([
+  ["skill", '{"skill":"another-plugin:goga-demonstration","args":"draft 1"}', "another-plugin:goga-demonstration"],
+  ["skill", '{"skill":"a-local-skill"}', "a-local-skill"],
+  ["skill", '{"skill":42}', null],
+  ["skill", 'not a skill preview', null],
+  ["read", '{"skill":"goga-desktop:goga-demonstration"}', null],
+] as const)("keeps the exact identity or raw fallback when reviewing %s %s", async (label, detail, unknownId) => {
+  const {api,reply} = liveClaudeFixture();
+  vi.mocked(api.permissions).mockResolvedValue([{id:"unknown-call", label, detail, mutates:false}]);
+  render(<View />);
+  click("Assistant");
+  await ask("Review the call");
+  const card = (await screen.findByRole("button", {name:"Approve"})).closest("section")!;
+  const review = within(card);
+  expect(review.queryByText("Goga demonstration")).toBeNull();
+  if (unknownId) {
+    expect(review.getByRole("heading",{name:"Load this skill?"})).toBeTruthy();
+    expect(review.getByText(unknownId)).toBeTruthy();
+  } else {
+    expect(review.getByRole("heading",{name:"Approve this action?"})).toBeTruthy();
+    expect(card.querySelector("pre")?.textContent).toBe(detail);
+  }
+  expect(api.decide).not.toHaveBeenCalled();
+  await act(async () => reply("Done"));
+});
 
 const liveClaudeDirectory = '/private/tmp/fixture "topic"/workspace/current';
 const liveClaudeCommand = "\nprintf '%s\\n' 'one'\n\n  printf '%s\\n' 'two'\n";
@@ -5606,6 +5909,53 @@ it.each(["clean", "dirty", "missing", "failed"] as const)("uses the whole-worksp
   expect(fileDirty).not.toHaveBeenCalled();
   expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
   await act(async () => reply("Done"));
+});
+
+it.each([false,true])("handles the originating Auto Bash vote once while another project is visible (origin dirty: %s)", async dirty => {
+  const {api,handle,reply}=liveClaudeFixture();
+  const source=owner("B");
+  const check=vi.fn((scope:ScopeRef)=>JSON.stringify(scope)===JSON.stringify(source) ? dirty : !dirty);
+  let issue=false;
+  vi.mocked(api.permissions).mockImplementation(async h=>h===handle && issue ?
+    [{...liveClaudeBash,automatic:true as const,nativeBashUserScope:true as const}] : []);
+  render(<View workspaceDirty={check}/>);
+  click("Assistant");
+  await chooseMode("Auto");
+  await ask("Check the original workspace");
+  await waitFor(()=>expect(api.send).toHaveBeenCalledOnce());
+  try {
+    click("Workspace A");
+    await waitFor(()=>expect(api.open).toHaveBeenLastCalledWith(owner("A"),"first"));
+    issue=true;
+    await waitFor(()=>expect(api.decide).toHaveBeenCalledExactlyOnceWith(handle,0,liveClaudeBash.id,!dirty));
+    expect(check).toHaveBeenCalledExactlyOnceWith(source);
+    expect(screen.queryByRole("button",{name:"Approve"})).toBeNull();
+    expect(screen.queryByText(t("assistant.autoBlocked"))).toBeNull();
+    const prior=vi.mocked(api.permissions).mock.calls.filter(([h])=>h===handle).length;
+    click("Workspace B");
+    await waitFor(()=>expect(vi.mocked(api.permissions).mock.calls.filter(([h])=>h===handle).length).toBeGreaterThan(prior));
+    expect(api.decide).toHaveBeenCalledTimes(1);
+  } finally { await act(async()=>reply("Done")); }
+});
+
+it("does not decide an Auto Bash ticket after the panel was explicitly closed and the turn cancelled", async () => {
+  const {api,handle,reply}=liveClaudeFixture();
+  let issue=false;
+  vi.mocked(api.permissions).mockImplementation(async()=>issue ?
+    [{...liveClaudeBash,automatic:true as const,nativeBashUserScope:true as const}] : []);
+  const check=vi.fn(()=>false);
+  render(<View workspaceDirty={check}/>);
+  click("Assistant"); await chooseMode("Auto"); await ask("Check this workspace");
+  await waitFor(()=>expect(api.send).toHaveBeenCalledOnce());
+  click("Close assistant");
+  await waitFor(()=>expect(api.cancel).toHaveBeenCalledOnce());
+  expect(vi.mocked(api.cancel).mock.calls[0][0]).toBe(handle);
+  issue=true;
+  click("Assistant");
+  await screen.findByRole("button",{name:"Close assistant"});
+  await act(async()=>reply("Stopped"));
+  expect(api.decide).not.toHaveBeenCalled();
+  expect(check).not.toHaveBeenCalled();
 });
 
 it("switches the exact Claude response to Auto without accepting its existing manual card", async () => {
@@ -6057,4 +6407,18 @@ it.each([
     attachments: [{kind:"screen",title:"Current screen",text:"Project · Topic working copy"}], diagnosticRef: ref,
     locale: "en", ...(expectedMode && {operationMode: expectedMode}), autonomous: true,
   });
+});
+
+it("renders the saved Claude turn failure in its own history row with Tools", async () => {
+  const {api,handle,store}=liveClaudeFixture(true,"claude-custom");
+  store.get(handle)!.messages=[{role:"user",text:"Open the test page"},{role:"assistant",
+    text:"Local gateway did not send the image.",claudeFailure:"localImage",
+    toolActivity:[{id:1,name:"bash",state:"completed"}]}];
+  render(<View />);
+  click("Assistant");
+  const alert=await screen.findByRole("alert");
+  expect(alert.textContent).toBe("Local gateway did not send the image.");
+  expect(alert.parentElement?.textContent).toMatch(/Tools.*1/);
+  expect(screen.getAllByText(alert.textContent!)).toHaveLength(1);
+  expect(api.send).not.toHaveBeenCalled();
 });

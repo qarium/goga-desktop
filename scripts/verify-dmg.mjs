@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { constants } from "node:fs";
+import {openCodeRoutes} from "./native-tool-contract-routes.mjs";
 import { assertReceipt } from "./packaged-app-smoke.mjs";
 import { versionFromTag } from "./release-version.mjs";
 const execute = runSmokeCommand;
@@ -43,6 +44,15 @@ export async function verifyInstalledOpenCodeSkills(sdk, expectedSeal) {
   for (const [name,bytes] of bundle.assets) {
     assert.deepEqual(sealed.filter(row => row.path === name),
       [{path:name,bytes:bytes.length,sha256:sha256(bytes)}]);
+  }
+  // A stale staging tree can be internally consistent and correctly signed.
+  // Compare against the release checkout, not another copy inside the package.
+  const canonical = await readOpenCodeSkillTree(fileURLToPath(new URL("../resources/assistant/skills", import.meta.url)));
+  assert.ok(canonical, "Missing OpenCode skills in release source");
+  assert.deepEqual([...bundle.assets.keys()].sort(), [...canonical.assets.keys()].sort(),
+    "Packaged OpenCode skill asset set differs from release source");
+  for (const [name,bytes] of canonical.assets) {
+    assert.ok(bundle.assets.get(name).equals(bytes), "Packaged OpenCode skill differs from release source: " + name);
   }
   return bundle.skills.map(skill => skill.id);
 }
@@ -162,9 +172,10 @@ export async function runPackagedUI(
   return receipt;
 }
 // Use the signed app inside the mounted DMG and a local, deterministic model.
-export async function verifyMountedOpenCodeChatGPT(app, root, env, command) {
+export async function verifyMountedOpenCodeProviders(app, root, env, command) {
   const script = fileURLToPath(new URL("./smoke-opencode-chatgpt.mjs", import.meta.url));
-  await command(process.execPath, [script, app], {cwd:root, env, timeout:90_000});
+  for (const provider of openCodeRoutes)
+    await command(process.execPath,[script,app,provider],{cwd:root,env,timeout:180_000});
 }
 // Drive the signed renderer from the mounted release, not an app or servers from the checkout.
 export async function verifyPackagedNavigation(app, arch, root, command) {
@@ -391,7 +402,7 @@ export async function verifyDmg(
         }
         if (directOpenCode) {
           assert.equal(metadata.nativeOpenCodeDirect, true, "Packaged Main did not select the direct OpenCode route");
-          await verifyMountedOpenCodeChatGPT(app, root, env, command);
+          await verifyMountedOpenCodeProviders(app, root, env, command);
         }
         if (ui) {
           await runPackagedUI(executable, root, version, arch, asar, command);

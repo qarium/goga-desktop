@@ -649,3 +649,150 @@ test("release runtime is pinned to patched Electron in manifest and lockfile", a
   assert.equal(lock.packages[""].devDependencies.electron, "44.9.1");
   assert.equal(lock.packages["node_modules/electron"].version, "44.9.1");
 });
+
+test("each selectable connection must present signed-app approval, Docker and file receipts to the blocking job",async()=>{
+  const {openCodeRoutes,claudeRoutes}=await import("../native-tool-contract-routes.mjs");
+  // Derive the expected matrix from the real connection selector. A new selectable
+  // mode cannot silently ship without a row; an unavailable agent is not a pass.
+  const {build}=await import("esbuild"), {fileURLToPath}=await import("node:url");
+  const {outputFiles:[form]}=await build({stdin:{
+    contents:'export {names,agentModes} from "./src/renderer/assistant/connection-form-model";',
+    resolveDir:fileURLToPath(new URL("../../",import.meta.url))},platform:"node",format:"esm",bundle:true,write:false});
+  const {names,agentModes}=await import("data:text/javascript;base64,"+Buffer.from(form.text).toString("base64"));
+  const selectable=Object.keys(names).flatMap(agent=>agentModes(agent,true,true)
+    .map(mode=>mode==="api" || mode==="local"?agent+"-"+mode:mode)).sort();
+  assert.deepEqual([...claudeRoutes,...openCodeRoutes].sort(),selectable);
+  const job=(await load("ci")).jobs["claude-packaged-contract"];
+  const steps=job.steps, summary=steps.findIndex(s=>s.run?.includes("node scripts/verify-native-bash-evidence.mjs"));
+  const claudeJob=steps.findIndex(s=>s.run?.includes("node scripts/smoke-claude-contract.mjs"));
+  const openJob=steps.findIndex(s=>s.run?.includes("node scripts/smoke-opencode-chatgpt.mjs"));
+  assert.ok(claudeJob>=0 && openJob>=0 && summary>claudeJob && summary>openJob);
+  for(const i of [claudeJob,openJob,summary]){
+    assert.equal(steps[i].if,undefined); assert.notEqual(steps[i]["continue-on-error"],true);
+    assert.doesNotMatch(steps[i].run,/--custom-only|\|\|\s*true/);
+  }
+  const required=["chatgpt","codex-api","codex-local","codex-custom","qwen-api","qwen-local","opencode-api","opencode-local"];
+  assert.deepEqual(openCodeRoutes,required); assert.deepEqual(claudeRoutes,["claude-account","claude-custom","claude-api","claude-local"]);
+  assert.ok(steps[openJob].run.includes("for provider in "+required.join(" ")+";"));
+  assert.ok(steps[openJob].run.includes('smoke-opencode-chatgpt.mjs "$APP" "$provider"'));
+  assert.ok(steps[claudeJob].run.includes('node scripts/smoke-demo.mjs --embedded --claude-app "$APP" || failed=1'),
+    "The embedded Claude restart probe must use the same signed app and block the job on failure");
+  assert.ok(steps[openJob].run.trimEnd().endsWith('exit "$failed"'),"A failing provider must still fail the job");
+  const {nativeBashSummary}=await import("../verify-native-bash-evidence.mjs");
+  const autoEvidence={starts:["docker","pipeline"],exitCodes:[0,0],outputInTools:true};
+  const makeCheck={command:"make check",review:{rejectStarts:0,approveStarts:1},auto:{manualDecisions:0,starts:1},
+    dockerConnections:{reject:0,approve:1,auto:1},exitCodes:[0,0],outputInTools:true};
+  const observed={makeCheck,nativeShell:{confirmedCommands:3,rejectedCommands:3,exitCodes:[0,0,17],outputInTools:true},
+    directDocker:"docker version",sharedRead:true,sharedPatch:true};
+  const signedCandidate="f".repeat(64);
+  const liveSteering={scope:"primary",mode:"auto",sends:1,admittedBeforeResponse:2,receivedInOrder:true,modelRequests:2,bashStarts:1,reopened:true};
+  const demonstration={attaches:2,reviewReject:0,reviewApprove:1,auto:1,originalTabPresent:true,savedOutput:true};
+  const diagramScreenshot={bashStarts:1,readStarts:1,imagesReceived:1,liveDiagram:true,visualProof:true,
+    finalSaved:true,reopened:true,manualDecisions:0,autoImageBytes:800000};
+  const finalization=["inlineImageRejected","inlineImage","inlineImageAuto"].map((scenario,i)=>({scenario,issued:1,
+    decisionCards:i===2?0:1,approvals:i===1?1:0,imagesReceived:i===0?0:1,upstreamFollowUps:1,savedCompleted:i===0?0:1,
+    finalSaved:true,...(i===2&&{autoImageBytes:800000}),...(i===1&&{resumedRequests:1,resumedFinalSaved:true})}));
+  finalization.push({scenario:"diagramScreenshot",...diagramScreenshot},{scenario:"autoWrite",issued:4,manualDecisions:0,savedCompleted:3,invalidWriteReason:"missing-write-arguments",finalSaved:true},
+    {scenario:"reviewWrite",issued:2,manualDecisions:2,savedCompleted:1,finalSaved:true},
+    {scenario:"emptyAfterBashReject",issued:1,manualRejections:1,commandStarts:0,assistantReason:"noAnswer",savedState:"cancelled",reopened:true});
+  const claude=claudeRoutes.map(auth=>({auth,failures:[],signedCandidate,turn:{...observed,demonstration,finalization,autoShell:{...autoEvidence,manualDecisions:0}}}));
+  const opens=required.map(provider=>({...observed,diagramScreenshot,liveSteering,autoFileContents:true,autoShell:{...autoEvidence,manualDecisions:0},provider,signedCandidate,architecture:"arm64",sameNativeSession:true,sameVerifiedExecutable:true,
+    readImages:{rejectImages:0,approveImages:1,autoImages:1,autoManualDecisions:0,reopened:true,autoImageBytes:800000,
+      formats:[provider==="chatgpt"||provider.startsWith("codex-")?"function_call_output/input_image":"user/image_url"]},
+    sdkSeal:"a".repeat(64),nativeTools:["read","shell"]}));
+  assert.match(nativeBashSummary(claude,...opens),/qwen-local/);
+  for(const row of claude){
+    for(const invalid of [undefined,finalization.slice(0,2),[finalization[0],finalization[0],finalization[2]],
+      finalization.map((s,i)=>i===1?{...s,resumedFinalSaved:false}:s),finalization.map((s,i)=>i===0?{...s,imagesReceived:1}:s),
+      finalization.map((s,i)=>i===1?{...s,decisionCards:2}:s),finalization.map((s,i)=>i===2?{...s,finalSaved:false}:s),finalization.map((s,i)=>i===2?{...s,autoImageBytes:72}:s)]){
+      assert.throws(()=>nativeBashSummary(claude.map(r=>r===row?{...r,turn:{...r.turn,finalization:invalid}}:r),...opens),/image/i);
+    }
+  }
+  for(const invalid of [undefined,{...diagramScreenshot,liveDiagram:false},{...diagramScreenshot,visualProof:false},
+    {...diagramScreenshot,readStarts:2},{...diagramScreenshot,bashStarts:0},{...diagramScreenshot,manualDecisions:1},
+    {...diagramScreenshot,imagesReceived:0},{...diagramScreenshot,reopened:false},{...diagramScreenshot,finalSaved:false},
+    {...diagramScreenshot,autoImageBytes:100}]){
+    assert.throws(()=>nativeBashSummary(claude,...opens.map((r,i)=>i?r:{...r,diagramScreenshot:invalid})),/diagram/i);
+    const incomplete=finalization.filter(x=>x.scenario!=="diagramScreenshot");
+    if(invalid) incomplete.push({scenario:"diagramScreenshot",...invalid});
+    assert.throws(()=>nativeBashSummary(claude.map((r,i)=>i?r:{...r,turn:{...r.turn,finalization:incomplete}}),...opens),/diagram/i);
+  }
+  for(const row of opens){
+    for(const bad of [undefined,...[{admittedBeforeResponse:0},{admittedBeforeResponse:1},{receivedInOrder:false},
+      {sends:2},{modelRequests:3},{bashStarts:2},{reopened:false}].map(change=>({...liveSteering,...change}))]){
+      assert.throws(()=>nativeBashSummary(claude,...opens.map(r=>r===row?{...r,liveSteering:bad}:r)),/steer/i);
+    }
+    const good=row.readImages;
+    for(const missing of [undefined,false])
+      assert.throws(()=>nativeBashSummary(claude,...opens.map(r=>r===row?{...r,autoFileContents:missing}:r)),/Auto file content/);
+    for(const invalid of [undefined,{...good,formats:[]},{...good,formats:[good.formats[0]==="user/image_url"?"function_call_output/input_image":"user/image_url"]},
+      {...good,rejectImages:1},{...good,approveImages:0},{...good,autoImages:0},{...good,autoManualDecisions:1},{...good,autoImageBytes:72},{...good,reopened:false}]){
+      assert.throws(()=>nativeBashSummary(claude,...opens.map(r=>r===row?{...r,readImages:invalid}:r)),/image/i);
+    }
+  }
+  for (const row of claude) for(const kind of ["autoWrite","reviewWrite"]){
+    for (const invalid of [
+      finalization.filter(s=>s.scenario!==kind),[...finalization,finalization.find(s=>s.scenario===kind)],
+      ...(kind==="autoWrite"?[finalization.map(s=>s.scenario===kind?{...s,invalidWriteReason:"operation-failed"}:s)]:[]),
+      ...[{manualDecisions:1},{issued:0},{savedCompleted:0},{finalSaved:false}].map(change=>
+        finalization.map(s=>s.scenario===kind?{...s,...change}:s)),
+    ]) assert.throws(()=>nativeBashSummary(claude.map(r=>r===row?{...r,turn:{...r.turn,finalization:invalid}}:r),...opens),/write/i);
+  }
+  for(const row of claude){
+    for(const invalid of [finalization.filter(s=>s.scenario!=="emptyAfterBashReject"),...[
+      {commandStarts:1},{issued:2},{manualRejections:0},{reopened:false},{assistantReason:"unknown"},{savedState:"completed"}
+    ].map(change=>finalization.map(s=>s.scenario==="emptyAfterBashReject"?{...s,...change}:s))]){
+      assert.throws(()=>nativeBashSummary(claude.map(r=>r===row?{...r,turn:{...r.turn,finalization:invalid}}:r),...opens),/empty-turn/i);
+    }
+  }
+  for(const bad of [undefined,{...demonstration,attaches:0},{...demonstration,reviewReject:1},
+    {...demonstration,auto:0},{...demonstration,originalTabPresent:false},{...demonstration,savedOutput:false}]){
+    const first={...claude[0],turn:{...claude[0].turn,demonstration:bad}};
+    assert.throws(()=>nativeBashSummary([first,...claude.slice(1)],...opens),/demonstration/);
+  }
+  for(const rows of [opens.slice(1),[opens[1],...opens.slice(1)]]) assert.throws(()=>nativeBashSummary(claude,...rows));
+  assert.throws(()=>nativeBashSummary(claude.slice(1),...opens));assert.throws(()=>nativeBashSummary([claude[1],...claude.slice(1)],...opens));
+  for(const bad of [undefined, {...autoEvidence,starts:["docker"]}, {...autoEvidence,exitCodes:[0,1]},
+    {...autoEvidence,outputInTools:false}, {...autoEvidence,manualDecisions:1}]) {
+    assert.throws(()=>nativeBashSummary(claude, {...opens[0],autoShell:bad}, ...opens.slice(1)));
+    assert.throws(()=>nativeBashSummary([{...claude[0],turn:{...claude[0].turn,autoShell:bad}},...claude.slice(1)],...opens));
+  }
+  for(const invalid of [undefined,{...makeCheck,command:"docker version"},{...makeCheck,review:{rejectStarts:1,approveStarts:1}},
+    {...makeCheck,review:{rejectStarts:0,approveStarts:2}},{...makeCheck,auto:{manualDecisions:1,starts:1}},
+    {...makeCheck,dockerConnections:{reject:0,approve:1,auto:0}},{...makeCheck,exitCodes:[0,1]},
+    {...makeCheck,outputInTools:false}]) {
+    assert.throws(()=>nativeBashSummary(claude, {...opens[0],makeCheck:invalid}, ...opens.slice(1)));
+    assert.throws(()=>nativeBashSummary([{...claude[0],turn:{...claude[0].turn,makeCheck:invalid}},...claude.slice(1)],...opens));
+  }
+  for(const key of ["sharedRead","sharedPatch","directDocker"]) {
+    assert.throws(()=>nativeBashSummary(claude,...opens.map((r,i)=>i===1?{...r,[key]:false}:r)));
+    assert.throws(()=>nativeBashSummary(claude.map((r,i)=>i===2?{...r,turn:{...r.turn,[key]:false}}:r),...opens));
+  }
+  assert.throws(()=>nativeBashSummary([{...claude[0],signedCandidate:"e".repeat(64)},...claude.slice(1)],...opens));
+  for (const changed of [{signedCandidate:"e".repeat(64)},{signedCandidate:undefined},{sdkSeal:"b".repeat(64)},{nativeTools:["workspace_read"]},{nativeShell:{...observed.nativeShell,outputInTools:false}},{sameVerifiedExecutable:false}])
+    assert.throws(()=>nativeBashSummary(claude, {...opens[0],...changed}, ...opens.slice(1)));
+});
+
+test("the ordinary signed ARM64 gate cannot pass on missing native background decisions",async()=>{
+  const w=await load("ci"), steps=w.jobs["claude-packaged-contract"].steps;
+  const s=steps.find(s=>s.run?.includes("scripts/smoke-native-background.mjs"));
+  assert.ok(s&&!s.if&&!s["continue-on-error"]&&s.run.includes('"$APP" --all'));
+  assert.match(s.run,/scripts\/smoke-assistant-background-quit\.mjs "\$APP"/);
+  assert.match(s.run,/scripts\/smoke-assistant-background-quit\.mjs "\$APP" --claude-local/);
+  const cli=new URL("../smoke-native-background.mjs",import.meta.url);
+  const help=spawnSync(process.execPath,[cli.pathname,"--help"],{encoding:"utf8"});
+  assert.equal(help.status,0);assert.match(help.stdout,/connection/);
+  const {checkBackgroundEvidence}=await import(cli);
+  const sig="a".repeat(64),routes=["chatgpt","claude-custom"];
+  const bg={rejected:1,approved:2,commandStarts:[0,1,1],chatAvailable:true,stopConfirmed:true,quitConfirmed:true,
+    naturalExit:{state:"failed",code:37,savedCode:37,starts:1,maskedOutput:true}};
+  const reports=[{provider:"chatgpt",background:bg,signedCandidate:sig},
+    {auth:"claude-custom",provider:["Bash"],background:bg,signedCandidate:sig,failures:[]}];
+  assert.ok(checkBackgroundEvidence(reports,routes,sig));
+  for(const invalid of [[],[reports[0],reports[0]],[reports[0],{...reports[1],failures:["stopped before approval"]}],
+    [reports[0],{...reports[1],signedCandidate:"b".repeat(64)}],
+    [reports[0],{...reports[1],background:{...bg,commandStarts:[1,1,1]}}],
+    [reports[0],{...reports[1],background:{...bg,naturalExit:{...bg.naturalExit,code:null}}}],
+    [reports[0],{...reports[1],background:{...bg,chatAvailable:false}}]])
+    assert.throws(()=>checkBackgroundEvidence(invalid,routes,sig));
+});

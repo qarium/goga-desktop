@@ -1,4 +1,5 @@
 import path from "node:path";
+import {nativeJobDirectory} from "./claude-native-job-output";
 import { constants } from "node:fs";
 import { userInfo } from "node:os";
 import { lstat, mkdir, open, readdir, realpath, writeFile } from "node:fs/promises";
@@ -18,6 +19,10 @@ export type ClaudeNativeWorkspaceLaunch = Readonly<{
   demoUnavailable?: AssistantDemoUnavailable;
   plan: boolean;
   autonomous: boolean;
+  /** The owning host has a post-turn stop/cleanup registry. */
+  background?:true;
+  /** Native Bash can request user scope; only the host can authorize a call. */
+  reviewedShell?: true;
 }>;
 
 export type ClaudeNativeShellHost = Readonly<{ executable: string; runner: string }>;
@@ -148,6 +153,7 @@ export async function prepareClaudeNativeWorkspace(
   root: string,
   host: ClaudeNativeShellHost | undefined,
   desktopData?: string,
+  protectedPorts: readonly number[] = [],
 ) {
   const { workdir, plan, autonomous } = launch;
   if (![workdir.path, root, ...(host ? [host.executable, host.runner] : []), account.home, account.configDirectory, ...(desktopData ? [desktopData] : [])].every(safePath))
@@ -156,6 +162,39 @@ export async function prepareClaudeNativeWorkspace(
   if (!info.isDirectory() || info.dev !== workdir.dev || info.ino !== workdir.ino ||
       await realpath(workdir.path) !== workdir.path) throw unavailable();
   const protectedPaths = await protectedRoots(account, desktopData);
+  // The vendor still owns execution. A stock PreToolUse hook changes only its
+  // per-call scope request. Neither a model-auth process nor a project setting
+  // participates in the policy choice.
+  const reviewed = !plan && host && launch.reviewedShell;
+  if (launch.reviewedShell && !plan && !host) throw unavailable();
+  const prefix = path.join(root, "claude-stock-shell");
+  const guard = path.join(root, "native-shell-credentials.sb");
+  // The official runtime alone produces background result files. Its private
+  // capture area is not TMPDIR for project commands or app authentication.
+  const capture = launch.background ? path.join(root,nativeJobDirectory) : undefined;
+  const taskOutputs=capture && path.join(capture,"claude-"+userInfo().uid);
+  if(taskOutputs) await mkdir(taskOutputs,{recursive:true,mode:0o700});
+  if (reviewed) {
+    if (protectedPorts.some(n => !Number.isInteger(n) || n < 1 || n > 65535)) throw unavailable();
+    const quote = (v:string) => JSON.stringify(v);
+    const protectFiles = (v:string) => `(literal ${quote(v)}) (subpath ${quote(v)})`;
+    // A system restriction on the approved child and its descendants only.
+    // It does not silently expose account files, the model relay or Keychain
+    // by removing the SDK sandbox for a command authorized by the current mode.
+    const bundle = host.executable.match(/^(.+?\.app)\/Contents\/MacOS\/[^/]+$/u)?.[1];
+    const immutable = [...(taskOutputs?[taskOutputs]:[]),guard, prefix, host.runner, host.executable,
+      ...(bundle ? [bundle] : [])];
+    const policy = [
+      "(version 1)", "(allow default)",
+      "(deny file-read* file-write* " + protectedPaths.map(protectFiles).join(" ") + ")",
+      "(deny file-write* " + immutable.map(protectFiles).join(" ") + ")",
+      "(deny file-write-unlink (literal "+quote(root)+")"+(capture?" (literal "+quote(capture)+")":"")+")",
+      "(deny process-info* (target others))",
+      '(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.securityd.xpc") (global-name "com.apple.SecurityServer"))',
+      ...protectedPorts.map(p => '(deny network-outbound (remote ip "localhost:'+p+'"))'),
+    ].join("\n");
+    await writeFile(guard,policy,{flag:"wx",mode:0o400});
+  }
   if (protectedPaths.some(dir => contains(dir, workdir.path) || contains(workdir.path, dir)))
     throw unavailable();
 
@@ -178,8 +217,10 @@ export async function prepareClaudeNativeWorkspace(
       "/devtools/browser/([0-9a-f]{48})$").exec(demo.endpoint);
     if (!endpoint) throw unavailable();
     Object.assign(demoEnv, assistantDemoEnvironment(demo), {
-      // Release bundles ship this client next to the host entry point.
-      // Custom uses stock Bash and does not have an Account shell prefix.
+      // The credential-guarded child does not inherit the SDK's network
+      // proxy. Restricted shells must use it. Bind the transport and the
+      // capability to the same launch; do not infer either from a failure.
+      GD_DEMO_TRANSPORT: reviewed ? "direct" : "proxy",
       GD_PLAYWRIGHT_CONNECT:path.join(host ? path.dirname(host.runner) : __dirname,"claude-stock-demo.cjs"),
     });
     Object.assign(shellEnv, demoEnv);
@@ -189,11 +230,10 @@ export async function prepareClaudeNativeWorkspace(
   compileClaudeNativeOutputMask(values);
   const configuration: ClaudeStockShellConfiguration = {
     workdir: {path:workdir.path, dev:String(workdir.dev), ino:String(workdir.ino)},
-    env:shellEnv, values,
+    env:shellEnv, values, ...(reviewed && {reviewed:{guard}}),
   };
   const config = JSON.stringify(configuration);
   if (Buffer.byteLength(config) > 192 * 1024) throw unavailable();
-  const prefix = path.join(root, "claude-stock-shell");
   if (host) await writeFile(prefix, [
     "#!/bin/sh",
     // Do not change PATH or rely on a globally installed Node. The app's
@@ -206,18 +246,20 @@ export async function prepareClaudeNativeWorkspace(
   // CLAUDE_ENV_FILE is sourced by stock Bash, not by the ACP/model process.
   // Leave the provider's own PATH fixed. Never serialize the project's other
   // variables here: unlike the Account shell prefix, this file is not a secret store.
-  const bashEnvironment = !host && shellEnv.PATH !== "/usr/bin:/bin" &&
-    !launch.secrets.some(secret => secret.length > 0 && shellEnv.PATH.includes(secret))
+  const protectedPath = launch.secrets.some(secret => secret.length > 0 && shellEnv.PATH.includes(secret));
+  const bashEnvironment = !host && !protectedPath && shellEnv.PATH !== "/usr/bin:/bin"
     ? path.join(root, "claude-bash-env.sh") : undefined;
-  if (bashEnvironment)
+  if (bashEnvironment) {
     await writeFile(bashEnvironment, `export PATH=${shellQuote(shellEnv.PATH)}\n`, { mode:0o400, flag:"wx" });
+  }
   const nativeSkills = await stageClaudeSkills(root);
   const gitDenials = plan ? await planGitWriteDenials(workdir.path) : [];
   const protectedRules = protectedPaths.flatMap(dir =>
     ["Read", "Edit", "Write"].flatMap(tool => [`${tool}(/${dir})`, `${tool}(/${dir}/**)`]));
   const env: Record<string, string> = {
       CLAUDE_CODE_SHELL: "/bin/zsh",
-      CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
+      ...(capture && {CLAUDE_CODE_TMPDIR:capture,CLAUDE_TMPDIR:capture}),
+      ...(!launch.background && {CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"}),
       ...(host ? { CLAUDE_CODE_SHELL_PREFIX: prefix, [claudeStockShellEnvironment]: config } : {
         // Custom runs the vendor shell directly. Do not inject project
         // variables (in particular secrets or a project-controlled PATH)
@@ -230,26 +272,33 @@ export async function prepareClaudeNativeWorkspace(
   };
   return {
     env,
+    reviewProtectedRoots: [...protectedPaths,root],
     options: {
       ...nativeSkills.options,
       tools: claudeNativeWorkspaceToolNames({plan, autonomous}),
       settings: {
-        disableAllHooks: true,
+        disableAllHooks: !reviewed,
+        ...(reviewed && host && {hooks:{PreToolUse:[{matcher:"Bash",hooks:[{
+          type:"command", command:"ELECTRON_RUN_AS_NODE=1 "+shellQuote(host.executable)+" "+shellQuote(host.runner)+
+            " --native-approval-input --desktop-review", onFailure:"block",
+        }]}]}}),
         permissions: {
           defaultMode: plan ? "plan" : "default",
-          ask: ["Bash", ...(plan ? [] : ["Edit", "Write"])],
-          deny: [...protectedRules, ...(plan ? ["Edit", "Write"] : [])],
+          ask: ["Bash", ...(plan ? [] : ["Read","Grep","Glob","Skill","Edit","Write"])],
+          deny: [...protectedRules, ...(taskOutputs?["Edit","Write"].flatMap(tool=>[`${tool}(/${taskOutputs})`,`${tool}(/${taskOutputs}/**)`]):[]), ...(plan ? ["Edit", "Write"] : [])],
         },
         sandbox: {
           enabled: true,
           failIfUnavailable: true,
-          allowUnsandboxedCommands: false,
+          allowUnsandboxedCommands: !!reviewed, // never an allow vote; Bash stays ask and default-deny
           autoAllowBashIfSandboxed: false,
           network: {
             allowedDomains: demo ? [`127.0.0.1:${demo.port}`] : [],
-            strictAllowlist:true, allowLocalBinding:false,
+            // A strict vendor allowlist rejects proposed domains before PreToolUse.
+            // Reviewed calls are normalized by the mandatory hook; proposals grant nothing.
+            strictAllowlist:!reviewed, allowLocalBinding:false,
           },
-          filesystem:{denyWrite:[prefix, nativeSkills.plugin, ...(bashEnvironment ? [bashEnvironment] : []), ...(plan ? [workdir.path, ...gitDenials] : [])]},
+          filesystem:{denyWrite:[...(taskOutputs?[taskOutputs]:[]),prefix, nativeSkills.plugin, ...(reviewed ? [guard] : []), ...(bashEnvironment ? [bashEnvironment] : []), ...(plan ? [workdir.path, ...gitDenials] : [])]},
           credentials: {
             files: protectedPaths.map(path => ({ path, mode: "deny" as const })),
             envVars: [...authEnv, ...(host ? [] : ["ANTHROPIC_BASE_URL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"])]

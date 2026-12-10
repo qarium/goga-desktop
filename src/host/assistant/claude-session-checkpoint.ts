@@ -15,24 +15,36 @@ export type ClaudeSessionCheckpoint = Readonly<{ ownerKey: string; sessionId: st
 
 /** session/status also accepts a fork containing only yesterday's messages.
  * Match the new turn from replay without storing or displaying earlier text. */
-export function claudeCheckpointReplay(sessionId: string, packet: string, answer: string) {
+export function claudeCheckpointReplay(sessionId: string, packet: string, answer: string, steered: readonly string[] = []) {
   let userOffset = -1, replyOffset = 0, matched = false, inconsistent = false;
+  let steerIndex = 0, steerOffset = 0;
   return {
     update(id: string, role: "user" | "assistant", text: string) {
       if (id !== sessionId || !text || inconsistent) return;
       if (role === "user") {
-        if (matched) { inconsistent = true; return; }
+        if (matched) {
+          // The current turn may contain extra real user messages. Prove exactly
+          // those accepted by steering, in order, not an arbitrary later turn.
+          const expected = steered[steerIndex];
+          if (expected === undefined || !expected.startsWith(text, steerOffset)) {
+            inconsistent = true; return;
+          }
+          steerOffset += text.length;
+          if (steerOffset === expected.length) { steerOffset = 0; steerIndex++; }
+          return;
+        }
         const offset = userOffset < 0 ? 0 : userOffset;
         userOffset = packet.startsWith(text, offset) ? offset + text.length
           : packet.startsWith(text) ? text.length : -1;
+        if (userOffset === packet.length) matched = true;
         return;
       }
-      if (userOffset === packet.length) matched = true;
       if (!matched) { userOffset = -1; return; }
-      if (!answer.startsWith(text, replyOffset)) { inconsistent = true; return; }
+      if (steerOffset !== 0 || !answer.startsWith(text, replyOffset)) { inconsistent = true; return; }
       replyOffset += text.length;
     },
-    verified: () => matched && !inconsistent && replyOffset === answer.length && answer.length > 0,
+    verified: () => matched && !inconsistent && replyOffset === answer.length && answer.length > 0 &&
+      steerIndex === steered.length && steerOffset === 0,
   };
 }
 

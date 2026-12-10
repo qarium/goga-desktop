@@ -3,14 +3,15 @@ import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { NativeAssistantIssue } from "../../shared/assistant";
+import { isNativeInspectionTool, isAssistantSkillId, type NativeAssistantIssue } from "../../shared/assistant";
 import { readOptionalSourceFile, type SourceRootIdentity } from "../project-documents";
-import { hasAssistantSecret } from "./env-secret-values";
-import { openCodeChatGPTModelGateway } from "./model-gateway";
+import { hasAssistantSecret, maskAssistantSecrets } from "./env-secret-values";
+import { openCodeChatGPTModelGateway, openCodeEndpointGateway } from "./model-gateway";
 import { OpenCodeTurnError } from "./opencode-issue";
 import type { OpenCodePage } from "./opencode-page-egress";
 import { createOpenCodePatchControls } from "./opencode-patch-controls";
-import { nativePatchReviewBytes, nativeStockExecReviewBytes } from "./opencode-patch-limits";
+import { nativePatchReviewBytes, nativeDirectShellCommandBytes, nativeDirectExecReviewBytes } from "./opencode-patch-limits";
+import { escapePatchText } from "./native-patch-display";
 import type { OpenCodeRuntimeInput, OpenCodeRuntimeWorker } from "./opencode-runtime";
 import { createOpenCodeSdkEgress } from "./opencode-sdk-egress";
 import type { PreparedOpenCodeSDKWorker } from "./opencode-sdk-launcher";
@@ -20,7 +21,7 @@ import { createOpenCodeWorkspacePatchControls } from "./opencode-workspace-patch
 import { assistantDemoEnvironment, assistantDemoInstructions } from "./demo-access";
 import { stageOpenCodeWorkspace } from "./opencode-workspace-projection";
 import { maxNativeProfileBytes } from "./opencode-vault";
-import { isAssistantWorkspacePath, safeWorkspaceToolArgument } from "./workspace-reader";
+import { isAssistantWorkspacePath, nativeReadActivityArgument, safeWorkspaceToolArgument } from "./workspace-reader";
 
 type DirectWorkspace = NonNullable<OpenCodeRuntimeInput["directWorkspace"]>;
 type Options = OpenCodeRuntimeInput & {
@@ -49,24 +50,76 @@ function visibleText(value: unknown, bytes: number): value is string {
     !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value.replace(/[\n\t]/g,""));
 }
 
+/** Only the file text inside a unified hunk is escaped for display. Headers,
+ * paths, and non-unified/vendor metadata keep their existing validation. Hunk
+ * counts distinguish a source line starting with '++' from a file header. */
+function displayStockDiff(value:unknown):string|undefined {
+  if (typeof value!=="string" || !value.trim() || Buffer.byteLength(value)>112*1024 ||
+      /[\x00-\x08\x0b-\x1f\x7f-\x9f\p{Cs}]/u.test(value)) return;
+  const lines=value.split("\n");
+  let old=0,next=0,escapedHunk=false;
+  for(let i=0;i<lines.length;i++) {
+    const line=lines[i], prefix=line[0];
+    if ((old>0 || next>0) && (prefix==="+" || prefix==="-" || prefix===" ") &&
+        (prefix==="+" || old>0) && (prefix==="-" || next>0)) {
+      if(prefix!=="+") old--;
+      if(prefix!=="-") next--;
+      lines[i]=prefix+escapePatchText(line.slice(1));
+      if(lines[i]!==line) escapedHunk=true;
+      continue;
+    }
+    if (/[\p{Cf}\p{Zl}\p{Zp}]/u.test(line)) return;
+    if (line==="\\ No newline at end of file") continue;
+    if(escapedHunk && (old || next)) return;
+    const header=/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@(?: |$)/.exec(line);
+    escapedHunk=false;
+    old=header?Number(header[1]??1):0;
+    next=header?Number(header[2]??1):0;
+    if(!Number.isSafeInteger(old)||!Number.isSafeInteger(next)) return;
+  }
+  return escapedHunk && (old || next) ? undefined : lines.join("\n");
+}
+
 /** Parse the preview produced by stock OpenCode, not a recipe for Desktop to
  * perform. The approving worker, not this adapter, owns the resulting action. */
-function stockPermissionPreview(request: RequestPermissionRequest) {
+function stockPermissionPreview(request: RequestPermissionRequest, secrets:readonly string[], workspace:string) {
   const { kind, rawInput:input } = request.toolCall;
   if (!input || typeof input !== "object" || Array.isArray(input)) return;
   const raw = input as Record<string,unknown>;
-  if (Object.keys(raw).length !== 3 || !Object.hasOwn(raw,"stock")) return;
+  if (!Object.hasOwn(raw,"stock") || (raw.stock !== "exec" && Object.keys(raw).length !== 3)) return;
+  if (raw.stock === "inspect" && isNativeInspectionTool(raw.name) && raw.name === request.toolCall.title &&
+      kind === (raw.name === "read" ? "read" : raw.name === "grep" || raw.name === "glob" ? "search" : "other") &&
+      raw.args && typeof raw.args === "object" && !Array.isArray(raw.args)) {
+    const args = raw.args as Record<string, unknown>;
+    if (raw.name === "skill" && !isAssistantSkillId(args.id)) return;
+    const detail = raw.name + "\n" + JSON.stringify(args);
+    if (visibleText(detail,16_384)) return {label:raw.name,detail,
+      activityArgument: raw.name === "skill" ? String(args.id) : raw.name === "question" ? undefined :
+        raw.name === "read" ? nativeReadActivityArgument(workspace,args.path,secrets) : safeWorkspaceToolArgument(raw.name,args.pattern,secrets)};
+  }
   if (kind === "edit" && raw.stock === "edit" && Object.hasOwn(raw,"paths") &&
       Object.hasOwn(raw,"diff") && Array.isArray(raw.paths) && raw.paths.length > 0 &&
-      raw.paths.length <= 100 && raw.paths.every(file => visibleText(file,2_048)) &&
-      visibleText(raw.diff,112 * 1024)) {
-    const detail = JSON.stringify(raw.paths) + "\n\n" + raw.diff;
-    if (Buffer.byteLength(detail) <= nativePatchReviewBytes) return { label:"stock_edit" as const, detail };
+      raw.paths.length <= 100 && raw.paths.every(file => visibleText(file,2_048) && !/[\t\n]/.test(file) && !hasAssistantSecret(file,secrets)) &&
+      typeof raw.diff==="string") {
+    const header=JSON.stringify(raw.paths)+"\n\n";
+    const original=header+raw.diff;
+    if(hasAssistantSecret(original,secrets)) return;
+    const diff=displayStockDiff(raw.diff);
+    if(diff===undefined) return;
+    const detail = header+diff;
+    if (Buffer.byteLength(detail) <= nativePatchReviewBytes) return { label:"stock_edit" as const, detail,
+      ...(detail!==original && {identity:original}) };
   }
   if (kind === "execute" && raw.stock === "exec" && Object.hasOwn(raw,"command") &&
-      Object.hasOwn(raw,"workdir") && visibleText(raw.command,16_384) && visibleText(raw.workdir,4_096)) {
-    const detail = "Working directory: " + JSON.stringify(raw.workdir) + "\n\n" + raw.command;
-    if (Buffer.byteLength(detail) <= nativeStockExecReviewBytes) return { label:"stock_exec" as const, detail };
+      Object.hasOwn(raw,"workdir") && Object.keys(raw).every(key => ["stock","command","workdir","timeout","background"].includes(key)) &&
+      visibleText(raw.command,nativeDirectShellCommandBytes) && visibleText(raw.workdir,4_096) &&
+      (raw.timeout === undefined || (typeof raw.timeout === "number" && Number.isSafeInteger(raw.timeout) && raw.timeout >= 0)) &&
+      (raw.background === undefined || typeof raw.background === "boolean")) {
+    const options = {...(raw.timeout !== undefined && {timeout:raw.timeout}),
+      ...(raw.background !== undefined && {background:raw.background})};
+    const detail = "Working directory: " + JSON.stringify(raw.workdir) +
+      (Object.keys(options).length ? "\nShell options: " + JSON.stringify(options) : "") + "\n\n" + raw.command;
+    if (Buffer.byteLength(detail) <= nativeDirectExecReviewBytes) return { label:"stock_exec" as const, detail };
   }
 }
 function validateProfile(bytes: Buffer) {
@@ -116,7 +169,7 @@ const retiredDiagnosticsOptions = (input: Options) =>
 
 /** Bind the stock SDK to the existing Desktop chat, review, model, and transcript owners. */
 export async function startOpenCodeSDKChat(input: Options, parent: AbortSignal): Promise<OpenCodeRuntimeWorker> {
-  if (input.directWorkspace !== undefined || input.projectShell !== undefined || input.demoAccess !== undefined ||
+  if (input.provider !== undefined || input.directWorkspace !== undefined || input.projectShell !== undefined || input.demoAccess !== undefined ||
       input.applicationDiagnostics !== undefined || retiredDiagnosticsOptions(input)) throw workspaceIssue();
   return startSdkWorker(input,parent);
 }
@@ -136,11 +189,20 @@ export async function startDirectOpenCodeSDKChat(input: Options, parent: AbortSi
 
 async function startSdkWorker(input: Options, parent: AbortSignal, direct?: DirectWorkspace): Promise<OpenCodeRuntimeWorker> {
   const lifetime = new AbortController();
-  const signal = AbortSignal.any([lifetime.signal,parent]);
+  const signal = lifetime.signal;
+  const abortWithTurn = () => lifetime.abort(parent.reason);
+  if (parent.aborted) abortWithTurn(); else parent.addEventListener("abort",abortWithTurn,{once:true});
+  let backgroundCheckpoint = false, ownerClosed = false;
+  const liveJobs = new Set<Promise<unknown>>();
+  const pendingStops = new Set<Promise<unknown>>();
+  const mayRetire = () => {
+    if (ownerClosed && !liveJobs.size && !pendingStops.size) void close().catch(()=>{});
+  };
   const releases: (()=> void | Promise<void>)[] = [];
   let closing: Promise<void> | undefined;
   function close() {
     return closing ??= (async () => {
+      parent.removeEventListener("abort",abortWithTurn);
       lifetime.abort();
       let failed = false;
       for (const release of releases.reverse()) {
@@ -172,7 +234,7 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
     if ((lease.planShell === true) !== planShell) throw workspaceIssue();
     const skills = direct ? lease.skills : undefined;
     const skillVersions = skills && new Map(skills.map(entry => [entry.id,entry.sha256]));
-    const workspaceActivitySecrets = [input.token, ...(input.projectShell?.secrets ?? [])];
+    const workspaceActivitySecrets = [input.token, ...(input.projectShell?.secrets ?? [])].filter(Boolean);
     const previewSecrets = workspaceActivitySecrets.flatMap(secret => [secret, JSON.stringify(secret).slice(1, -1)]);
     // Capture directory identities before the child can write inside them.
     const workspace = await realpath(lease.workspace);
@@ -243,8 +305,12 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
     let terminalFailure: OpenCodeTurnError | undefined;
     // A chat with no project cannot use workspace or web tools.
     const exa = input.applicationDiagnostics ? undefined : input.exa;
-    const web = exa ? input.web : undefined;
-    const gateway = await openCodeChatGPTModelGateway(input.model,input.token,signal,input.inference,
+    const web = !input.applicationDiagnostics && (direct || exa) ? input.web : undefined;
+    if (input.provider !== undefined && !direct) throw workspaceIssue();
+    const chatCompletions = input.provider !== undefined && input.provider.kind !== "codex";
+    const gatewayFactory = input.provider
+      ? openCodeEndpointGateway.bind(null,input.model,input.provider) : openCodeChatGPTModelGateway.bind(null,input.model);
+    const gateway = await gatewayFactory(input.token,signal,input.inference,
       async active => {
         await owner(active);
         await patch?.beforeFollowUp(active);
@@ -272,10 +338,11 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
       : undefined;
     if (shell) releases.push(() => shell.close());
     const egress = createOpenCodeSdkEgress({
-      sessionId:() => sessionId,owner,exa,web,
+      sessionId:() => sessionId,owner,exa,web, webSource:direct ? "reviewed-url" : "search-result",
+      ...(chatCompletions && {modelProtocol:"chat-completions" as const}),
       secrets:workspaceActivitySecrets,
       model(body,active) {
-        return globalThis.fetch(gateway.endpoint + "/responses",{
+        return globalThis.fetch(gateway.endpoint + (chatCompletions ? "/chat/completions" : "/responses"),{
           method:"POST",body,signal:active,redirect:"error",
           headers:{"content-type":"application/json",authorization:"Bearer " + gateway.token},
         });
@@ -288,7 +355,7 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
       child.once("error",() => resolve(false));
     });
     const session = await connectOpenCodeSdkWorker(child,{
-      type:"start",model:input.model,shell:direct ? input.plan !== true || planShell : !!shell,exa:!!exa,web:!!web,
+      type:"start",model:input.model,...(chatCompletions && {modelProtocol:"chat-completions" as const}),shell:direct ? input.plan !== true || planShell : !!shell,exa:!!exa,web:!!web,
       ...(direct && {direct:true as const}),
       ...(planShell && {planShell:true as const}),
       ...(direct && !input.applicationDiagnostics && input.projectShell && {projectShell:input.projectShell}),
@@ -332,6 +399,29 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
           try {
             return await Promise.race([session.prompt(content,{
               ...callbacks,
+              backgroundTask(job) {
+                liveJobs.add(job.result);
+                // A stop acknowledgement is sent by the worker after it
+                // signals the process. Do not synchronously kill its transport.
+                void job.result.finally(() => {
+                  liveJobs.delete(job.result);
+                  mayRetire();
+                });
+                const stop = () => {
+                  const ack = job.stop();
+                  pendingStops.add(ack);
+                  void ack.finally(() => {pendingStops.delete(ack); mayRetire();});
+                  return ack;
+                };
+                if (callbacks?.backgroundTask) callbacks.backgroundTask({...job,stop,result:job.result.then(value=>{
+                  if (!value.output) return value;
+                  const masked = maskAssistantSecrets(value.output,previewSecrets);
+                  const bytes = Buffer.from(masked);
+                  return {...value,output:new TextDecoder().decode(bytes.subarray(0,2048),{stream:true}),
+                    ...(bytes.length>2048 && {truncated:true as const})};
+                })});
+                else void stop();
+              },
               workspaceActivity({ callId, name, state, argument }) {
                 const safe = safeWorkspaceToolArgument(name, argument, workspaceActivitySecrets);
                 callbacks?.workspaceActivity?.({ callId, name, state, ...(safe === undefined ? {} : { argument: safe }) });
@@ -366,8 +456,8 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
       takePipelineInfoReceipt:(id) => shell?.takePipelineInfoReceipt(id),
       async qualifyPermission(request) {
         if (!promptActive || signal.aborted || request.sessionId !== sessionId) return;
-        if (direct && (request.toolCall.kind === "edit" || request.toolCall.kind === "execute")) {
-          const preview = stockPermissionPreview(request);
+        if (direct && (request.toolCall.kind === "edit" || request.toolCall.kind === "execute" || isNativeInspectionTool(request.toolCall.title))) {
+          const preview = stockPermissionPreview(request,previewSecrets,workspace);
           // A review must show the exact action; presenting only masked input
           // would approve changes/commands the user did not see.
           if (!preview || hasAssistantSecret(preview.detail, previewSecrets) ||
@@ -376,7 +466,9 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
           let activated = false;
           return {
             detail:preview.detail,
+            ...(preview.label==="stock_edit" && preview.identity && {identity:preview.identity}),
             ...(planShell ? {label:"stock_plan_exec" as const,local:true as const} :
+              isNativeInspectionTool(preview.label) ? {label:preview.label,activityArgument:preview.activityArgument} :
               {label:preview.label,mutates:true as const}),
             async prepare(active: AbortSignal) {
               await owner(active);
@@ -401,7 +493,18 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
         const capture = AbortSignal.any([signal,active]);
         await owner(capture);
         try {
-          await session.checkpoint();
+          const background = await session.checkpoint();
+          if (background) {
+            await owner(capture);
+            const bytes = await snapshot(database+".conversation",stateIdentity,capture);
+            await owner(capture);
+            // Only job observation/stop remains after this point. The
+            // completed turn's abort must not own the approved process.
+            parent.removeEventListener("abort",abortWithTurn);
+            backgroundCheckpoint = true;
+            gateway.close(); // The only remaining capability is observation/stop of an already approved job.
+            return bytes;
+          }
           if (!(await Promise.race([exited,new Promise<false>(resolve => {
             const timer = setTimeout(() => resolve(false),4_000);
             timer.unref();
@@ -413,7 +516,10 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
           return bytes;
         } catch { throw snapshotIssue(); }
       },
-      close,
+      async close() {
+        ownerClosed = true;
+        if (!backgroundCheckpoint || (!liveJobs.size && !pendingStops.size)) await close();
+      },
     };
   } catch (error) {
     await close().catch(() => {});

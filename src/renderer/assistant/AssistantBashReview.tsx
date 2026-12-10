@@ -12,12 +12,22 @@ export function parseStockBashReview(detail: string) {
   if (!detail.startsWith(stockWorkdirPrefix)) return;
   const separator = detail.indexOf("\n\n", stockWorkdirPrefix.length);
   if (separator === -1) return;
-  const encoded = detail.slice(stockWorkdirPrefix.length, separator);
+  const [encoded, options, ...extra] = detail.slice(stockWorkdirPrefix.length, separator).split("\n");
   const command = detail.slice(separator + 2);
   try {
     const workdir: unknown = JSON.parse(encoded);
-    if (typeof workdir === "string" && workdir.trim() && JSON.stringify(workdir) === encoded && command.trim())
-      return { workdir, command };
+    if (extra.length || typeof workdir !== "string" || !workdir.trim() || JSON.stringify(workdir) !== encoded || !command.trim()) return;
+    if (options === undefined) return { workdir, command };
+    const prefix = "Shell options: ";
+    if (!options.startsWith(prefix)) return;
+    const values = JSON.parse(options.slice(prefix.length));
+    if (!values || typeof values !== "object" || Array.isArray(values)) return;
+    const {timeout, background} = values;
+    if (timeout !== undefined && (typeof timeout !== "number" || !Number.isSafeInteger(timeout) || timeout < 0)) return;
+    if (background !== undefined && typeof background !== "boolean") return;
+    const exact = {...(timeout !== undefined && {timeout:timeout as number}), ...(background !== undefined && {background:background as boolean})};
+    if (!Object.keys(exact).length || prefix + JSON.stringify(exact) !== options) return;
+    return { workdir, command, ...exact };
   } catch {
     // Older/unexpected detail is still available as a complete plain preview.
   }
@@ -69,7 +79,7 @@ function WorkingDirectory({ workdir }: { workdir: string }) {
   );
 }
 
-export function AssistantBashReview({ command, workdir }: { command: string; workdir?: string }) {
+export function AssistantBashReview({ command, workdir, timeout, background }: { command: string; workdir?: string; timeout?: number; background?: boolean }) {
   useLocale();
   const id = useId();
   const [expanded, setExpanded] = useState(false);
@@ -80,6 +90,10 @@ export function AssistantBashReview({ command, workdir }: { command: string; wor
   return (
     <>
       {workdir !== undefined && <WorkingDirectory workdir={workdir} />}
+      {(timeout !== undefined || background !== undefined) && <div className="assistant-bash-command-name">
+        {timeout !== undefined && <span>{t("assistant.bashTimeoutMs", {value:timeout})}</span>}
+        {background !== undefined && <span>{t(background ? "assistant.bashBackground" : "assistant.bashForeground")}</span>}
+      </div>}
       <section className="assistant-bash-command">
         <header className="assistant-bash-row assistant-bash-command-header">
           <div className="assistant-bash-command-name">

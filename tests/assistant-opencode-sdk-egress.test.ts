@@ -57,6 +57,64 @@ it("allows only model, exact approved Exa-and-result calls, and never forwards a
   expect((await send(modelCall)).status).toBe(403);
 });
 
+it("direct WebFetch reviews a public URL without search, Reject grants nothing, each approval authorizes one exact GET", async () => {
+  const read = vi.fn(async (_url: string) => ({body:Buffer.from("page"),contentType:"text/plain"}));
+  const a = createOpenCodeSdkEgress({ sessionId:()=>"owned", owner:async()=>{}, model:vi.fn(),
+    web:read, webSource:"reviewed-url" });
+  const end = a.begin();
+  const signal = new AbortController().signal;
+  const fetchPage = (url = page) => a.fetch({...webCall,url},signal);
+  const review = (id: string, url = page) => a.qualify(request("fetch",id,{url},url));
+  try {
+    const rejected = await review("rejected");
+    expect(rejected?.detail).toBe(page);
+    // Reject: coordinator never activates the prepared grant.
+    expect((await fetchPage()).status).toBe(404);
+    expect(read).not.toHaveBeenCalled();
+    for (const url of ["http://example.org/", "https://127.0.0.1/",model, "https://a.local/page"])
+      expect(await review("bad",url)).toBeUndefined();
+    for (const id of ["first", "second"]) {
+      const accepted = await review(id);
+      const decision = await accepted!.prepare(signal);
+      if (!decision) throw Error("Expected decision");
+      expect((await fetchPage()).status).toBe(404);
+      decision.activate();
+      expect((await fetchPage("https://other.org/reference")).status).toBe(404);
+      expect((await fetchPage(page + "/other")).status).toBe(404);
+      expect((await a.fetch({...webCall,method:"POST"},signal)).status).not.toBe(200);
+      expect((await fetchPage()).status).toBe(200);
+      expect((await fetchPage()).status).toBe(404);
+      expect(()=>decision.activate()).toThrow();
+    }
+    expect(read.mock.calls.map(args=>args[0])).toEqual([page,page]);
+  } finally { end(); }
+  expect((await fetchPage()).status).toBe(403);
+});
+
+it("approves an exact query without leaking marked values or reusing a reordered URL",async()=>{
+  const page = "https://example.org/reference?q=two+words&n=1&n=2";
+  const signal = new AbortController().signal;
+  const read = vi.fn(async (_url: string) => ({body:Buffer.from("ok"),contentType:"text/plain"}));
+  const a=createOpenCodeSdkEgress({sessionId:()=>"owned", owner:async()=>{},model:vi.fn(),web:read,
+    webSource:"reviewed-url",secrets:["opaque value"]});
+  const end=a.begin();
+  const permit=(url: string)=>a.qualify(request("fetch","read",{url},url));
+  const get=(url: string)=>a.fetch({...webCall,url},signal);
+  try {
+    for (const query of ["opaque+value", "opaque%20value", "%6Fpaque%20value", "opaque%2520value"])
+      expect(await permit("https://example.org/?q="+query)).toBeUndefined();
+    expect((await get(page)).status).toBe(404);
+    const vote=await (await permit(page))?.prepare(signal);
+    if (!vote) throw Error("Expected review of this exact query");
+    vote.activate();
+    expect((await get(page.replace("1&n=2","2&n=1"))).status).toBe(404);
+    expect(read).not.toHaveBeenCalled();
+    expect((await get(page)).status).toBe(200);
+    expect((await get(page)).status).toBe(404);
+    expect(read).toHaveBeenCalledExactlyOnceWith(page,expect.any(AbortSignal));
+  } finally {end();}
+});
+
 it("masks only declared values in stock tool output before dispatching it to the model", async () => {
   const projectSecret = "opaque[fixture]\nvalue";
   const modelFetch = vi.fn(async (_body: string) => Response.json({ passed: true }));
@@ -107,4 +165,53 @@ it("does not dispatch malformed model bodies or model keys containing an explici
     }
     expect(modelFetch).not.toHaveBeenCalled();
   } finally { end(); }
+});
+
+it("allows only the selected model wire without changing the stock tools or leaking endpoint credentials", async () => {
+  const model=vi.fn(async()=>Response.json({ok:true}));
+  const q=createOpenCodeSdkEgress({modelProtocol:"chat-completions",sessionId:()=>"q",owner:async()=>{},model});
+  const request={...modelCall,url:"https://model.goga.invalid/v1/chat/completions"};
+  const active=q.begin(), s=new AbortController().signal;
+  try {
+    expect((await q.fetch({...modelCall},s)).status).not.toBe(200);
+    expect((await q.fetch(request,s)).status).toBe(200);
+    expect(model).toHaveBeenCalledTimes(1);
+  } finally {active();}
+});
+
+it("renders the same approved OpenCode declarations and paired tool history on the chat-completions wire",async()=>{
+  const {projectOpenCodeChat}=await import("../src/host/assistant/opencode-responses");
+  const fn=(name:string)=>({type:"function",function:{name,description:"fixture",parameters:{type:"object",properties:{}}}});
+  const body={tools:["shell","read","patch","question","execute","subagent"].map(fn),
+    messages:[{role:"user",content:"hello"},{role:"assistant",content:null,
+      tool_calls:[{id:"x",type:"function",function:{name:"shell",arguments:'{"command":"echo a"}'}}]},
+      {role:"tool",tool_call_id:"x",content:"a"}]};
+  expect(projectOpenCodeChat(body,{native:true,direct:true,plan:true,planShell:true})).toBe(true);
+  expect(body.tools.map(t=>t.function.name)).toEqual(["shell","read"]);
+  expect(body.messages.at(-1)).toEqual({role:"tool",tool_call_id:"x",content:"a"});
+  expect(projectOpenCodeChat({...body,messages:[body.messages[2]]},{native:true,direct:true})).toBe(false);
+  expect(projectOpenCodeChat({...body,tools:[{type:"web_search"}]},{native:true,direct:true})).toBe(false);
+});
+
+it.each([
+  { plan: false, questions: true, shell: true },
+  { plan: true, questions: true, shell: true },
+  { plan: true, questions: false, shell: false },
+])("keeps identical native editing, shell, question, search and skill availability on both wires: %o", async mode => {
+  const { projectOpenCodeChat, projectOpenCodeResponses } = await import("../src/host/assistant/opencode-responses");
+  const tools = ["shell","read","glob","grep","patch","question","skill","websearch","webfetch"]
+    .map(name => ({ type:"function", name, description:"stock", parameters: {
+      type:"object", properties: name === "skill" ? { id: { type:"string" } } : {},
+    } }));
+  const policy = {native:true as const, direct:true as const, skills:new Map([["goga-fixture","a".repeat(64)]]),
+    ...(mode.plan ? {plan:true as const}:{}), ...(mode.plan && mode.shell ? {planShell:true as const}:{}),
+    ...(mode.questions ? {questions:true as const}:{}) };
+  const expected = tools.map(x => x.name).filter(x => !(x === "patch" && mode.plan) &&
+    !(x === "question" && !mode.questions) && !(x === "shell" && !mode.shell));
+  const chat = { messages:[{role:"user",content:"check"}],
+    tools:tools.map(({type,...fn})=>({type,function:structuredClone(fn)})) };
+  expect(projectOpenCodeChat(chat,policy)).toBe(true);
+  expect(chat.tools.map(x=>x.function.name)).toEqual(expected);
+  const responses = {input:[{role:"user",content:"check"}], tools};
+  expect([...projectOpenCodeResponses(responses,policy)!]).toEqual(expected);
 });

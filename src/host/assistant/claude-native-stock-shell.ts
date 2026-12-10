@@ -5,6 +5,7 @@ export type ClaudeStockShellConfiguration = {
   workdir: { path:string; dev:string; ino:string };
   env: Record<string,string>;
   values: string[];
+  reviewed?: {guard:string};
 };
 
 /** Vendor-generated sandbox proxy. Authentication may be in URI userinfo;

@@ -15,6 +15,7 @@ import { connectionFields } from "../src/host/assistant/domain";
 import {
   admitOpenCodeResponsesEvent,
   openCodeSkillStream,
+  projectOpenCodeChat,
   projectOpenCodeResponses,
 } from "../src/host/assistant/opencode-responses";
 const profile = {
@@ -854,6 +855,43 @@ it("keeps a focused diagnostic in the exact Claude Messages tool catalogue", asy
   expect(await correct.text()).toContain("message_stop");
   expect(upstream).toHaveBeenCalledOnce();
   expect(relay.failure()).toBeUndefined();
+});
+
+it("distinguishes a local refusal to send an external image from a provider authorization failure", async () => {
+  const {customClaudeModelGateway}=await import("../src/host/assistant/model-gateway");
+  const upstream=vi.fn<typeof fetch>();
+  const relay=await customClaudeModelGateway(customClaudeProfile,{},new AbortController().signal,upstream);
+  closes.push(relay.close);
+  const res=await fetch(relay.endpoint+"/messages",{
+    method:"POST",headers:{"content-type":"application/json","x-api-key":relay.token},
+    body:JSON.stringify({model:customClaudeProfile.model,stream:true,messages:[{role:"user",content:[
+      {type:"image",source:{type:"url",url:"https://example.invalid/private"}},
+    ]}]}),
+  });
+  expect(res.status).toBe(400);
+  expect(relay.failure()).toEqual({kind:"localImage"});
+  expect(relay.authorizationDenied?.aborted).not.toBe(true);
+  expect(upstream).not.toHaveBeenCalled();
+});
+
+it("grants extra body budget only to the bytes of an approved native Read",async()=>{
+  const {customClaudeModelGateway}=await import("../src/host/assistant/model-gateway");
+  const {claudeReadImageTurn}=await import("../src/host/assistant/claude-read-images");
+  const up=vi.fn<typeof fetch>().mockImplementation(async()=>new Response(claudeStream,{headers:{"content-type":"text/event-stream"}}));
+  const turn=claudeReadImageTurn(), relay=await customClaudeModelGateway(customClaudeProfile,{},new AbortController().signal,up,undefined,undefined,undefined,turn.parts);
+  closes.push(relay.close);
+  const id="toolu_read",data=Buffer.alloc(2*1024*1024,57).toString("base64");
+  const post=(extra="")=>fetch(relay.endpoint+"/messages",{method:"POST",headers:{"content-type":"application/json","x-api-key":relay.token},
+    body:JSON.stringify({model:customClaudeProfile.model,stream:true,messages:[
+      {role:"assistant",content:[{type:"tool_use",id,name:"Read",input:{file_path:"/fixture.png"}}]},
+      {role:"user",content:[{type:"tool_result",tool_use_id:id,content:[{type:"image",source:{type:"base64",media_type:"image/png",data}}]},{type:"text",text:extra}]},
+    ]})});
+  expect((await post()).status).toBe(413);expect(up).not.toHaveBeenCalled();
+  turn.approve(id);
+  const accepted=await post();expect(accepted.status).toBe(200);expect(await accepted.text()).toContain("message_stop");
+  expect(JSON.parse(String(up.mock.calls[0][1]?.body)).messages[1].content[0].content[0].source.data).toBe(data);
+  expect((await post("x".repeat(2*1024*1024))).status).toBe(413);
+  expect(up).toHaveBeenCalledOnce();
 });
 
 it("Claude custom only forwards Messages requests to its own base with the selected optional Anthropic key", async () => {
@@ -3348,6 +3386,37 @@ it("only offers sealed native skills and retires obsolete skill results without 
   expect(JSON.stringify(original)).toContain("call_removed");
 });
 
+it.each(["siwc","standard","chat"] as const)("retains only the stock denial of a registered skill in %s; never treats it as skill content",dialect=>{
+  const skill = "goga-pipeline-yaml";
+  const args = JSON.stringify({id:skill});
+  const denied = "The user rejected this action. Do not repeat it or work around the rejection.";
+  const error = {type:"permission.rejected",message:denied};
+  const receipt = JSON.stringify({error,content:[]});
+  const badText = "never-forward-old-instructions";
+  const outputs = [
+    ["denied",receipt,args],
+    ["stale", `<skill_content name="${skill}">\n# Skill: ${skill}\n\nGoga Desktop skill revision: old\n\n${badText}`, args],
+    ["unregistered",receipt,JSON.stringify({id:"removed-skill"})],
+    ["embedded",JSON.stringify({error,content:[{type:"text",text:badText}]}),args],
+    ["extra",JSON.stringify({error:{...error,detail:badText},content:[]}),args],
+    ["not_a_denial",JSON.stringify({error:{...error,message:badText},content:[]}),args],
+  ] as const;
+  const mode = {native:true,direct:true,skills:new Map([[skill,"a".repeat(64)]])} as const;
+  const wire: Record<string,unknown> = dialect === "chat" ? {messages:outputs.flatMap(([id,content,args])=>[
+    {role:"assistant",tool_calls:[{id,type:"function",function:{name:"skill",arguments:args}}]},
+    {role:"tool",tool_call_id:id,content},
+  ])} : {input:outputs.flatMap(([id,text,args])=>[
+    {type:"function_call",name:"skill",call_id:id,arguments:args},
+    {type:"function_call_output",call_id:id,output:dialect==="siwc"?[{type:"input_text",text}]:text},
+  ])};
+  if (dialect === "chat") expect(projectOpenCodeChat(wire,mode)).toBe(true);
+  else expect(projectOpenCodeResponses(wire,mode,dialect)).toEqual(new Set());
+  const rows=(wire.input ?? wire.messages) as object[];
+  expect(rows).toHaveLength(2);
+  expect(JSON.stringify(rows)).toContain(denied);
+  expect(JSON.stringify(rows)).not.toContain(badText);
+});
+
 it("does not forward a completed provider request for an unknown or guessed skill", () => {
   const yaml = "goga-pipeline-yaml";
   const admitted = new Map([[yaml,"a".repeat(64)]]);
@@ -3379,4 +3448,95 @@ it("validates skill argument streams before the native SDK can finish a pending 
   expect(known.inspect(delta('{"id":"goga-'))).toBe(true);
   expect(known.inspect(delta('pipeline-yaml"}'))).toBe(true);
   expect(known.inspect(end)).toBe(true);
+});
+
+it("pins the Qwen model profile and its auth, while preserving OpenCode's actual tool schema",async()=>{
+  const {openCodeQwenModelGateway}=await import("../src/host/assistant/model-gateway");
+  const model="org/qwen:latest", key="qwen-only-fixture", authority="http://localhost:51607/v1";
+  const captured:{url:string,headers:Headers,body:Record<string,unknown>}[]=[];
+  const forward:typeof fetch=async(url,init)=>{
+    captured.push({url:String(url),headers:new Headers(init?.headers),body:JSON.parse(String(init?.body))});
+    return new Response('data: {"choices":[{"index":0,"delta":{"content":"test"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',{headers:{"content-type":"text/event-stream"}});
+  };
+  const signal=new AbortController().signal, owner=vi.fn(async()=>{}), failure=vi.fn();
+  for(const invalid of ["https://api.openai.com/v1/else","https://chatgpt.com/backend-api/codex","http://127.0.0.1:80/v1","http://localhost:6000/v1?key=x"]) {
+    await expect(async()=>await openCodeQwenModelGateway(model,invalid,key,signal,forward,owner,failure,{native:true,direct:true})).rejects.toThrow();
+  }
+  for(const endpoint of [authority,"https://api.openai.com/v1"]) {
+    const b=await openCodeQwenModelGateway(model,endpoint,key,signal,forward,owner,failure,{native:true,direct:true});
+    const post=(path:string,payload:object)=>fetch(b.endpoint+path,{method:"POST",redirect:"error",headers:{"content-type":"application/json",authorization:"Bearer "+b.token},body:JSON.stringify(payload)});
+    const input={model,stream:true,messages:[{role:"user",content:"hello"}],tools:[{type:"function",function:{name:"shell",description:"native",parameters:{type:"object"}}}]};
+    try {
+      expect((await post("/responses",input)).status).toBe(403);
+      const r=await post("/chat/completions",input);expect(r.status).toBe(200);expect(await r.text()).toContain("[DONE]");
+      expect(captured.at(-1)?.url).toBe(endpoint.replace("localhost","127.0.0.1")+"/chat/completions");
+      expect(captured.at(-1)?.body.tools).toEqual(input.tools);
+      expect(captured.at(-1)?.headers.get("authorization")).toBe("Bearer "+key);
+      expect(JSON.stringify(captured.at(-1)?.body)).not.toContain(key);
+      expect((await post("/chat/completions",{...input,model:"other"})).status).toBe(403);
+    } finally {b.close();}
+  }
+  expect(captured).toHaveLength(2);expect(owner).toHaveBeenCalledTimes(2);
+});
+
+it("does not release a Qwen API credential echoed by the endpoint across streamed tool argument chunks", async()=>{
+  const {openCodeQwenModelGateway}=await import("../src/host/assistant/model-gateway");
+  const key="qwen-key-one-time-secret";
+  const frames=["qwen-key-one-","time-secret"].map((s,i)=>"data: "+JSON.stringify({choices:[{index:0,delta:{tool_calls:[{index:0,function:{arguments:s}}]},finish_reason:i?"tool_calls":null}]})+"\n\n");
+  const upstream=vi.fn(async()=>new Response(frames.join("")+"data: [DONE]\n\n",{headers:{"content-type":"text/event-stream"}}));
+  const b=await openCodeQwenModelGateway("qwen","https://api.openai.com/v1",key,new AbortController().signal,upstream,async()=>{},()=>{},{native:true,direct:true});
+  try{
+    const r=await fetch(b.endpoint+"/chat/completions",{method:"POST",headers:{authorization:"Bearer "+b.token,"content-type":"application/json"},body:JSON.stringify({model:"qwen",stream:true,messages:[{role:"user",content:"fixture"}]})});
+    expect(r.status).toBe(502); expect(await r.text()).not.toContain("qwen-key-one-");
+  }finally{b.close();}
+});
+
+it("checks a Qwen connection offline with the same model, endpoint and credential rules as inference", async () => {
+  const { validOpenCodeQwenConnection: valid } = await import("../src/host/assistant/model-gateway");
+  const remote = "https://api.openai.com/v1";
+  expect(valid("org/model:latest", remote, "selected-key")).toBe(true);
+  expect(valid("model", "http://127.0.0.1:11434/v1", "")).toBe(true);
+  for (const [model,endpoint,key] of [
+    ["qwen", remote, ""], ["qwen", remote, "x\r\ny"], ["", remote, "key"], ["has spaces", remote, "key"],
+    ["qwen","http://localhost:80/v1",""], ["qwen","https://different.example/v1","key"],
+  ]) expect(valid(model,endpoint,key)).toBe(false);
+});
+
+it.each([
+  ["http://localhost:51607/v1","",false,"http://127.0.0.1:51607/v1/responses"],
+  ["https://api.openai.com/v1","only-local-fixture",false,"https://api.openai.com/v1/responses"],
+  ["https://models.example.org/team/v1","only-local-fixture",true,"https://models.example.org/team/v1/responses"],
+] as const)("forwards stock OpenCode tools in the standard Responses dialect to the bound endpoint %s",async(endpoint,key,custom,expected)=>{
+  const {openCodeEndpointGateway}=await import("../src/host/assistant/model-gateway");
+  const model="org/local-model", controller=new AbortController(), observed: any[]=[];
+  const upstream: typeof fetch=async(url,init)=>{
+    observed.push({url:String(url),key:new Headers(init?.headers).get("authorization"),payload:JSON.parse(String(init?.body))});
+    return new Response(planCreated + planComplete,{headers:{"content-type":"text/event-stream"}});
+  };
+  const relay=await openCodeEndpointGateway(model,{kind:"codex",custom,endpoint},key,controller.signal,upstream,async()=>{},()=>{},{native:true,direct:true});
+  try {
+    const shellTool={type:"function",name:"shell",description:"Shell",parameters:{type:"object",properties:{}}};
+    const input=[{role:"user",content:"test"}];
+    const reply=await fetch(relay.endpoint+"/responses",{method:"POST",headers:{authorization:"Bearer "+relay.token,"content-type":"application/json"},body:JSON.stringify({model,stream:true,tools:[shellTool],input})});
+    await reply.text();
+    expect(reply.status).toBe(200);
+    expect(observed).toEqual([{url:expected,key:key?"Bearer "+key:null,payload:expect.objectContaining({input,tools:[shellTool],store:false})}]);
+  } finally { relay.close();controller.abort(); }
+});
+
+it.each([
+  ["http://localhost:51608/v1","", "http://127.0.0.1:51608/v1/messages"],
+  ["https://api.anthropic.com/v1","fixture-key", "https://api.anthropic.com/v1/messages"],
+] as const)("routes Claude API and local tools through native Messages while retaining the original authentication %s",async(endpoint,key,expected)=>{
+  const {claudeEndpointModelGateway}=await import("../src/host/assistant/model-gateway");
+  const controller=new AbortController(), captured:any[]=[];
+  const upstream:typeof fetch=async(url,init)=>{captured.push({url:String(url),headers:new Headers(init?.headers),body:JSON.parse(String(init?.body))});return new Response(null,{status:503});};
+  const testProfile:import("../src/shared/assistant").AssistantConnection={id:"test",agent:"claude",name:"test",model:"model",endpoint,envKeys:key?["ANTHROPIC_API_KEY"]:[]};
+  const relay=await claudeEndpointModelGateway(testProfile,{ANTHROPIC_API_KEY:key},controller.signal,upstream);
+  try{
+    const tools=[{name:"Bash",description:"Run shell",input_schema:{type:"object",properties:{}}}];
+    const reply=await fetch(relay.endpoint+"/messages",{method:"POST",headers:{"x-api-key":relay.token,"content-type":"application/json"},body:JSON.stringify({model:"model",messages:[{role:"user",content:"test"}],stream:true,tools})});
+    await reply.text(); expect(captured).toHaveLength(1); expect(captured[0].url).toBe(expected);
+    expect(captured[0].headers.get("x-api-key")).toBe(key || null);expect(captured[0].body.tools).toEqual(tools);
+  } finally{relay.close();controller.abort();}
 });

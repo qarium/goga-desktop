@@ -429,7 +429,7 @@ it("commits native state with visible history and restores it without replay on 
 it("never starts the worker for other providers, unqualified builds or a changed owner/account", async () => fixture(async ({make,start,owner,accessToken,disconnect,replaceOwner}) => {
   await expect(make(false).assistant.open(topic,"codex")).resolves.not.toHaveProperty("backend");
   const active = make(true);
-  await expect(active.assistant.open(topic,"qwen")).resolves.not.toHaveProperty("backend");
+  await expect(active.assistant.open(topic,"qwen")).rejects.toThrow();
   await expect(active.assistant.open("fixture","codex")).resolves.not.toHaveProperty("backend");
   expect(owner).not.toHaveBeenCalled();
   const chat = await active.assistant.open(topic,"codex");
@@ -479,12 +479,113 @@ it("revokes an active native turn when signing out, before legacy sign-out can f
 }));
 
 
+it("scopes a settled turn's background job across navigation, later Stop, sign-out and a retried application quit",async()=>fixture(async f=>{
+  const {home,legacy,owner,start,accessToken,prompt}=f;
+  let settled!: (value:{state:"cancelled"})=>void;
+  const result=new Promise<{state:"cancelled"}>(resolve=>{settled=resolve;});
+  const nativeStop=vi.fn(async()=>{settled({state:"cancelled"});return true;}).mockResolvedValueOnce(false);
+  const activate=vi.fn();
+  const project={path:home,dev:1n,ino:2n};
+  legacy.signOutChatGPTAccount=vi.fn(async()=>{f.disconnect();return {remoteRevoked:true};});
+  const app=composeOpenCodeAssistant(legacy,{
+    home,crypto:{seal:t=>t,open:t=>t},owner,start,accessToken,nativeModes:true,select:()=>false,
+    direct:{select:()=>true,bind:async scope=>({workdir:project,owner:JSON.stringify(scope),checkOwner:async()=>{}}),
+      start:async (input,signal)=>({...await start(input,signal),qualifyPermission:async()=>({
+        label:"stock_exec",mutates:true,detail:"fixture command in background",prepare:async()=>({activate})
+      })})}
+  });
+  const chat=await app.assistant.open(topic,"codex");
+  prompt.mockImplementationOnce(async(_,callbacks)=>{
+    const ballot=await callbacks?.approve?.({sessionId,toolCall:{toolCallId:"bg1",kind:"execute"},options:[]},new AbortController().signal);
+    if(!ballot)throw Error("expected a single approved native job");
+    ballot.activate();
+    callbacks?.backgroundTask?.({id:"native_job",toolCallId:"bg1",result,stop:nativeStop});
+    callbacks?.update?.({sessionId,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:"started"}}});
+    return {stopReason:"end_turn"};
+  });
+  const reply=app.assistant.send(chat.handle,0,send("start in background"));
+  await vi.waitFor(async()=>expect(await app.assistant.permissions(chat.handle,0)).toHaveLength(1));
+  await app.assistant.decide(chat.handle,0,(await app.assistant.permissions(chat.handle,0))[0].id,true);
+  await reply;
+  expect(activate).toHaveBeenCalledOnce();
+  const [job]=await app.assistant.backgroundTasks!(chat.handle,0);
+  expect(job).toMatchObject({state:"running"});
+  const other=await app.assistant.open("other-project","codex");
+  expect(await app.assistant.backgroundTasks!(other.handle,0)).toEqual([]);
+  expect(await app.assistant.stopBackgroundTask!(other.handle,0,job.id)).toBe(false);
+  const back=await app.assistant.open(topic,"codex");
+  expect(await app.assistant.backgroundTasks!(back.handle,0)).toEqual([job]);
+
+  let finishNext!:()=>void;
+  const next=new Promise<void>(resolve=>{finishNext=resolve;});
+  prompt.mockImplementationOnce(async()=>{await next;return {stopReason:"cancelled"};});
+  const second=app.assistant.send(back.handle,0,send("new turn"),"new-ticket");
+  await vi.waitFor(()=>expect(prompt).toHaveBeenCalledTimes(2));
+  try {await app.assistant.cancel(back.handle,0,"new-ticket");} finally {finishNext();await second.catch(()=>{});}
+  expect(await app.assistant.backgroundTasks!(back.handle,0)).toEqual([job]);
+
+  await app.assistant.signOutChatGPTAccount!("account-one");
+  await expect(app.assistant.send(back.handle,0,send("not permitted"))).rejects.toThrow();
+  // This old chat is not an account-independent task manager; its handle
+  // grants neither inference nor action authority once its principal is gone.
+  await expect(app.assistant.stopBackgroundTask!(back.handle,0,job.id)).rejects.toThrow();
+  expect(accessToken).toHaveBeenCalledTimes(2);
+  expect(nativeStop).not.toHaveBeenCalled();
+  await expect(app.dispose()).rejects.toThrow();
+  await app.dispose(); // Re-check the actual live job, do not reuse the first failed attempt.
+  expect(nativeStop).toHaveBeenCalledTimes(2);
+  expect(activate).toHaveBeenCalledOnce();
+}));
+
+it("on quit, stops an approved background job before aborting its still-thinking worker, without waiting for the model",async()=>fixture(async ({home,legacy,owner,start,accessToken,prompt})=>{
+  let nativeOutcome!: (value:{state:"unknown"|"cancelled"})=>void, started!:()=>void;
+  const jobResult=new Promise<{state:"unknown"|"cancelled"}>(r=>{nativeOutcome=r;});
+  const ready=new Promise<void>(r=>{started=r;});
+  const events:string[]=[];
+  const mount=()=>composeOpenCodeAssistant(legacy,{
+    home,crypto:{seal:t=>t,open:t=>t},owner,start,accessToken,nativeModes:true,select:()=>false,
+    direct:{select:()=>true,bind:async()=>({workdir:{path:home,dev:1n,ino:2n},owner:"fixture",checkOwner:async()=>{}}),
+      start:async (input,signal)=>{
+        signal.addEventListener("abort",()=>{events.push("abort-worker");nativeOutcome({state:"unknown"});},{once:true});
+        return {...await start(input,signal),qualifyPermission:async()=>({label:"stock_exec",mutates:true,
+          detail:"background fixture",prepare:async()=>({activate:()=>{events.push("approve");}})})};
+      }}
+  });
+  const app=mount();
+  const chat=await app.assistant.open(topic,"codex");
+  prompt.mockImplementationOnce(async(_,cb)=>{
+    const ballot=await cb!.approve!({sessionId,toolCall:{toolCallId:"busy-bg",kind:"execute"},options:[]},new AbortController().signal);
+    if(!ballot) throw Error("no ballot");
+    ballot.activate();
+    cb!.backgroundTask!({id:"native-bg",toolCallId:"busy-bg",result:jobResult,
+      stop:async()=>{events.push("native-stop");nativeOutcome({state:"cancelled"});return true;}});
+    started();
+    return new Promise(()=>{}); // Simulated inference has not responded yet.
+  });
+  const reply=app.assistant.send(chat.handle,0,send("start native job")).catch(()=>{});
+  await vi.waitFor(async()=>expect(await app.assistant.permissions(chat.handle,0)).toHaveLength(1));
+  await app.assistant.decide(chat.handle,0,(await app.assistant.permissions(chat.handle,0))[0].id,true);
+  await ready;
+  await app.dispose();
+  await reply;
+  expect(events).toEqual(["approve","native-stop","abort-worker"]);
+  expect(await jobResult).toEqual({state:"cancelled"});
+  const restarted=mount();
+  try {
+    const again=await restarted.assistant.open(topic,"codex");
+    expect(again.messages.flatMap(m=>m.toolActivity ?? [])).toContainEqual(expect.objectContaining({
+      name:"shell",background:expect.objectContaining({state:"cancelled"})
+    }));
+    expect(prompt).toHaveBeenCalledOnce();
+  } finally {await restarted.dispose();}
+}));
+
 it("qualifies topic Bash without requiring a selected file or starting it for other connections", async () => fixture(async ({make,start}) => {
   const pipelineInfo = { qualify: vi.fn(async () => undefined) };
   const topicTools = vi.fn(async () => ({ pipelineInfo }));
   const project = vi.fn();
   const mounted = make(true, project, topicTools);
-  await mounted.assistant.open(topic, "qwen");
+  await expect(mounted.assistant.open(topic, "qwen")).rejects.toThrow();
   await mounted.assistant.open("fixture", "codex");
   expect(topicTools).not.toHaveBeenCalled();
   const chat = await mounted.assistant.open(topic, "codex");
@@ -669,4 +770,71 @@ it("uses the same workspace authority for catalog and document turns without a U
     expect(project).not.toHaveBeenCalled();
     expect(prompt.mock.calls[1][0]).toContainEqual({type:"text",text:"Selected saved project file: " + JSON.stringify(path)});
   } finally { await mounted.dispose(); }
+}));
+
+it("routes Qwen and ChatGPT through the same SDK, but never through each other's credentials or session", async () => fixture(async ({home,legacy,owner,start,accessToken,restored})=>{
+  const profile={...qwen, endpoint:"http://127.0.0.1:12345/v1",providerRevision:"qwen-identity-1"};
+  let selected={...profile};
+  vi.mocked(legacy.listConnections).mockImplementation(async()=>[codex, selected]);
+  const qwenCredential=vi.fn(async()=>"fixture-private-key");
+  const accountLinked=vi.fn(async()=>true);
+  const workspace={path:home,dev:1n,ino:2n};
+  const app=composeOpenCodeAssistant(legacy,{
+    home,crypto:{seal:s=>s,open:s=>s},owner,start,accessToken,accountLinked,qwenCredential,select:()=>false,nativeModes:true,
+    direct:{bind:async()=>({owner:"primary-or-topic",workdir:workspace,checkOwner:async()=>{}}),select:()=>true,start},
+  });
+  try {
+    const q=await app.assistant.open(topic,"qwen");
+    expect(q).toMatchObject({backend:"opencode-native-exa",nativeStockExecution:true,nativeModes:true});
+    await app.assistant.send(q.handle,q.generation,send("first Qwen turn"));
+    expect(start.mock.calls.at(-1)?.[0]).toMatchObject({model:profile.model,provider:{kind:"qwen",endpoint:profile.endpoint},token:"fixture-private-key",directWorkspace:workspace});
+    expect(qwenCredential).toHaveBeenCalledOnce();
+    expect(accountLinked).not.toHaveBeenCalled();
+    expect(accessToken).not.toHaveBeenCalled();
+    const c=await app.assistant.open(topic,"codex");
+    expect(c.messages).toHaveLength(0);
+    await app.assistant.send(c.handle,c.generation,send("ChatGPT independent"));
+    expect(start.mock.calls.at(-1)?.[0].token).toBe("synthetic:account-one");
+    expect(restored.at(-1)).toBeUndefined();
+    expect((await app.assistant.open(topic,"qwen")).messages[0].text).toBe("first Qwen turn");
+    selected={...selected,providerRevision:"qwen-identity-2"};
+    await expect(app.assistant.send(q.handle,q.generation,send("stale Qwen turn"))).rejects.toThrow();
+    expect((await app.assistant.open(topic,"qwen")).messages).toHaveLength(0);
+    expect(qwenCredential).toHaveBeenCalledOnce();
+    expect(legacy.open).not.toHaveBeenCalled();
+  } finally { await app.dispose(); }
+}));
+
+it("does not silently run Qwen through legacy ACP when the direct SDK is unavailable", async () => fixture(async ({make,legacy})=>{
+  vi.mocked(legacy.listConnections).mockResolvedValue([{...qwen,endpoint:"http://127.0.0.1:12345/v1"}]);
+  const app=make(true);
+  try {
+    await expect(app.assistant.open(topic,"qwen")).rejects.toThrow();
+    expect(legacy.open).not.toHaveBeenCalled();
+  } finally {await app.dispose();}
+}));
+
+it.each([
+  ["codex",undefined,"http://127.0.0.1:50329/v1"],
+  ["codex","codex-custom","https://models.example.org/v1"],
+  ["opencode",undefined,"http://127.0.0.1:50329/v1"],
+] as const)("uses the selected %s endpoint in native OpenCode rather than another harness (%s)",async(agent,auth,endpoint)=>fixture(async ({home,legacy,owner,start,accessToken})=>{
+  const profile:AssistantConnection={id:"model-provider",name:"Model provider",agent,auth,endpoint,model:"test-model",envKeys:["OPENAI_API_KEY"],providerRevision:"rev"};
+  vi.mocked(legacy.listConnections).mockResolvedValue([profile]);
+  const workspace={path:home,dev:1n,ino:2n};
+  const key=vi.fn(async()=>"native-provider-private-key");
+  const app=composeOpenCodeAssistant(legacy,{
+    home,crypto:{seal:s=>s,open:s=>s},owner,start,accessToken,accountLinked:vi.fn(async()=>false),qwenCredential:key,select:()=>false,nativeModes:true,
+    direct:{select:()=>true,bind:async()=>({owner:"primary-or-topic",workdir:workspace,checkOwner:async()=>{}}),start},
+  });
+  try {
+    const chat=await app.assistant.open(topic,profile.id);
+    expect(chat).toMatchObject({backend:"opencode-native-exa",nativeStockExecution:true,nativeModes:true});
+    await app.assistant.send(chat.handle,chat.generation,send("endpoint turn"));
+    expect(start.mock.calls.at(-1)?.[0]).toMatchObject({model:profile.model,provider:{kind:agent,endpoint},token:"native-provider-private-key",directWorkspace:workspace});
+    expect(key).toHaveBeenCalledOnce();
+    expect(accessToken).not.toHaveBeenCalled();
+    expect(legacy.open).not.toHaveBeenCalled();
+    expect((await app.assistant.open(topic,profile.id)).messages[0].text).toBe("endpoint turn");
+  } finally {await app.dispose();}
 }));

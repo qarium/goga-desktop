@@ -7,7 +7,7 @@ import type { TerminalPresetCrypto } from "../terminal-preset-store";
 import type { OpenCodeRuntimeFactory, OpenCodeRuntimeInput } from "./opencode-runtime";
 import { hasKnownAssistantCredential } from "./redaction";
 import { createNativeOpenCodeReplies, desktopErrorBlockPrefix, type NativeOpenCodeContext } from "./opencode-native-replies";
-import { createAssistantReplyRouter, openCodeChatGPTPrincipal, savedOpenCodeChatGPT, type SavedChatGPT } from "./opencode-reply-routing";
+import { createAssistantReplyRouter, openCodePrincipal, savedOpenCodeProvider, type SavedOpenCodeProvider, type SavedChatGPT, type SavedEndpointProvider } from "./opencode-reply-routing";
 import { createOpenCodeVault, openCodeStorageKey } from "./opencode-vault";
 import type { AssistantDemoAccess } from "./demo-access";
 
@@ -32,6 +32,9 @@ interface OpenCodeComposition {
   crypto: TerminalPresetCrypto;
   owner(scope: TopicContextRef): Promise<TopicOwner>;
   accessToken(account: string, signal: AbortSignal): Promise<string>;
+  providerCredential?(profile: Readonly<SavedEndpointProvider>, signal: AbortSignal): Promise<string|undefined>;
+  /** @deprecated use providerCredential */
+  qwenCredential?(profile: Readonly<SavedEndpointProvider>, signal: AbortSignal): Promise<string|undefined>;
   accountLinked?(account: string): Promise<boolean>;
   demoAccess?(scope: ScopeRef): Promise<AssistantDemoAccess | undefined>;
   /** Only an explicitly qualified, bundled build may provide admission. */
@@ -56,7 +59,7 @@ interface OpenCodeComposition {
       Promise<Readonly<{ text: string; isCurrent(): boolean }> | undefined>;
     /** Admission, not a health check. Once admitted, a runner failure is an
      * error on that route; it must never make this return false. */
-    select(scope: ScopeRef, profile: Readonly<SavedChatGPT>): boolean | Promise<boolean>;
+    select(scope: ScopeRef, profile: Readonly<SavedOpenCodeProvider>): boolean | Promise<boolean>;
     start: OpenCodeRuntimeFactory;
   };
 }
@@ -64,12 +67,12 @@ interface OpenCodeComposition {
 /** Main composition root; neither preload, context attachments nor a model can
  * select a worker, supply an account credential, or identify a different owner. */
 export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeComposition) {
+  const providerCredential=input.providerCredential ?? input.qwenCredential;
   const direct = input.direct;
   if (direct && input.nativeModes !== true) throw Error("Direct OpenCode requires the native SDK");
   const store = createOpenCodeVault(input.home, input.crypto);
   const bindings = new WeakMap<NativeOpenCodeContext, {
-    account: string;
-    model: string;
+    provider: Readonly<SavedOpenCodeProvider>;
     key: string;
     workspace: WorkspaceBinding;
   }>();
@@ -121,7 +124,7 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
   }
   async function profile(id: string) {
     const connection = (await legacy.listConnections()).find((row) => row.id === id);
-    if (!savedOpenCodeChatGPT(connection)) throw changed();
+    if (!savedOpenCodeProvider(connection)) throw changed();
     return connection;
   }
   function binding(context: NativeOpenCodeContext) {
@@ -149,7 +152,7 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
     },
     async authorize(raw, id) {
       const connection = await profile(id);
-      const principal = openCodeChatGPTPrincipal(connection);
+      const principal = openCodePrincipal(connection);
       let scopeOwner: TopicOwner;
       let workspace: WorkspaceBinding;
       if (direct) {
@@ -169,16 +172,15 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
         ...(workspace.kind === "direct" && direct?.loadDiagnostic && { nativeDiagnostics: true as const }),
         ...(workspace.kind === "direct" && workspace.scope === null && { applicationDiagnostics:true as const }),
         async revalidate() {
-          if (openCodeChatGPTPrincipal(await profile(id)) !== principal)
+          if (openCodePrincipal(await profile(id)) !== principal)
             throw changed();
-          await checkAccount(connection.chatGPTAccountId);
+          if (connection.auth === "chatgpt") await checkAccount(connection.chatGPTAccountId);
           await scopeOwner.checkOwner();
         },
       });
       await context.revalidate();
       bindings.set(context, Object.freeze({
-        account: connection.chatGPTAccountId,
-        model: connection.model,
+        provider: Object.freeze({...connection}),
         workspace,
         key: openCodeStorageKey(context.owner, principal, id),
       }));
@@ -188,12 +190,14 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
       const chosen = binding(context);
       const local = new AbortController();
       const signal = AbortSignal.any([parent, local.signal]);
-      const owned = workers.get(chosen.account) ?? new Set<AbortController>();
+      const provider = chosen.provider;
+      const ownerKey = provider.auth === "chatgpt" ? provider.chatGPTAccountId : provider.agent + ":" + provider.id;
+      const owned = workers.get(ownerKey) ?? new Set<AbortController>();
       owned.add(local);
-      workers.set(chosen.account, owned);
+      workers.set(ownerKey, owned);
       const release = () => {
         owned.delete(local);
-        if (!owned.size && workers.get(chosen.account) === owned) workers.delete(chosen.account);
+        if (!owned.size && workers.get(ownerKey) === owned) workers.delete(ownerKey);
       };
       const owner = async () => {
         signal.throwIfAborted();
@@ -222,9 +226,11 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
           tools = { ...project, ...(await input.topicTools?.(scope, signal)), ...(workspace && {workspace}) };
         }
         await owner();
-        const token = await input.accessToken(chosen.account, signal);
+        if (provider.auth !== "chatgpt" && (chosen.workspace.kind !== "direct" || !providerCredential)) throw changed();
+        const token = provider.auth !== "chatgpt" ? await providerCredential!(provider,signal) ?? ""
+          : await input.accessToken(provider.chatGPTAccountId, signal);
         await owner();
-        const contextWindowTokens = await contextWindow(chosen.account, chosen.model, signal);
+        const contextWindowTokens = provider.auth === "chatgpt" ? await contextWindow(provider.chatGPTAccountId, provider.model, signal) : undefined;
         await owner();
         const appDiagnostics = chosen.workspace.kind === "direct" && chosen.workspace.scope === null;
         if (chosen.workspace.kind === "direct" && chosen.workspace.scope !== null && direct?.projectShell) {
@@ -243,7 +249,8 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
           ...tools,
           ...(demoAccess && { demoAccess }),
           owner,
-          model: chosen.model,
+          model: provider.model,
+          ...(provider.auth !== "chatgpt" && {provider:{kind:provider.agent, endpoint:provider.endpoint, ...(provider.auth === "codex-custom" && {custom:true as const})}}),
           ...(contextWindowTokens !== undefined && { contextWindowTokens }),
           token,
           ...(!appDiagnostics && turnOptions?.questions && { questions: true as const }),
@@ -310,13 +317,14 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
     workspaceTools: !!direct || typeof input.workspace === "function",
     nativeModes: input.nativeModes,
     select(raw, profile) {
+      if (profile.auth !== "chatgpt" && (!direct || !providerCredential)) return false;
       if (direct) {
         if (raw === null) return !!direct.bindApplication;
         const scope = scopeRefSchema.safeParse(raw);
         return scope.success && direct.select(freezeScope(scope.data), profile);
       }
       const scope = topicContextRefSchema.safeParse(raw);
-      return scope.success && input.select(Object.freeze(scope.data), profile);
+      return profile.auth === "chatgpt" && scope.success && input.select(Object.freeze(scope.data), profile);
     },
   });
   const signOut = assistant.signOutChatGPTAccount;
@@ -329,11 +337,10 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
   return {
     assistant,
     async dispose() {
-      // Retire waiting approvals before aborting their worker signal.
-      const closing = native.dispose();
-      for (const account of workers.keys()) retire(account);
+      // Native shutdown owns the order: stop live jobs while their worker
+      // can acknowledge, then abort the foreground, including pending starts.
       catalogues.clear();
-      await closing;
+      await native.dispose();
     },
   };
 }

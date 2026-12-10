@@ -1,3 +1,4 @@
+import { usesClaudeEndpoint } from "../../shared/assistant";
 /** Native web augments a scoped Custom turn; an account-backed worker does
  * not use the host-owned model relay or share its credentials with Desktop. */
 export function canUseClaudeNativeWeb(
@@ -7,7 +8,7 @@ export function canUseClaudeNativeWeb(
   standalone: boolean,
 ) {
   return !!workspace && hasOwner && standalone &&
-    profile.agent === "claude" && profile.auth === "claude-custom";
+    usesClaudeEndpoint(profile);
 }
 
 export const claudeNativeWebQualificationTools = ["WebSearch", "WebFetch"] as const;

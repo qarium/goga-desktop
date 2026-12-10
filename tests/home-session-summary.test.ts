@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { getOverviewLeaveFiles } from "../src/renderer/overview-leave-drafts";
+import { getOverviewLeaveFiles, externalDraftConflict } from "../src/renderer/overview-leave-drafts";
 import {
   createHomeSessions,
   distinctSessionFiles,
@@ -17,6 +17,19 @@ const ctx = (revision: string): TopicContextRef => ({
   topic: "topic",
   revision,
 });
+it("protects an external native edit against a draft in its owning project, not the chat's topic", () => {
+  const roots=new Map([["one",{scope:"one",root:"/tmp/topic"}],["two",{scope:"two",root:"/tmp/other"}]]);
+  const dirty=(scope:unknown,file:string)=>scope === "two" && file === "src/notes.md";
+  expect(externalDraftConflict("/tmp/other/src/notes.md",roots,dirty,[])).toBe(true);
+  for (const file of ["/tmp/topic/src/notes.md","/tmp/other-new/src/notes.md","/tmp/other/other.md"])
+    expect(externalDraftConflict(file,roots,dirty,[])).toBe(false);
+  const docs=createSettingsDocuments(), sessions=createHomeSessions();
+  sessions.attachSettings(docs,[p]);
+  docs.createWorkflow(p.id,"draft",[]);
+  docs.edit({scope:"project",projectId:p.id,target:{kind:"workflow",name:"draft"}},"not saved");
+  expect(externalDraftConflict("/private/restoring/.goga/workflows/draft.yml",roots,dirty,sessions.getSnapshot())).toBe(true);
+});
+
 it("keeps editor payloads out of metadata, does not expose private settings or count unchanged templates", () => {
   const sessions = createHomeSessions(),
     docs = createSettingsDocuments();

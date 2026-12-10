@@ -9,6 +9,7 @@ import { OpenCode as EmbeddedOpenCode } from "@opencode/sdk/effect";
 import { SystemPart } from "@opencode/ai/effect";
 import { PluginPromise } from "@opencode/core/plugin/promise";
 import { Config as EmbeddedConfig } from "@opencode/core/config";
+import { Tool as EmbeddedTool } from "@opencode/core/tool";
 import { Shell as EmbeddedShell } from "@opencode/core/shell";
 import { PersistentPty as EmbeddedPty } from "@opencode/core/persistent-pty";
 import { Patch } from "@opencode/util/patch";
@@ -31,7 +32,75 @@ const noPersistentShell = EmbeddedShell.daemonNode.replace(Layer.succeed(
   }),
 ));
 
+// Keep the SDK's own background watcher and jobs, but route every process
+// through its stock child adapter (project env and output redaction happen
+// there). The PTY daemon's direct file writer cannot do that.
+const directShellJobs = EmbeddedShell.daemonNode.replace(EmbeddedShell.daemonNode.mapLayer(layer => layer.pipe(
+  Layer.flatMap(context => {
+    const original = Context.get(context, EmbeddedShell.Daemon);
+    return Layer.succeed(EmbeddedShell.Daemon, EmbeddedShell.Daemon.of({...original,
+      at: () => Effect.succeed({
+        get: () => undefined, list: () => [],
+        create: () => Effect.fail(new EmbeddedPty.UnavailableError({message:"Use the stock project child adapter"})),
+        timeout: () => Effect.void, stop: () => Effect.void, remove: () => Effect.void,
+      }),
+      handoffPrepared: () => false,
+    }));
+  }),
+)));
+let boundShell;
+const shellReviews = new Map();
+const ownedJobs = new Map();
+const runningJobIds = new Set();
+const jobID = value => typeof value === "string" && /^sh_[A-Za-z0-9]{8,128}$/.test(value);
+async function observeShellJob(toolCallId, id) {
+  if (!jobID(id) || !boundShell || ownedJobs.has(id)) throw invalid();
+  const job = { toolCallId, id, service:boundShell };
+  ownedJobs.set(id, job);
+  runningJobIds.add(id);
+  await emit({type:"backgroundStarted",sessionId:session.id,toolCallId,id});
+  void (async () => {
+    let state = "unknown", exitCode, preview = {};
+    try {
+      const info = await Effect.runPromise(job.service.wait(id), options(lifetime.signal));
+      if (info.id !== id || info.metadata?.sessionID !== session.id) throw invalid();
+      if (info.status === "exited" && Number.isSafeInteger(info.exit) && info.exit >= 0 && info.exit <= 255) {
+        exitCode = info.exit; state = exitCode === 0 ? "completed" : "failed";
+      } else if (info.status === "killed") state = "cancelled";
+      else if (info.status === "timeout") state = "failed";
+      // Read only the finished native shell's bounded, already redacted
+      // stream. A failure to obtain output is not a different exit status.
+      if (config.projectShell && !config.applicationDiagnostics) {
+        const out = await Effect.runPromise(job.service.output(id,{cursor:0,limit:2048}),options(lifetime.signal));
+        if (typeof out.output === "string" && out.output) {
+          preview = projectShellPreview({content:[{type:"text",text:out.output}],
+            metadata:{truncated:out.truncated || out.cursor < out.size}});
+        }
+      }
+    } catch { /* An unobserved exit must never be reported as success. */ }
+    runningJobIds.delete(id);
+    await emit({type:"backgroundResult",sessionId:session.id,id,state,...(exitCode !== undefined && {exitCode}),...preview});
+  })().catch(fail);
+}
+async function stopShellJob(row) {
+  if (!hasKeys(row,["type","sessionId","id"]) || row.sessionId !== session.id || !jobID(row.id)) throw invalid();
+  const job = ownedJobs.get(row.id);
+  let stopped = false;
+  if (job && runningJobIds.has(row.id)) {
+    try {
+      const current = await Effect.runPromise(job.service.get(row.id),options(lifetime.signal));
+      if (current.id === row.id && current.metadata?.sessionID === session.id && current.status === "running") {
+        await Effect.runPromise(job.service.stop(row.id, "killed"), options(lifetime.signal));
+        stopped = true;
+      }
+    } catch { /* No command or process identifier is provided by the renderer. */ }
+  }
+  await emit({type:"backgroundStop",sessionId:session.id,id:row.id,stopped});
+}
+
 const provider = "goga", modelURL = "https://model.goga.invalid/v1/responses";
+const chatModelURL = "https://model.goga.invalid/v1/chat/completions";
+const modelImageBodyLimit = 32 * 1024 * 1024; // Match Main nativeImageRequestLimit.
 const exaURL = "https://mcp.exa.ai/mcp", logicalRoot = "/lab/project";
 const frameLimit = 3 * 1024 * 1024, bodyLimit = 2 * 1024 * 1024;
 const responseLimit = 12 * 1024 * 1024, textLimit = 120_000;
@@ -168,6 +237,7 @@ function projectShellOverride({ env, secrets }, planShell, demoEnv) {
     ...service,
     create(input, before) {
       if (!input.toolCall) return service.create(input, before);
+      boundShell = service;
       const target = input.environment;
       if (!target?.hostsServer) return Effect.die(invalid());
       const spawner = ChildProcessSpawner.make(command => {
@@ -205,7 +275,15 @@ function projectShellOverride({ env, secrets }, planShell, demoEnv) {
           });
         }));
       });
-      return service.create({ ...input, environment: { ...target, spawner } }, before);
+      // Stock Shell.prepare resolves relative and ~ paths before it asks for
+      // consent. Observe that exact SDK invocation, not an inferred host path.
+      const key = join(input.toolCall.assistantMessageID, input.toolCall.callID);
+      return service.create({ ...input, environment: { ...target, spawner } }, invocation =>
+        Effect.gen(function* () {
+          shellReviews.set(key,invocation);
+          try { if (before) yield* before(invocation); }
+          finally { shellReviews.delete(key); }
+        }));
     },
   });
   return node.replace(node.mapLayer(layer => layer.pipe(Layer.flatMap(context =>
@@ -281,6 +359,24 @@ function directToolCatalog({ skills, questions, plan, exa, web, applicationDiagn
     },
   };
 }
+
+// Desktop publishes the same stock Patch editor regardless of backend. The
+// SDK's model hint hides it for non-GPT names in favour of edit/write. Remove
+// only that presentation hint; never replace definitions, permission rules,
+// callbacks, or the Plan/diagnostics catalog.
+const commonDirectToolRegistry = EmbeddedTool.node.replace(EmbeddedTool.node.mapLayer(layer =>
+  layer.pipe(Layer.flatMap(context => {
+    const service = Context.get(context, EmbeddedTool.Service);
+    return Layer.succeed(EmbeddedTool.Service, {
+      ...service,
+      snapshot(permissions, options) {
+        if (!options?.tools?.hidden?.has("patch")) return service.snapshot(permissions, options);
+        const hidden = new Set(options.tools.hidden);
+        hidden.delete("patch");
+        return service.snapshot(permissions, { ...options, tools: { ...options.tools, hidden } });
+      },
+    });
+  }))));
 
 function directInteractionInstructions({ questions, plan, planShell, auto, skills, projectShell, applicationDiagnostics, demo }) {
   const base = `You are the Goga Desktop assistant. Help with the user's task in the
@@ -400,7 +496,9 @@ function interactionPolicy(input) {
 
 function emit(row) {
   const frame = JSON.stringify(row) + "\n";
-  if (Buffer.byteLength(frame) > frameLimit) throw invalid();
+  const largeModelPost = config?.direct && row.type === "fetch" && row.method === "POST" &&
+    row.url === (config.modelProtocol === "chat-completions" ? chatModelURL : modelURL);
+  if (Buffer.byteLength(frame) > (largeModelPost ? modelImageBodyLimit + frameLimit : frameLimit)) throw invalid();
   const next = writeTail.then(() => new Promise((resolve, reject) => {
     process.stdout.write(frame, (error) => error ? reject(error) : resolve());
   }));
@@ -484,14 +582,18 @@ function sameModel(model, expected) {
 }
 function toolConfig(input, shell, search) {
   const allFiles = input.direct || input.workspaceTools;
+  // Always surface the stock permission to Main on ordinary direct turns:
+  // the mode may change during a tool call. Main alone may grant it once.
+  const inspection = input.direct && !input.plan ? "ask" : "allow";
   const exact = !allFiles && input.selectedFile ? [input.selectedFile, workspace + "/" + input.selectedFile] : [];
   const rule = (action, resource, effect) => ({ action, resource, effect });
   return {
     model: provider + "/" + input.model, enabled_providers: [provider],
     providers: { [provider]: {
-      name: "Goga Desktop", package: "@opencode/ai/providers/openai-compatible/responses",
+      name: "Goga Desktop", package: input.modelProtocol === "chat-completions"
+        ? "@opencode/ai/providers/openai-compatible" : "@opencode/ai/providers/openai-compatible/responses",
       settings: { baseURL: "https://model.goga.invalid/v1", apiKey: "go-through-desktop", encoding: "none" },
-      models: { [input.model]: { name: input.model, capabilities: { tools: true, input: ["text"], output: ["text"] },
+      models: { [input.model]: { name: input.model, capabilities: { tools: true, input: input.direct ? ["text","image"] : ["text"], output: ["text"] },
         limit: { context: input.contextWindowTokens ?? 32_768, output: 4_096 } } },
     } },
     websearch: input.exa ? { provider: "exa" } : false, ...(shell && { shell }),
@@ -503,16 +605,16 @@ function toolConfig(input, shell, search) {
         // excludes Code Mode from discovery in a new model context.
         rule("execute", "*", "deny"),
         rule("skill", "*", "deny"),
-        ...(input.skills ?? []).map(entry => rule("skill",entry.id,"allow")),
+        ...(input.skills ?? []).map(entry => rule("skill",entry.id,inspection)),
       ] : [rule("*", "*", "deny")]),
       ...(input.exa ? [rule("websearch", "*", "ask")] : []),
       ...(input.web ? [rule("webfetch", "*", "ask")] : []), ...(shell ? [rule("shell", "*", "ask")] : []),
-      ...(allFiles ? [rule("read", "*", "allow")] : []),
+      ...(allFiles ? [rule("read", "*", inspection)] : []),
       ...(allFiles && !input.plan ? [rule("edit", "*", "ask")] : []),
       ...(input.direct && input.plan ? [rule("edit", "*", "deny")] : []),
       ...(input.direct && input.plan && !input.planShell ? [rule("shell", "*", "deny")] : []),
-      ...(input.questions ? [rule("question", "*", "allow")] : []),
-      ...(search ? [rule("glob", "*", "allow"), rule("grep", "*", "allow")] : []),
+      ...(input.questions ? [rule("question", "*", inspection)] : []),
+      ...(search ? [rule("glob", "*", inspection), rule("grep", "*", inspection)] : []),
       ...(input.plan ? [] : exact.map(name => rule("edit", name, "ask"))),
       ...exact.map(name => rule("read", name, "allow")),
     ],
@@ -544,10 +646,11 @@ async function createDirectSdk({ plugins, ...options }, shell, skills, projectSh
   const close = () => Effect.runPromise(Scope.close(scope, Exit.void));
   let sdk;
   try {
-    const shellEnvironment = projectShell ?? ((planShell || demoEnv)
+    const shellEnvironment = projectShell ?? ((shell || planShell || demoEnv)
       ? { env: { PATH: process.env.PATH ?? "/usr/bin:/bin:/usr/sbin:/sbin" }, secrets: [] } : undefined);
     const overrides = [
-      ...(shell ? [noPersistentShell] : []),
+      commonDirectToolRegistry,
+      ...(shell ? [directShellJobs] : []),
       ...(shellEnvironment ? [projectShellOverride(shellEnvironment,planShell,demoEnv)] : []),
       // Embed's plain config does not propagate system/global exclusion.
       ...(skills ? [EmbeddedConfig.node.replace(EmbeddedConfig.configured({
@@ -599,8 +702,10 @@ async function quiet(signal = lifetime.signal) {
     throw invalid();
 }
 async function start(input) {
-  if (started || !hasKeys(input, ["type", "model", "resumeSessionId", "selectedFile", "workspaceTools", "questions", "plan", "planShell", "pipelineInfo", "contextWindowTokens", "shell", "exa", "web", "direct", "auto", "skills", "projectShell", "applicationDiagnostics", "demo"]) ||
-      typeof input.model !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(input.model) ||
+  if (started || !hasKeys(input, ["type", "model", "resumeSessionId", "selectedFile", "workspaceTools", "questions", "plan", "planShell", "pipelineInfo", "contextWindowTokens", "shell", "exa", "web", "direct", "auto", "skills", "projectShell", "applicationDiagnostics", "demo", "modelProtocol"]) ||
+      (input.modelProtocol !== undefined && (input.modelProtocol !== "chat-completions" || input.direct !== true)) ||
+      typeof input.model !== "string" || !(input.direct
+        ? /^[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,180}$/ : /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/).test(input.model) ||
       [input.shell, input.exa, input.web].some(v => typeof v !== "boolean") ||
       (input.planShell !== undefined && (input.planShell !== true || !input.direct || !input.plan ||
         !input.shell || input.applicationDiagnostics)) ||
@@ -705,7 +810,7 @@ async function start(input) {
 
 function allowedFetch(req) {
   if (!turn || turn.park || turn.stopping || turn.abort.signal.aborted || closing || failed) return false;
-  if (req.url === modelURL) return req.method === "POST";
+  if (req.url === (config.modelProtocol === "chat-completions" ? chatModelURL : modelURL)) return req.method === "POST";
   if (req.url === exaURL) return config.exa && req.method === "POST";
   if (!config.web || req.method !== "GET") return false;
   const url = new URL(req.url);
@@ -721,6 +826,10 @@ async function brokerFetch(input, init) {
   if (contentType !== undefined && !/^[\x20-\x7e]{1,160}$/.test(contentType)) throw invalid();
   let body;
   if (req.body) {
+    // Only Main can admit the raster parts. Transport the complete model frame
+    // without widening any search request, tool update or permission frame.
+    const limit = config.direct && req.url === (config.modelProtocol === "chat-completions" ? chatModelURL : modelURL)
+      ? modelImageBodyLimit : bodyLimit;
     const reader = req.body.getReader();
     const chunks = [];
     let size = 0;
@@ -730,7 +839,7 @@ async function brokerFetch(input, init) {
         const chunk = await reader.read();
         if (chunk.done) break;
         size += chunk.value.byteLength;
-        if (size > bodyLimit) throw invalid();
+        if (size > limit) throw invalid();
         chunks.push(Buffer.from(chunk.value));
       }
     } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
@@ -792,6 +901,25 @@ function fetchFrame(row) {
 }
 
 const join = (messageID, id) => JSON.stringify([messageID, id]);
+// Only the reviewed, project-environment shell supplies this projection. Its
+// stdout/stderr streams have already been filtered before the SDK sees them.
+// Prefer its terminal event, never sample a later command or parse model text.
+function projectShellPreview(event) {
+  const parts = Array.isArray(event.content) ? event.content : [];
+  let text = "", truncated = event.metadata?.truncated === true;
+  for (const part of parts) {
+    if (part?.type !== "text" || typeof part.text !== "string" || !part.text) continue;
+    if (text) text += "\n";
+    text += part.text.slice(0, 2049);
+    if (text.length > 2048) { truncated = true; break; }
+  }
+  const data = Buffer.from(text);
+  if (data.length > 2048) truncated = true;
+  return {
+    ...(text && { output: new TextDecoder("utf-8").decode(data.subarray(0,2048),{stream:true}) }),
+    ...(truncated && {truncated:true}),
+  };
+}
 function notice(update) { return emit({ type: "update", notice: { sessionId: session.id, update } }); }
 const planCommandKey = ({ workdir, command }) => join(workdir, command.trim());
 const planRejection = "The user rejected this diagnostic command. Do not repeat it or work around the rejection. Continue independent investigation when possible.";
@@ -810,15 +938,26 @@ function directPermission(row, { name, input }) {
     return { kind: "edit", title: name, rawInput: { stock: "edit", paths: [...row.resources], diff } };
   }
   if (row.action === "shell" && name === "shell" && config.shell && (!config.plan || config.planShell) &&
-      bytes(input.command, 16_384) && (input.workdir === undefined || bytes(input.workdir, 4096)) &&
-      (input.background === undefined || input.background === false)) {
-    const rawInput = { stock: "exec", command: input.command, workdir: input.workdir ?? workspace };
+      hasKeys(input, ["command","workdir","timeout","background"]) && bytes(input.command, bodyLimit) &&
+      (input.workdir === undefined || bytes(input.workdir, 4096)) &&
+      (input.timeout === undefined || (Number.isSafeInteger(input.timeout) && input.timeout >= 0)) &&
+      (input.background === undefined || typeof input.background === "boolean")) {
+    const exact = shellReviews.get(join(row.source?.messageID,row.source?.id));
+    if (exact?.command !== input.command || !bytes(exact.cwd,4096) || !path.isAbsolute(exact.cwd)) return;
+    const rawInput = { stock: "exec", command: exact.command, workdir: exact.cwd,
+      ...(input.timeout !== undefined && { timeout: input.timeout }),
+      ...(input.background !== undefined && { background: input.background }) };
     if (config.planShell && turn?.declinedPlanCommands.has(planCommandKey(rawInput))) return;
     return { kind: "execute", title: "shell", rawInput };
   }
 }
 async function qualified(row, tool) {
   if (!Array.isArray(row.resources) || !row.resources.length || !object(tool.input)) return;
+  if (config.direct && !config.plan && tool.name === row.action &&
+      ["read", "glob", "grep", "skill", "question"].includes(tool.name)) {
+    const kind = tool.name === "read" ? "read" : ["glob","grep"].includes(tool.name) ? "search" : "other";
+    return {kind, title:tool.name, rawInput:{stock:"inspect",name:tool.name,args:tool.input}};
+  }
   if (config.direct && ["edit", "shell"].includes(row.action)) return directPermission(row, tool);
   const { input, name } = tool;
   const workdir = input.workdir;
@@ -926,9 +1065,10 @@ async function permission(t, data) {
       // return a failed tool result without executing anything.
       const repeatDeclined = config.planShell && data.action === "shell" && tool?.name === "shell" &&
         typeof tool.input?.command === "string" &&
-        t.declinedPlanCommands.has(planCommandKey({ command: tool.input.command, workdir: tool.input.workdir ?? workspace }));
+        t.declinedPlanCommands.has(planCommandKey({ command: tool.input.command,
+          workdir: shellReviews.get(key)?.cwd ?? tool.input.workdir ?? workspace }));
       await sdk.permission.reply({ sessionID: session.id, requestID: data.id,
-        decision: "reject", message: repeatDeclined ? planRejection : unavailableFeedback(tool?.name),
+        decision: "reject", message: repeatDeclined ? planRejection : unavailableFeedback(tool?.name, tool?.input),
       }, options(t.abort.signal));
     }
     return;
@@ -945,11 +1085,11 @@ async function permission(t, data) {
     ],
   } });
 }
-function unavailableFeedback(tool) {
+function unavailableFeedback(tool, input) {
   if (config.direct && (tool === "shell" || ["patch", "edit", "write"].includes(tool))) {
     const message = tool === "shell" ? config.plan && !config.planShell
       ? "Protected Bash is not available for this Plan workspace."
-      : "Desktop could not present this command for review. Use a foreground command."
+      : "Desktop could not present this exact command for review."
       : config.plan ? "Plan permits investigation, not creating or changing files."
       : "Desktop could not present the stock change for review. If its preview is too large, split it into reviewable changes.";
     return "Desktop did not run this tool. " + message + " Do not retry the same unavailable operation.";
@@ -963,7 +1103,9 @@ function unavailableFeedback(tool) {
     : tool === "patch" ? config.workspaceTools
       ? "Desktop can create or update one eligible workspace file after approval. The directory must already exist, and the saved file must match the reviewed version."
       : "Desktop can only patch the selected saved file after approval."
-    : tool === "webfetch" ? "Desktop can only open an approved public link returned by the current Exa search."
+    : tool === "webfetch" ? config.direct
+      ? "WebFetch requires review of the exact public HTTPS URL before Desktop reads it."
+      : "Desktop can only open an approved public link returned by the current Exa search."
     : "This tool request is outside the capabilities Desktop can approve.";
   return "Desktop did not run this tool. " + detail +
     " Do not retry the same unavailable operation. Continue without it when possible; if authoring, present the proposal in chat without claiming it was saved or applied.";
@@ -987,12 +1129,14 @@ async function decision(row) {
   const declinePlan = config.planShell && ballot.prompt.rawInput.stock === "exec" && !row.allow && !corrected;
   if (declinePlan) t.declinedPlanCommands.add(planCommandKey(ballot.prompt.rawInput));
   else if (!row.allow && !corrected) t.rejected = true;
+  const permitted = Boolean(renewed && JSON.stringify(renewed) === JSON.stringify(ballot.prompt));
+  if (permitted) ballot.tool.activated = true;
   await sdk.permission.reply({ sessionID: session.id, requestID: row.id,
-    decision: renewed && JSON.stringify(renewed) === JSON.stringify(ballot.prompt) ? "once" : "reject",
+    decision: permitted ? "once" : "reject",
     // A bare Reject leaves this SDK session suspended and liable to automatic
     // restart. Use the stock rejection with feedback in direct mode so the
     // rejected call fails and the same session can settle without a replay.
-    ...(corrected ? { message: unavailableFeedback(ballot.tool.name) }
+    ...(corrected ? { message: unavailableFeedback(ballot.tool.name, ballot.tool.input) }
       : declinePlan ? { message: planRejection }
       : config.direct && !row.allow ? { message: "The user rejected this action. Do not repeat it or work around the rejection." }
       : {}),
@@ -1001,7 +1145,7 @@ async function decision(row) {
 
 function stockQuestion(t, form) {
   if (!config.questions || !formId(form.id) || t.park || t.rejected ||
-      t.pending.size || [...t.activeTools.values()].some(tool => tool.reviewed) ||
+      t.pending.size || [...t.activeTools.values()].some(tool => tool.reviewed && tool.name !== "question") ||
       !hasKeys(form, ["id","sessionID","title","metadata","fields"]) ||
       !hasKeys(form.metadata, ["kind","tool"]) || form.metadata.kind !== "question" ||
       !hasKeys(form.metadata.tool, ["messageID","id"]) ||
@@ -1074,10 +1218,10 @@ function workspaceToolArgument(name, input) {
   if (typeof value !== "string" || !value.trim() || /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value)) return;
   if (name === "read") {
     // Virtual SDK locations (e.g. skill://) are not workspace paths.
-    if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(value) || value.length>4096 || value.includes("\\") ||
+        path.normalize(value)!==value || value.split("/").some(p=>p===".." || p.normalize("NFKC").toLowerCase()===".git")) return;
     const relative = path.relative(workspace, path.resolve(workspace, value));
-    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) return;
-    value = relative || ".";
+    value = relative === ".." || relative.startsWith(".." + path.sep) ? "…/" + path.basename(value) : relative || ".";
   }
   if (value.length <= 512) return value;
 }
@@ -1129,6 +1273,12 @@ async function collect(t) {
       if (next.done) throw invalid();
       const e = next.value, d = e?.data, type = e?.type;
       if ((type === "form.created" ? d?.form?.sessionID : d?.sessionID) !== session.id) continue;
+      if (type === "session.inbox.delivered" && t.steers.has(d.inboxID)) {
+        const item=t.steers.get(d.inboxID);
+        item.delivered=true;
+        await emit({type:"steered",sessionId:session.id,id:item.id,status:"accepted"});
+        continue;
+      }
       if (type === "session.inbox.delivered" && d.inboxID === t.inputId) {
         t.delivered = true;
         continue;
@@ -1180,13 +1330,13 @@ async function collect(t) {
         const tool = t.activeTools.get(key);
         if (!tool || tool.input !== undefined || !object(d.input)) throw invalid();
         tool.input = d.input;
-        if (!t.stopping && d.executed === false && tool.name === "skill" && hasKeys(d.input, ["id"]) &&
+        if (!t.stopping && d.executed === false && !(config.direct && !config.plan) && tool.name === "skill" && hasKeys(d.input, ["id"]) &&
             Object.hasOwn(d.input, "id") && config.skills?.some(skill => skill.id === d.input.id)) {
           tool.skillId = d.input.id;
           await emit({ type: "skillActivity", sessionId: session.id, callId: d.id,
             skillId: tool.skillId, state: "running" });
         }
-        if (!t.stopping && d.executed === false && config.direct && !config.applicationDiagnostics &&
+        if (!t.stopping && d.executed === false && config.direct && config.plan && !config.applicationDiagnostics &&
             workspaceToolNames.has(tool.name)) {
           const argument = workspaceToolArgument(tool.name, d.input);
           tool.workspaceActivity = true;
@@ -1205,7 +1355,7 @@ async function collect(t) {
           if (tool.workspaceActivity && d.executed === false)
             await emit({ type: "workspaceActivity", sessionId: session.id, callId: d.id,
               name: tool.name, state: type === "session.tool.success" ? "completed" : "failed" });
-          else if (!tool.workspaceActivity)
+          else if (!tool.workspaceActivity && (!config.direct || config.plan))
             await emit({ type: "workspaceRead", sessionId: session.id });
         }
         if (type === "session.tool.failed")
@@ -1213,17 +1363,63 @@ async function collect(t) {
         // Cancellation is a turn outcome, not an ACP tool status. Do not
         // turn an interrupted, possibly unobserved operation into a receipt.
         if (!tool?.reviewed || t.stopping) continue;
+        if (config.direct && type === "session.tool.success" && tool.name === "shell" && d.metadata?.status === "running") {
+          if (!tool.activated) throw invalid();
+          await observeShellJob(d.id, d.metadata.shellID);
+          continue;
+        }
         const exit = d.metadata?.exit;
         const failedStatus = type !== "session.tool.success" || (tool.name === "shell" && exit !== 0);
         // The bound SDK event carries the same ID as the permission request.
         await notice({ sessionUpdate: "tool_call_update", toolCallId: d.id,
           status: failedStatus ? "failed" : "completed",
           ...(tool.name === "shell" && Number.isInteger(exit) && exit >= 0 && exit <= 255
-            ? { rawOutput: { metadata: { exit } } } : {}),
+            ? { rawOutput: { metadata: { exit }, ...(config.direct && config.projectShell && !config.applicationDiagnostics &&
+              type === "session.tool.success" ? projectShellPreview(d) : {}) } } : {}),
         });
       }
     }
   } finally { await events.return?.(); }
+}
+// The stock SDK consumes "steer" items between model steps. With resume:false
+// a late input cannot wake an idle session or start a second execution.
+async function steer(input) {
+  if (!hasKeys(input,["type","sessionId","id","content"]) || input.sessionId!==session.id ||
+      !strictId(input.id) || !Array.isArray(input.content) || !input.content.length ||
+      input.content.length>(config.direct ? 18 : 2) ||
+      !input.content.every(p=>hasKeys(p,["type","text"]) && p.type==="text" && bytes(p.text,textLimit))) throw invalid();
+  const text=input.content.map(p=>p.text).join("\n\n");
+  if (!text.trim() || !bytes(text,config.direct ? 240_000 : textLimit)) throw invalid();
+  const t=turn, reply=status=>emit({type:"steered",sessionId:session.id,id:input.id,status});
+  if (!t || t.closingSteers || t.stopping || t.park) return reply("idle");
+  const inboxID="msg_"+randomUUID().replaceAll("-","");
+  const item={id:input.id,delivered:false};
+  t.steers.set(inboxID,item);
+  item.admission=(async()=>{
+    await t.initial;
+    if (!t.accepted || t.closingSteers || t.stopping || t.park) {
+      t.steers.delete(inboxID); await reply("idle"); return;
+    }
+    const admitted=await sdk.sessions.prompt({sessionID:session.id,id:inboxID,text,delivery:"steer",resume:false},options(t.abort.signal));
+    if (admitted.id!==inboxID || admitted.sessionID!==session.id) throw invalid();
+    // Admission into the native inbox is observable during an in-flight LLM
+    // request. Delivery is a separate SDK event at the next step boundary.
+    if (!item.delivered) await reply("admitted");
+  })();
+  await item.admission;
+}
+async function closeSteers(t) {
+  t.closingSteers=true;
+  await Promise.all([...t.steers.values()].map(item=>item.admission));
+  const pending=[...t.steers].filter(([,item])=>!item.delivered);
+  if(!pending.length) return;
+  const opts=options(t.abort.signal);
+  const inbox=await sdk.sessions.inbox.list({sessionID:session.id},opts);
+  for(const [inboxID,item] of pending) {
+    const found=inbox.some(row=>row.id===inboxID);
+    if(found) await sdk.sessions.inbox.cancel({sessionID:session.id,inboxID},opts);
+    await emit({type:"steered",sessionId:session.id,id:item.id,status:found?"idle":"unknown"});
+  }
 }
 async function prompt(input) {
   if (!ready || closing || turn || !hasKeys(input, ["type", "content"]) || !Array.isArray(input.content) ||
@@ -1238,6 +1434,8 @@ async function prompt(input) {
     declinedPlanCommands: new Set(),
     delivered: false, stopping: false,
   };
+  t.steers=new Map();
+  t.initial=new Promise(resolve=>{t.startedSteers=resolve;});
   const subscribed = new Promise(resolve => { t.subscribed = resolve; });
   turn = t;
   const events = collect(t);
@@ -1248,9 +1446,10 @@ async function prompt(input) {
     if (!t.stopping) {
       const asked = await sdk.sessions.prompt({ sessionID: session.id, id: t.inputId, text }, options(t.abort.signal));
       if (asked.id !== t.inputId || asked.sessionID !== session.id) throw invalid();
-      t.accepted = true;
+      t.accepted = true; t.startedSteers();
       if (t.stopping || t.park) await stopTurn(t);
       const terminal = await events;
+      await closeSteers(t);
       await sdk.experimental.session.wait({ sessionID: session.id }, options(t.abort.signal));
       await quiet(t.abort.signal);
       refusal = (t.rejected === true || (!t.park && t.declinedPlanCommands.size > 0)) &&
@@ -1262,6 +1461,7 @@ async function prompt(input) {
       } else if (terminal !== "session.execution.succeeded" && !t.stopping && !refusal) throw invalid();
     }
   } finally {
+    t.closingSteers=true; t.startedSteers();
     t.abort.abort();
     if (turn === t) turn = undefined;
     await events.catch(() => {});
@@ -1293,6 +1493,27 @@ async function checkpoint() {
   if (!ready || closing || turn || pendingFetch.size) throw invalid();
   closing = true;
   await quiet();
+  // A live shell stays owned by this process after the model has finished.
+  // Snapshot the settled conversation without giving the *next* SDK worker
+  // any live job recovery authority. Do not change the active DB.
+  if (ownedJobs.size) {
+    await (await openOwnedFile(database,maxDbBytes)).close();
+    const target = database + ".conversation";
+    await absent(target);
+    const source = new Database(database,{readonly:true});
+    try { source.query("VACUUM INTO ?").run(target); } finally { source.close(); }
+    await chmod(target,0o600);
+    const copy = new Database(target,{create:false,readwrite:true});
+    try {
+      copy.exec("PRAGMA secure_delete=ON");
+      const drop = copy.query("DELETE FROM job WHERE id=? AND session_id=? AND kind='shell'");
+      for (const id of ownedJobs.keys()) drop.run(id,session.id);
+      copy.exec("VACUUM");
+    } finally { copy.close(); }
+    await settledDatabase(target,session.id,workspace,config.model);
+    await emit({type:"checkpointed",background:true});
+    return;
+  }
   await sdk.close();
   sdk = undefined;
   await (await openOwnedFile(database, maxDbBytes)).close();
@@ -1327,6 +1548,8 @@ function dispatch(row) {
   if (!object(row) || typeof row.type !== "string" || failed) throw invalid();
   if (row.type === "start") { void guarded(() => start(row)); return; }
   if (["fetchHead", "fetchChunk", "fetchEnd", "fetchError"].includes(row.type)) { fetchFrame(row); return; }
+  if (ready && config?.direct && row.type === "stopBackground") { void guarded(() => stopShellJob(row)); return; }
+  if (ready && row.type === "steer") { void guarded(()=>steer(row)); return; }
   if (!ready || closing) throw invalid();
   if (row.type === "prompt") void guarded(() => prompt(row));
   else if (row.type === "decision") void guarded(() => decision(row));
