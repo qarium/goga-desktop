@@ -17,7 +17,7 @@ export async function exerciseDiagramScreenshot({assistant,open,imageTemp,questi
     {id:"toolu_capture_"+uid,name:"Read",input:{file_path:file}}];
   const before=demo.attaches(),chat=await open(),token=randomUUID();
   Object.assign(record,{bashStarts:0,readStarts:0,imagesReceived:0,manualDecisions:0});
-  let final,done=false,fault,hasDiagram=false;
+  let final,done=false,fault,hasDiagram=false,phase="first foreground model request";
   install({async respond(packet,foreground){
     try{
       if(!foreground || !packet.messages.some(m=>typeof m.content==="string"?m.content.includes(request):
@@ -26,12 +26,12 @@ export async function exerciseDiagramScreenshot({assistant,open,imageTemp,questi
       const results=packet.messages.flatMap(m=>Array.isArray(m.content)?m.content:[])
         .filter(b=>b.type==="tool_result"&&steps.some(s=>s.id===b.tool_use_id));
       assert.deepEqual(results.map(b=>b.tool_use_id),steps.slice(0,results.length).map(s=>s.id));
-      if(!results.length){assert.equal(++record.bashStarts,1,"Replayed native render");return reply(packet,steps[0]);}
+      if(!results.length){assert.equal(++record.bashStarts,1,"Replayed native render");phase="native Bash result";return reply(packet,steps[0]);}
       assert.ok(!results[0].is_error,"Rendering failed: "+String(Array.isArray(results[0].content)?results[0].content.find(c=>c.type==="text")?.text:results[0].content).slice(-420));
       assert.ok(JSON.stringify(results[0].content).includes("Rendered postmortems agenda"));
       assert.equal(demo.attaches()-before,1);
-      await demo.assertDiagram(shot.title);hasDiagram=true;record.liveDiagram=true;
-      if(results.length===1){assert.equal(++record.readStarts,1,"Replayed native screenshot Read");return reply(packet,steps[1]);}
+      phase="diagram tab on original browser";await demo.assertDiagram(shot.title);hasDiagram=true;record.liveDiagram=true;
+      if(results.length===1){assert.equal(++record.readStarts,1,"Replayed native screenshot Read");phase="native Read result";return reply(packet,steps[1]);}
       assert.ok(!results[1].is_error,"Native screenshot Read failed");
       const media=Array.isArray(results[1].content)?results[1].content.filter(c=>c.type==="image"):[];
       assert.equal(media.length,1);assert.equal(++record.imagesReceived,1);
@@ -42,14 +42,17 @@ export async function exerciseDiagramScreenshot({assistant,open,imageTemp,questi
       assert.equal(proof,shot.verify("image/png",await readFile(file)),"Model saw a different screenshot");
       record.visualProof=true;
       final="Postmortems agenda displayed and checked: Collect messages → Incident cards → Compose message. Image proof: "+proof;
-      return reply(packet,undefined,final);
+      phase="persist final answer";return reply(packet,undefined,final);
     }catch(e){fault??=e;return Response.json({type:"error",error:{type:"api_error",message:"Synthetic assertion"}},{status:400});}
   }});
   const send=assistant.send(chat.handle,chat.generation,{question:request,intent:"screen.help",operationMode:"auto",attachments:[]},token)
     .then(value=>({value}),err=>({err})).finally(()=>done=true);
   try{
     const handled=new Set(),expires=Date.now()+90000;
-    while(!done){assert.ok(Date.now()<expires,"Diagram turn timed out");if(fault)throw fault;
+    while(!done){if(fault)throw fault;
+      assert.ok(Date.now()<expires,"Diagram turn timed out waiting for "+phase+
+        " (Bash="+record.bashStarts+", CDP attaches="+(demo.attaches()-before)+", Read="+record.readStarts+
+        ", model images="+record.imagesReceived+")");
       const cards=await assistant.permissions(chat.handle,chat.generation);
       for(const card of cards){
         if(handled.has(card.id))continue;

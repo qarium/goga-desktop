@@ -317,7 +317,11 @@ jobs:
           node scripts/smoke-demo.mjs --embedded --claude-app "$APP" || failed=1
           mkdir "$RUNNER_TEMP/opencode-bash"
           for provider in chatgpt codex-api codex-local codex-custom qwen-api qwen-local opencode-api opencode-local; do
-            node scripts/smoke-opencode-chatgpt.mjs "$APP" "$provider" > "$RUNNER_TEMP/opencode-bash/$provider.json" || failed=1
+            node scripts/smoke-opencode-chatgpt.mjs "$APP" "$provider" > "$RUNNER_TEMP/opencode-bash/$provider.json" || {
+              code=$?
+              echo "::error title=Packaged OpenCode verification failed::stage=foreground-contract provider=$provider exit=$code"
+              failed=1
+            }
           done
           exit "$failed"
       - name: Require fresh decisions and process results on every selectable connection

@@ -4,9 +4,9 @@ const execute = runSmokeCommand;
 /** A monotonic total deadline. Callers reserve a separate finite cleanup budget. */
 export function smokeBudget(
   milliseconds,
-  { now = () => performance.now(), run = execute } = {},
+  { now = () => performance.now(), run = execute, maxCommandMs = 90_000 } = {},
 ) {
-  if (!Number.isFinite(milliseconds) || milliseconds <= 0)
+  if (![milliseconds, maxCommandMs].every(ms => Number.isFinite(ms) && ms > 0))
     throw Error("Invalid smoke budget");
   const deadline = now() + milliseconds;
   const check = () => {
@@ -20,7 +20,7 @@ export function smokeBudget(
     async run(file, args, options = {}) {
       const result = await run(file, args, {
         ...options,
-        timeout: Math.min(options.timeout ?? 90000, 90000, check()),
+        timeout: Math.min(options.timeout ?? 90_000, maxCommandMs, check()),
       });
       check();
       return result;

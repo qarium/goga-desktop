@@ -58,11 +58,15 @@ jobs:
         include:
           - arch: arm64
             runner: macos-15
+            buildMinutes: 60
+            verifyMinutes: 33
           - arch: x64
             runner: macos-15-intel
+            buildMinutes: 40
+            verifyMinutes: 10
     runs-on: ${{ matrix.runner }}
     # Cold packaging builds gopls; both released backends then exercise F12 from the mounted DMG.
-    timeout-minutes: 40
+    timeout-minutes: ${{ matrix.buildMinutes }}
     env:
       EXPECTED_ARCH: ${{ matrix.arch }}
       GOGA_RELEASE_REPORT_DIR: ${{ github.workspace }}/work/release-report
@@ -140,7 +144,7 @@ jobs:
           node scripts/verify-dmg.mjs "release/Goga-Desktop-$VERSION-$EXPECTED_ARCH.dmg" "$EXPECTED_ARCH" --ui
           mkdir -p work/release-artifact
           cp "release/Goga-Desktop-$VERSION-$EXPECTED_ARCH.dmg" work/release-artifact/
-        timeout-minutes: 10
+        timeout-minutes: ${{ matrix.verifyMinutes }}
       - name: Upload release diagnostics
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

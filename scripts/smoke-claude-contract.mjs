@@ -263,13 +263,11 @@ exec docker "$@"\n`, { mode: 0o500 });
     return fromModel(dest,options);
   };
   const children=fixtureProcesses(root);
-  let assistant,demo;
   try {
-    if(!backgroundAuth) demo=await startClaudeDemo({root,...paths});
-    const makeAssistant=()=>createDesktopAssistant({
+    const makeAssistant=(demo, routeState)=>createDesktopAssistant({
     ...paths, home, userData: data, packaged: true, privateRuntimeRoot: privateRoot, service,
     ...(demo && {demoAccess:async scope=>{
-      assert.deepEqual(scope,current.selected,"Wrong workspace requested the demonstration");
+      assert.deepEqual(scope,routeState.selected,"Wrong workspace requested the demonstration");
       return demo.access();
     }}),
     crypto: { seal: value => Buffer.from(value).toString("base64"), open: value => Buffer.from(value, "base64").toString() },
@@ -283,24 +281,29 @@ exec docker "$@"\n`, { mode: 0o500 });
       },
     },
     observeClaudeSession: record => {
-      assert.equal(record.auth,current.auth,"Wrong native Claude connection label");
+      assert.equal(record.auth,routeState.auth,"Wrong native Claude connection label");
       assert.ok(record.nativeTools?.every(safeName) ?? true);
       assert.ok(record.desktopTools.every(safeName));
       assert.ok(record.mcpServers.every(safeName));
-      current.session = record;
-      current.phase = "acknowledged session";
+      routeState.session = record;
+      routeState.phase = "acknowledged session";
       if (record.auth === "claude-account") model.assertRouted(); // fail closed before session/prompt
     },
     customUpstream:fromModel, upstream:fromModel,
     });
     for (const auth of routes) {
-      assistant??=await makeAssistant();
       const {ref:selected,cwd} = await openTopic(auth);
       const start = daemon.count();
-      const turn = createClaudeTurn({cwd, project,authCanary,demo,dockerMarker:daemon.dockerMarker, connections:()=>daemon.count()-start,lastReply:daemon.lastReply});
       const jobs=backgroundAuth?nativeBackgroundFixture(cwd,{secret:backgroundSecret}):undefined;
-      current = {auth,selected,phase:"save connection",responses:[],turn,jobs};
+      current = {auth,selected,phase:"prepare route",responses:[],jobs};
+      let assistant,demo,turn;
       try {
+        // Each route runs in a different topic. A hung CDP client must fail
+        // that route, not retain the show/lease or an ACP session of the next.
+        if(!backgroundAuth) demo=await startClaudeDemo({root,...paths});
+        assistant=await makeAssistant(demo,current);
+        turn = current.turn = createClaudeTurn({cwd, project,authCanary,demo,dockerMarker:daemon.dockerMarker, connections:()=>daemon.count()-start,lastReply:daemon.lastReply});
+        current.phase = "save connection";
         const scenarios=[...(auth==="claude-custom"?["provider401"]:[]),"inlineImageRejected","inlineImage","inlineImageAuto","autoWrite","reviewWrite","emptyAfterBashReject","diagramScreenshot"];
         if (auth === "claude-account") model = await localAccountModel({root,home,config:accountConfig,entry:path.join(privateRoot,pin.id,"claude-agent-acp"),respond,expectedSessions:jobs?3:2+scenarios.length});
         const connectionTemplate=auth === "claude-account"
@@ -340,18 +343,24 @@ exec docker "$@"\n`, { mode: 0o500 });
       } catch (err) {
         current.error=String(err?.message ?? err).slice(0,800);
       } finally {
-        if (model) { await model.close(); model = undefined; }
-        if(jobs){assistant.dispose();assistant=undefined;}
+        try { assistant?.dispose(); }
+        finally {
+          try { await demo?.close(); }
+          finally {
+            try { await children.drain(); }
+            finally { if(model) {await model.close();model=undefined;} }
+          }
+        }
       }
       const report = inspect(auth,current.session,current.responses,cwd,current.phase);
-      if(jobs)report.background=jobs.report;else report.turn=turn.report;
+      if(jobs)report.background=jobs.report;else report.turn=turn?.report;
       report.modelFixture = auth === "claude-account" ? "loopback Messages at Account process launch; no OAuth" : "disposable Custom upstream";
       if (current.error) report.failures.push(current.error);
       reports.push(report);
     }
   } finally {
-    try { assistant?.dispose(); await service.dispose(); await children.drain(); } finally {
-      children.close(); await demo?.close();
+    try { await service.dispose(); } finally {
+      children.close();
       globalThis.fetch=originalFetch; http.closeAllConnections(); await new Promise(r=>http.close(r));
     }
   }

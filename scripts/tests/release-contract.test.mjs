@@ -23,7 +23,9 @@ test("CI and release use pinned actions, read-only builds and explicit native-te
     const w = await load(name);
     assert.deepEqual(w.permissions, { contents: "read" });
     for (const [id, j] of Object.entries(w.jobs)) {
-      assert.ok(j["timeout-minutes"] > 0 && j["timeout-minutes"] <= 60);
+      const ceilings = name === "release" && id === "build"
+        ? j.strategy.matrix.include.map(row => row.buildMinutes) : [j["timeout-minutes"]];
+      assert.ok(ceilings.every(n => Number.isInteger(n) && n > 0 && n <= 60));
       for (const s of j.steps)
         if (s.uses) {
           assert.ok(pins.has(s.uses), s.uses);
@@ -87,10 +89,12 @@ test("release gates native two-architecture builds and narrowly scoped publisher
     {
       arch: "arm64",
       runner: "macos-15",
+      buildMinutes: 60, verifyMinutes: 33,
     },
     {
       arch: "x64",
       runner: "macos-15-intel",
+      buildMinutes: 40, verifyMinutes: 10,
     },
   ]);
   assert.equal(w.jobs.publish.needs, "build");
@@ -441,12 +445,19 @@ test("both native releases use only bounded packaged viability smoke, with no re
     /npm (?:test|run (?:test:release|typecheck))|vitest|--shard/,
   );
   assert.equal(w.jobs.build.env.GOGA_TEST_PROFILE, undefined);
-  assert.equal(w.jobs.build["timeout-minutes"], 40);
+  assert.equal(w.jobs.build["timeout-minutes"], "${{ matrix.buildMinutes }}");
   for (const phase of ["install", "build", "package"])
     assert.ok(commands.includes("node scripts/release-step.mjs " + phase));
   const smoke = steps.find((s) => (s.run ?? "").includes("verify-dmg.mjs"));
   assert.equal(smoke.if, undefined);
-  assert.equal(smoke["timeout-minutes"], 10);
+  assert.equal(smoke["timeout-minutes"], "${{ matrix.verifyMinutes }}");
+  const {dmgWorkBudgetMs} = await import("../verify-dmg.mjs");
+  for (const row of w.jobs.build.strategy.matrix.include) {
+    const ms = dmgWorkBudgetMs({ui:true,directOpenCode:row.arch === "arm64"});
+    assert.ok(row.verifyMinutes * 60_000 >= ms + 20_000 + 60_000,
+      row.arch + ": retain the independent detach budget plus time to write diagnostics and copy the verified artifact");
+    assert.ok(row.buildMinutes - row.verifyMinutes >= 25, row.arch + ": leave room for cold packaging");
+  }
   assert.equal(smoke.shell, "bash"); // explicit errexit/pipefail before copying an artifact
   assert.equal(smoke["continue-on-error"], undefined);
   assert.equal(w.jobs.build["continue-on-error"], undefined);

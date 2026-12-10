@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {randomUUID} from "node:crypto";
 import {once} from "node:events";
-import {mkdir} from "node:fs/promises";
+import {mkdir,mkdtemp} from "node:fs/promises";
 import {createRequire} from "node:module";
 import {createServer} from "node:net";
 import path from "node:path";
@@ -28,7 +28,7 @@ export const demoCommand = [
 ].join("\n");
 
 export async function startClaudeDemo({root,executable,resourcesPath}) {
-  const home=path.join(root,"embedded-demo"), temp=path.join(home,"tmp");
+  const home=await mkdtemp(path.join(root,"embedded-demo-")), temp=path.join(home,"tmp");
   await mkdir(temp,{recursive:true,mode:0o700});
   const proc=spawn(executable,["--user-data-dir="+path.join(home,"profile"),"--remote-debugging-pipe",
     "--no-first-run","--no-default-browser-check","--disable-extensions","--disable-sync",
@@ -83,7 +83,7 @@ export async function startClaudeDemo({root,executable,resourcesPath}) {
       removeDiagram:async(diagram)=>{await control.call("Target.closeTarget",{targetId:await diagramTarget(diagram)});await assertPage();},
       access:async()=>{
       const addr=await broker.assistantEndpoint(slot);
-      assert.ok(addr,"The isolated show did not issue a live agent lease");
+      assert.ok(addr,"The isolated show did not issue a live agent lease (broker: "+broker.state().phase+")");
       return {...addr,playwright:path.join(resourcesPath,"assistant-runtimes","playwright-core","index.js"),node:executable};
     }};
   } catch(error){await close(); throw error;}

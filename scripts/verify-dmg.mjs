@@ -171,11 +171,22 @@ export async function runPackagedUI(
   assertReceipt(receipt, version, arch);
   return receipt;
 }
+// The foreground gate runs every route serially. Reserve its full bounded
+// runtime without consuming the existing packaging/UI/navigation allowance.
+const mountedProviderTimeoutMs = 180_000;
+export function dmgWorkBudgetMs({ui, directOpenCode}) {
+  return (ui ? 400_000 : 160_000) + (directOpenCode ? openCodeRoutes.length * mountedProviderTimeoutMs : 0);
+}
+export function createDmgWorkBudget(options, {run: execute = run, now} = {}) {
+  return smokeBudget(dmgWorkBudgetMs(options), {
+    run: execute, now, maxCommandMs: options.directOpenCode ? mountedProviderTimeoutMs : 90_000,
+  });
+}
 // Use the signed app inside the mounted DMG and a local, deterministic model.
 export async function verifyMountedOpenCodeProviders(app, root, env, command) {
   const script = fileURLToPath(new URL("./smoke-opencode-chatgpt.mjs", import.meta.url));
   for (const provider of openCodeRoutes)
-    await command(process.execPath,[script,app,provider],{cwd:root,env,timeout:180_000});
+    await command(process.execPath,[script,app,provider],{cwd:root,env,timeout:mountedProviderTimeoutMs});
 }
 // Drive the signed renderer from the mounted release, not an app or servers from the checkout.
 export async function verifyPackagedNavigation(app, arch, root, command) {
@@ -271,7 +282,7 @@ export async function verifyDmg(
 ) {
   // With the UI enabled, launch two additional offline editor fixtures (one per language).
   assert.ok(!directOpenCode || (nativeSDK && arch === "arm64"), "Direct OpenCode requires the sealed Apple Silicon SDK");
-  const budget = smokeBudget((ui ? 400000 : 160000) + (directOpenCode ? 90_000 : 0), { run });
+  const budget = createDmgWorkBudget({ui, directOpenCode});
   const command = budget.run;
   // Cleanup gets 20 seconds total, even after the shared work deadline expires.
   const cleanupCommand = createDmgCleanup();

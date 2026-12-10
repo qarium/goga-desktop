@@ -345,3 +345,26 @@ test("direct OpenCode release smoke must exercise the mounted application and fa
   const {openCodeRoutes}=await import("../native-tool-contract-routes.mjs");
   assert.deepEqual(providers,openCodeRoutes.map(id=>[id]));
 });
+
+test("mounted verification reserves time for all serial route contracts without taking the UI or unmount allowance", async () => {
+  const {createDmgWorkBudget, dmgWorkBudgetMs, verifyMountedOpenCodeProviders} = await import("../verify-dmg.mjs");
+  const {openCodeRoutes} = await import("../native-tool-contract-routes.mjs");
+  let now = 0;
+  const invocations = [];
+  const budget = createDmgWorkBudget({ui:true,directOpenCode:true},{
+    now: () => now,
+    run: async (_file,args,{timeout}) => {
+      invocations.push([args.at(-1),timeout]);
+      now += timeout - 1; // valid on a slow runner; no retries or concurrent routes
+      return {};
+    }
+  });
+  assert.equal(dmgWorkBudgetMs({ui:true,directOpenCode:false}), 400_000);
+  await verifyMountedOpenCodeProviders("/fixture/Goga Desktop.app","/fixture",{},budget.run);
+  assert.deepEqual(invocations,openCodeRoutes.map(id => [id,180_000]));
+  assert.ok(budget.check() >= 400_000, "separate allowance for signature, SDK, UI and navigation");
+  await budget.run("next",["ui"]);
+  assert.equal(invocations.at(-1)[1],90_000, "ordinary commands retain their limit");
+  now = dmgWorkBudgetMs({ui:true,directOpenCode:true});
+  await assert.rejects(budget.run("overdue",["navigation"]), /deadline/i);
+});
