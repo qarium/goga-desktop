@@ -306,14 +306,21 @@ jobs:
       - name: Build the normal Apple Silicon app bundle
         run: |
           npm exec -- electron-builder --mac dir --arm64 --publish never "--config.directories.output=$RUNNER_TEMP/goga-claude-contract"
-      - name: Verify every selectable native connection on the signed app
+      - name: Verify the signed app and install the pinned public Claude component once
         shell: bash
         run: |
           APP="$RUNNER_TEMP/goga-claude-contract/mac-arm64/Goga Desktop.app"
           /usr/bin/codesign --verify --deep --strict "$APP"
+          fixture="$(node scripts/smoke-claude-contract.mjs "$APP" --prepare-runtime)"
+          [[ "$fixture" = /* && -d "$fixture" && "$fixture" != *$'\n'* && "$fixture" != *$'\r'* ]]
+          printf 'GOGA_CI_CLAUDE_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
+      - name: Verify every selectable native connection on the signed app
+        shell: bash
+        run: |
+          APP="$RUNNER_TEMP/goga-claude-contract/mac-arm64/Goga Desktop.app"
           # Report all failed routes in one run, but never mark a missing route green.
           failed=0
-          node scripts/smoke-claude-contract.mjs "$APP" > "$RUNNER_TEMP/claude-bash.json" || failed=1
+          node scripts/ci-claude-foreground.mjs "$APP" "$GOGA_CI_CLAUDE_FIXTURE" > "$RUNNER_TEMP/claude-bash.json" || failed=1
           node scripts/smoke-demo.mjs --embedded --claude-app "$APP" || failed=1
           mkdir "$RUNNER_TEMP/opencode-bash"
           for provider in chatgpt codex-api codex-local codex-custom qwen-api qwen-local opencode-api opencode-local; do
@@ -331,9 +338,9 @@ jobs:
         shell: bash
         run: |
           APP="$RUNNER_TEMP/goga-claude-contract/mac-arm64/Goga Desktop.app"
-          node scripts/smoke-native-background.mjs "$APP" --all > "$RUNNER_TEMP/native-background-jobs.json"
+          node scripts/smoke-native-background.mjs "$APP" --all "$GOGA_CI_CLAUDE_FIXTURE" > "$RUNNER_TEMP/native-background-jobs.json"
           node scripts/smoke-assistant-background-quit.mjs "$APP" > "$RUNNER_TEMP/native-background-quit.json"
-          node scripts/smoke-assistant-background-quit.mjs "$APP" --claude-local > "$RUNNER_TEMP/native-background-claude-quit.json"
+          node scripts/smoke-assistant-background-quit.mjs "$APP" --claude-local "$GOGA_CI_CLAUDE_FIXTURE" > "$RUNNER_TEMP/native-background-claude-quit.json"
       - name: Install the Go SDK for the navigation test project
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:

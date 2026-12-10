@@ -197,7 +197,7 @@ test("both ordinary Claude routes gate the same normal Apple Silicon app build",
   assert.equal(contract.if, undefined, "Contract must also run on pull requests");
   assert.notEqual(contract["continue-on-error"], true);
   assert.ok(jobs.complete.needs.includes("claude-packaged-contract"));
-  for (const script of ["electron-builder --mac dir", "node scripts/smoke-claude-contract.mjs"]) {
+  for (const script of ["electron-builder --mac dir", "node scripts/smoke-claude-contract.mjs", "node scripts/ci-claude-foreground.mjs"]) {
     const step = contract.steps.find(step => step.run?.includes(script));
     assert.ok(step, script);
     assert.equal(step.if, undefined, "Neither required phase may be skipped");
@@ -207,7 +207,14 @@ test("both ordinary Claude routes gate the same normal Apple Silicon app build",
   assert.match(commands, /electron-builder --mac dir --arm64 --publish never/);
   assert.match(commands, /Goga Desktop\.app/);
   assert.match(commands, /\/usr\/bin\/codesign --verify --deep --strict/);
-  assert.match(commands, /node scripts\/smoke-claude-contract\.mjs "\$APP"/);
+  const prepare=contract.steps.findIndex(s=>s.run?.includes('smoke-claude-contract.mjs "$APP" --prepare-runtime'));
+  const foreground=contract.steps.findIndex(s=>s.run?.includes('ci-claude-foreground.mjs "$APP" "$GOGA_CI_CLAUDE_FIXTURE"'));
+  const background=contract.steps.findIndex(s=>s.run?.includes('smoke-native-background.mjs "$APP" --all "$GOGA_CI_CLAUDE_FIXTURE"'));
+  assert.ok(contract.steps.findIndex(s=>s.run?.includes("electron-builder --mac dir"))<prepare &&
+    prepare>=0 && foreground>prepare && background>foreground, "Prepare public binaries once; test every route on the same sealed build");
+  assert.equal(commands.split("--prepare-runtime").length,2);
+  assert.match(contract.steps[prepare].run,/GOGA_CI_CLAUDE_FIXTURE=%s/);
+  assert.doesNotMatch(commands,/--custom-only|\bretry\b/i);
   assert.doesNotMatch(JSON.stringify(contract), /GOGA_CLAUDE_NATIVE_PARITY|GOGA_ASSISTANT_SECONDARY_FIXTURE|continue-on-error/);
 });
 
@@ -675,7 +682,7 @@ test("each selectable connection must present signed-app approval, Docker and fi
   assert.deepEqual([...claudeRoutes,...openCodeRoutes].sort(),selectable);
   const job=(await load("ci")).jobs["claude-packaged-contract"];
   const steps=job.steps, summary=steps.findIndex(s=>s.run?.includes("node scripts/verify-native-bash-evidence.mjs"));
-  const claudeJob=steps.findIndex(s=>s.run?.includes("node scripts/smoke-claude-contract.mjs"));
+  const claudeJob=steps.findIndex(s=>s.run?.includes("node scripts/ci-claude-foreground.mjs"));
   const openJob=steps.findIndex(s=>s.run?.includes("node scripts/smoke-opencode-chatgpt.mjs"));
   assert.ok(claudeJob>=0 && openJob>=0 && summary>claudeJob && summary>openJob);
   for(const i of [claudeJob,openJob,summary]){
@@ -789,7 +796,7 @@ test("the ordinary signed ARM64 gate cannot pass on missing native background de
   const s=steps.find(s=>s.run?.includes("scripts/smoke-native-background.mjs"));
   assert.ok(s&&!s.if&&!s["continue-on-error"]&&s.run.includes('"$APP" --all'));
   assert.match(s.run,/scripts\/smoke-assistant-background-quit\.mjs "\$APP"/);
-  assert.match(s.run,/scripts\/smoke-assistant-background-quit\.mjs "\$APP" --claude-local/);
+  assert.match(s.run,/scripts\/smoke-assistant-background-quit\.mjs "\$APP" --claude-local "\$GOGA_CI_CLAUDE_FIXTURE"/);
   const cli=new URL("../smoke-native-background.mjs",import.meta.url);
   const help=spawnSync(process.execPath,[cli.pathname,"--help"],{encoding:"utf8"});
   assert.equal(help.status,0);assert.match(help.stdout,/connection/);

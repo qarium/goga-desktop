@@ -42,7 +42,7 @@ export function reply(packet, step,text=finalText) {
   ].join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
-export function createClaudeTurn({ cwd, project, authCanary, connections, dockerMarker, lastReply, demo }) {
+export function createClaudeTurn({ cwd, project, authCanary, connections, dockerMarker, lastReply, demo, progress=()=>{} }) {
   const quoted="'"+authCanary.replaceAll("'","'\"'\"'")+"'";
   const authGuard="if /bin/cat "+quoted+" >/dev/null 2>&1; then exit 87; fi; "+
     'test -z "${ANTHROPIC_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${CLAUDE_CONFIG_DIR:-}${CLAUDE_CODE_OAUTH_TOKEN:-}${CLAUDE_CODE_MESSAGING_TOKEN:-}" || exit 88; '+
@@ -167,6 +167,7 @@ export function createClaudeTurn({ cwd, project, authCanary, connections, docker
         }
         finish=results.length===steps.length;
         const step=steps[results.length];
+        if(step)progress("tools-"+step.short);
         return reply(packet,step ? {id:step.id,name:step.name,input:step.input}:undefined);
       } catch(error){
         failure??=error;

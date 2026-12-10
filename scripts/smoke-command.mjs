@@ -9,6 +9,7 @@ export function runSmokeCommand(
     cwd,
     env,
     spawnProcess = spawn,
+    onStderr,
     signalGroup = process.kill.bind(process),
   } = {},
 ) {
@@ -87,7 +88,10 @@ export function runSmokeCommand(
       else parts.push(chunk);
     };
     child.stdout.on("data", (chunk) => receive(out, chunk));
-    child.stderr.on("data", (chunk) => receive(err, chunk));
+    child.stderr.on("data", (chunk) => {
+      receive(err, chunk);
+      if (!failure && !done && onStderr) onStderr(chunk);
+    });
     child.once("error", (error) => {
       if (exists()) abort(error);
       else finish(error);

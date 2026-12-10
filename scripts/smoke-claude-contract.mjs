@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { isolatedEnvironment, assertDisposableRoot } from "./packaged-app-smoke.mjs";
 import { runSmokeCommand } from "./smoke-command.mjs";
+import { fixturePhase, observeClaudePhases, routeBudget, scenarios as foregroundScenarios } from "./claude-contract-progress.mjs";
 
 import {createServer as createHttpServer} from "node:http";
 import {claudeRoutes,signedCandidateIdentity} from "./native-tool-contract-routes.mjs";
@@ -107,6 +108,7 @@ function selectedRoutes({customOnly,backgroundAuth,route}){
 }
 
 async function runContract({ host, paths, root, runtimeFixture, customOnly = false, backgroundAuth,route }, daemon) {
+  fixturePhase("project");
   const owned = await lstat(root);
   assert.equal(await realpath(root), root);
   assert.match(path.basename(root), /^goga-claude-packaged-contract-[A-Za-z0-9]{6}$/);
@@ -145,23 +147,21 @@ async function runContract({ host, paths, root, runtimeFixture, customOnly = fal
 
   const privateRoot = path.join(data, "assistant-private-runtimes");
   const pin = JSON.parse(await readFile(new URL("../resources/assistant/distributions/private-claude-standalone.json", import.meta.url), "utf8"));
+  // The orchestrator prepared the public component before this route's
+  // deadline started. Each route still verifies its own private copy.
+  assert.ok(runtimeFixture, "A verified fixture is required inside the route worker");
+  fixturePhase("runtime-verify");
   const installer = createPrivateClaudeInstaller(privateRoot);
   try {
-    if (runtimeFixture) {
-      // Optional local optimization: copy ONLY the public pinned binaries.
-      // The production installer verifies both immutable file pins after copy.
-      const slot = path.join(privateRoot, pin.id);
-      await mkdir(privateRoot, { mode: 0o700 });
-      await mkdir(slot, { mode: 0o700 });
-      for (const { name } of pin.files) {
-        const target = path.join(slot, name);
-        await copyFile(path.join(runtimeFixture, name), target);
-        await chmod(target, 0o500);
-      }
-      assert.equal((await installer.status()).state, "installed", "Incorrect standalone fixture digest");
-    } else {
-      assert.equal(await installer.install(), "installed", "Could not install the pinned standalone Claude");
+    const slot = path.join(privateRoot, pin.id);
+    await mkdir(privateRoot, { mode: 0o700 });
+    await mkdir(slot, { mode: 0o700 });
+    for (const { name } of pin.files) {
+      const target = path.join(slot, name);
+      await copyFile(path.join(runtimeFixture, name), target);
+      await chmod(target, 0o500);
     }
+    assert.equal((await installer.status()).state, "installed", "Incorrect standalone fixture digest");
   } finally {
     await installer.close();
   }
@@ -208,6 +208,7 @@ exec docker "$@"\n`, { mode: 0o500 });
     ...(backgroundAuth?[{key:"FIXTURE_SECRET",value:backgroundSecret,runtime:false,secret:true}]:[]),
   ] }, settings.version);
   const routes=selectedRoutes({backgroundAuth,customOnly,route});
+  assert.equal(routes.length,1,"Every qualification worker must own exactly one route");
   const reports = [];
   let current, model;
   let modelRequests = 0;
@@ -292,31 +293,46 @@ exec docker "$@"\n`, { mode: 0o500 });
     customUpstream:fromModel, upstream:fromModel,
     });
     for (const auth of routes) {
+      fixturePhase("route");
       const {ref:selected,cwd} = await openTopic(auth);
       const start = daemon.count();
       const jobs=backgroundAuth?nativeBackgroundFixture(cwd,{secret:backgroundSecret}):undefined;
       current = {auth,selected,phase:"prepare route",responses:[],jobs};
-      let assistant,demo,turn;
+      let assistant,demo,turn,expired=false;
+      // Leave time to stop the child's own ACP and Chromium before the outer
+      // process-group deadline. A cancelled exercise is never accepted or retried.
+      const watchdog=setTimeout(()=>{
+        expired=true;
+        process.stderr.write("goga-fixture-deadline\n");
+        void Promise.resolve().then(()=>assistant?.dispose()).catch(()=>{});
+        void demo?.close().catch(()=>{});
+      },routeBudget(jobs?"background":"foreground")-15_000);
+      watchdog.unref();
       try {
         // Each route runs in a different topic. A hung CDP client must fail
         // that route, not retain the show/lease or an ACP session of the next.
-        if(!backgroundAuth) demo=await startClaudeDemo({root,...paths});
+        if(!backgroundAuth) {fixturePhase("demo");demo=await startClaudeDemo({root,...paths});}
+        fixturePhase("host");
         assistant=await makeAssistant(demo,current);
-        turn = current.turn = createClaudeTurn({cwd, project,authCanary,demo,dockerMarker:daemon.dockerMarker, connections:()=>daemon.count()-start,lastReply:daemon.lastReply});
+        turn = current.turn = createClaudeTurn({cwd, project,authCanary,demo,progress:fixturePhase,dockerMarker:daemon.dockerMarker, connections:()=>daemon.count()-start,lastReply:daemon.lastReply});
         current.phase = "save connection";
-        const scenarios=[...(auth==="claude-custom"?["provider401"]:[]),"inlineImageRejected","inlineImage","inlineImageAuto","autoWrite","reviewWrite","emptyAfterBashReject","diagramScreenshot"];
+        const scenarios=foregroundScenarios.filter(s=>s!=="provider401" || auth==="claude-custom");
+        if(auth==="claude-account")fixturePhase("account-model");
         if (auth === "claude-account") model = await localAccountModel({root,home,config:accountConfig,entry:path.join(privateRoot,pin.id,"claude-agent-acp"),respond,expectedSessions:jobs?3:2+scenarios.length});
         const connectionTemplate=auth === "claude-account"
           ? { name: "Account fixture", agent: "claude", auth, claudeNativeAccountId: fixtureAccount, endpoint: "", model: "" }
           : auth==="claude-custom"?{name:"Custom fixture",agent:"claude",auth,endpoint:customBase,model:"glm-5.4"}:
           {name:auth+" fixture",agent:"claude",endpoint:auth==="claude-api"?"https://api.anthropic.com/v1":localBase+"/v1",
             model:"claude-fixture",env:{ANTHROPIC_API_KEY:"fixture-"+randomUUID()}};
+        fixturePhase("connection");
         const connection = await assistant.saveConnection(connectionTemplate);
         current.phase = "open topic chat";
+        fixturePhase("chat");
         const chat = await assistant.open(selected, connection.id);
         current.phase = "start workspace turn";
         const prompt = {question, intent:"screen.help", attachments:[]};
         if(jobs){
+          fixturePhase("background");
           let requestsAtShutdown;
           await jobs.run({api:assistant,chat,debug:()=>current.jobTrace??[],send:(c,f)=>assistant.send(c.handle,c.generation,{...prompt,question:f?question+" Reply while jobs run.":question},randomUUID()),
             reopen:()=>assistant.open(selected,connection.id),shutdown:async()=>{requestsAtShutdown=modelRequests;await assistant.shutdownBackgroundTasks();assistant.dispose();}});
@@ -324,12 +340,16 @@ exec docker "$@"\n`, { mode: 0o500 });
           jobs.report.lateModelRequests=modelRequests-requestsAtShutdown;
           assert.equal(jobs.report.lateModelRequests,0,"Real model invocation during or after native shutdown");
         }else{
+          fixturePhase("workspace-turn");
           await turn.exercise(assistant, chat, randomUUID(), prompt);
+          fixturePhase("saved-tools");
           await turn.saved(await assistant.open(selected,connection.id));
           {
             turn.report.finalization=[];
             const failures=[];
             for(const scenario of scenarios){
+              if(expired)throw Error("Route deadline reached");
+              fixturePhase("scenario-"+scenario);
               const separate=await assistant.saveConnection({...connectionTemplate,name:"Finalization fixture "+auth+" "+scenario});
               const open=()=>assistant.open(selected,separate.id);
               const record={scenario}; turn.report.finalization.push(record);
@@ -343,15 +363,16 @@ exec docker "$@"\n`, { mode: 0o500 });
       } catch (err) {
         current.error=String(err?.message ?? err).slice(0,800);
       } finally {
-        try { assistant?.dispose(); }
+        try { fixturePhase("cleanup-host");assistant?.dispose(); }
         finally {
-          try { await demo?.close(); }
+          try { fixturePhase("cleanup-demo");await demo?.close(); }
           finally {
-            try { await children.drain(); }
-            finally { if(model) {await model.close();model=undefined;} }
+            try { fixturePhase("cleanup-acp");await children.drain(); }
+            finally { try {if(model) {fixturePhase("cleanup-account");await model.close();model=undefined;}}finally{clearTimeout(watchdog);} }
           }
         }
       }
+      if(expired)current.error="Route deadline reached before completion";
       const report = inspect(auth,current.session,current.responses,cwd,current.phase);
       if(jobs)report.background=jobs.report;else report.turn=turn?.report;
       report.modelFixture = auth === "claude-account" ? "loopback Messages at Account process launch; no OAuth" : "disposable Custom upstream";
@@ -359,7 +380,7 @@ exec docker "$@"\n`, { mode: 0o500 });
       reports.push(report);
     }
   } finally {
-    try { await service.dispose(); } finally {
+    try { fixturePhase("cleanup-project");await service.dispose(); } finally {
       children.close();
       globalThis.fetch=originalFetch; http.closeAllConnections(); await new Promise(r=>http.close(r));
     }
@@ -371,6 +392,8 @@ async function main() {
   assert.equal(process.platform, "darwin", "Native macOS required");
   assert.equal(process.arch, "arm64", "Apple Silicon required");
   const args = process.argv.slice(2);
+  const prepare=args.at(-1)==="--prepare-runtime";
+  if(prepare)args.pop();
   const route=args.at(-1)?.startsWith("--route=")?args.pop().slice("--route=".length):undefined;
   if(route!==undefined)assert.ok(claudeRoutes.includes(route),"Unknown fixture connection");
   const backgroundAuth=args.at(-1)?.startsWith("--background=")?args.pop().slice("--background=".length):undefined;
@@ -389,13 +412,40 @@ async function main() {
     assert.equal(process.env.TMPDIR, path.join(root, "app-tmp"));
     assert.equal(process.env.GOGA_DESKTOP_DATA_DIR, path.join(root, "app-data"));
     const require = createRequire(import.meta.url);
+    const host=require(path.join(paths.appPath, "dist-electron", "claude-contract-host.cjs"));
+    if(prepare){
+      assert.equal(path.dirname(runtimeFixture),path.dirname(root));
+      assert.match(path.basename(runtimeFixture),/^goga-claude-public-runtime-[A-Za-z0-9]{6}$/u);
+      assert.equal(await realpath(runtimeFixture),runtimeFixture);
+      fixturePhase("runtime-install");
+      const installer=host.createPrivateClaudeInstaller(runtimeFixture);
+      try {
+        assert.equal(await installer.install(),"installed","Pinned public Claude component could not be installed");
+        fixturePhase("runtime-verify");
+        assert.equal((await installer.status()).state,"installed","Pinned public Claude component could not be verified");
+      } finally {await installer.close();}
+      return;
+    }
     const reports = await runClaudeToolContract({
-      host: require(path.join(paths.appPath, "dist-electron", "claude-contract-host.cjs")), paths, root, runtimeFixture, customOnly, backgroundAuth,route,
+      host, paths, root, runtimeFixture, customOnly, backgroundAuth,route,
     });
     console.log(JSON.stringify(reports));
     return;
   }
-  if (!bundleArg || unexpected.length) throw Error("Usage: node scripts/smoke-claude-contract.mjs '/path/Goga Desktop.app' [pinned public runtime fixture] [--custom-only]");
+  if (!bundleArg || unexpected.length || prepare && fixtureArg) throw Error("Usage: node scripts/smoke-claude-contract.mjs APP [--prepare-runtime | [public-runtime] [--route=CONNECTION | --background=CONNECTION|--background=all]]");
+  const result=await qualifyClaudeContract(bundleArg,{fixtureArg,backgroundAuth,customOnly,route,prepare});
+  if(prepare){process.stdout.write(result+"\n");return;}
+  process.stdout.write(JSON.stringify(result,null,2)+"\n");
+  const failed=result.filter(r=>r.failures.length);
+  if(failed.length){
+    for(const r of failed)console.error(r.auth+" packaged contract: "+r.failures.join("; "));
+    process.exitCode=1;
+  }
+}
+
+// Both CLI contracts use the same per-route process owner. No outer process
+// timer may terminate another connection that has not even started.
+export async function qualifyClaudeContract(bundleArg,{fixtureArg,backgroundAuth,customOnly,route,prepare=false}={}) {
   const bundle = await realpath(bundleArg);
   assert.ok(bundle.endsWith(".app"));
   const signedCandidate=signedCandidateIdentity(bundle);
@@ -406,27 +456,63 @@ async function main() {
   if (runtimeFixture)
     assert.ok(runtimeFixture.startsWith(tmp + path.sep) || runtimeFixture.startsWith("/private/tmp/"),
       "A public runtime fixture must be in a temporary directory");
-  const root = await mkdtemp(path.join(tmp, "goga-claude-packaged-contract-"));
-  try {
-    await assertDisposableRoot(root);
-    for (const dir of ["app-home", "app-data", "app-tmp"]) await mkdir(path.join(root, dir), { mode: 0o700 });
-    const result = await runSmokeCommand(executable,
-      [fileURLToPath(import.meta.url), "--inside", "--", root, bundle, ...(runtimeFixture ? [runtimeFixture] : []), ...(customOnly ? ["--custom-only"] : []),...(backgroundAuth?["--background="+backgroundAuth]:[]),...(route?["--route="+route]:[])], {
-        cwd: root, env: { ...isolatedEnvironment(root), ELECTRON_RUN_AS_NODE: "1" },
-        timeout: runtimeFixture ? 600_000 : 750_000, maxBuffer: 64_000,
+  async function worker(id,argument,source,mode){
+    const root=await mkdtemp(path.join(tmp,"goga-claude-packaged-contract-"));
+    const watch=observeClaudePhases(id);
+    watch.status("started");
+    const heartbeat=setInterval(()=>watch.status("active"),30_000);
+    heartbeat.unref();
+    try{
+      await assertDisposableRoot(root);
+      for(const dir of ["app-home","app-data","app-tmp"])await mkdir(path.join(root,dir),{mode:0o700});
+      const result=await runSmokeCommand(executable,[fileURLToPath(import.meta.url),"--inside","--",root,bundle,source,argument],{
+        cwd:root,env:{...isolatedEnvironment(root),ELECTRON_RUN_AS_NODE:"1"},
+        timeout:routeBudget(mode),maxBuffer:96_000,onStderr:watch.stderr,
       });
-    const reports = JSON.parse(result.stdout).map(r=>({...r,signedCandidate}));
-    assert.deepEqual(reports.map(report => report.auth), selectedRoutes({backgroundAuth,customOnly,route}),
-      "Both ordinary routes must have observed results");
-    process.stdout.write(JSON.stringify(reports, null, 2) + "\n");
-    const failed = reports.filter(({ failures }) => failures.length);
-    if (failed.length) {
-      for (const r of failed) console.error(r.auth + " packaged contract: " + r.failures.join("; "));
-      process.exitCode = 1;
-    }
-  } finally {
-    await rm(root, { recursive: true, force: true });
+      return {stdout:result.stdout,watch};
+    }catch(error){
+      const timeout=/timed out/u.test(error.message);
+      watch.status(timeout?"timeout":"failed");
+      // Adapter stderr is intentionally not emitted as progress. Record
+      // only the known fixture route/phase and the type of process failure.
+      throw Error(id+" "+(timeout?"timed out":"worker failed")+" during "+watch.phase);
+    }finally{clearInterval(heartbeat);await rm(root,{recursive:true,force:true});}
   }
+  let shared;
+  try{
+    let source=runtimeFixture;
+    if(!source){
+      shared=await mkdtemp(path.join(tmp,"goga-claude-public-runtime-"));
+      const {watch}=await worker("runtime","--prepare-runtime",shared,"prepare");
+      const pin=JSON.parse(await readFile(new URL("../resources/assistant/distributions/private-claude-standalone.json",import.meta.url),"utf8"));
+      assert.ok(safeName(pin.id));
+      source=path.join(shared,pin.id);
+      assert.equal(await realpath(source),source);
+      watch.status("passed");
+      if(prepare){shared=undefined;return source;}
+    }
+    return await gatherClaudeEvidence(selectedRoutes({backgroundAuth,customOnly,route}),signedCandidate,
+      auth=>worker(auth,(backgroundAuth?"--background=":"--route=")+auth,source,backgroundAuth?"background":"foreground"));
+  }finally{if(shared)await rm(shared,{recursive:true,force:true});}
+}
+
+// No retries and no success substitution: a failure for one route neither
+// spends the next route's time nor prevents independent evidence for it.
+export async function gatherClaudeEvidence(routes,signedCandidate,run) {
+  const reports=[];
+  for(const auth of routes){
+    let watch;
+    try{
+      const result=await run(auth);
+      watch=result.watch;
+      const rows=JSON.parse(result.stdout);
+      assert.deepEqual(rows.map(r=>r.auth),[auth],"A route must return exactly its own record");
+      assert.ok(Array.isArray(rows[0].failures),"Missing route verdict");
+      watch.status(rows[0].failures.length?"failed":"passed");
+      reports.push({...rows[0],signedCandidate});
+    }catch(error){watch?.status("failed");reports.push({auth,signedCandidate,failures:[error.message]});}
+  }
+  return reports;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))

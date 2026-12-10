@@ -9,6 +9,7 @@ import {
   signedCandidateIdentity,
 } from "./native-tool-contract-routes.mjs";
 import { runSmokeCommand } from "./smoke-command.mjs";
+import { qualifyClaudeContract } from "./smoke-claude-contract.mjs";
 
 const routes = [...openCodeRoutes, ...claudeRoutes],
   here = path.dirname(fileURLToPath(import.meta.url));
@@ -82,25 +83,11 @@ async function main() {
     const provider = group[0],
       claude = claudeRoutes.includes(provider);
     try {
-      const file = claude
-        ? "smoke-claude-contract.mjs"
-        : "smoke-opencode-chatgpt.mjs";
-      const child = await runSmokeCommand(
-        process.execPath,
-        [
-          path.join(here, file),
-          app,
-          ...(claude
-            ? [
-                ...(fixture ? [fixture] : []),
-                "--background=" + (group.length > 1 ? "all" : provider),
-              ]
-            : [provider, "--background"]),
-        ],
-        { timeout: claude ? 800_000 : 150_000, maxBuffer: 1_000_000 },
-      );
-      const parsed = JSON.parse(child.stdout),
-        rows = claude ? parsed : [parsed];
+      const rows=claude
+        ? await qualifyClaudeContract(app,{fixtureArg:fixture,backgroundAuth:group.length>1?"all":provider})
+        : [JSON.parse((await runSmokeCommand(process.execPath,
+          [path.join(here,"smoke-opencode-chatgpt.mjs"),app,provider,"--background"],
+          {timeout:150_000,maxBuffer:1_000_000})).stdout)];
       checkBackgroundEvidence(rows, group, hash);
       reports.push(...rows);
       console.error(group.join(", ") + ": verified");
