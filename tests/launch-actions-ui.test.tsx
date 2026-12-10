@@ -331,23 +331,34 @@ it("other branch dirty task waits for consent and sends exact immutable task/upd
 });
 it("stale modal cannot be revived after task edit and reverting text", async () => {
   await setup();
-  await chooseOther();
-  await waitFor(() =>
-    expect(
-      screen
-        .getByRole("button", { name: "Запустить" })
-        .hasAttribute("disabled"),
-    ).toBe(false),
+  // Hold the selected topic's document. A launch click while it is loading
+  // is ignored, and the previous topic's ready button is not a readiness signal.
+  const otherTask = {
+    text: "task from other", exists: true, version: "v2", path: "todo.md",
+  };
+  let resolveTask!: (doc: typeof otherTask) => void;
+  api.readTopicTask.mockReturnValueOnce(
+    new Promise<typeof otherTask>((resolve) => { resolveTask = resolve; }),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Запустить" }));
+  const previousLaunch = screen.getByRole("button", { name: "Запустить" });
+  await chooseOther();
+  expect(api.readTopicTask).toHaveBeenLastCalledWith(
+    expect.objectContaining({ branch: "other", topic: "other" }),
+  );
+  expect(previousLaunch).toHaveProperty("disabled", true);
+  fireEvent.click(previousLaunch);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await act(async () => resolveTask(otherTask));
+  const task = screen.getByRole("textbox", { name: "Что нужно сделать?" });
+  expect(task).toHaveProperty("value", otherTask.text);
+  const launch = screen.getByRole("button", { name: "Запустить" });
+  expect(launch).toHaveProperty("disabled", false);
+  fireEvent.click(launch);
   const old = await screen.findByRole("button", {
     name: "Переключиться и запустить",
   });
-  const task = await screen.findByRole("textbox", {
-    name: "Что нужно сделать?",
-  });
   fireEvent.change(task, { target: { value: "changed" } });
-  fireEvent.change(task, { target: { value: "saved task" } });
+  fireEvent.change(task, { target: { value: otherTask.text } });
   fireEvent.click(old);
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(api.launch).not.toHaveBeenCalled();
