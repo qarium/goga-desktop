@@ -20,3 +20,18 @@ it("reads only the matching native task's regular, bounded capture; strips and v
   expect(await read(sid,id,"failed")).toEqual({});
  }finally{await rm(root,{recursive:true,force:true});}
 });
+
+it("waits for the SDK's asynchronously flushed exit trailer, without rerunning the task",async()=>{
+ const root=await mkdtemp(path.join(await realpath(tmpdir()),"goga-late-job-footer-"));
+ const sid="ef55e79e-bc30-4ae2-b38b-c654fd459ee8",id="bash37",dir=path.join(root,"claude-"+userInfo().uid,"-project",sid,"tasks");
+ const file=path.join(dir,id+".output");
+ try{
+  await mkdir(dir,{recursive:true});
+  await writeFile(file,"done with test-canary\n");
+  const receipt=readClaudeNativeJobOutput(root,sid,id,"failed",file,["test-canary"]);
+  await new Promise(resolve=>setTimeout(resolve,75));
+  const {appendFile}=await import("node:fs/promises");
+  await appendFile(file,"\n[exited with code 37]\n");
+  expect(await receipt).toEqual({exitCode:37,output:"done with [redacted]\n"});
+ }finally{await rm(root,{recursive:true,force:true});}
+});

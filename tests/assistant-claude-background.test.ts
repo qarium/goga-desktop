@@ -134,3 +134,27 @@ it.each(["before","after"] as const)("records a verified exit independently of o
   finally{end();rejectRelease(Error("fixture owner unavailable"));}
   await expect(register.mock.calls[0][0].result).resolves.toMatchObject({state:"failed",exitCode:37});
 });
+
+it.each(["spawn", "repeat-spawn", "running", "progress", "finish", "late-terminal"] as const)(
+  "reads the same approved native receipt when ACP announces the capture at %s", async phase => {
+    const register = vi.fn(), read = vi.fn(async () => ({exitCode:37, output:"masked output"}));
+    const tasks = new ClaudeBackgroundTasks(id => id==="c", register, vi.fn(), vi.fn(), read);
+    const root = "/private/tmp/goga-private-capture", sid = "c61a66ce-3223-49c6-a31d-bef042bb23cd", id = "b1234";
+    const {userInfo} = await import("node:os");
+    const file = path.join(root,"claude-"+userInfo().uid,"-project",sid,"tasks",id+".output");
+    const send = (sessionUpdate:string, fields:Record<string,unknown>) => {
+      const event = claudeBackgroundEvent({ sessionId:sid, update:{sessionUpdate,asyncTaskId:id,...fields}}, [], root);
+      if (event) tasks.receive(event);
+    };
+    send("async_task_spawned",{taskType:"shell",canStop:true,toolCallId:"c",...(phase==="spawn"&&{outputFilePath:file})});
+    if(phase==="repeat-spawn") send("async_task_spawned",{taskType:"shell",canStop:true,toolCallId:"c",outputFilePath:file});
+    if(phase==="running") send("async_task_state_update",{state:"running",outputFilePath:file});
+    if(phase==="progress") send("async_task_progress",{outputFilePath:file});
+    send("async_task_state_update",{state:"failed",...(phase==="finish"&&{outputFilePath:file})});
+    if(phase==="late-terminal"){
+      await new Promise(resolve=>setImmediate(resolve));
+      send("async_task_state_update",{state:"failed",outputFilePath:file});
+    }
+    await expect(register.mock.calls[0][0].result).resolves.toEqual({state:"failed",exitCode:37,output:"masked output"});
+    expect(read).toHaveBeenCalledExactlyOnceWith(sid,id,"failed",file);
+  });
