@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { test } from "node:test";
+import { once } from "node:events";
+import { execFile } from "node:child_process";
+import { createRequire } from "node:module";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { WebSocketServer } from "ws";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { verifyPackagedPlaywright } from "../assistant-package.mjs";
@@ -54,4 +61,52 @@ test("packaging refuses to sign a bundle with missing CDP resources, wrong versi
     await symlink(path.join(target,"index.js"),path.join(target,"lib","utilsBundle.js"));
     await assert.rejects(() => verifyPackagedPlaywright(app,root), /Playwright/);
   } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+test("Claude CDP delivers batched frames in separate turns, before the socket close", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "goga-test-cdp-frames-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const entry = path.join(root, "index.cjs");
+  const connector = path.join(root, "connector.cjs");
+  await mkdir(path.join(root, "lib"));
+  const sdkDir = path.dirname(createRequire(import.meta.url).resolve("playwright-core/package.json"));
+  await symlink(path.join(sdkDir, "lib/utilsBundle.js"), path.join(root, "lib/utilsBundle.js"));
+  // Like Playwright: install the main-world listener in the continuation of
+  // getFrameTree. The executionContextCreated event may share its TCP packet.
+  await writeFile(entry, `
+    exports.chromium = { connectOverCDP(transport) {
+      return new Promise(resolve => {
+        const seen = [];
+        let listening = false;
+        transport.onmessage = event => {
+          if (event === "tree") {
+            seen.push("tree");
+            Promise.resolve().then(() => { listening = true; seen.push("ready"); });
+          } else seen.push(listening ? event : "lost");
+        };
+        transport.onclose = () => resolve([...seen, "close"]);
+        transport.send("start");
+      });
+    } };
+  `);
+  await build({ entryPoints: [fileURLToPath(new URL("../../src/native/claude-stock-demo.ts", import.meta.url))],
+    outfile: connector, bundle: true, format: "cjs", platform: "node" });
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0, perMessageDeflate: false });
+  await once(server, "listening");
+  t.after(() => {
+    for (const socket of server.clients) socket.terminate();
+    return new Promise(resolve => server.close(resolve));
+  });
+  server.on("connection", ws => ws.once("message", () => {
+    // One TCP write of three valid text frames plus the close frame.
+    ws._socket.cork();
+    for (const event of ["tree", "main-world", "last"]) ws.send(JSON.stringify(event));
+    ws.close(1000);
+    ws._socket.uncork();
+  }));
+  const { stdout } = await promisify(execFile)(process.execPath, ["-e",
+    "require(process.argv[1]).connectClaudeDemo().then(x=>console.log(JSON.stringify(x))).catch(e=>{console.error(e);process.exitCode=1})",
+    connector], { timeout: 10000, env: { ...process.env, GD_PLAYWRIGHT_CORE: entry, GD_DEMO_TRANSPORT: "direct",
+      GD_DEMO_CDP: `ws://127.0.0.1:${server.address().port}/devtools/browser/${"1".repeat(48)}` } });
+  assert.deepEqual(JSON.parse(stdout), ["tree", "ready", "main-world", "last", "close"]);
 });

@@ -26,6 +26,10 @@ export async function connectClaudeDemo(): Promise<unknown> {
     const { ws, HttpsProxyAgent } = require(path.join(path.dirname(core),"lib/utilsBundle.js"));
     const socket = new ws(endpoint, {
       agent:proxy ? new HttpsProxyAgent(proxy.raw) : false,
+      // Match the stock CDP transport: let Playwright finish the previous
+      // message's microtasks before dispatching the next frame in a TCP batch.
+      // Otherwise its main-world listener can miss executionContextCreated.
+      allowSynchronousEvents:false,
       handshakeTimeout:5_000, followRedirects:false,
     });
     terminate = () => socket.terminate();
