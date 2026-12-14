@@ -1,9 +1,10 @@
+import { claudeExplicitSkillRequest, ClaudeExplicitSkillReceipts } from "../src/host/assistant/claude-native-skill-command";
 import { it, expect, vi } from "vitest";
 import { assistantSystemPrompt } from "../src/host/assistant/system-prompt";
 import { ChatGPTSignInError } from "../src/host/assistant/siwc";
 import type { AssistantConnection } from "../src/shared/assistant";
 import path from "node:path";
-import { mkdir, link, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, link, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { PassThrough, Writable } from "node:stream";
 import { ClientSideConnection, type RequestPermissionRequest } from "@agentclientprotocol/sdk";
@@ -325,23 +326,33 @@ it.each(["claude-account","claude-custom"] as const)(
     vi.spyOn(runtime,"supportsClaudeStockWorkspace","get").mockReturnValue(true);
     vi.spyOn(runtime,"supportsClaudeCustomStockWorkspace","get").mockReturnValue(true);
     const run = vi.spyOn(runtime as unknown as {
-      run(p: AssistantConnection,s: AbortSignal,turn: {policy:{system:string}}):Promise<string>;
+      run(p: AssistantConnection,s: AbortSignal,turn: {prompt:unknown; policy:{system:string; nativeQuestions:boolean; tools?:unknown}}):Promise<string>;
     },"run").mockResolvedValue("Fixture");
     const workdir = {path:"/fixture/worktree",dev:1n,ino:2n};
     for (const mode of ["auto","plan"] as const) {
       const workspace = {workdir,plan:mode==="plan",autonomous:false,env:{},secrets:[],
         ...(mode==="auto" && {reviewedShell:true as const})};
+      const marker = "Use the fixture glossary for " + auth;
       await runtime.ask({...p,agent:"claude",auth,endpoint:auth==="claude-account" ? "" : "https://fixture.example",
-        model:"fixture",env:{},claudeNativeAccountId:accountId}, {
+        model:"fixture",env:{},claudeNativeAccountId:accountId,systemPrompt:mode==="auto" ? marker : ""}, {
         question:"Check this saved pipeline",intent:"screen.help",attachments:[],operationMode:mode,
         claudeNative:{workspace,assertCurrent:vi.fn(async()=>{}),approve:vi.fn(),tool:vi.fn()},
       }, [], new AbortController().signal,undefined,workdir);
-      const system = run.mock.calls.at(-1)![2].policy.system;
+      const {prompt: packet, policy} = run.mock.calls.at(-1)![2];
+      const {system} = policy;
+      expect(policy.tools).toBeUndefined();
+      expect(policy.nativeQuestions).toBe(false);
+      expect(packet).not.toHaveProperty("systemPrompt");
+      expect(system).toContain("Reply in the user's language unless they ask for another language.");
+      expect(system).toMatch(/language.{0,40}interface/i);
       if (mode==="plan") {
+        expect(system).not.toContain(marker);
         expect(system).toContain("Plan allows investigation only");
         expect(system).not.toContain("dangerouslyDisableSandbox");
         continue;
       }
+      expect(system.split(marker)).toHaveLength(2);
+      expect(system.indexOf(marker)).toBeGreaterThan(system.indexOf("Desktop selects the Bash execution scope"));
       expect(system).toContain("Desktop selects the Bash execution scope");
       expect(system).not.toContain("dangerouslyDisableSandbox");
       expect(system).toMatch(/static YAML[^.]*does not verify the effective stages/i);
@@ -513,6 +524,91 @@ it("offers the exact external stock Write without performing it, protecting cred
   } finally { await rm(root,{recursive:true,force:true}); }
 });
 
+// A disposable ACP peer, not a model. Drop the *child process* either after its
+// text (no terminal evidence) or inside the first real checkpoint RPC.
+it.each(["before-terminal","split-secret-before-terminal","during-save","stop-during-save","unverified","saved","refusal","cancelled","max_tokens","no-answer"] as const)(
+  "separates native Claude terminal evidence from checkpoint proof: %s", async fault => {
+    const root=await mkdtemp(path.join(await realpath(tmpdir()),"goga-claude-terminal-"));
+    const accountId="00000000-0000-4000-8000-000000000001";
+    const executable=path.join(root,"Fixture.app","Contents","MacOS","Fixture");
+    const peer=String.raw`
+      const fs=require("node:fs"), [fault,log]=process.argv.slice(1);
+      const sessionId="00000000-0000-4000-8000-000000000002";
+      const write=frame=>process.stdout.write(JSON.stringify({jsonrpc:"2.0",...frame})+"\n");
+      const update=(role,text)=>write({method:"session/update",params:{sessionId,
+        update:{sessionUpdate:role+"_message_chunk",content:{type:"text",text}}}});
+      const answer="Real answer with fixture-marked-value.", text=fault==="no-answer"?"":fault==="before-terminal"
+        ?"Already committed. ":fault==="split-secret-before-terminal"?"Already committed. fixture-mark":answer;
+      let packet="";
+      require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
+        const {id,method,params}=JSON.parse(line);
+        fs.appendFileSync(log,method+"\n");
+        const reply=result=>write({id,result});
+        if(method==="initialize")reply({protocolVersion:1,agentCapabilities:{loadSession:true,
+          sessionCapabilities:{fork:{},close:{},status:{}}}});
+        else if(method==="session/new")reply({sessionId,modes:{currentModeId:"default",availableModes:[{id:"default",name:"Default"}]}});
+        else if(method==="session/prompt"){
+          packet=params.prompt[0].text;
+          if(text)update("agent",text);
+          if(fault.endsWith("before-terminal"))return process.stdout.write("",()=>process.exit(0));
+          reply({stopReason:["cancelled","refusal","max_tokens"].includes(fault)?fault:"end_turn"});
+        }else if(method==="session/close"){
+          if(fault==="during-save")return process.exit(0);
+          if(fault==="stop-during-save")return;
+          reply({});
+        }else if(method==="session/status")reply({status:"saved"});
+        else if(method==="session/load"){update("user",packet);update("agent",fault==="unverified"?"older answer":text);reply({});}
+        else process.exit(12);
+      });
+    `;
+    const log=path.join(root,"methods");
+    const recipes=await import("../src/host/assistant/secondary-runtimes");
+    const recipe=vi.spyOn(recipes,"prepareNativeClaudeAccount").mockResolvedValue({
+      executable:process.execPath,args:["-e",peer,fault,log],env:{},
+    });
+    try{
+      await mkdir(path.dirname(executable),{recursive:true}); await writeFile(executable,"");
+      const runtime=new ManagedACP(root,executable,root,undefined,false,undefined,undefined,undefined,
+        {assertConnected:async()=>({home:root,username:"fixture",configDirectory:root})},path.join(root,"sessions"));
+      vi.spyOn(runtime,"supportsClaudeStockWorkspace","get").mockReturnValue(true);
+      const {dev,ino}=await lstat(root,{bigint:true}),workdir={path:root,dev,ino};
+      const assertCurrent=async()=>{}, stage=vi.fn(), executionOutcome=vi.fn();
+      const claudeSession={binding:{accountId,connectionId:"profile",conversationId:"chat",generation:0,
+        workspaceIdentity:"workspace",model:""},assertCurrent,stage,executionOutcome};
+      const wire={question:"Synthetic test",intent:"screen.help",attachments:[],claudeSession,
+        claudeNative:{workspace:{workdir,plan:false,autonomous:false,env:{},secrets:["fixture-marked-value"]},
+          assertCurrent,approve:vi.fn(),tool:vi.fn()}};
+      const controller=new AbortController(), preview=vi.fn();
+      const pending=runtime.ask({...p,agent:"claude",auth:"claude-account",claudeNativeAccountId:accountId,
+        model:"",endpoint:"",env:{}},wire,[],controller.signal,undefined,workdir,undefined,preview);
+      const visible="Real answer with [redacted].";
+      if(fault==="before-terminal"||fault==="split-secret-before-terminal"){
+        await expect(pending).rejects.toThrow();
+        expect(executionOutcome).not.toHaveBeenCalled();
+        expect(preview.mock.calls.at(-1)?.[0]).toBe("Already committed.");
+        expect(JSON.stringify(preview.mock.calls)).not.toContain("fixture-mark");
+      }else if(fault==="stop-during-save"){
+        await vi.waitFor(async()=>expect(await readFile(log,"utf8")).toContain("session/close"));
+        controller.abort();
+        await expect(pending).rejects.toThrow();
+        expect(executionOutcome).toHaveBeenCalledExactlyOnceWith("succeeded",visible);
+      }else if(fault==="refusal"||fault==="cancelled"||fault==="max_tokens"||fault==="no-answer"){
+        await expect(pending).rejects.toMatchObject({reason:fault==="no-answer"?"noAnswer":fault});
+        expect(executionOutcome).toHaveBeenCalledExactlyOnceWith(fault==="cancelled"?"interrupted":"failed",fault==="no-answer"?"":visible);
+      }else{
+        await expect(pending).resolves.toBe(visible);
+        expect(executionOutcome).toHaveBeenCalledExactlyOnceWith("succeeded",visible);
+      }
+      const calls=(await readFile(log,"utf8")).trim().split("\n");
+      expect(calls.filter(method=>method==="session/prompt")).toHaveLength(1);
+      if(fault==="during-save")expect(calls.at(-1)).toBe("session/close");
+      if(fault==="saved"){
+        expect(stage).toHaveBeenCalledOnce();
+        expect(executionOutcome.mock.invocationCallOrder[0]).toBeLessThan(stage.mock.invocationCallOrder[0]!);
+      }else expect(stage).not.toHaveBeenCalled();
+    }finally{recipe.mockRestore();await rm(root,{recursive:true,force:true});}
+  });
+
 it("reviews the actual single-file stock Claude diff, denies Plan writes and refuses a foreign preview", () => {
   const permission: RequestPermissionRequest = {sessionId:"session",options:[{kind:"allow_once",optionId:"allow-once",name:"Allow"}],
     toolCall:{toolCallId:"fixture_edit",kind:"edit",status:"pending",_meta:{[claudeAcpToolNameKey]:"Edit"},
@@ -629,6 +725,40 @@ it("shows only native ACP tool result text and redacts it before displaying it",
     .toBeUndefined();
 });
 
+// Pinned Claude ACP puts the short header in title, not the question text.
+// A single prompt lives in message; grouped prompts live in field.description.
+it("shows the full native Claude question rather than its short header", async () => {
+  const ask=vi.fn(async()=>({action:"accept" as const,optionIds:["option-2"]}));
+  const elicit=claudeNativeElicitation(ask,()=>"session",[]);
+  const question="Какую дату использовать в пути .postmortems/agenda/ГГГГ-ММ-ДД/?";
+  const result=await elicit({sessionId:"session",toolCallId:"single",mode:"form",message:question,
+    requestedSchema:{type:"object",properties:{
+      question_0:{type:"string",title:"Дата папки",oneOf:[{const:"Дата запуска",title:"Дата запуска"},
+        {const:"Начало периода",title:"Начало периода",description:"Дата начала выбранного периода"}]},
+      question_0_custom:{type:"string",title:"Other"},
+    }}});
+  expect(ask).toHaveBeenCalledOnce();
+  expect(ask).toHaveBeenCalledWith(expect.objectContaining({prompt:question,mode:"single",allowCustom:true,
+    options:[expect.anything(),{id:"option-2",label:"Начало периода",description:"Дата начала выбранного периода"}]}),undefined);
+  expect(result).toEqual({action:"accept",content:{question_0:"Начало периода"}});
+});
+it("uses each grouped Claude question's own text and preserves its multi-select options", async () => {
+  const ask=vi.fn().mockResolvedValueOnce({action:"accept",optionIds:["option-1","option-2"]})
+    .mockResolvedValueOnce({action:"accept",text:"By run date"});
+  const elicit=claudeNativeElicitation(ask,()=>"session",[]);
+  const result=await elicit({sessionId:"session",toolCallId:"group",mode:"form",message:"Please answer the following questions.",
+    requestedSchema:{type:"object",properties:{
+      question_0:{type:"array",title:"Consumers",description:"Which consumers need a report?",items:{anyOf:[
+        {const:"Team",title:"Team",description:"Internal team"},{const:"Support",title:"Support",description:"Customer support"}]}},
+      question_0_custom:{type:"string",title:"Other"},
+      question_1:{type:"string",title:"Folder",description:"How do we name the folder?",oneOf:[{const:"Date",title:"Date"},{const:"Run",title:"Run"}]},
+      question_1_custom:{type:"string",title:"Other"},
+    }}});
+  expect(ask).toHaveBeenNthCalledWith(1,expect.objectContaining({prompt:"Which consumers need a report?",mode:"multiple",
+    options:[{id:"option-1",label:"Team",description:"Internal team"},{id:"option-2",label:"Support",description:"Customer support"}]}),undefined);
+  expect(ask).toHaveBeenNthCalledWith(2,expect.objectContaining({prompt:"How do we name the folder?"}),undefined);
+  expect(result).toEqual({action:"accept",content:{question_0:["Team","Support"],question_1_custom:"By run date"}});
+});
 it("uses Claude's native question form for labels, descriptions and the free-answer field", async () => {
   const ask = vi.fn(async () => ({action:"accept" as const,text:"A separate answer"}));
   const elicit = claudeNativeElicitation(ask,() => "session",["private-tool-token"]);
@@ -1394,7 +1524,7 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     const account = { ...p, agent: "codex" as const, auth: "chatgpt" as const, endpoint: "",
       chatGPTRegistration: "synthetic", reasoningEffort: "high" as const, model: "fixture",
       // This is a public flag in a current connection, not an unclassified legacy record.
-      env: { PROJECT_DEBUG: "1" }, secretEnvKeys: [] };
+      env: { PROJECT_DEBUG: "1" }, secretEnvKeys: [], systemPrompt: "Use the fixture glossary" };
     const input = { question: "What happened?", intent: "screen.help", locale: "en" as const,
       attachments: [], evidence: '[{"operation":"bash_check","result":{"exitCode":0}}]' };
     const finish = () => runtime.finishFromEvidence(account, input, AbortSignal.timeout(4000));
@@ -1410,6 +1540,8 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     expect(body.instructions).not.toContain("host-only-oauth");
     expect(body.instructions).toContain("do not supply YAML");
     expect(body.instructions).toContain("explicitly approved the latest scheme");
+    expect(body.instructions).toContain(account.systemPrompt);
+    expect(JSON.stringify(body.input)).not.toContain(account.systemPrompt);
     await expect(finish()).rejects.toThrow(t("assistantHost.evidenceTextOnly"));
     await expect(finish()).rejects.toThrow(t("assistantHost.plan.reason.context"));
     await expect(runtime.finishFromEvidence({ ...account, reasoningEffort: undefined }, input,
@@ -1479,3 +1611,47 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
     expect(upstream).not.toHaveBeenCalled();
   },
 );
+
+it("delivers an explicit native skill in the current Claude turn without preloading or parsing user JSON", async () => {
+  const rows=[{name:"user-release-1234",skill:"release",folder:"Team",file_path:"/current-turn/release.md"}];
+  const request=(q:string)=>claudeExplicitSkillRequest(q,rows,[]);
+  expect(request("/release Review the\nchange")).toMatchObject({
+    id:rows[0].name, args:"Review the\nchange", call:{name:"Read",input:{file_path:rows[0].file_path}},
+  });
+  expect(request("/goga-demonstration Show it")).toMatchObject({
+    id:"goga-demonstration",args:"Show it",call:{name:"Skill",input:{skill:"goga-desktop:goga-demonstration",args:"Show it"}},
+  });
+  for(const text of ["Discuss /release", "/not-in-this-chat do it", '{"question":"/release do it"}'])expect(request(text)).toBeUndefined();
+  const ambiguous=claudeExplicitSkillRequest("/release do it", [...rows,{...rows[0],name:"user-release-4567",folder:"Work"}],[]);
+  expect(ambiguous).toMatchObject({status:"ambiguous", commands:["/team:release","/work:release"]});
+  expect(ambiguous).not.toHaveProperty("call");
+  expect(JSON.stringify(claudeExplicitSkillRequest("/release do it",[...rows,{...rows[0],name:"other",folder:"secret-folder"}],["secret-folder"]))).not.toContain("secret-folder");
+  expect(JSON.stringify(claudeExplicitSkillRequest("/release do it",rows,["/current-turn"]))).not.toContain("/current-turn");
+
+  const extMethod=vi.fn().mockResolvedValue({outcome:"injected"}), signal=new AbortController().signal;
+  const accepted=vi.fn(), steer=claudeTurnSteering({_meta:{steering:{supported:true}}},
+    {extMethod,signal} as never,"session",()=>true,[],accepted,signal,request)!;
+  await steer({text:"/release one",question:"/release one",messageId:"1"});
+  const sent=JSON.parse(extMethod.mock.calls[0][1].prompt[0].text);
+  expect(sent).toMatchObject({question:"/release one",explicitSkill:{id:rows[0].name,call:{name:"Read",input:{file_path:rows[0].file_path}}}});
+  expect(accepted).toHaveBeenCalledWith(JSON.stringify(sent));
+  const ordinary='{"question":"/release do it"}';
+  await steer({text:ordinary,question:ordinary,messageId:"2"});
+  expect(extMethod.mock.calls[1][1].prompt[0].text).toBe(ordinary);
+});
+
+it("needs a fresh successful matching native call for each accepted slash, including steering", () => {
+  const tracker=new ClaudeExplicitSkillReceipts();
+  const slots=[{name:"user-team",skill:"sample",folder:"Team",file_path:"/here/skill.md"}];
+  const selected=claudeExplicitSkillRequest("/sample do it",slots,[]);
+  tracker.begin("/sample do it",selected)();
+  tracker.observe("wrong","Read",{file_path:"/elsewhere/skill.md"});tracker.finish("wrong","completed");
+  tracker.observe("denied","Read",{file_path:slots[0].file_path});tracker.finish("denied","cancelled");
+  expect(tracker.missing()).toEqual(["/sample"]);
+  tracker.observe("ok","Read",{file_path:slots[0].file_path});tracker.finish("ok","completed");
+  expect(tracker.missing()).toEqual([]);
+  tracker.begin("/sample again",selected)();expect(tracker.missing()).toEqual(["/sample"]);
+  const notSent=claudeExplicitSkillRequest("/goga-demonstration",[],[]);
+  tracker.begin("/goga-demonstration",notSent); // native steering returned idle; do not claim the request was delivered
+  expect(tracker.missing()).toEqual(["/sample"]);
+});

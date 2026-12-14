@@ -4,7 +4,7 @@ import "./helpers/overview-browser-fixture";
 import {
   installPrototypeContextFixture,
   openPrototypeLaunch,
-  openPrototypeDocuments,
+  selectPrototypeOwner,
   executionButton,
   retainedExecutionButton,
 } from "./helpers/prototype-context-fixture";
@@ -23,11 +23,17 @@ import {
 import { EditorView } from "@codemirror/view";
 import { openFirstProject } from "./helpers/open-first-project";
 import { App } from "../src/renderer/App";
-import { ProjectSettings } from "../src/renderer/ProjectSettings";
+import { ProjectFlatDocuments } from "../src/renderer/ProjectFlatDocuments";
 import {
   createSettingsDocuments,
   documentKey,
 } from "../src/renderer/settings-documents";
+// Exercise the file editor with the App-owned document store and real launch/navigation.
+// The Processes UI itself is covered by processes-workspace-app and processes-workspace.
+vi.mock("../src/renderer/processes/ProcessesWorkspace", () => ({
+  ProcessesWorkspace: (props: Omit<React.ComponentProps<typeof ProjectFlatDocuments>, "kind">) =>
+    <ProjectFlatDocuments {...props} kind="workflow" />,
+}));
 const project = { id: "p", name: "Alpha", path: "/synthetic/alpha" };
 const other = { id: "q", name: "Beta", path: "/synthetic/beta" };
 const raw =
@@ -57,7 +63,7 @@ function changeName(name: string) {
     target: { value: name },
   });
 }
-async function openSettings(primary = false) {
+async function openSourceEditor(primary = false) {
   if (
     primary &&
     screen.queryByRole("button", { name: /^Открыть карточку топика / })
@@ -68,12 +74,12 @@ async function openSettings(primary = false) {
     fireEvent.click(screen.getByRole("row", { name: /^Без топика / }));
   }
   if (!primary && document.querySelector(".launch-panel"))
-    await openPrototypeDocuments();
-  else {
-    click("Настройки проекта");
-    await screen.findByRole("heading", { name: "Настройки проекта" });
-  }
-  click("Рабочие процессы");
+    await selectPrototypeOwner();
+  click("Процессы");
+  // Returning to a working copy with a dirty source may ask again when we
+  // leave its landing page. Keep the draft; do not save on its behalf.
+  const keep = primary && screen.queryByRole("button", { name: "Без сохранения" });
+  if (keep) fireEvent.click(keep);
   await waitFor(() => expect(api.listProjectWorkflows).toHaveBeenCalled());
 }
 async function resumeAfterWorkflowSave(readsBeforeReturn: number) {
@@ -87,10 +93,10 @@ async function resumeAfterWorkflowSave(readsBeforeReturn: number) {
   );
 }
 async function setup() {
-  render(<App />);
-  await openFirstProject();
-  await screen.findByRole("button", { name: "Настройки проекта" });
-  await openSettings();
+  const store = createSettingsDocuments();
+  const view = render(<ProjectFlatDocuments project={project} kind="workflow" store={store} />);
+  await waitFor(() => expect(api.listProjectWorkflows).toHaveBeenCalled());
+  return { store, view };
 }
 async function create(name: string) {
   click("Создать рабочий процесс");
@@ -333,34 +339,34 @@ it("creates absent workflow entirely in memory until explicit Save, then refresh
     expect(api.listProjectWorkflows.mock.calls.length).toBeGreaterThan(1),
   );
 });
-it("retains named drafts and unfinished name across tabs, Back, and project switching", async () => {
-  await setup();
+it("retains named drafts and unfinished name on return from launch and project switching", async () => {
+  render(<App />);
+  await openFirstProject();
+  await openSourceEditor();
   await create("draft");
   replace(raw);
   click("Создать рабочий процесс");
   changeName("unfinished");
-  click("Конфигурация");
-  click("Рабочие процессы");
   expect(
     (screen.getByLabelText("Имя рабочего процесса") as HTMLInputElement).value,
   ).toBe("unfinished");
   const opening = openPrototypeLaunch();
   fireEvent.click(await screen.findByRole("button", { name: "Без сохранения" }));
   await opening;
-  await openSettings(true);
-  expect(editor()!.state.doc.toString()).toBe(raw);
+  await openSourceEditor(true);
+  await waitFor(() => expect(editor()?.state.doc.toString()).toBe(raw));
   expect(
     (screen.getByLabelText("Имя рабочего процесса") as HTMLInputElement).value,
   ).toBe("unfinished");
   fireEvent.click(screen.getByRole("button", { name: "Beta" }));
   fireEvent.click(await screen.findByRole("button", { name: "Без сохранения" }));
-  await openSettings(true);
+  await openSourceEditor(true);
   await create("draft");
   replace("# beta");
   fireEvent.click(screen.getByRole("button", { name: "Alpha" }));
   fireEvent.click(await screen.findByRole("button", { name: "Без сохранения" }));
-  await openSettings(true);
-  expect(editor()!.state.doc.toString()).toBe(raw);
+  await openSourceEditor(true);
+  await waitFor(() => expect(editor()?.state.doc.toString()).toBe(raw));
   expect(
     (screen.getByLabelText("Имя рабочего процесса") as HTMLInputElement).value,
   ).toBe("unfinished");
@@ -397,8 +403,7 @@ it("retains usable draft when catalog refresh fails and save conflict preserves 
   await create("draft");
   replace(raw);
   api.listProjectWorkflows.mockRejectedValue(Error("catalog unavailable"));
-  click("Конфигурация");
-  click("Рабочие процессы");
+  click("Обновить");
   await screen.findByText("catalog unavailable");
   expect(editor()!.state.doc.toString()).toBe(raw);
   api.saveProjectDocument.mockRejectedValueOnce(
@@ -474,18 +479,10 @@ it("keys workflow by project, name and full relative path, distinct from config/
     }),
   );
 });
-it("retains workflow state through actual settings component remount", async () => {
+it("retains workflow state through an editor remount", async () => {
   const store = createSettingsDocuments();
-  const props = {
-    project,
-    documents: store,
-    onBack: () => {},
-    onSaved: () => {},
-    guard: { current: null },
-    onBusy: () => {},
-  };
-  const first = render(<ProjectSettings {...props} />);
-  click("Рабочие процессы");
+  const node = <ProjectFlatDocuments project={project} kind="workflow" store={store} />;
+  const first = render(node);
   await screen.findByRole("button", {
     name: "Файл .goga/workflows/existing.yml",
   });
@@ -494,8 +491,7 @@ it("retains workflow state through actual settings component remount", async () 
   click("Создать рабочий процесс");
   changeName("typing");
   first.unmount();
-  render(<ProjectSettings {...props} />);
-  click("Рабочие процессы");
+  render(node);
   expect(editor()!.state.doc.toString()).toBe(raw);
   expect(
     (screen.getByLabelText("Имя рабочего процесса") as HTMLInputElement).value,
@@ -516,7 +512,7 @@ it("refreshes launch discovery on return after a successful workflow save and re
   api.preview.mockImplementationOnce(() => new Promise((r) => (stale = r)));
   selectCatalog(screen.getByLabelText("Рабочий процесс"), "file:existing");
   await waitFor(() => expect(api.preview).toHaveBeenCalledTimes(2));
-  await openSettings();
+  await openSourceEditor();
   await create("new-flow");
   replace(raw);
   api.saveProjectDocument.mockRejectedValueOnce(Error("conflict"));
@@ -579,8 +575,7 @@ it("never overwrites an opened existing draft removed externally and keeps it se
   await reveal("existing");
   replace(raw + "# retained");
   api.listProjectWorkflows.mockResolvedValue([]);
-  click("Конфигурация");
-  click("Рабочие процессы");
+  click("Обновить");
   await waitFor(() =>
     expect(api.listProjectWorkflows).toHaveBeenCalledTimes(2),
   );
@@ -653,8 +648,7 @@ it("selects and retains the exact workflow path when unsupported file shares its
       reason: "Не .yml",
     },
   ]);
-  click("Конфигурация");
-  click("Рабочие процессы");
+  click("Обновить");
   await waitFor(() =>
     expect(api.listProjectWorkflows).toHaveBeenCalledTimes(2),
   );
@@ -683,8 +677,7 @@ it("keeps a loaded draft selectable when its exact file becomes unsupported, wit
     { ...workflow("README.md"), editable: false, reason },
     workflow("blocked", false),
   ]);
-  click("Конфигурация");
-  click("Рабочие процессы");
+  click("Обновить");
   await waitFor(() =>
     expect(api.listProjectWorkflows).toHaveBeenCalledTimes(2),
   );
@@ -748,7 +741,7 @@ it.each(["success", "failure"])(
     await openFirstProject();
     await openPrototypeLaunch();
     await waitFor(() => expect(api.discover).toHaveBeenCalledTimes(1));
-    await openSettings();
+    await openSourceEditor();
     await create("new-flow");
     replace(raw);
     await screen.findByRole("button", { name: "Сохранить" });
@@ -779,7 +772,7 @@ it("releases the discovery lock if refresh supersedes a pending initial discover
   await openFirstProject();
   await openPrototypeLaunch();
   await waitFor(() => expect(api.discover).toHaveBeenCalledTimes(1));
-  await openSettings();
+  await openSourceEditor();
   await create("new-flow");
   await screen.findByRole("button", { name: "Сохранить" });
   click("Сохранить");
@@ -805,7 +798,7 @@ it("supersedes an older Reset discovery when workflow saving starts a refresh", 
   api.discover.mockImplementationOnce(() => new Promise((r) => (reset = r)));
   click("Сбросить");
   await waitFor(() => expect(api.discover).toHaveBeenCalledTimes(2));
-  await openSettings();
+  await openSourceEditor();
   await create("new-flow");
   api.discover.mockImplementationOnce(() => new Promise((r) => (refresh = r)));
   await screen.findByRole("button", { name: "Сохранить" });

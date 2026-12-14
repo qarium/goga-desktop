@@ -1,0 +1,142 @@
+.assistant-accounts-screen {
+  container: accounts / inline-size;
+  min-width: 0;
+  display: grid;
+  gap: 20px;
+}
+.assistant-accounts-screen .assistant-account-page-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.assistant-account-page-header h3 {
+  margin: 0;
+}
+.assistant-account-page-header p.hint {
+  margin: 4px 0 0;
+}
+.assistant-account-page-header > button,
+.assistant-accounts > header h3,
+.assistant-account-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.assistant-accounts-screen .assistant-accounts {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  gap: 9px;
+}
+.assistant-accounts > header h3 {
+  margin: 0;
+}
+.assistant-accounts > header svg {
+  color: var(--muted);
+}
+.assistant-accounts-screen .assistant-account-list {
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.assistant-accounts-screen .assistant-account-list > li {
+  border: 0;
+  border-radius: 0;
+  padding: 12px 14px;
+  min-width: 0;
+  background: transparent;
+}
+.assistant-accounts-screen .assistant-account-list > li + li {
+  border-top: 1px solid var(--line);
+}
+.assistant-account-list .assistant-settings-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 10px 16px;
+}
+.assistant-account-list .assistant-connection-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.assistant-account-state {
+  color: var(--muted);
+  font-size: 12px;
+}
+.assistant-account-state > i {
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.assistant-account-state[data-connected="true"] > i {
+  color: var(--teal);
+}
+.assistant-accounts .assistant-account-state,
+.assistant-account-dialog {
+  overflow-wrap: anywhere;
+}
+dialog.assistant-account-dialog {
+  max-width: min(calc(100% - 24px), 420px);
+  width: 100%;
+}
+.assistant-account-dialog > p {
+  line-height: 1.5;
+}
+.assistant-account-dialog > footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+.assistant-provider-choices {
+  display: grid;
+  gap: 8px;
+  margin-top: 16px;
+}
+.assistant-provider-choices button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: start;
+}
+.assistant-provider-choices button > svg:last-child {
+  margin-inline-start: auto;
+  color: var(--muted);
+}
+@container accounts (max-width: 580px) {
+  .assistant-account-list .assistant-settings-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 5px 8px;
+  }
+  .assistant-account-list .assistant-account-state {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .assistant-account-list .assistant-settings-row > button {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+}
+
+.assistant-account-groups {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+}
+.assistant-account-groups:empty,
+.assistant-accounts-empty {
+  display: none;
+}
+.assistant-account-groups:empty + .assistant-accounts-empty {
+  display: grid;
+  gap: 5px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  padding: 18px 16px;
+}

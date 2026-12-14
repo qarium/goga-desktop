@@ -68,6 +68,36 @@ function parts(home: string) {
   return { home, make, legacy, prompt, start, restored, owner, accessToken, disconnect: () => { rows = [{...codex, chatGPTLinked: false}, qwen]; }, replaceOwner: () => { ownerValid = false; } };
 }
 
+it.each(["codex-account", "codex-custom", "qwen"] as const)(
+  "resolves only this connection's current system instructions on resume (%s)", async kind =>
+    fixture(async ({ home, legacy, owner, accessToken, start, prompt, restored }) => {
+      const workdir = { path: home + "/workspace", dev: 1n, ino: 5n };
+      const profile:AssistantConnection = kind === "codex-account" ? codex : kind === "codex-custom"
+        ? { ...codex, auth:"codex-custom", endpoint:"https://fixture.example/v1", chatGPTLinked:undefined, chatGPTAccountId:undefined }
+        : { ...qwen, endpoint:"http://127.0.0.1:12345/v1" };
+      let current:string|undefined = "first profile instruction";
+      vi.mocked(legacy.listConnections).mockImplementation(async () => [
+        { ...profile, id:"other", systemPrompt:"another connection's private prompt" },
+        { ...profile, systemPrompt:current },
+      ]);
+      const app = composeOpenCodeAssistant(legacy, {
+        home, crypto:{seal:text=>text,open:text=>text}, owner, accessToken, start,
+        select:()=>false, nativeModes:true, providerCredential:async()=>"fake-key",
+        direct:{ bind:async()=>({ owner:"bound-project",workdir,checkOwner:async()=>{} }), select:()=>true, start },
+      });
+      try {
+        const opened = await app.assistant.open(topic.projectId,profile.id);
+        for (current of ["first profile instruction", "second profile instruction", undefined]) {
+          const done = await app.assistant.send(opened.handle,opened.generation,send("unchanged question"));
+          expect(start.mock.calls.at(-1)?.[0].systemPrompt).toBe(current);
+          expect(JSON.stringify(done.messages)).not.toContain("profile instruction");
+          expect(JSON.stringify(prompt.mock.calls.at(-1)?.[0])).not.toContain("profile instruction");
+        }
+        expect(restored.map(value => value?.sessionId)).toEqual([undefined,sessionId,sessionId]);
+      } finally { await app.dispose(); }
+    }),
+);
+
 it("refreshes the project shell on each direct turn, including protected Plan, without adding it to prompt context", async () =>
   fixture(async ({ home, legacy, owner, accessToken, start, prompt }) => {
     const workdir = { path: home + "/workspace", dev: 1n, ino: 5n };
@@ -426,6 +456,43 @@ it("commits native state with visible history and restores it without replay on 
   await second.dispose();
 }));
 
+it.each(["before-receipt","settle","capture","store"] as const)(
+  "keeps the measured continuation stage across a cold reopen without retrying the prompt: %s", async stage =>
+  fixture(async ({make,start,prompt}) => {
+    const original=start.getMockImplementation()!;
+    start.mockImplementationOnce(async (...args)=>{
+      const worker=await original(...args);
+      return {...worker,async captureNativeState(signal){
+        if (stage==="capture") throw Error("private fixture detail");
+        if (stage==="store") return Buffer.alloc(0); // Capture returns; the vault rejects this data.
+        return worker.captureNativeState(signal);
+      }};
+    });
+    prompt.mockImplementationOnce(async (_,cb)=>{
+      cb?.textSnapshot?.(sessionId,"Saved and verified.");
+      if (stage!=="before-receipt") cb?.executionOutcome?.("succeeded");
+      if (stage==="before-receipt" || stage==="settle")
+        throw new OpenCodeTurnError({kind:"worker",status:200,round:7,modelPhase:"forwarded"});
+      return {stopReason:"end_turn"};
+    });
+    const app=make(true);
+    try {
+      const chat=await app.assistant.open(topic,"codex");
+      await app.assistant.send(chat.handle,chat.generation,send("finish the work"));
+    } finally { await app.dispose(); }
+    const cold=make(true);
+    try {
+      const result=(await cold.assistant.open(topic,"codex")).messages.at(-1);
+      expect(result?.text).toBe("Saved and verified.");
+      expect(result?.nativeIssue?.continuationStage).toBe(stage==="before-receipt"?undefined:stage);
+      expect(result?.openCodeOutcome).toEqual({execution:stage==="before-receipt"?"unconfirmed":"succeeded",history:"notSaved"});
+      if (stage==="settle") expect(result?.nativeIssue).toMatchObject({kind:"worker",status:200,round:7,modelPhase:"forwarded"});
+      expect(JSON.stringify(result)).not.toContain("private fixture detail");
+      expect(prompt).toHaveBeenCalledOnce();
+    } finally { await cold.dispose(); }
+  }),
+);
+
 it("never starts the worker for other providers, unqualified builds or a changed owner/account", async () => fixture(async ({make,start,owner,accessToken,disconnect,replaceOwner}) => {
   await expect(make(false).assistant.open(topic,"codex")).resolves.not.toHaveProperty("backend");
   const active = make(true);
@@ -623,7 +690,7 @@ it("keeps a failed account refresh in the same chat after restart and retries it
   expect(results.filter(x=>x.status==="rejected")).toHaveLength(1);
   const finished=await second.assistant.open(topic,"codex");
   expect(finished.messages).toEqual([
-    {role:"user",text:question}, {role:"assistant",text:"fixture response"},
+    {role:"user",text:question}, {role:"assistant",text:"fixture response",openCodeOutcome:{execution:"succeeded",history:"saved"}},
   ]);
   expect(finished.retry).toBeUndefined();
   expect(prompt).toHaveBeenCalledTimes(1);
@@ -640,7 +707,7 @@ it("persists a ChatGPT rejection as a safe in-chat diagnostic with no unsafe ret
   const failed=await first.assistant.send(open.handle,open.generation,send("Fixture question"));
   expect(failed.messages).toEqual([
     {role:"user",text:"Fixture question"},
-    {role:"assistant",text:"",nativeInterruption:"disconnected",nativeIssue:issue},
+    {role:"assistant",text:"",nativeInterruption:"disconnected",nativeIssue:issue,openCodeOutcome:{execution:"unconfirmed",history:"notSaved"}},
   ]);
   expect(failed.retry).toBeUndefined();
   await first.dispose();
@@ -838,3 +905,45 @@ it.each([
     expect((await app.assistant.open(topic,profile.id)).messages[0].text).toBe("endpoint turn");
   } finally {await app.dispose();}
 }));
+
+it.each(["codex-account","codex-custom","qwen"] as const)(
+  "binds live folder membership before first model request across restart and reset (%s)", async kind =>
+    fixture(async ({home,legacy,owner,start,accessToken}) => {
+      const {mkdir,writeFile,rename}=await import("node:fs/promises");
+      const {AssistantSkillLibrary}=await import("../src/host/assistant/skill-library");
+      const library=new AssistantSkillLibrary(home), folder=home+"/team-skills";
+      const create=async(name:string)=>{await mkdir(folder+"/"+name,{recursive:true});await writeFile(folder+"/"+name+"/SKILL.md","body:"+name);};
+      await create("original");await create("excluded");
+      const selected=await library.pick(folder);await library.add(selected.id,"Engineering");
+      const profile:AssistantConnection=kind==="codex-account"?codex:kind==="qwen"?{...qwen,endpoint:"http://127.0.0.1:12345/v1"}:
+        {...codex,auth:"codex-custom",endpoint:"https://fixture.example/v1",chatGPTLinked:undefined,chatGPTAccountId:undefined};
+      let excluded="excluded";
+      vi.mocked(legacy.listConnections).mockImplementation(async()=>[{...profile,skillExclusions:{[selected.id]:[excluded]}}]);
+      const workdir={path:home+"/workspace",dev:1n,ino:5n};
+      const make=()=>composeOpenCodeAssistant(legacy,{home,crypto:{seal:t=>t,open:t=>t},owner,accessToken,start,
+        select:()=>false,nativeModes:true,providerCredential:async()=>"fixture-key",
+        direct:{bind:async()=>({owner:"skills-fixture",workdir,checkOwner:async()=>{}}),select:()=>true,start},
+        skillLibrary:new AssistantSkillLibrary(home),
+      });
+      let app=make();
+      try{
+        let chat=await app.assistant.open(topic.projectId,profile.id);
+        expect(chat.skillCommands?.filter(r=>r.folder)).toEqual([{command:"/original",label:"original",folder:"Engineering"}]);
+        expect(chat.skillCommands?.some(r=>r.command==="/goga-demonstration")).toBe(true);
+        expect(JSON.stringify(chat.skillCommands)).not.toContain(folder);
+        await create("later");excluded="original";
+        const offered=async()=>{await app.assistant.send(chat.handle,chat.generation,send("ordinary question"));return start.mock.calls.at(-1)![0].externalSkills??[];};
+        expect((await offered()).map(s=>s.skillName)).toEqual(["original"]);
+        await app.dispose();app=make();chat=await app.assistant.open(topic.projectId,profile.id);
+        expect((await offered()).map(s=>s.skillName)).toEqual(["original"]);
+        chat=await app.assistant.clear(chat.handle,chat.generation);await create("post-reset");
+        const refreshed=await offered();expect(refreshed.map(s=>s.skillName)).toEqual(["excluded","later"]);
+        expect(chat.skillCommands?.filter(r=>r.folder).map(r=>r.command)).toEqual(["/excluded","/later"]);
+        const cap=refreshed.find(s=>s.skillName==="excluded")!;expect(await cap.read()).toBe("body:excluded");
+        await rename(folder,folder+"-absent");await expect(cap.read()).rejects.toThrow();
+        expect(await library.list()).toMatchObject([{id:selected.id,unavailable:true}]);
+        expect((await offered()).map(s=>s.skillName)).toEqual(["excluded","later"]);
+        chat=await app.assistant.clear(chat.handle,chat.generation);expect(await offered()).toEqual([]);
+      } finally {await app.dispose();}
+    }),
+);

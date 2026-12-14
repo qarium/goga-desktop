@@ -15,6 +15,7 @@ export const desktopDiagnosticOperationSchema = z.enum([
   "git.branch.list",
   "git.branch.create",
   "git.branch.switch-local",
+  "git.branch.delete-local",
   "git.branch.switch-remote",
   "git.branch.fetch",
   "git.branch.pull",

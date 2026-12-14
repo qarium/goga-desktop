@@ -6,10 +6,12 @@ import path from "node:path";
 import { createServer, type IncomingMessage } from "node:http";
 import { once } from "node:events";
 import { createRequire } from "node:module";
+import { crc32, deflateSync } from "node:zlib";
 import type { Duplex } from "node:stream";
 import type { AssistantDemoAccess } from "../src/host/assistant/demo-access";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
-import { expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { fileURLToPath } from "node:url";
 import { composeOpenCodeAssistant } from "../src/host/assistant/opencode-main-composition";
 import { startDirectOpenCodeSDKChat } from "../src/host/assistant/opencode-sdk-chat";
 import { stageOpenCodeSDKRuntime } from "../src/host/assistant/opencode-sdk-launcher";
@@ -23,6 +25,21 @@ import type { TerminalPresetCrypto } from "../src/host/terminal-preset-store";
 import type { AssistantAPI, AssistantConnection, AssistantMessage, AssistantNativeContextItem, AssistantPermission } from "../src/shared/assistant";
 import type { TopicContextRef } from "../src/shared/worktrees";
 import { parsePatchReview } from "../src/renderer/assistant/patch-review";
+
+// Only the first worker of the dropped-event fixture is instrumented. Preserve
+// the real production launch (including its private environment and cleanup).
+const lossFault = vi.hoisted(() => ({ next:undefined as undefined | { preload:string; trace:string; history:string } }));
+vi.mock("node:child_process", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, spawn(file:string, args:string[], options:import("node:child_process").SpawnOptions) {
+    const fault = lossFault.next;
+    if (!fault) return actual.spawn(file,args,options);
+    assert.equal(path.basename(file),"bun");
+    assert.deepEqual(args,["--no-env-file",path.join(path.dirname(args[1]!),"worker.mjs")]);
+    return actual.spawn(file,["--preload",fault.preload,...args],{...options,
+      env:{...options.env,GOGA_FIXTURE_TRACE:fault.trace,GOGA_FIXTURE_HISTORY:fault.history}});
+  } };
+});
 
 // Opt-in only: use an offline, prepared arm64 resource tree + its pinned seal.
 // Only the Desktop model relay uses loopback. There is no external provider,
@@ -110,7 +127,7 @@ function tool(name: string, id: string, arguments_: unknown) {
 function scriptedSse() {
   let sequence = 0;
   type Part = string | ReturnType<typeof tool>;
-  return function responseStream(output: Part | Part[], textDelta?: string) {
+  return function responseStream(output: Part | Part[], textDelta?: string, inputTokens = 25) {
     const id = ++sequence;
     const response = { id: "resp_" + id, object: "response", model: connection.model,
       status: "in_progress", output: [] };
@@ -141,12 +158,12 @@ function scriptedSse() {
       return item;
     });
     event("response.completed", { response: { ...response, status: "completed", output: items,
-      usage: { input_tokens: 25, output_tokens: 5, total_tokens: 30 } } });
+      usage: { input_tokens: inputTokens, output_tokens: 5, total_tokens: inputTokens + 5 } } });
     return new Response(events.join(""), { headers: { "content-type": "text/event-stream" } });
   }
 }
 
-function scriptedModel(workspace: string) {
+function scriptedModel(workspace: string, installedIds: readonly string[]) {
   let installed: "A" | "B" = "A";
   let requests = 0;
   const sse = scriptedSse();
@@ -161,6 +178,7 @@ function scriptedModel(workspace: string) {
       assert.equal(typeof init.body, "string");
       const body = init.body as string;
       assert.ok(!body.includes(syntheticToken));
+      assert.ok(!body.includes(searchSecret), "Marked project secret reached the fixture model");
       assert.ok(!body.includes("MUST_NOT_USE_PROJECT_SHADOW_SKILL"));
       assert.ok(!body.includes(unattachedPipelineBody), "A locator must not send unsupplied file contents");
       const payload = JSON.parse(body) as { input: { type?: string; role?: string; call_id?: string; output?: unknown;
@@ -177,7 +195,7 @@ function scriptedModel(workspace: string) {
           { name: string; parameters?: {properties?:{id?:{enum?:string[]}}} }[])
           .find(tool => tool.name === "skill");
         assert.deepEqual(definition?.parameters?.properties?.id?.enum,
-          installed === "A" ? [yamlSkill, createSkill] : [yamlSkill]);
+          installed === "A" ? installedIds : [yamlSkill]);
         assert.ok(body.includes("Choose a skill based on the user's task"),
           "Missing interactive policy: " + JSON.stringify(payload.input.filter(item => item.role === "developer")
             .map(item => JSON.stringify(item).slice(0, 740))));
@@ -257,6 +275,8 @@ function scriptedModel(workspace: string) {
         foreground.push("grep-secret");
         return sse(tool("grep", "grep_secret", {pattern:searchSecret, include:"*.txt"}));
       }
+      assert.match(JSON.stringify(result("grep_secret")), /reject|denied|not allowed/i,
+        "An unreviewable inspection containing a marked project secret must not execute");
       if (result("check") !== undefined) {
         foreground.push("completed");
         assert.match(JSON.stringify(result("check")), /fixture Bash verified/i);
@@ -286,6 +306,21 @@ async function ballot(api: AssistantAPI, handle: string, generation: number,
   }, { timeout: 10_000, interval: 40 });
 }
 
+async function approveInspection(api: AssistantAPI, chat: {handle:string;generation:number},
+  label: string, args: Record<string,string>, debug: () => unknown) {
+  const card=await vi.waitFor(async () => {
+    const rows=await api.permissions(chat.handle,chat.generation);
+    expect(rows,JSON.stringify(debug())).toHaveLength(1);
+    return rows[0]!;
+  },{timeout:10_000,interval:40});
+  expect(card.label).toBe(label);
+  expect(card.mutates).not.toBe(true);
+  const [tool,input]=card.detail.split("\n");
+  expect(tool).toBe(label);
+  expect(JSON.parse(input!)).toEqual(args);
+  await api.decide(chat.handle,chat.generation,card.id,true);
+}
+
 function expectSkillActivity(activity: AssistantMessage["toolActivity"], ids: readonly string[]) {
   const skills = (activity ?? []).filter(row => row.name === "skill");
   expect(skills).toHaveLength(ids.length);
@@ -298,18 +333,19 @@ function expectSkillActivity(activity: AssistantMessage["toolActivity"], ids: re
 function expectWorkspaceActivity(activity: AssistantMessage["toolActivity"]) {
   const rows = (activity ?? []).filter(row => ["read", "glob", "grep"].includes(row.name));
   expect(rows.map(({ name, state }) => [name,state])).toStrictEqual([
-    ["read","completed"], ["glob","completed"], ["grep","completed"], ["grep","completed"],
+    ["read","completed"], ["glob","completed"], ["grep","completed"],
   ]);
   for (const [index, argument] of [searchFile, searchGlob, searchPattern].entries()) {
     const {id,name} = rows[index]!;
     expect(rows[index]).toStrictEqual({ id, name, argument, state:"completed" });
   }
-  expect(rows[3]).toStrictEqual({ id:rows[3]!.id, name:"grep", state:"completed" });
+  // The blocked search has no readable permission or completed inspection receipt.
   expect(JSON.stringify(rows)).not.toContain(searchSecret);
   expect(JSON.stringify(rows)).not.toContain(searchReadOutput);
 }
 
-run("stock SDK checkpoints only the authoritative final wording after one real read", async () => {
+run.each(["ordinary", "reclaimed-pages", "background-compaction"] as const)(
+"stock SDK checkpoints only the authoritative final wording after one real read (%s)", async (fixture) => {
   const seal = process.env.GOGA_OPENCODE_SDK_FIXTURE_SHA;
   assert.match(seal ?? "", /^[a-f0-9]{64}$/);
   const root = await realpath(await mkdtemp("/private/tmp/goga-oc-final-text-"));
@@ -329,7 +365,20 @@ run("stock SDK checkpoints only the authoritative final wording after one real r
       resources: await realpath(resources!), expectedManifestSha256: seal!, signal: lifetime.signal,
     });
     const calls: string[] = [];
+    let retireSummary: (()=>void) | undefined;
+    let privateDatabase: string | undefined;
     const inference: typeof fetch = async (_url, init) => {
+      // Stock OpenCode may issue the background precompute with the same
+      // model *and* tool declarations as the foreground request.
+      if (fixture === "background-compaction" && calls.includes("return final text")) {
+        assert.ok(String(init?.body).includes("You MUST use this format for your response"));
+        const body = new ReadableStream<Uint8Array>({start(controller) {
+          controller.enqueue(new TextEncoder().encode(": summary pending\n\n"));
+          retireSummary = () => { try { controller.close(); } catch { /* already cancelled */ } };
+          init?.signal?.addEventListener("abort", retireSummary, {once:true});
+        }});
+        return new Response(body, { headers: {"content-type":"text/event-stream"} });
+      }
       const items = JSON.parse(String(init?.body)).input as { type: string; tools?: { name: string }[];
         call_id?: string; output?: unknown }[];
       if (!items.some(item => item.type === "additional_tools" && item.tools?.length)) return sse("Fixture title");
@@ -341,34 +390,51 @@ run("stock SDK checkpoints only the authoritative final wording after one real r
       assert.equal(reads.length, 1);
       assert.ok(JSON.stringify(reads[0]!.output).includes(marker));
       calls.push("return final text");
+      if (fixture === "reclaimed-pages") {
+        // SQLite retains its physical high-water mark even after data is removed.
+        // Create only reclaimable pages in this disposable SDK lease, not session records.
+        assert.ok(privateDatabase);
+        execFileSync("/usr/bin/sqlite3", [privateDatabase,
+          "PRAGMA busy_timeout=5000; CREATE TABLE test_reclaim(p); INSERT INTO test_reclaim VALUES(zeroblob(34*1024*1024)); DROP TABLE test_reclaim; PRAGMA wal_checkpoint(TRUNCATE);"]);
+        assert.ok((await lstat(privateDatabase)).size > 32*1024*1024);
+      }
       // Real Responses events: an output_item.done can revise text already streamed as deltas.
-      return sse(final, preliminary);
+      return sse(final, preliminary, fixture === "background-compaction" ? 102_000 : 25);
     };
     mounted = composeOpenCodeAssistant(testLegacy(), {
       home, crypto, nativeModes: true, owner: bind, accessToken: async () => syntheticToken,
       async start() { throw Error("Unexpected projected route"); }, select: () => false,
       direct: { bind, select: () => true, async start(input, signal) {
-        const worker = await startDirectOpenCodeSDKChat({ ...input, inference, prepare: staged.prepare }, signal);
+        const worker = await startDirectOpenCodeSDKChat({ ...input, inference, prepare:async (...args)=>{
+          const lease = await staged.prepare(...args);
+          privateDatabase=lease.database;
+          return lease;
+        } }, signal);
         sessionId = worker.session.sessionId;
         return worker;
       } },
     });
     const api = mounted.assistant, chat = await api.open(scope, connection.id);
-    const done = await api.send(chat.handle, chat.generation, prompt("Read the fixture once and state its result."));
+    const pending = api.send(chat.handle, chat.generation, prompt("Read the fixture once and state its result."));
+    await approveInspection(api,chat,"read",{path:path.join(cwd,file)},()=>calls);
+    const done = await pending;
+    retireSummary?.();
     expect(calls).toEqual(["request read", "return final text"]);
     const answer = done.messages.at(-1);
     expect(answer, JSON.stringify(answer?.nativeIssue)).toMatchObject({
       role: "assistant", text: final, toolActivity: [{ name: "read", state: "completed" }],
     });
     expect(answer?.toolActivity).toHaveLength(1);
-    expect(answer?.nativeInterruption).toBeUndefined();
+    expect(answer?.nativeInterruption, JSON.stringify(answer?.nativeIssue)).toBeUndefined();
     expect(answer?.nativeIssue).toBeUndefined();
     await mounted.dispose();
     mounted = undefined;
     const vault = createOpenCodeVault(home, crypto);
     const key = openCodeStorageKey(owner, openCodeChatGPTPrincipal(connection as Parameters<typeof openCodeChatGPTPrincipal>[0]), connection.id);
     assert.ok(sessionId);
-    expect((await vault.loadNativeProfile(key, sessionId)).length).toBeGreaterThan(0);
+    const snapshot = await vault.loadNativeProfile(key, sessionId);
+    expect(snapshot.length).toBeGreaterThan(0);
+    if (fixture === "reclaimed-pages") expect(snapshot.readUInt32BE(36)).toBe(0);
     const saved = await vault.load(key);
     expect(saved?.messages.at(-1)).toEqual(answer);
     expect(JSON.stringify(saved?.messages)).not.toContain(preliminary);
@@ -395,7 +461,17 @@ run("actual stock SDK edits, runs Bash and interrupts a pending approval without
   let replacementRuntime: typeof runtime;
   let first: ReturnType<typeof composeOpenCodeAssistant> | undefined;
   let reopened: typeof first;
-  const model = scriptedModel(cwd);
+  // The sealed installation may be the two-skill upgrade fixture or the complete
+  // production catalog. Compare against its exact registered IDs, not a subset.
+  const registry = withSkills ? JSON.parse(await readFile(path.join(resources!, "assistant-runtimes",
+    "opencode-sdk-arm64", "skills", "registry.json"), "utf8")) as {skills:{id:string}[]} : undefined;
+  const installedIds = registry?.skills.map(entry=>entry.id) ?? [];
+  if (withSkills) {
+    expect(installedIds).toContain(yamlSkill);
+    expect(installedIds).toContain(createSkill);
+    expect(new Set(installedIds).size).toBe(installedIds.length);
+  }
+  const model = scriptedModel(cwd, installedIds);
   const started: { current: string; resumed?: string }[] = [];
   try {
     for (const folder of [cwd, profile, sibling]) await mkdir(folder, { mode: 0o700 });
@@ -445,7 +521,8 @@ run("actual stock SDK edits, runs Bash and interrupts a pending approval without
         async start(input, signal) {
           try {
             const worker = await startDirectOpenCodeSDKChat({ ...input,
-              prepare: staged.prepare, inference: model.inference }, signal);
+              prepare: staged.prepare, inference: model.inference,
+              projectShell:{env:{FIXTURE_SECRET:searchSecret},secrets:[searchSecret]} }, signal);
             started.push({ current: worker.session.sessionId, resumed: input.nativeState?.sessionId });
             return worker;
           }
@@ -472,12 +549,17 @@ run("actual stock SDK edits, runs Bash and interrupts a pending approval without
     const debug = () => ({ observed, rounds: model.foreground,
       modelErrors: model.errors.map(error => error instanceof Error ? error.stack : String(error)) });
     const firstTurn = send(firstQuestion);
+    for (const id of expectedSkills) await approveInspection(api,chat,"skill",{id},debug);
+    await approveInspection(api,chat,"read",{path:path.join(cwd,searchFile)},debug);
+    await approveInspection(api,chat,"glob",{pattern:searchGlob},debug);
+    await approveInspection(api,chat,"grep",{pattern:searchPattern, include:"*.txt"},debug);
+    // Desktop cannot expose the marked value in a permission card.
     const edit = await ballot(api, chat.handle, chat.generation, "stock_edit", debug);
     const live = await api.progress!(chat.handle, chat.generation, firstToken);
     expect(live).not.toBeNull();
     expectSkillActivity(live?.tools, expectedSkills);
     expectWorkspaceActivity(live?.tools);
-    expect(live?.tools.map(row => row.name)).toEqual([...expectedSkills.map(() => "skill"), "read", "glob", "grep", "grep", "patch"]);
+    expect(live?.tools.map(row => row.name)).toEqual([...expectedSkills.map(() => "skill"), "read", "glob", "grep", "patch"]);
     expect(edit.detail).toContain("verified: true");
     expect(parsePatchReview(edit.detail)).toMatchObject({
       added: 1, removed: 1, files: [{ path: "process.yml", status: "modified" }],
@@ -1211,3 +1293,625 @@ run("stock OpenCode explains attached terminal output without consulting the Des
     await rm(root,{recursive:true,force:true});
   }
 }, 120_000);
+
+// Real packaged OpenCode, stock shell, synthetic model stream. Faults are injected
+// at the Desktop/SDK boundary, never via a production flag or a second model call.
+run.each(["before-terminal","after-terminal","success"] as const)("one real commit survives cold reopen (%s)", async scenario => {
+  const seal = process.env.GOGA_OPENCODE_SDK_FIXTURE_SHA;
+  assert.match(seal ?? "", /^[a-f0-9]{64}$/);
+  const root = await realpath(await mkdtemp("/private/tmp/goga-oc-one-commit-"));
+  const home = path.join(root,"profile"), cwd = path.join(root,"topic");
+  const crypto = testCrypto(), lifetime = new AbortController(), cut = new AbortController(), sse = scriptedSse();
+  const final = "One fixture commit is on disk.";
+  const command = "GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /usr/bin/git -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgSign=false -c core.hooksPath=/dev/null commit --allow-empty -m fixture";
+  const git = (...args:string[]) => execFileSync("/usr/bin/git",args,{cwd,encoding:"utf8",
+    env:{PATH:"/usr/bin:/bin",HOME:root,GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null"},
+    stdio:["ignore","pipe","pipe"]}).trim();
+  let runtime: Awaited<ReturnType<typeof stageOpenCodeSDKRuntime>> | undefined;
+  let app: ReturnType<typeof composeOpenCodeAssistant> | undefined;
+  let foreground = 0, starts = 0;
+  try {
+    await mkdir(home); await mkdir(cwd); git("init","-q");
+    const {dev,ino} = await lstat(cwd,{bigint:true});
+    const bind = async () => ({owner:"fixture",workdir:{path:cwd,dev,ino},async checkOwner(){}});
+    const staged = runtime = await stageOpenCodeSDKRuntime({resources:await realpath(resources!),expectedManifestSha256:seal!,signal:lifetime.signal});
+    const inference: typeof fetch = async (_url,init) => {
+      const items = JSON.parse(String(init?.body)).input as {type:string;call_id?:string;tools?:unknown[]}[];
+      if (!items.some(item => item.type === "additional_tools" && item.tools?.length)) return sse("Fixture title");
+      foreground++;
+      if (items.some(item => item.type === "function_call_output" && item.call_id === "call_fixture_commit")) return sse(final);
+      return sse(tool("shell","fixture_commit",{command,timeout:10_000}));
+    };
+    const mount = () => composeOpenCodeAssistant(testLegacy(),{
+      home,crypto,nativeModes:true,owner:bind,accessToken:async () => syntheticToken,
+      select:() => false,async start(){throw Error("Unexpected projected route");},
+      direct:{bind,select:()=>true,async projectShell(){return {env:{PATH:"/usr/bin:/bin",GD_GOGA_BIN:"/usr/bin/false"},secrets:[]};},async start(input,signal) {
+        starts++;
+        const w = await startDirectOpenCodeSDKChat({...input,prepare:staged.prepare,inference},AbortSignal.any([signal,cut.signal]));
+        return {...w,session:{...w.session,async prompt(blocks,callbacks) {
+          let observed = "";
+          return w.session.prompt(blocks,{...callbacks,update(notice) {
+            callbacks?.update?.(notice);
+            const u=notice.update;
+            if (u.sessionUpdate === "agent_message_chunk" && u.content.type === "text") {
+              observed += u.content.text;
+              if (scenario === "before-terminal" && observed.includes(final)) cut.abort();
+            }
+          }});
+        }},async captureNativeState(signal) {
+          if (scenario === "after-terminal") throw Error("Injected failure saving a completed native turn");
+          return w.captureNativeState(signal);
+        }};
+      }},
+    });
+    app=mount();
+    const api=app.assistant, chat=await api.open(scope,connection.id);
+    const sending=api.send(chat.handle,chat.generation,prompt("Commit the fixture exactly once."));
+    const card = await ballot(api,chat.handle,chat.generation,"stock_exec",()=>({scenario,foreground,starts}));
+    expect(card.detail).toContain(command);
+    expect(git("rev-list","--all","--count")).toBe("0");
+    await api.decide(chat.handle,chat.generation,card.id,true);
+    const end = await sending;
+    expect(git("rev-list","--all","--count")).toBe("1");
+    const head = git("rev-parse","HEAD");
+    await app.dispose();
+    app=mount();
+    const opened = await app.assistant.open(scope,connection.id);
+    expect(opened.messages).toEqual(end.messages);
+    const last=opened.messages.at(-1)!;
+    expect(last.toolActivity).toHaveLength(1);
+    const action=last.toolActivity![0]!;
+    expect(action).toMatchObject({name:"shell",state:"completed"});
+    expect(JSON.parse(action.receipt!)).toMatchObject({operation:"shell",exitCode:0,output:expect.stringContaining(head.slice(0,7))});
+    expect(last).toMatchObject({text:final,openCodeOutcome:{execution:scenario==="before-terminal"?"unconfirmed":"succeeded",history:scenario==="success"?"saved":"notSaved"}});
+    expect(starts).toBe(1); expect(foreground).toBe(2); expect(git("rev-list","--all","--count")).toBe("1");
+    expect(git("rev-parse","HEAD")).toBe(head);
+  } finally {
+    await app?.dispose().catch(()=>{}); lifetime.abort();
+    try {await runtime?.close();} finally {await rm(root,{recursive:true,force:true});}
+  }
+},90_000);
+
+// Ordinary direct SDK session in With approval, not an Auto / Plan / projected fixture.
+run("stock question asks for an answer without an approval and the following Bash still needs one", async () => {
+  const root = await realpath(await mkdtemp("/private/tmp/goga-oc-question-consent-"));
+  const home = path.join(root,"profile"), cwd = path.join(root,"project");
+  const marker = path.join(cwd,"approved-once.txt"), command = "echo ran >> approved-once.txt";
+  const title="Дата папки", query="Какую дату использовать в пути `.postmortems/agenda/ГГГГ-ММ-ДД/`?";
+  const choices=[{label:"Дата запуска (Recommended)",description:"Совпадает с текущим концом периода."},
+    {label:"Начало периода",description:"Использовать начало периода."}];
+  const crypto=testCrypto(), lifetime=new AbortController(), sse=scriptedSse();
+  let app:ReturnType<typeof composeOpenCodeAssistant>|undefined, runtime:Awaited<ReturnType<typeof stageOpenCodeSDKRuntime>>|undefined;
+  try {
+    await mkdir(cwd); await mkdir(home);
+    const {dev,ino}=await lstat(cwd,{bigint:true});
+    const bind=async()=>({owner:"fixture",workdir:{path:cwd,dev,ino},async checkOwner(){}});
+    const staged=runtime=await stageOpenCodeSDKRuntime({resources:await realpath(resources!),expectedManifestSha256:process.env.GOGA_OPENCODE_SDK_FIXTURE_SHA!,signal:lifetime.signal});
+    let asked=0, ran=0;
+    const inference:typeof fetch=async(_url,init)=>{
+      const raw=String(init?.body);
+      const rows=JSON.parse(raw).input as {type:string;call_id?:string;tools?:unknown[]}[];
+      if(!rows.some(item=>item.type==="additional_tools" && item.tools?.length)) return sse("Fixture title");
+      if(rows.some(r=>r.type==="function_call_output" && r.call_id==="call_review_shell")) return sse("Done.");
+      if(raw.includes("Answer to the previous OpenCode question ")) {
+        assert.ok(raw.includes(choices[1]!.label));
+        assert.equal(++ran,1);
+        return sse(tool("shell","review_shell",{command}));
+      }
+      assert.equal(++asked,1);
+      return sse(tool("question","select_date",{questions:[{header:title,question:query,options:choices}]}));
+    };
+    const mount=()=>composeOpenCodeAssistant(testLegacy(),{
+      home,crypto,nativeModes:true,owner:bind,accessToken:async()=>syntheticToken,
+      select:()=>false,async start(){throw Error("Unexpected projected route");},
+      direct:{bind,select:()=>true,async projectShell(){return {env:{PATH:"/usr/bin:/bin",GD_GOGA_BIN:"/usr/bin/false"},secrets:[]};},
+        start:(input,signal)=>startDirectOpenCodeSDKChat({...input,prepare:staged.prepare,inference},signal)},
+    });
+    app=mount();
+    let chat=await app.assistant.open(scope,connection.id);
+    const api=app.assistant;
+    let first:Awaited<ReturnType<typeof api.send>>|undefined;
+    const sending=api.send(chat.handle,chat.generation,prompt("Ask me for the date, then create a marker.")).then(c=>{first=c;});
+    void sending.catch(()=>{});
+    const presented=await vi.waitFor(async()=>{
+      const [permission]=await api.permissions(chat.handle,chat.generation);
+      if(permission)return {permission:permission.label};
+      if(!first)throw Error("Waiting for question");
+      return {interaction:first.interaction};
+    },{timeout:15_000,interval:30});
+    expect(presented).toMatchObject({interaction:{kind:"question",status:"waiting",question:{
+      prompt:query,allowCustom:true,options:choices.map((option,i)=>({id:"o"+(i+1),...option}))}}});
+    await sending;
+    const id=first!.interaction!.id;
+    expect(await api.permissions(chat.handle,chat.generation)).toEqual([]);
+    await app.dispose();app=mount(); chat=await app.assistant.open(scope,connection.id);
+    expect(chat.interaction?.id).toBe(id);
+    await app.assistant.resolveInteraction!(chat.handle,chat.generation,id,{kind:"question",answer:{action:"accept",optionIds:["o2"]}});
+    const continuing=app.assistant.continueInteraction!(chat.handle,chat.generation,id);
+    void continuing.catch(()=>{});
+    const card=await ballot(app.assistant,chat.handle,chat.generation,"stock_exec",()=>({asked,ran}));
+    expect(card.detail).toContain(command);
+    await expect(lstat(marker)).rejects.toMatchObject({code:"ENOENT"});
+    await app.assistant.decide(chat.handle,chat.generation,card.id,true);
+    const end=await continuing;
+    expect(end.messages.at(-1)?.text).toBe("Done.");
+    expect(await readFile(marker,"utf8")).toBe("ran\n");
+    expect(await app.assistant.permissions(chat.handle,chat.generation)).toEqual([]);
+    expect(asked).toBe(1);expect(ran).toBe(1);
+  } finally {
+    await app?.dispose().catch(()=>{});lifetime.abort();await runtime?.close();
+    await rm(root,{recursive:true,force:true});
+  }
+},120_000);
+
+// Valid local screenshot stand-ins. Real Read returns their bytes to the native
+// model conversation; base64 strings and fabricated DB pages are never injected.
+function noisyFixturePNG(size: number) {
+  const chunk=(type:string,data:Buffer)=>{
+    const payload=Buffer.concat([Buffer.from(type),data]), len=Buffer.alloc(4), crc=Buffer.alloc(4);
+    len.writeUInt32BE(data.length); crc.writeUInt32BE(crc32(payload));
+    return Buffer.concat([len,payload,crc]);
+  };
+  const header=Buffer.alloc(13); header.writeUInt32BE(size,0); header.writeUInt32BE(size,4);
+  header[8]=8; header[9]=2;
+  const stride=size*3+1, pixels=randomBytes(stride*size);
+  for(let row=0;row<size;row++) pixels[row*stride]=0;
+  return Buffer.concat([Buffer.from("89504e470d0a1a0a","hex"),chunk("IHDR",header),
+    chunk("IDAT",deflateSync(pixels,{level:0})),chunk("IEND",Buffer.alloc(0))]);
+}
+
+const summaryMarker="You MUST use this format for your response";
+// The host can retire speculative inference before the synthetic model sees
+// it. Observe the request from the native child, even across pipe writes.
+function observeSummary(stream:NodeJS.ReadableStream, observed:()=>void) {
+  let suffix="";
+  const check=(bytes:Buffer)=>{
+    const fragment=suffix+bytes.toString("utf8");
+    if(fragment.includes(summaryMarker)) {
+      stream.off("data",check); observed();
+    } else suffix=fragment.slice(1-summaryMarker.length);
+  };
+  stream.on("data",check);
+}
+function pendingSummary(signal?:AbortSignal|null) {
+  return new Response(new ReadableStream<Uint8Array>({start(controller){
+    const prefix="event: response.created\ndata: "+JSON.stringify({type:"response.created",
+      response:{id:"resp_summary",object:"response",status:"in_progress",output:[]}})+"\n\n";
+    controller.enqueue(new TextEncoder().encode(prefix));
+    const close=()=>{try{controller.close();}catch{/* Already cancelled. */}};
+    if(signal?.aborted) close(); else signal?.addEventListener("abort",close,{once:true});
+  }}),{headers:{"content-type":"text/event-stream"}});
+}
+
+// A successful first reply on a reopened UI is not proof of continuation. Only a
+// second model turn, using the *same* native session, exercises checkpoint restore.
+run("multi-round reply still remembers the original native session after cold reopen", async () => {
+  const root=await realpath(await mkdtemp("/private/tmp/goga-oc-roundtrip-"));
+  const cwd=path.join(root,"topic"), home=path.join(root,"profile");
+  const crypto=testCrypto(), lifetime=new AbortController(), sse=scriptedSse();
+  const nonce=randomBytes(12).toString("hex");
+  const initial="Inspect and update the workflow. Remember fixture nonce: "+nonce;
+  const followup="What fixture nonce did I give you? Do not call any tools.";
+  const final="Workflow updated and verified.";
+  const stages=[
+    [tool("grep","grep1",{pattern:"verified",include:"*.yml"}),tool("shell","shell1",{command:"pwd"})],
+    [tool("read","read1",{path:path.join(cwd,"process.yml")}),tool("glob","glob1",{pattern:"*.yml"})],
+    [tool("read","read2",{path:path.join(cwd,"before.png")}),tool("read","read3",{path:path.join(cwd,"after.png")}),tool("grep","grep2",{pattern:"fixture",include:"*.md"})],
+    [tool("patch","patch1",{patchText})],
+    [tool("shell","shell2",{command:"grep 'verified: true' process.yml"}),tool("shell","shell3",{command:"printf 'checked\\n' >> checks.log"}),tool("read","read4",{path:path.join(cwd,"check.png")})],
+    [tool("shell","shell5",{command:"cat process.yml"}),tool("shell","shell6",{command:"cat checks.log"}),tool("read","read5",{path:path.join(cwd,"final.png")})],
+  ];
+  const starts: {current:string; resumed?:string}[]=[];
+  const checkpointSizes:number[]=[], restorePrompts:string[]=[];
+  let foreground=0, followups=0, summaries=0, workerRequestedSummary=false;
+  let runtime:Awaited<ReturnType<typeof stageOpenCodeSDKRuntime>> | undefined;
+  let app:ReturnType<typeof composeOpenCodeAssistant> | undefined;
+  try {
+    await mkdir(cwd); await mkdir(home);
+    execFileSync("/usr/bin/git",["init","-q"],{cwd,env:{HOME:root,PATH:"/usr/bin:/bin",GIT_CONFIG_GLOBAL:"/dev/null",GIT_CONFIG_NOSYSTEM:"1"}});
+    await writeFile(path.join(cwd,"process.yml"),before);
+    for(const file of ["before.png","after.png","check.png","final.png"])
+      await writeFile(path.join(cwd,file),noisyFixturePNG(1040));
+    await writeFile(path.join(cwd,"notes.md"),"fixture notes\n");
+    await writeFile(path.join(cwd,"plan.md"),"fixture plan\n");
+    const {dev,ino}=await lstat(cwd,{bigint:true});
+    const bind=async()=>({owner:"fixture",workdir:{path:cwd,dev,ino},async checkOwner(){}});
+    const staged=runtime=await stageOpenCodeSDKRuntime({resources:await realpath(resources!),expectedManifestSha256:process.env.GOGA_OPENCODE_SDK_FIXTURE_SHA!,signal:lifetime.signal});
+    const inference:typeof fetch=async(_url,init)=>{
+      const items=JSON.parse(String(init?.body)).input as {role?:string; type:string; tools?:unknown[];call_id?:string}[];
+      if(!items.some(item=>item.type==="additional_tools"&&item.tools?.length)) return sse("Fixture title");
+      // The SDK may prepare a summary before the next turn. It advertises the
+      // normal tools too, but it is NOT another foreground answer. Simulate a
+      // model that has sent HTTP 200 and not yet finished this optional work.
+      if(items.some(item=>item.role && JSON.stringify(item).includes(summaryMarker))) {
+        summaries++;
+        return pendingSummary(init?.signal);
+      }
+      const users=items.filter(item=>item.role==="user").map(item=>JSON.stringify(item));
+      if(users.some(text=>text.includes(followup))) {
+        followups++;
+        const recovered=users.flatMap(text=>Array.from(text.matchAll(/fixture nonce: ([a-f0-9]{24})/g),match=>match[1]));
+        return sse(recovered.length===1 ? recovered[0]! : "Native history missing or duplicated");
+      }
+      const stage=stages[foreground++];
+      // Just below the compaction boundary: the real bundled SDK, not
+      // the fixture, decides whether to start summary precomputation.
+      return stage ? sse(stage) : sse(final,undefined,102_000);
+    };
+    const mount=()=>composeOpenCodeAssistant(testLegacy(),{home,crypto,nativeModes:true,owner:bind,accessToken:async()=>syntheticToken,
+      select:()=>false,async start(){throw Error("Unexpected projected route");},direct:{
+        bind,select:()=>true,async projectShell(){return {env:{PATH:"/usr/bin:/bin",GD_GOGA_BIN:"/usr/bin/false"},secrets:[]};},
+        async start(input,signal){
+          const worker=await startDirectOpenCodeSDKChat({...input,inference,prepare:async(workerSignal,workspace,planShell)=>{
+            const lease=await staged.prepare(workerSignal,workspace,planShell);
+            return {...lease,launch(options) {
+              const child=lease.launch(options);
+              observeSummary(child.stdout,()=>{workerRequestedSummary=true;});
+              return child;
+            }};
+          }},signal);
+          starts.push({current:worker.session.sessionId,resumed:input.nativeState?.sessionId});
+          return {...worker,session:{...worker.session,prompt(blocks,callbacks){
+            if(input.nativeState) restorePrompts.push(JSON.stringify(blocks));
+            return worker.session.prompt(blocks,callbacks);
+          }},async captureNativeState(signal){
+            const bytes=await worker.captureNativeState(signal); checkpointSizes.push(bytes.length); return bytes;
+          }};
+        },
+      },
+    });
+    app=mount();
+    const api=app.assistant, chat=await api.open(scope,connection.id);
+    let completed=false;
+    const send=api.send(chat.handle,chat.generation,prompt(initial)).finally(()=>{completed=true;});
+    void send.catch(()=>{});
+    const reviewed=new Map<string,AssistantPermission["label"]>();
+    await vi.waitFor(async()=>{
+      for(const card of await api.permissions(chat.handle,chat.generation)){
+        if(reviewed.has(card.id)) continue;
+        reviewed.set(card.id,card.label);
+        if(card.label==="stock_edit"){
+          expect(await readFile(path.join(cwd,"process.yml"),"utf8")).toBe(before);
+          expect(parsePatchReview(card.detail)?.files[0]?.path).toBe("process.yml");
+        }
+        await api.decide(chat.handle,chat.generation,card.id,true);
+      }
+      expect(completed).toBe(true);
+    },{timeout:70_000,interval:30});
+    const end=await send, reply=end.messages.at(-1)!;
+    expect(foreground).toBe(7);
+    expect(workerRequestedSummary || summaries>0,"stock SDK issued speculative summary inference").toBe(true);
+    expect([...reviewed.values()].filter(label=>label==="stock_edit")).toHaveLength(1);
+    expect(reply,JSON.stringify(reply.nativeIssue)).toMatchObject({text:final,openCodeOutcome:{execution:"succeeded",history:"saved"}});
+    expect(checkpointSizes[0]).toBeGreaterThan(6*1024**2);
+    expect(reply.toolActivity).toHaveLength(14);
+    expect(reply.toolActivity?.every(row=>row.state==="completed")).toBe(true);
+    expect(await readFile(path.join(cwd,"process.yml"),"utf8")).toBe(after);
+    const marker=()=>readFile(path.join(cwd,"checks.log"),"utf8");
+    expect(await marker()).toBe("checked\n");
+    await app.dispose(); app=mount();
+    const reopened=await app.assistant.open(scope,connection.id);
+    expect(reopened.messages).toEqual(end.messages);
+    const continued=await app.assistant.send(reopened.handle,reopened.generation,prompt(followup));
+    expect(continued.messages.at(-1)).toMatchObject({text:nonce,openCodeOutcome:{execution:"succeeded",history:"saved"}});
+    expect(continued.messages.at(-1)?.toolActivity??[]).toEqual([]);
+    expect(starts).toEqual([{current:expect.any(String),resumed:undefined},{current:starts[0]?.current,resumed:starts[0]?.current}]);
+    expect(restorePrompts).toHaveLength(1);
+    expect(restorePrompts[0]).toContain(followup);
+    expect(restorePrompts[0]).not.toContain(nonce);
+    expect(foreground).toBe(7); expect(followups).toBe(1);
+    expect(await marker()).toBe("checked\n");
+  } finally {
+    await app?.dispose().catch(()=>{}); lifetime.abort();
+    try{await runtime?.close();}finally{await rm(root,{recursive:true,force:true});}
+  }
+},120_000);
+
+const endpointProfile = (agent:"codex"|"qwen"|"opencode", mode:"api"|"local"|"custom"):AssistantConnection => ({
+  id:agent+"-"+mode,name:agent,agent,model:connection.model,envKeys:[],
+  endpoint:mode==="api" ? "https://api.openai.com/v1" : mode==="custom" ? "https://fixture.example.com/v1" : "http://127.0.0.1:44123/v1",
+  ...(mode==="custom" && { auth:"codex-custom" }),
+});
+const receiptProfiles = [
+  {...connection,id:"codex-account"}, endpointProfile("codex","custom"),
+  ...(["codex","qwen","opencode"] as const).flatMap(agent=>(["api","local"] as const).map(mode=>endpointProfile(agent,mode))),
+];
+
+describe.runIf(!!resources && process.platform==="darwin" && process.arch==="arm64")("missing SDK Bash result", () => {
+  const lifetime = new AbortController();
+  let staged:Awaited<ReturnType<typeof stageOpenCodeSDKRuntime>>;
+  beforeAll(async()=>{
+    staged=await stageOpenCodeSDKRuntime({resources:await realpath(resources!),
+      expectedManifestSha256:process.env.GOGA_OPENCODE_SDK_FIXTURE_SHA!,signal:lifetime.signal});
+  },90_000);
+  afterAll(async()=>{ try { await staged?.close(); } finally { lifetime.abort(); } });
+
+  const cases=receiptProfiles.flatMap(profile=>(["available","unavailable"] as const).map(history=>({profile,history})));
+  it.each(cases)("$profile.id: native history $history, continuation without replay",async ({profile,history})=>{
+    const root=await realpath(await mkdtemp("/private/tmp/goga-oc-missing-result-"));
+    const cwd=path.join(root,"topic"), home=path.join(root,"profile"), trace=path.join(root,"observations");
+    const resultNonce=randomBytes(12).toString("hex"), secret="synthetic-private-"+randomBytes(12).toString("hex");
+    const word=randomBytes(8).toString("hex"), first="Run the fixture script once. Remember word: "+word;
+    const followup="Which word did I ask you to remember? Do not run any commands.";
+    const final="Finished the requested turn.", command="/bin/bash ./fixture.sh";
+    // Nonzero on both wire protocols: recovered status is not guessed from a successful turn.
+    const exitCode=profile.id==="codex-custom" || profile.id==="qwen-local" ? 23 : 0;
+    const marker=path.join(cwd,"launches");
+    const firstPreference = "First fixture preference: " + profile.id;
+    const nextPreference = "Updated fixture preference: " + profile.id;
+    let preference = firstPreference;
+    const crypto=testCrypto(), legacy={...testLegacy(),listConnections:async()=>[{...profile,systemPrompt:preference}]};
+    const providerToken="fixture-key-"+profile.id;
+    const sse=scriptedSse(), chatWire=profile.agent!=="codex";
+    const starts:{id:string; resumed?:string}[]=[], restorePrompts:string[]=[];
+    const observations:string[]=[], errors:unknown[]=[];
+    const precompute=profile.auth==="chatgpt" && history==="unavailable";
+    let summaryObserved=false, app:ReturnType<typeof composeOpenCodeAssistant>|undefined, sequence=0;
+    function modelResponse(output:string|ReturnType<typeof tool>) {
+      if(!chatWire) return sse(output,undefined,precompute && output===final ? 102_000 : 25);
+      const call=typeof output!=="string" ? {index:0,id:output.call_id,type:"function",
+        function:{name:output.name,arguments:output.arguments}} : undefined;
+      const frames=[
+        {delta:{role:"assistant",...(call ? {tool_calls:[call]}:{content:output})},finish_reason:null},
+        {delta:{},finish_reason:call?"tool_calls":"stop"},
+      ];
+      const id="chatcmpl-"+(++sequence);
+      return new Response(frames.map(choice=>"data: "+JSON.stringify({id,object:"chat.completion.chunk",
+        created:1000,model:profile.model,choices:[{index:0,...choice}]})+"\n\n").join("")+"data: [DONE]\n\n",
+        {headers:{"content-type":"text/event-stream"}});
+    }
+    const inference:typeof fetch=async(url,init)=>{
+      try {
+        const target=new URL(String(url));
+        assert.equal(target.origin,new URL(profile.endpoint || "https://api.openai.com").origin);
+        assert.equal(target.pathname.endsWith(chatWire?"/chat/completions":"/responses"),true,target.pathname);
+        assert.equal(new Headers(init?.headers).get("authorization"),"Bearer "+(profile.auth==="chatgpt"?syntheticToken:providerToken));
+        const raw=String(init?.body), payload=JSON.parse(raw);
+        assert.equal(payload.model,profile.model);
+        assert.ok(!raw.includes(secret),"Project secret reached the model");
+        const rows=(chatWire?payload.messages:payload.input) as {
+          type?:string;role?:string;tools?:unknown[];call_id?:string;tool_call_id?:string;content?:unknown;output?:unknown
+        }[];
+        const foreground=profile.auth==="chatgpt" ? rows.some(r=>r.type==="additional_tools" && r.tools?.length) : payload.tools?.length;
+        if(!foreground) return modelResponse("Fixture title");
+        // Inspect the actual provider wire on every tool round and after a cold resume.
+        const system = rows.filter(row => row.role === (chatWire ? "system" : "developer"))
+          .map(row => typeof row.content === "string" ? row.content : "").join("\n");
+        const prefix = "Additional instructions for this connection:\n";
+        assert.equal(system.split(prefix).length,2);
+        assert.ok(system.indexOf("You are the Goga Desktop assistant.") >= 0 &&
+          system.indexOf("You are the Goga Desktop assistant.") < system.indexOf(prefix));
+        assert.ok(system.includes(prefix + preference));
+        assert.ok(!raw.includes(preference === firstPreference ? nextPreference : firstPreference));
+        if(precompute && rows.some(r=>r.role && JSON.stringify(r).includes(summaryMarker))) {
+          summaryObserved=true;
+          return pendingSummary(init?.signal);
+        }
+        const users=rows.filter(r=>r.role==="user").map(r=>JSON.stringify(r.content));
+        if(users.some(s=>s.includes(followup))) {
+          observations.push("followup");
+          const words=users.flatMap(s=>Array.from(s.matchAll(/Remember word: ([a-f0-9]{16})/g),m=>m[1]));
+          assert.equal(words.length,1,"Expected exactly one original user message in the reopened native session");
+          return modelResponse(words[0]!);
+        }
+        assert.ok(users.some(s=>s.includes(first)),"Unexpected foreground model request");
+        const output=rows.find(r=>chatWire ? r.role==="tool" && r.tool_call_id==="call_receipt" :
+          r.type==="function_call_output" && r.call_id==="call_receipt");
+        if(output) {
+          observations.push("result");
+          assert.ok(JSON.stringify(chatWire?output.content:output.output).includes(resultNonce),"Missing real Bash stdout");
+          return modelResponse(final);
+        }
+        observations.push("request");
+        assert.deepEqual(observations,["request"],"A lost receipt must never cause a new invocation");
+        return modelResponse(tool("shell","receipt",{command,timeout:10_000}));
+      } catch(error) {errors.push(error); throw error;}
+    };
+    try {
+      await mkdir(cwd); await mkdir(home);
+      await writeFile(path.join(cwd,"fixture.sh"),[
+        "set -eu","echo launched >> launches","cat result.txt",'printf "%s\\n" "$FIXTURE_SECRET"',`exit ${exitCode}`,""].join("\n"));
+      await writeFile(path.join(cwd,"result.txt"),resultNonce+"\n");
+      const {dev,ino}=await lstat(cwd,{bigint:true});
+      const bind=async()=>({owner:"fixture",workdir:{path:cwd,dev,ino},async checkOwner(){}});
+      const mount=()=>composeOpenCodeAssistant(legacy,{
+        home,crypto,nativeModes:true,owner:bind,accessToken:async()=>syntheticToken,providerCredential:async()=>providerToken,
+        select:()=>false,async start(){throw Error("Unexpected projected route");},
+        direct:{bind,select:()=>true,async projectShell(){return {
+          env:{PATH:"/usr/bin:/bin",GD_GOGA_BIN:"/usr/bin/false",FIXTURE_SECRET:secret},secrets:[secret]};},
+          async start(input,signal){
+            if(input.nativeState) expect(input.nativeState.bytes.includes(Buffer.from(secret))).toBe(false);
+            const worker=await startDirectOpenCodeSDKChat({...input,inference,prepare:async(signal,workdir,planShell)=>{
+              const lease=await staged.prepare(signal,workdir,planShell);
+              if(input.nativeState) return lease;
+              return {...lease,launch(opts){
+                lossFault.next={preload:fileURLToPath(new URL("./helpers/opencode-sdk-missing-result.mjs",import.meta.url)),trace,history};
+                try {
+                  const child=lease.launch(opts);
+                  if(precompute) observeSummary(child.stdout,()=>{summaryObserved=true;});
+                  return child;
+                } finally {lossFault.next=undefined;}
+              }};
+            }},signal);
+            starts.push({id:worker.session.sessionId,resumed:input.nativeState?.sessionId});
+            return {...worker,session:{...worker.session,prompt(blocks,callbacks){
+              if(input.nativeState) restorePrompts.push(JSON.stringify(blocks));
+              return worker.session.prompt(blocks,callbacks);
+            }}};
+          },
+        },
+      });
+      app=mount(); const api=app.assistant, opened=await api.open(scope,profile.id);
+      expect(opened).toMatchObject({backend:"opencode-native-exa",nativeStockExecution:true});
+      const sending=api.send(opened.handle,opened.generation,prompt(first));
+      void sending.catch(()=>{});
+      const card=await ballot(api,opened.handle,opened.generation,"stock_exec",()=>({observations,errors:errors.map(String)}));
+      expect(card.detail).toContain(command); expect(card.detail).toContain(cwd);
+      await expect(lstat(marker)).rejects.toMatchObject({code:"ENOENT"});
+      await api.decide(opened.handle,opened.generation,card.id,true);
+      const end=await sending;
+      expect(errors).toEqual([]); expect(observations).toEqual(["request","result"]);
+      if(precompute) expect(summaryObserved,"Native speculative inference must not block an unknown result").toBe(true);
+      const [dropped,...lookups]=(await readFile(trace,"utf8")).trim().split("\n").map(line=>JSON.parse(line));
+      expect(dropped).toMatchObject({event:"dropped",sessionID:starts[0]?.id,id:expect.any(String),messageID:expect.any(String)});
+      expect(lookups.length).toBeGreaterThan(0);
+      for(const lookup of lookups) expect(lookup).toEqual({event:"lookup",sessionID:dropped.sessionID,messageID:dropped.messageID});
+      const reply=end.messages.at(-1)!;
+      expect(reply).toMatchObject({text:final,openCodeOutcome:{execution:"succeeded",history:"saved"}});
+      expect(reply.nativeIssue).toBeUndefined(); expect(reply.nativeInterruption).toBeUndefined();
+      expect(reply.toolActivity).toHaveLength(1);
+      const activity=reply.toolActivity![0]!;
+      expect(activity).toMatchObject({name:"shell",state:history==="unavailable"?"unknown":exitCode===0?"completed":"failed"});
+      if(history==="available") expect(JSON.parse(activity.receipt!)).toMatchObject({operation:"shell",exitCode,output:expect.stringContaining(resultNonce)});
+      else expect(activity.receipt).toBeUndefined();
+      expect(JSON.stringify(end.messages)).not.toContain(secret);
+      expect(await readFile(marker,"utf8")).toBe("launched\n");
+      await app.dispose(); preference = nextPreference; app=mount();
+      const reopened=await app.assistant.open(scope,profile.id);
+      expect(reopened.messages).toEqual(end.messages);
+      expect(starts).toHaveLength(1);
+      const continued=await app.assistant.send(reopened.handle,reopened.generation,prompt(followup));
+      expect(continued.messages.at(-1)).toMatchObject({text:word,openCodeOutcome:{execution:"succeeded",history:"saved"}});
+      expect(continued.messages.at(-1)?.toolActivity??[]).toEqual([]);
+      expect(continued.messages.slice(0,end.messages.length)).toEqual(end.messages);
+      expect(starts).toEqual([{id:dropped.sessionID,resumed:undefined},{id:dropped.sessionID,resumed:dropped.sessionID}]);
+      expect(restorePrompts).toHaveLength(1); expect(restorePrompts[0]).toContain(followup); expect(restorePrompts[0]).not.toContain(word);
+      expect(await readFile(marker,"utf8")).toBe("launched\n");
+      expect(observations).toEqual(["request","result","followup"]); expect(errors).toEqual([]);
+    } finally { try {await app?.dispose();}finally{await rm(root,{recursive:true,force:true});} }
+  },60_000);
+});
+
+describe.runIf(!!resources && process.platform==="darwin" && process.arch==="arm64")("registered Git skill folders in the real SDK",()=>{
+  const lifetime=new AbortController();
+  let staged:Awaited<ReturnType<typeof stageOpenCodeSDKRuntime>>;
+  beforeAll(async()=>{staged=await stageOpenCodeSDKRuntime({resources:await realpath(resources!),
+    expectedManifestSha256:process.env.GOGA_OPENCODE_SDK_FIXTURE_SHA!,signal:lifetime.signal});},120_000);
+  afterAll(async()=>{try{await staged?.close()}finally{lifetime.abort()}});
+  it.each(receiptProfiles)("$id: no body before approval; fresh after git pull; no source mount", async profile=>{
+    const root=await realpath(await mkdtemp("/private/tmp/goga-oc-external-skill-"));
+    const home=path.join(root,"home"),cwd=path.join(root,"work"),repo=path.join(root,"repo"),checkout=path.join(root,"checkout");
+    const git=(dir:string,...args:string[])=>execFileSync("/usr/bin/git",["-c","user.name=Fixture","-c","user.email=test@example.invalid",
+      "-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null",...args],{cwd:dir,stdio:"pipe",env:{PATH:"/usr/bin:/bin",GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:"/dev/null"}});
+    const old="old-"+randomBytes(10).toString("hex"), fresh="new-"+randomBytes(10).toString("hex"), final="Finished reading selected skill";
+    const library=new (await import("../src/host/assistant/skill-library")).AssistantSkillLibrary(home);
+    const actualSnapshot=library.forChat.bind(library);let reads=0;
+    vi.spyOn(library,"forChat").mockImplementation(async(...args)=>(await actualSnapshot(...args)).map(s=>({...s,
+      read:async()=>{reads++;return s.read()}
+    })));
+    let app:ReturnType<typeof composeOpenCodeAssistant>|undefined,nativeId="",calls=0;const errors:string[]=[];
+    const sse=scriptedSse(),chatWire=profile.agent!=="codex";let ordinal=0,deny=false,phase:"primary"|"natural"|"builtin"|"steer"|"ignore"="primary",phaseCalls=0;
+    const builtin="goga-pipeline-yaml";
+    function respond(out:string|ReturnType<typeof tool>){
+      if(!chatWire)return sse(out);
+      const c=typeof out==="string"?null:{index:0,id:out.call_id,type:"function",function:{name:out.name,arguments:out.arguments}};
+      const frames=[{delta:{role:"assistant",...(c?{tool_calls:[c]}:{content:out})},finish_reason:null},{delta:{},finish_reason:c?"tool_calls":"stop"}];
+      const id="chatcmpl-"+(++ordinal);
+      return new Response(frames.map(choice=>"data: "+JSON.stringify({id,object:"chat.completion.chunk",model:profile.model,
+        created:1000,choices:[{index:0,...choice}]})+"\n\n").join("")+"data: [DONE]\n\n",{headers:{"content-type":"text/event-stream"}});
+    }
+    const inference:typeof fetch=async(_url,init)=>{
+      try{
+        const wire=String(init?.body),payload=JSON.parse(wire),rows=chatWire?payload.messages:payload.input;
+        const tools=profile.auth==="chatgpt"?rows.find((r:any)=>r.type==="additional_tools")?.tools:payload.tools;
+        if(!tools?.length)return respond("Fixture title");
+        assert.ok(!wire.includes(checkout),"No host locator may enter model context");
+        assert.ok(!wire.includes(old),"Never prefetch the old body");
+        const fn=tools.map((t:any)=>t.function??t).find((t:any)=>t.name==="skill");
+        const ids=fn?.parameters?.properties?.id?.enum;
+        const toolNames=tools.map((t:any)=>(t.function??t).name);
+        const observed=(id:string)=>rows.find((r:any)=>chatWire?r.role==="tool"&&r.tool_call_id==="call_"+id:r.type==="function_call_output"&&r.call_id==="call_"+id);
+        if(phase==="natural"){
+          assert.ok(toolNames.includes("read") && ids.includes(nativeId));assert.notEqual(payload.tool_choice,"required");
+          if(!observed("natural"))return respond(tool("skill","natural",{id:nativeId}));
+          assert.ok(JSON.stringify(observed("natural")).includes(fresh));return respond("Read the skill without a slash.");
+        }
+        if(phase==="builtin"){
+          if(phaseCalls++===0){
+            assert.deepEqual(toolNames,["skill"]);assert.deepEqual(ids,[builtin]);assert.equal(payload.tool_choice,"required");
+            return respond(tool("skill","explicit_builtin",{id:builtin}));
+          }
+          assert.ok(toolNames.includes("read"));assert.ok(JSON.stringify(observed("explicit_builtin")).includes("Goga Desktop skill revision:"));
+          return respond("Read the built-in skill.");
+        }
+        if(phase==="steer"){
+          if(phaseCalls++===0){assert.ok(toolNames.includes("read"));return respond(tool("read","hold_open",{path:path.join(cwd,"reference.txt")}))}
+          if(!observed("steered")){
+            assert.ok(observed("hold_open"));assert.deepEqual(toolNames,["skill"],"First call after steer, has follow-up in current wire: "+wire.includes("/release Change focus."));assert.deepEqual(ids,[nativeId]);
+            assert.equal(payload.tool_choice,"required");return respond(tool("skill","steered",{id:nativeId}));
+          }
+          assert.ok(JSON.stringify(observed("steered")).includes(fresh));return respond("Read the steered skill.");
+        }
+        if(phase==="ignore"){assert.deepEqual(toolNames,["skill"]);return respond("Unverified claim: the task is done.")}
+        const external=ids?.filter((id:string)=>id.startsWith("user-"));
+        assert.equal(external?.length,1,"Chat admits its original member only");nativeId=external[0];
+        if(deny){
+          const rejection=rows.find((r:any)=>chatWire?r.role==="tool"&&r.tool_call_id==="call_denied":r.type==="function_call_output"&&r.call_id==="call_denied");
+          return respond(rejection?"Operation declined.":tool("skill","denied",{id:nativeId}));
+        }
+        if(!calls++){assert.deepEqual(tools.map((t:any)=>(t.function??t).name),["skill"],"Slash admits only native Skill first");assert.equal(payload.tool_choice,"required");assert.ok(!wire.includes(fresh));return respond(tool("skill","external",{id:nativeId}))}
+        const row=rows.find((r:any)=>chatWire?r.role==="tool"&&r.tool_call_id==="call_external":r.type==="function_call_output"&&r.call_id==="call_external");
+        assert.ok(row && JSON.stringify(row).includes(fresh),"Expected current SKILL.md in the native result: " + (JSON.stringify(row)?.slice(-380) ?? "no tool output; "+rows.map((r:any)=>r.type??r.role).join(",")));return respond(final);
+      }catch(e){errors.push(String(e));throw e}
+    };
+    try{
+      await Promise.all([home,cwd,repo].map(d=>mkdir(d)));git(repo,"init","-b","main");
+      const folder=path.join(repo,"skills","release");await mkdir(folder,{recursive:true});
+      await writeFile(path.join(folder,"SKILL.md"),old);git(repo,"add",".");git(repo,"commit","-m","first");git(root,"clone",repo,checkout);
+      const picked=await library.pick(path.join(checkout,"skills"));await library.add(picked.id,"Local manuals");
+      const {dev,ino}=await lstat(cwd,{bigint:true}),bind=async()=>({owner:"test",workdir:{path:cwd,dev,ino},async checkOwner(){}});
+      app=composeOpenCodeAssistant({...testLegacy(),listConnections:async()=>[profile]},{
+        home,crypto:testCrypto(),nativeModes:true,owner:bind,skillLibrary:library,accessToken:async()=>syntheticToken,
+        providerCredential:async()=>syntheticToken,select:()=>false,async start(){throw Error("Unexpected legacy route")},
+        direct:{bind,select:()=>true,start:(input,signal)=>startDirectOpenCodeSDKChat({...input,inference,prepare:staged.prepare},signal)}
+      });
+      const api=app.assistant,chat=await api.open(scope,profile.id);
+      const sending=api.send(chat.handle,chat.generation,prompt("/release Use release instructions."));void sending.catch(()=>{});
+      await vi.waitFor(async()=>expect(await api.permissions(chat.handle,chat.generation),errors.join("; ")).toHaveLength(1),{timeout:15_000,interval:40});
+      // Same running worker, not just a resumed owner: the body must not have entered the registry.
+      const currentBody=profile.auth==="chatgpt" ? "large-fixture-é-😀\n".repeat(2600)+fresh : fresh;
+      await writeFile(path.join(folder,"SKILL.md"),currentBody);await mkdir(path.join(repo,"skills","later"));
+      await writeFile(path.join(repo,"skills","later","SKILL.md"),"not in this chat");git(repo,"add",".");git(repo,"commit","-m","update");git(checkout,"pull","--ff-only");
+      await approveInspection(api,chat,"skill",{id:nativeId},()=>errors);
+      const delivered=await sending;const reply=delivered.messages.at(-1)!;
+      expect(delivered.messages.at(-2)?.text).toBe("/release Use release instructions.");
+      expect(errors).toEqual([]);expect(calls).toBe(2);expect(reads).toBe(1);expect(reply.text).toBe(final);
+      expect(reply.toolActivity).toEqual([expect.objectContaining({name:"skill",argument:nativeId,state:"completed"})]);
+      // A plain request has all its usual tools. The same skill can also be
+      // freely selected in Auto, with fresh contents and no second registration.
+      phase="natural";
+      const natural=await api.send(chat.handle,chat.generation,{...prompt("Use release instructions without shortcuts."),operationMode:"auto"});
+      expect(errors).toEqual([]);expect(natural.messages.at(-1)).toMatchObject({text:"Read the skill without a slash.",
+        toolActivity:[{name:"skill",state:"completed",argument:nativeId}]});expect(reads).toBe(2);
+      phase="builtin";phaseCalls=0;
+      const auto=await api.send(chat.handle,chat.generation,{...prompt("/"+builtin+" Check the definition."),operationMode:"auto"});
+      expect(errors).toEqual([]);expect(phaseCalls).toBe(2);
+      expect(auto.messages.at(-1)).toMatchObject({text:"Read the built-in skill.",toolActivity:[{name:"skill",state:"completed",argument:builtin}]});
+      if(profile.id==="qwen-api"){
+        await writeFile(path.join(cwd,"reference.txt"),"temporary fixture");
+        phase="steer";phaseCalls=0;const token="turn_steer_skill",followID="follow_skill";
+        const active=api.send(chat.handle,chat.generation,prompt("Read the selected reference."),token);void active.catch(()=>{});
+        await vi.waitFor(async()=>expect(await api.permissions(chat.handle,chat.generation),errors.join(";")).toHaveLength(1),{timeout:12000});
+        expect(await api.steer!(chat.handle,chat.generation,token,followID,prompt("/release Change focus."))).toBe("admitted");
+        await approveInspection(api,chat,"read",{path:path.join(cwd,"reference.txt")},()=>errors);
+        await approveInspection(api,chat,"skill",{id:nativeId},()=>errors);
+        const steered=await active;expect(errors).toEqual([]);expect(steered.messages.at(-1)?.text).toBe("Read the steered skill.");
+        expect(steered.messages.at(-2)?.followUps?.[0]).toMatchObject({text:"/release Change focus."});expect(reads).toBe(3);
+      }
+      phase="primary";deny=true;const readsBeforeReject=reads;
+      const rejected=api.send(chat.handle,chat.generation,prompt("/release Read the skill a second time."));void rejected.catch(()=>{});
+      const card=await vi.waitFor(async()=>{
+        const rows=await api.permissions(chat.handle,chat.generation);expect(rows,errors.join("; ")).toHaveLength(1);return rows[0]!;
+      },{timeout:15_000,interval:40});
+      expect(card.detail).toContain(nativeId);await api.decide(chat.handle,chat.generation,card.id,false);const declined=await rejected;
+      expect(errors).toEqual([]);expect(reads).toBe(readsBeforeReject);
+      expect(declined.messages.at(-1)?.toolActivity).not.toContainEqual(expect.objectContaining({name:"skill",state:"completed"}));
+      if(profile.id==="codex-account"){
+        phase="ignore";const ignored=await api.send(chat.handle,chat.generation,prompt("/release Check again."));
+        expect(errors).toEqual([]);expect(ignored.messages.at(-1)?.text).toContain("/release");
+        expect(ignored.messages.at(-1)?.text).not.toContain("Unverified claim");expect(reads).toBe(readsBeforeReject);
+      }
+
+    }finally{await app?.dispose().catch(()=>{});await rm(root,{recursive:true,force:true})}
+  },60_000);
+});

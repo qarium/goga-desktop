@@ -314,13 +314,12 @@ export class NavigationSession {
       { textDocument: { uri }, position: point },
       signal,
     );
-    const targets = (
-      await definitionTargets(this.launch.root, result, signal)
-    ).filter((t) => visible(t.path));
+    const resolved = await definitionTargets(this.launch.root, result, signal);
+    const targets = resolved.targets.filter((t) => visible(t.path));
     signal.throwIfAborted();
     return targets.length
       ? { kind: "found", targets }
-      : { kind: "missing", reason: "no-definition" };
+      : { kind: "missing", reason: resolved.outsideWorkspace ? "outside-workspace" : "no-definition" };
   }
 
   stop(): Promise<void> {

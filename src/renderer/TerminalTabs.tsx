@@ -14,6 +14,7 @@ import {
   dismissActiveTopicPopup,
   hasNativeTopicPopup,
 } from "./TopicPickerPopup";
+import { TerminalPinButton } from "./TerminalDock";
 import { TerminalActionIcon } from "./TerminalActionIcon";
 
 import { TerminalPresetMenu } from "./TerminalPresetMenu";
@@ -452,6 +453,7 @@ export function TerminalTabs({
       </div>
       <div className="terminal-tabtools">
         {assistantAction}
+        <TerminalPinButton/>
         <TooltipButton
           buttonClassName="terminal-icon-button"
           label={t("general.restartSession")}

@@ -219,6 +219,17 @@ describe("Overview language server ownership and protocol", () => {
       (await events()).filter((e) => e.name === "definition"),
     ).toHaveLength(1);
   });
+  it("distinguishes an external definition from no definition without returning the external path", async () => {
+    const range = { start: at, end: at };
+    const outside = path.join(tmp, "not-in-the-project", "library.go");
+    await controller.activate("A", config(root, {
+      TARGETS: JSON.stringify([{ uri: pathToFileURL(outside).href, range }]),
+    }));
+    expect(await lookup()).toEqual({ kind: "missing", reason: "outside-workspace" });
+    await controller.release("A");
+    await controller.activate("B", config(root, { TARGETS: "[]" }));
+    expect(await lookup("B")).toEqual({ kind: "missing", reason: "no-definition" });
+  });
   it("never opens a hidden Kotlin draft or returns a location outside the current Gradle visibility", async () => {
     const uri = pathToFileURL(path.join(root, target.path)).href;
     const restricted = async () => ({

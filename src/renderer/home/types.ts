@@ -5,6 +5,7 @@ export type WorkspaceAddress =
 export type HomeSection =
   | "overview"
   | "project-settings"
+  | "processes"
   | "terminal"
   | "topics"
   | "commits"

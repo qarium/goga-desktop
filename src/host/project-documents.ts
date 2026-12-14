@@ -324,8 +324,17 @@ export function saveProjectDocument(
   text: string,
   version: string,
   beforeMutation?: () => Promise<void>,
+  journalPrepared?: (dev:number,ino:number)=>Promise<void>,
 ) {
-  return saveSourceDocument(root, target, text, version, beforeMutation);
+  return saveSourceDocument(root, target, text, version, beforeMutation, undefined, { prepared: journalPrepared });
+}
+/** Journal-only recovery: restore previously read bytes, even if a profile was
+ * being repaired from invalid YAML. The normal CAS, file, path, owner and byte
+ * checks still apply. This is not a renderer-facing save operation. */
+export function restoreProcessDocument(
+  root: string, target: FlatDocumentTarget, text: string, version: string, guard: () => Promise<void>,
+) {
+  return saveSourceDocument(root, target, text, version, guard, undefined, { restoreOriginal: true });
 }
 /** The caller validates owner, path, sensitive content and format. Enter the
  * guarded create-only (atomic no-clobber) path, not the existing-file saver. */
@@ -374,7 +383,7 @@ export async function readProjectDocument(
   };
   return isFlatDocument(target) ? flatOperation(root, action) : action();
 }
-function validateText(
+export function validateProjectDocumentText(
   text: unknown,
   target: SourceDocumentTarget,
 ): asserts text is string {
@@ -420,6 +429,7 @@ async function saveSourceDocument(
   expectedVersion: string,
   beforeMutation?: () => Promise<void>,
   writeScope?: SourceWriteGuard | WorkspaceCreationScope,
+  journal?: { prepared?: (dev: number, ino: number) => Promise<void>; restoreOriginal?: true },
 ): Promise<ProjectDocument> {
   const relative = relativePath(target),
     file = path.join(root, relative);
@@ -446,7 +456,7 @@ async function saveSourceDocument(
   const queueKey = `${parentIdentity.dev}:${parentIdentity.ino}`;
   const action = async () => {
     await verifyDirectories(queuedParent.identities);
-    validateText(text, target);
+    validateProjectDocumentText(text, journal?.restoreOriginal && isFlatDocument(target) ? { kind: "source", path: relative } : target);
     if (
       typeof expectedVersion !== "string" || !expectedVersion ||
       (existingOnly && expectedVersion === "missing")
@@ -516,6 +526,7 @@ async function saveSourceDocument(
           creating: !initial.document.exists,
           stagingName: path.basename(tmp),
         });
+      await journal?.prepared?.(temporary!.dev, temporary!.ino);
       await beforeMutation?.();
       const current = await read(
         root,

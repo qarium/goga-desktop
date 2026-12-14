@@ -3,7 +3,7 @@ import type { EditorView } from "@codemirror/view";
 import { CommitHelp, ConflictHelp } from "./assistant/GitHelp";
 import type { FailureSource } from "./assistant/failure-evidence";
 import { FailureHelp } from "./assistant/FailureHelp";
-import { RefreshCw } from "lucide-react";
+import { RefreshCw, X } from "lucide-react";
 import { HintButton } from "./ActionHint";
 import type { MessageKey } from "../shared/locale-packs.generated";
 import { t as msg } from "../shared/i18n";
@@ -379,6 +379,7 @@ function GitWorkspaceOwner({
   closeRef.current = onClose;
   const scroll = useRef<Record<string, number>>({});
   const preview = useRef<HTMLDivElement>(null);
+  const viewedFileButton = useRef<HTMLButtonElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   function recoverChangedRead() {
     setShowFailure(false);
@@ -586,6 +587,10 @@ function GitWorkspaceOwner({
   const selectedFileCount = selectableFiles.filter((entry) =>
     selectedPaths.has(entry.path),
   ).length;
+  // Attaching the checked diffs is a read, not a request to commit or discard.
+  // In particular, a discard recovery inspection must not block the assistant.
+  const commitEvidenceBlocked = !body || disabled || gitMissing || snapshotPending ||
+    snapshotFailed || !snapshot || documentScopeId(snapshot.scope) !== owner || busy || overlay;
   const selectionBlocked =
     !body ||
     disabled ||
@@ -597,7 +602,7 @@ function GitWorkspaceOwner({
     conflicts > 0 ||
     branchPending ||
     branchOverlay ||
-    discard.locked ||
+    discard.draftLocked ||
     !!commit.pending ||
     !!commit.preview ||
     conflictState.locked ||
@@ -644,7 +649,7 @@ function GitWorkspaceOwner({
               rebase.needsRefresh || sequencer.needsRefresh
                 ? msg("git.refreshGitChangesBeforeModifyingBranches")
                 : discard.uncertain
-                  ? msg("git.checkThePreviousDiscardStateInChanges")
+                  ? msg("git.reviewPreviousGitOperationInChanges")
                   : undefined
             }
             onChanged={(id, change) => {
@@ -791,7 +796,7 @@ function GitWorkspaceOwner({
                       view={() => assistantView.current} blocked={!body || disabled || snapshotPending || snapshotFailed ||
                         documentScopeId(snapshot.scope) !== owner || branchPending || !!commit.pending || !!commit.preview} />
                   ) : <CommitHelp visible={body} owner={scope} snapshot={snapshot} commit={commit}
-                    blocked={selectionBlocked || !commit.supported || !!commit.preview || commit.uncertain || !!commit.pending}/>}
+                    blocked={commitEvidenceBlocked}/>}
                 </span>
                 <TooltipButton
                   label={msg("git.refreshChanges")}
@@ -919,6 +924,7 @@ function GitWorkspaceOwner({
                             type="button"
                             key={entry.path}
                             aria-label={entry.path}
+                            ref={file === entry.path ? viewedFileButton : undefined}
                             disabled={
                               conflictState.locked ||
                               merge.locked ||
@@ -986,6 +992,20 @@ function GitWorkspaceOwner({
                     <div className="git-workspace-file">
                       <div className="git-workspace-file-heading">
                         <strong title={file}>{file || msg("git.selectAFile")}</strong>
+                        {file && (
+                          <HintButton
+                            type="button"
+                            className="icon-button"
+                            aria-label={msg("git.closeFile2", { path: file })}
+                            hint={msg("git.closeFile3")}
+                            onClick={() => {
+                              (viewedFileButton.current ?? closeButton.current)?.focus({ preventScroll: true });
+                              setFile("");
+                            }}
+                          >
+                            <X size={16} aria-hidden="true" />
+                          </HintButton>
+                        )}
                       </div>
                       <div
                         className="git-diff-preview"
@@ -1040,8 +1060,9 @@ function GitWorkspaceOwner({
                 <GitCommitFooter
                   commit={commit}
                   snapshot={snapshot}
+                  recoveryBlocked={discard.commitBlocked}
                   disabled={
-                    discard.locked ||
+                    discard.draftLocked ||
                     disabled ||
                     snapshotPending ||
                     snapshotFailed ||
@@ -1075,6 +1096,7 @@ function GitWorkspaceOwner({
                     }
                     visible={body}
                     ready={!snapshotPending && !snapshotFailed}
+                    refreshSnapshot={() => setRefresh((n) => n + 1)}
                   />
                 )}
               {snapshot?.operation === "merge" && (

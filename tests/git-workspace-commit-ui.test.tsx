@@ -184,6 +184,29 @@ it("retains draft and selection after failed prepare and failed execution; error
     }).checked,
   ).toBe(true);
 });
+it("closing a file during its diff read preserves the commit draft and allows the file to be opened again", async () => {
+  const firstRead = deferred();
+  api.readGitDiff.mockReturnValueOnce(firstRead.promise);
+  render(view());
+  await draft();
+  const file = screen.getByRole("button", { name: "other.txt" });
+  fireEvent.click(file);
+  await waitFor(() => expect(api.readGitDiff).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByRole("button", { name: "Закрыть файл: other.txt" }));
+  await act(async () => firstRead.resolve({
+    scope: "p", revision: rev, path: "other.txt", changes: { kind: "patch", text: "+late diff" },
+  }));
+  expect(portal.textContent).not.toContain("+late diff");
+  expect(file.getAttribute("aria-pressed")).toBe("false");
+  expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Сообщение коммита" }).value).toBe("Selected files");
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Выбрать файл: one.txt" }).checked).toBe(true);
+  expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Выбрать файл: other.txt" }).checked).toBe(false);
+  fireEvent.click(file);
+  await waitFor(() => expect(portal.textContent).toContain("+final other.txt"));
+  expect(file.getAttribute("aria-pressed")).toBe("true");
+  expect(api.prepareGitCommit).not.toHaveBeenCalled();
+  expect(api.executeGitCommit).not.toHaveBeenCalled();
+});
 it("keeps drafts on close/reopen and never sends a prior owner selection into another owner", async () => {
   const v = render(view());
   await draft();
@@ -645,6 +668,189 @@ function enableDiscard() {
     log: "",
   }));
 }
+it("keeps the commit draft usable while discard inspection is pending", async () => {
+  const user = userEvent.setup(), inspecting = deferred();
+  enableDiscard();
+  api.inspectGitDiscardRecovery = vi.fn(() => inspecting.promise);
+  render(view());
+  await waitFor(() => expect(api.inspectGitDiscardRecovery).toHaveBeenCalledOnce());
+  const message = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Сообщение коммита" });
+  await user.type(message, "Local changes");
+  expect(message.value).toBe("Local changes");
+  await user.click(bulk());
+  await user.click(row("one.txt"));
+  expect(row("one.txt").checked).toBe(true);
+  expect(row("other.txt").checked).toBe(false);
+  expect(screen.getByRole("button", { name: "Отменить изменения…" })).toHaveProperty("disabled", true);
+  await act(async () => inspecting.resolve({
+    scope: "p", revision: rev, state: "clear", paths: [], message: "Проверка завершена",
+  }));
+  expect(message.value).toBe("Local changes");
+  expect(row("other.txt").checked).toBe(false);
+  expect(api.prepareGitCommit).not.toHaveBeenCalled();
+  expect(api.executeGitDiscard).not.toHaveBeenCalled();
+});
+it("allows an explicitly confirmed commit after a passive discard inspection error without retrying discard", async () => {
+  const user = userEvent.setup();
+  enableDiscard();
+  api.inspectGitDiscardRecovery = vi.fn().mockRejectedValue(Error("Не удалось прочитать состояние отмены"));
+  render(view());
+  await screen.findByText("Не удалось прочитать состояние отмены");
+  expect(screen.getByRole("button", { name: "Повторить проверку отмены" })).toHaveProperty("disabled", false);
+  expect(screen.getByRole("button", { name: "Отменить изменения…" })).toHaveProperty("disabled", true);
+  const message = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Сообщение коммита" });
+  await user.type(message, "Save one file");
+  expect(message.value).toBe("Save one file");
+  await user.click(row("other.txt"));
+  await user.click(screen.getByRole("button", { name: "Создать коммит…" }));
+  const confirm = await screen.findByRole("button", { name: "Создать локальный коммит" });
+  expect(api.inspectGitDiscardRecovery).toHaveBeenCalledOnce();
+  expect(api.prepareGitCommit).toHaveBeenCalledExactlyOnceWith({
+    scope: "p", revision: rev, paths: ["one.txt"], message: "Save one file",
+  });
+  expect(api.executeGitCommit).not.toHaveBeenCalled();
+  await user.click(confirm);
+  await waitFor(() => expect(api.executeGitCommit).toHaveBeenCalledExactlyOnceWith("1".repeat(64)));
+  expect(api.prepareGitDiscard).not.toHaveBeenCalled();
+  expect(api.executeGitDiscard).not.toHaveBeenCalled();
+});
+it("refreshes the Changes snapshot on explicit retry after discard inspection saw a newer revision", async () => {
+  const user = userEvent.setup();
+  const next = { ...snapshot(), revision: "d".repeat(64) };
+  enableDiscard();
+  api.readGitWorkspace.mockResolvedValueOnce(snapshot()).mockResolvedValue(next);
+  api.inspectGitDiscardRecovery = vi.fn(async () => ({
+    scope: "p", revision: next.revision, state: "clear", paths: [], message: "Проверка завершена",
+  }));
+  render(view());
+  const retry = await screen.findByRole("button", { name: "Обновить изменения и повторить проверку" });
+  expect(api.readGitWorkspace).toHaveBeenCalledOnce();
+  expect(api.inspectGitDiscardRecovery).toHaveBeenCalledOnce();
+  await user.click(row("other.txt"));
+  await user.type(screen.getByRole("textbox", { name: "Сообщение коммита" }), "Keep selection");
+  await user.click(retry);
+  await waitFor(() => expect(api.readGitWorkspace).toHaveBeenCalledTimes(2));
+  await screen.findByText("Проверка завершена");
+  expect(api.inspectGitDiscardRecovery).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("button", { name: "Обновить изменения и повторить проверку" })).toBeNull();
+  expect(screen.getByRole("textbox", { name: "Сообщение коммита" })).toHaveProperty("value", "Keep selection");
+  expect(row("other.txt").checked).toBe(false);
+  await user.click(screen.getByRole("button", { name: "Отменить изменения…" }));
+  await screen.findByRole("dialog", { name: "Подтвердить отмену изменений" });
+  expect(api.prepareGitDiscard).toHaveBeenCalledExactlyOnceWith({
+    scope: "p", revision: next.revision, paths: ["one.txt"],
+  });
+  expect(api.executeGitDiscard).not.toHaveBeenCalled();
+});
+it.each(["partial", "blocked"] as const)("does not admit a commit over a verified %s discard recovery", async (state) => {
+  const user = userEvent.setup(), inspecting = deferred();
+  enableDiscard();
+  api.inspectGitDiscardRecovery = vi.fn(() => inspecting.promise);
+  render(view());
+  await waitFor(() => expect(api.inspectGitDiscardRecovery).toHaveBeenCalledOnce());
+  const message = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Сообщение коммита" });
+  const recovery = { scope: "p", revision: rev, state, paths: [], message: "Требуется проверка отмены" };
+  await act(async () => inspecting.resolve(recovery));
+  await screen.findByText(recovery.message);
+  await user.type(message, "Keep draft");
+  await user.click(row("other.txt"));
+  expect(row("other.txt").checked).toBe(false);
+  const submit = screen.getByRole<HTMLButtonElement>("button", { name: "Создать коммит…" });
+  expect(message.value).toBe("Keep draft");
+  expect(submit.disabled).toBe(true);
+  await user.click(submit);
+  if (state === "blocked") {
+    api.inspectGitDiscardRecovery.mockRejectedValueOnce(Error("Проверка недоступна"));
+    await user.click(screen.getByRole("button", { name: "Повторить проверку отмены" }));
+    await screen.findByText("Проверка недоступна");
+    expect(submit.disabled).toBe(true);
+    await user.click(submit);
+  }
+  expect(api.prepareGitCommit).not.toHaveBeenCalled();
+  expect(api.executeGitCommit).not.toHaveBeenCalled();
+  expect(api.executeGitDiscard).not.toHaveBeenCalled();
+});
+it("keeps the selected commit draft through an explicit branch switch review without replaying either write", async () => {
+  const user = userEvent.setup();
+  enableDiscard();
+  let reviewed = false;
+  api.inspectGitDiscardRecovery = vi.fn(async () => ({
+    scope: "p", revision: rev, paths: [],
+    state: reviewed ? "clear" : "switch-review",
+    message: reviewed ? "Проверка завершена" : "Проверьте результат переключения ветки",
+  }));
+  api.prepareGitDiscardRecovery = vi.fn(async (request) => ({
+    ...request, root: "/fixture/p", branch: "main", head: snapshot().head, paths: [],
+    token: "2".repeat(64), expiresAt: Date.now() + 300000, message: "Проверьте текущее состояние",
+  }));
+  api.executeGitDiscardRecovery = vi.fn(async () => {
+    reviewed = true;
+    return { scope: "p", status: "recovered", operation: "switch", message: "Состояние подтверждено" };
+  });
+  render(view());
+  const review = await screen.findByRole("button", { name: "Проверить переключение ветки…" });
+  await user.type(screen.getByRole("textbox", { name: "Сообщение коммита" }), "Save after review");
+  await user.click(row("other.txt"));
+  const start = () => screen.getByRole<HTMLButtonElement>("button", { name: "Создать коммит…" });
+  expect(start().disabled).toBe(true);
+  await user.click(review);
+  const accept = await screen.findByRole("button", { name: "Оставить текущую ветку и продолжить" });
+  expect(api.executeGitDiscardRecovery).not.toHaveBeenCalled();
+  expect(api.prepareGitCommit).not.toHaveBeenCalled();
+  await user.click(accept);
+  const close = await screen.findByRole("button", { name: "Закрыть результат проверки переключения ветки" });
+  await user.click(close);
+  await waitFor(() => expect(start().disabled).toBe(false));
+  expect(api.prepareGitCommit).not.toHaveBeenCalled();
+  await user.click(start());
+  const confirm = await screen.findByRole("button", { name: "Создать локальный коммит" });
+  expect(api.prepareGitCommit).toHaveBeenCalledExactlyOnceWith({
+    scope: "p", revision: rev, message: "Save after review", paths: ["one.txt"],
+  });
+  expect(api.executeGitCommit).not.toHaveBeenCalled();
+  await user.click(confirm);
+  await waitFor(() => expect(api.executeGitCommit).toHaveBeenCalledExactlyOnceWith("1".repeat(64)));
+  expect(api.executeGitDiscardRecovery).toHaveBeenCalledExactlyOnceWith("2".repeat(64));
+  expect(api.executeGitDiscard).not.toHaveBeenCalled();
+});
+it("offers an unchanged discard a current-state confirmation before commit without disabling a fresh discard", async () => {
+  const user = userEvent.setup();
+  enableDiscard();
+  let reviewed = false;
+  api.inspectGitDiscardRecovery = vi.fn(async () => ({
+    scope: "p", revision: rev, paths: [], state: reviewed ? "clear" : "unchanged",
+    message: reviewed ? "Проверка завершена" : "Состояние до отмены сохранилось",
+  }));
+  api.prepareGitDiscardRecovery = vi.fn(async (request) => ({
+    ...request, root: "/fixture/p", paths: [], token: "2".repeat(64),
+    expiresAt: Date.now() + 300000, message: "Проверьте текущее состояние",
+  }));
+  api.executeGitDiscardRecovery = vi.fn(async () => {
+    reviewed = true;
+    return { scope: "p", status: "recovered", message: "Состояние подтверждено" };
+  });
+  render(view());
+  await screen.findByText("Состояние до отмены сохранилось");
+  await user.type(screen.getByRole("textbox", { name: "Сообщение коммита" }), "Keep changes");
+  await user.click(row("other.txt"));
+  const start = () => screen.getByRole<HTMLButtonElement>("button", { name: "Создать коммит…" });
+  expect(start().disabled).toBe(true);
+  expect(screen.getByRole("button", { name: "Отменить изменения…" })).toHaveProperty("disabled", false);
+  await user.click(screen.getByRole("button", { name: "Оставить текущее состояние…" }));
+  const confirm = await screen.findByRole("button", { name: "Оставить текущее состояние и продолжить" });
+  expect(api.prepareGitDiscardRecovery).toHaveBeenCalledExactlyOnceWith({ scope: "p", revision: rev });
+  expect(api.executeGitDiscardRecovery).not.toHaveBeenCalled();
+  await user.click(confirm);
+  await user.click(await screen.findByRole("button", { name: "Закрыть результат отмены" }));
+  await waitFor(() => expect(start().disabled).toBe(false));
+  await user.click(start());
+  await screen.findByRole("dialog", { name: "Подтвердить коммит" });
+  expect(api.prepareGitCommit).toHaveBeenCalledExactlyOnceWith({
+    scope: "p", revision: rev, paths: ["one.txt"], message: "Keep changes",
+  });
+  expect(api.executeGitCommit).not.toHaveBeenCalled();
+  expect(api.executeGitDiscard).not.toHaveBeenCalled();
+});
 it("uses a native all/none/mixed header without reads, draft loss or diff navigation", async () => {
   enableDiscard();
   render(view());

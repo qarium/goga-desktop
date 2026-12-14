@@ -638,7 +638,7 @@ it("scopes external commands to one editor lifetime and refuses readonly replace
   ).not.toThrow();
 });
 
-it("removes only Overview's whole-editor focus outline while retaining caret, selection and search focus rules", () => {
+it("keeps the source canvas unchanged on focus but distinguishes the search field and buttons", () => {
   render(
     <OverviewEditor path="main.yaml" value="flag: true" onChange={vi.fn()} />,
   );
@@ -651,10 +651,11 @@ it("removes only Overview's whole-editor focus outline while retaining caret, se
     (rules) => rules.match(/[^{}]*\.cm-focused[^{}]*\{[^}]*\}/g) ?? [],
   );
   expect(focused[0]).toMatch(/outline:\s*none/);
-  expect(focused[0]).toMatch(/box-shadow:\s*none/);
+  expect(focused[0]).not.toMatch(/background|border|box-shadow/);
   expect(modules.join("\n")).toMatch(/caret-color:\s*#ffffff/);
   expect(modules.join("\n")).toMatch(/::selection/);
-  expect(modules.join("\n")).toMatch(/cm-overview-search input:focus-visible/);
+  expect(modules.join("\n")).toMatch(/cm-overview-search input:focus\s*\{[^}]*background-image:\s*var\(--text-field-focus-fill\)/);
+  expect(modules.join("\n")).toMatch(/cm-overview-search button:focus-visible\s*\{[^}]*outline:\s*1px solid/);
   act(() => view.dispatch({ selection: { anchor: 0, head: 4 } }));
   expect(
     view.state.sliceDoc(

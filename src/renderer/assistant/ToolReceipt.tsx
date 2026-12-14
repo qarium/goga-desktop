@@ -1,4 +1,5 @@
-import { useState, type ReactNode } from "react";
+import type { AssistantTraceObservation } from "../../shared/assistant-trace-observation";
+import { useEffect,useRef,useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 import {
   isAssistantCatalogDocumentName,
@@ -455,29 +456,17 @@ function ToolState({ state = "unknown" }: { state?: Item["state"] }) {
   </span>;
 }
 
-function ToolActivityItem({ item, onStopBackground }: { item: Item; onStopBackground?: (id:string)=>Promise<boolean> }) {
-  const [open, setOpen] = useState(false);
+function toolPresentation(item: Item) {
   const workspaceTool = isAssistantWorkspaceToolName(item.name) ? item.name : undefined;
   // Native reads/searches show call metadata only, never result or receipt bytes.
   const row = workspaceTool ? undefined : decode(item.receipt);
   const name = item.name ?? text(row?.operation);
-  // A skill load deliberately has no expandable output. Only its validated
-  // identifier and lifecycle state belong in the chat, never its instructions.
-  if (name === "skill") {
-    const label = isAssistantActivitySkillId(item.argument)
-      ? t("assistant.toolNamedSkill", { name: item.argument })
-      : t("assistant.toolSkill");
-    return <li className="assistant-tool-item">
-      <div className="assistant-tool-line assistant-tool-line-static">
-        <span className="assistant-tool-name" title={label}>{label}</span>
-        <ToolState state={item.state} />
-      </div>
-    </li>;
-  }
   const legacyInfo = row?.operation === "bash_check" && row.check === "pipeline-info" ? pipelineInfo(row) : undefined;
   const modernInfo = row?.operation === "bash" && row.check === "pipeline-info" ? pipelineInfo(row) : undefined;
   const nativeInfo = name === "shell" && row?.operation === "pipeline_info" ? pipelineInfo(row) : undefined;
-  const label = workspaceTool ? nativeWorkspaceTools[workspaceTool].name
+  const label = name === "skill"
+    ? (isAssistantActivitySkillId(item.argument) ? t("assistant.toolNamedSkill", {name:item.argument}) : t("assistant.toolSkill"))
+    : workspaceTool ? nativeWorkspaceTools[workspaceTool].name
     : name === "file.edit" && row?.operation === name && (row.tool === "Edit" || row.tool === "Write") ? row.tool
     : legacyInfo ? t("assistant.checkSavedPipeline")
     : name === "read_desktop_diagnostics" ? t("assistant.toolDiagnostics")
@@ -485,9 +474,27 @@ function ToolActivityItem({ item, onStopBackground }: { item: Item; onStopBackgr
     name && Object.hasOwn(operationLabels, name)
       ? t(operationLabels[name as keyof typeof operationLabels])
       : name || t("assistant.receipt");
+  return {name, label, row, workspaceTool, legacyInfo, modernInfo, nativeInfo};
+}
+
+function ToolActivityItem({ item, unconfirmedLabel, onStopBackground }: {
+  item: Item; unconfirmedLabel?: string; onStopBackground?: (id:string)=>Promise<boolean>;
+}) {
+  const [open, setOpen] = useState(false);
+  const {name, label: toolName, row, workspaceTool, legacyInfo, modernInfo, nativeInfo} = toolPresentation(item);
+  const label = unconfirmedLabel ?? toolName;
+  // A skill load deliberately has no expandable output or instruction body.
+  if (name === "skill") {
+    return <li className="assistant-tool-item">
+      <div className="assistant-tool-line assistant-tool-line-static">
+        <span className="assistant-tool-name" title={label}>{label}</span>
+        <ToolState state={item.state} />
+      </div>
+    </li>;
+  }
   const created = workspaceTool ? undefined : createdWorkspacePath(item.receipt);
   const info = legacyInfo ?? modernInfo ?? nativeInfo;
-  const state = item.background?.state ?? (item.state === "cancelled" || item.state === "running" ? item.state
+  const state = item.background?.state ?? (item.state === "cancelled" || item.state === "running" || item.state === "unknown" ? item.state
     : info ? (info.ids ? "completed" : "failed")
       : item.state ?? (created ? "completed" : receiptState(row)));
   const structured = name === "shell" || name === "bash" || name === "web_search" || name === "web_fetch";
@@ -533,8 +540,9 @@ export function StopBackgroundButton({taskId,stop}:{taskId:string;stop:(id:strin
 export function ToolActivity({
   activity = [],
   receipts = [],
-  backgroundTasks, onStopBackground,
+  backgroundTasks, onStopBackground, debug,
 }: {
+  debug?: Pick<AssistantTraceObservation,"chatId"|"messageIndex"|"generation"> & {report:(o:AssistantTraceObservation)=>void};
   backgroundTasks?: readonly AssistantBackgroundTask[];
   onStopBackground?: (id:string)=>Promise<boolean>;
   activity?: readonly AssistantToolActivity[];
@@ -542,8 +550,35 @@ export function ToolActivity({
 }) {
   const [open, setOpen] = useState(false);
   useLocale();
+  const rows = activityRows(activity, receipts).map(item => item.background ? {
+    ...item, background: backgroundTasks?.find(task => task.id === item.background?.id) ??
+      (item.background.state === "running" ? {...item.background, state: "unknown" as const} : item.background),
+  } : item);
+  const observed=useRef(new Map<string,string>());
+  useEffect(()=>{
+    if(!debug)return;
+    const before=observed.current, next=new Map<string,string>();
+    rows.forEach((row,i)=>{
+      const state=row.background?.state??row.state;
+      const key=JSON.stringify([debug.chatId,debug.generation,debug.messageIndex,row.key]);
+      const reason=state==="unknown" ?
+        (activity[i]?.background?.state==="running" && !backgroundTasks?.some(task=>task.id===row.background?.id)?"missing_task":"persisted") :
+        before.has(key)?"visible_again":undefined;
+      if(state==="unknown" && reason)next.set(key,reason);
+      if(!reason || !state || before.get(key)===reason)return;
+      try{debug.report({chatId:debug.chatId,generation:debug.generation,messageIndex:debug.messageIndex,
+        ordinal:i+1,activityId:activity[i]?.id,jobId:row.background?.id,state,reason});}catch{/* Display does not depend on diagnostics. */}
+    });
+    observed.current=next;
+  });
   if (!activity.length && !receipts.length) return null;
-  const rows = activityRows(activity, receipts);
+  // Identify the exact row, including repeated calls to the same tool, without
+  // putting commands, arguments, paths or receipt contents into the heading.
+  const unconfirmed = new Map<string, string>();
+  rows.forEach((item, i) => {
+    if ((item.background?.state ?? item.state) === "unknown")
+      unconfirmed.set(item.key, t("assistant.toolNumberedCall", {name:toolPresentation(item).label, number:i+1}));
+  });
   return (
     <details
       className="assistant-tools"
@@ -551,14 +586,16 @@ export function ToolActivity({
         if (event.target === event.currentTarget) setOpen(event.currentTarget.open);
       }}
     >
-      <summary>{t("assistant.toolsSummary", { count: rows.length })}</summary>
+      <summary><span>{t("assistant.toolsSummary", { count: rows.length })}</span>
+        {unconfirmed.size > 0 && <span className="assistant-tools-unknown"> · {t("assistant.toolsUnconfirmed", {
+          calls:[...unconfirmed.values()].join(", "),
+        })}</span>}
+      </summary>
       {open && (
         <ul className="assistant-tools-list">
           {rows.map((item) => (
-            <ToolActivityItem key={item.key} item={item.background ? {
-              ...item,background:backgroundTasks?.find(task=>task.id===item.background?.id) ??
-                (item.background.state==="running" ? {...item.background,state:"unknown"} : item.background)
-            }:item} onStopBackground={onStopBackground} />
+            <ToolActivityItem key={item.key} item={item} unconfirmedLabel={unconfirmed.get(item.key)}
+              onStopBackground={onStopBackground} />
           ))}
         </ul>
       )}

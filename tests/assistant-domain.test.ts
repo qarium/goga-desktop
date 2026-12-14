@@ -18,6 +18,7 @@ import { createDeferredActionExecutor } from "../src/host/assistant/deferred-act
 import { createToolServer } from "../src/host/assistant/tool-server";
 import { t } from "../src/shared/i18n";
 import { LEGACY_CLAUDE_ACCOUNT_ID } from "../src/shared/assistant";
+import { AssistantRequestNotSentError, ClaudeTurnFailure } from "../src/host/assistant/inference-error";
 import type {
   AssistantChat,
   AssistantChatGPTModel,
@@ -126,6 +127,21 @@ it("offers the bundled Git skill to Claude by task and returns only the requeste
     expect(JSON.stringify(reply)).not.toContain(bodyMarker);
   } finally { d.dispose(); }
 });
+it("regular chat derives process folder hints from the installed registry, not renderer-supplied content", async () => {
+  const ask = vi.fn<AgentTransport["ask"]>(async () => '{"answer":"fixture"}');
+  const d = new AssistantDomain(dir, crypto, async () => "project-owner", {ask,probe:async()=>({available:true,message:"ok"})});
+  try {
+    const connection = await d.saveConnection(base);
+    const chat = await d.open("project",connection.id);
+    const send = (title:string,text:string) => d.send(chat.handle,chat.generation,{...input("Explain this profile"),attachments:[{kind:"profile-catalog",title,text}]});
+    const path = ".goga/profiles/";
+    await expect(send(path,"secret file contents")).rejects.toThrow();
+    await expect(send("../personal",path)).rejects.toThrow();
+    expect(ask).not.toHaveBeenCalled();
+    await send(path,path);
+    expect(JSON.parse(ask.mock.calls[0][1].attachments[0].text)).toEqual({kind:"profile-catalog",path,relatedSkills:["goga-profile-yaml"]});
+  } finally { d.dispose(); }
+});
 it("sends only canonical checked Git JSON and rejects a selected field with a private connection value", async () => {
   const secret = "opaque-synthetic-credential";
   const duplicate = '{"kind":"git-commit","files":[{"path":"notes.txt","change":"text","text":"PRIVATE_TOKEN=ignored-synthetic","text":"expected work"}]}';
@@ -172,6 +188,72 @@ it("restores explicit connection secret marks without exposing stored values and
     expect(updated).toMatchObject({ secretEnvKeys: ["OPENAI_API_KEY"] });
     await expect(second.saveConnection({ ...base, id: p.id, secretEnvKeys: ["MISSING"] })).rejects.toThrow();
   } finally { second.dispose(); }
+});
+it("round-trips per-connection system instructions without replacing an open chat or exposing credentials", async () => {
+  const original = "  Use numbered steps.\r\n\tKeep indentation.  \n";
+  const replacement = "Ответь кратко.\n\n  Сохрани отступ.";
+  const key = "fixture-private-key";
+  const ask = vi.fn<AgentTransport["ask"]>(async () => '{"answer":"fixture reply"}');
+  const make = () => new AssistantDomain(dir, crypto, async () => "owner", {
+    ask, probe: async () => ({ available: true, message: "ok" }),
+  });
+  const first = make();
+  try {
+    const configured = await first.saveConnection({ ...base, env: { OPENAI_API_KEY: key }, systemPrompt: original });
+    expect(configured.systemPrompt).toBe(original);
+    expect(JSON.stringify(configured)).not.toContain(key);
+    const unconfigured = await first.saveConnection({ ...base, name: "Other" });
+    expect(unconfigured).not.toHaveProperty("systemPrompt");
+    const chat = await first.open("project", configured.id);
+    const send = (question: string) => first.send(chat.handle, chat.generation, input(question), randomUUID());
+    await send("First");
+    await first.saveConnection({ ...base, id: configured.id, name: "Renamed" });
+    expect((await first.listConnections()).find(p => p.id === configured.id)?.systemPrompt).toBe(original);
+    const edited = await first.saveConnection({ ...base, id: configured.id, systemPrompt: replacement });
+    expect(edited.providerRevision).toBe(configured.providerRevision);
+    const reply = await send("Second");
+    expect(ask.mock.calls.map(([profile]) => profile.systemPrompt)).toEqual([original, replacement]);
+    expect(ask.mock.calls[1][0].env.OPENAI_API_KEY).toBe(key);
+    expect(reply.messages.filter(row => row.role === "user").map(row => row.text)).toEqual(["First", "Second"]);
+    expect(JSON.stringify(reply)).not.toContain("Сохрани отступ.");
+    expect(await first.archives("project")).toEqual([]);
+    first.dispose();
+    const restored = make();
+    try {
+      expect(await restored.listConnections()).toEqual([edited, unconfigured]);
+      const reopened = await restored.open("project", configured.id);
+      expect(reopened.messages).toEqual(reply.messages);
+      const cleared = await restored.saveConnection({ ...base, id: configured.id, systemPrompt: "" });
+      expect(cleared).not.toHaveProperty("systemPrompt");
+      expect(cleared.providerRevision).toBe(configured.providerRevision);
+      await restored.send(reopened.handle, reopened.generation, input("Third"));
+      expect(ask.mock.calls.at(-1)![0]).not.toHaveProperty("systemPrompt");
+      const again = make();
+      try {
+        expect(await again.listConnections()).toEqual([cleared, unconfigured]);
+        await again.saveConnection({ ...base, id: configured.id, systemPrompt: original });
+        const blank = await again.saveConnection({ ...base, id: configured.id, systemPrompt: " \n\t" });
+        expect(blank).toEqual(cleared);
+      }
+      finally { again.dispose(); }
+    } finally { restored.dispose(); }
+  } finally { first.dispose(); }
+});
+it("validates optional system instructions for every selectable connection without changing authentication", () => {
+  const prompt = "\n  " + "x".repeat(16_100) + "\n";
+  const supported: AssistantConnectionInput[] = [
+    ...(["qwen","opencode","codex","claude"] as const).map(agent => ({ ...base, agent })),
+    { ...base, agent:"codex", auth:"codex-custom", endpoint:"https://fixtures.example/v1" },
+    { ...base, agent:"claude", auth:"claude-custom", endpoint:"https://fixtures.example/v1" },
+    { ...base, agent:"codex", auth:"chatgpt", endpoint:"", chatGPTAccountId:randomUUID() },
+    { ...base, agent:"claude", auth:"claude-account", endpoint:"", model:"", claudeNativeAccountId:randomUUID() },
+  ];
+  for (const connection of supported) {
+    expect(connectionFields({ ...connection, systemPrompt:prompt })).toEqual({ ...connectionFields(connection), systemPrompt:prompt });
+  }
+  for (const invalid of [false, {}, null, "\x00", "hidden\x1b[2J"]) {
+    expect(() => connectionFields({ ...base, systemPrompt:invalid } as AssistantConnectionInput)).toThrow();
+  }
 });
 it("uses only declared project and connection values at the prompt, tool and chat boundaries", async () => {
   const connectionSecret = "runtime-private-cfg";
@@ -2120,6 +2202,157 @@ const claudeAccount = {
   model: "",
   claudeNativeAccountId: LEGACY_CLAUDE_ACCOUNT_ID,
 };
+
+it.each([claudeAccount,customClaude].flatMap(connection=>
+  (["saved","lateFailure","beforeTerminal","successNoCheckpoint","failed","interrupted"] as const)
+    .map(scenario=>({connection,scenario}))))("stores Claude execution separately from the current checkpoint: $connection.auth/$scenario",async({connection,scenario})=>{
+  const scope=copy("claude-outcome"), {dev,ino}=await lstat(dir,{bigint:true});
+  const secret="test-injected-secret";
+  const cp={ownerKey:"a".repeat(64),sessionId:randomUUID()};
+  const ask=vi.fn<AgentTransport["ask"]>(async(_p,wire)=>{
+    wire.claudeNative!.tool({toolCallId:"one",name:"bash",state:"completed",argument:"echo ok",exitCode:0,result:"ok"});
+    if(scenario!=="beforeTerminal"){
+      const execution=scenario==="failed" || scenario==="interrupted"?scenario:"succeeded";
+      wire.claudeSession!.executionOutcome?.(execution,"Model reply: "+secret);
+    }
+    if(scenario==="saved" || scenario==="lateFailure") wire.claudeSession!.stage(cp);
+    if(scenario!=="saved" && scenario!=="successNoCheckpoint") throw Error("dropped");
+    return "Model reply: "+secret;
+  });
+  const mount=()=>new AssistantDomain(dir,crypto,async()=>"owner",{ask,supportsClaudeNativeSessions:true,
+    supportsClaudeStockWorkspace:true,supportsClaudeCustomStockWorkspace:true,supportsClaudeCustomSessions:true,
+    probe:async()=>({available:true,message:"ok"})},undefined,undefined,undefined,undefined,
+    async()=>({path:dir,dev,ino}),undefined,{prepare:vi.fn(),execute:vi.fn()},undefined,async()=>true,
+    async()=>[secret],{shell:async()=>({env:{},secrets:[]}),demo:async()=>undefined});
+  let domain=mount();
+  try{
+    const profile=await domain.saveConnection(connection), chat=await domain.open(scope,profile.id);
+    const outcome=await domain.send(chat.handle,chat.generation,input("fixture"));
+    if(scenario==="saved") await domain.cancel(chat.handle,chat.generation);
+    domain.dispose();domain=mount();
+    const cold=await domain.open(scope,profile.id),last=cold.messages.at(-1);
+    expect(last).toEqual(outcome.messages.at(-1));
+    expect(last).toMatchObject({assistantTurnOutcome:{execution:scenario==="beforeTerminal"?"unconfirmed":
+      scenario==="failed" || scenario==="interrupted"?scenario:"succeeded",history:scenario==="saved"?"saved":"notSaved"},
+      toolActivity:[{state:"completed",receipt:expect.stringContaining('"exitCode":0')}]});
+    if(scenario!=="beforeTerminal") expect(last?.text).toContain("Model reply:");
+    expect(JSON.stringify(cold)).not.toContain(secret);
+    expect(ask).toHaveBeenCalledTimes(1);
+  }finally{domain.dispose();}
+});
+
+it.each(["cold","coldBeforeTerminal","lateStop","earlyStop","disconnect","lateCallback","lateNotSent","declined"] as const)("recovers only evidence owned by the native Claude turn: %s",async scenario=>{
+  const scope=copy("claude-lifecycle"),{dev,ino}=await lstat(dir,{bigint:true});
+  const secret="fixture-private-token";
+  let waiting!:()=>void, proceed!:()=>void, key="";
+  const paused=new Promise<void>(resolve=>{waiting=resolve}), released=new Promise<void>(resolve=>{proceed=resolve});
+  const ask=vi.fn<AgentTransport["ask"]>(async(_p,wire,_history,signal,_tools,_cwd,_interaction,preview)=>{
+    key=wire.claudeSession!.binding.conversationId;
+    if(scenario!=="lateNotSent")
+      wire.claudeNative!.tool({toolCallId:"done",name:"bash",state:"completed",argument:"pwd",result:"fixture",exitCode:0});
+    preview?.("Only evidence: "+secret);
+    if(scenario==="cold" || scenario==="lateStop" || scenario==="lateNotSent"){
+      wire.claudeSession!.executionOutcome!("succeeded","Final: "+secret);
+      wire.claudeSession!.stage({ownerKey:"a".repeat(64),sessionId:randomUUID()});
+    }
+    if(scenario==="declined"){
+      const allow=await wire.claudeNative!.approve({label:"read",detail:"file.txt",mutates:false},signal,"read");
+      if(allow) throw Error("Fixture approval should be denied");
+      wire.claudeNative!.tool({toolCallId:"read",name:"read",state:"cancelled",argument:"file.txt"});
+      wire.claudeSession!.executionOutcome!("interrupted","");
+      throw new ClaudeTurnFailure("cancelled");
+    }
+    waiting();await released;
+    if(scenario==="lateNotSent") throw new AssistantRequestNotSentError("outcome save failed");
+    if(scenario==="lateCallback")
+      setImmediate(()=>wire.claudeSession!.executionOutcome!("succeeded","Unrelated late callback"));
+    throw Error("checkpoint unavailable");
+  });
+  const mount=()=>new AssistantDomain(dir,crypto,async()=>"owner",{ask,supportsClaudeNativeSessions:true,
+    supportsClaudeStockWorkspace:true,supportsClaudeCustomStockWorkspace:true,supportsClaudeCustomSessions:true,
+    probe:async()=>({available:true,message:"ok"})},undefined,undefined,undefined,undefined,
+    async()=>({path:dir,dev,ino}),undefined,{prepare:vi.fn(),execute:vi.fn()},undefined,async()=>true,
+    async()=>[secret],{shell:async()=>({env:{},secrets:[]}),demo:async()=>undefined});
+  let domain=mount();
+  try{
+    const profile=await domain.saveConnection(customClaude),chat=await domain.open(scope,profile.id);
+    const sending=domain.send(chat.handle,chat.generation,input("fixture")).catch(()=>undefined);
+    if(scenario==="declined"){
+      await vi.waitFor(async()=>{
+        const [permission]=await domain.permissions(chat.handle,chat.generation);
+        expect(permission).toBeDefined();await domain.decide(chat.handle,chat.generation,permission.id,false);
+      });
+    }else{
+      await paused;
+      if(scenario==="cold" || scenario==="coldBeforeTerminal"){
+        // Wait for the real atomic encrypted transcript write, not another open()
+        // or a clean turn completion. No native checkpoint was committed yet.
+        await vi.waitFor(async()=>{
+          const name=join(dir,".goga","desktop","assistant-chat-"+key+".json");
+          const row=JSON.parse(crypto.open(JSON.parse(await readFile(name,"utf8")).sealed));
+          expect(row.pending.nativeClaude).toBe(true);
+          if(scenario==="cold") expect(row.messages.at(-1).assistantTurnOutcome?.execution).toBe("succeeded");
+          else{
+            expect(row.messages.at(-1).assistantTurnOutcome).toBeUndefined();
+            expect(row.messages.at(-1).text).toContain("Only evidence:");
+          }
+          expect(row.claudeCheckpoint).toBeUndefined();
+        });
+        domain.dispose();domain=mount();
+      }
+      if(scenario==="earlyStop" || scenario==="lateStop") await domain.cancel(chat.handle,chat.generation);
+      proceed();
+    }
+    await sending; domain.dispose();domain=mount();
+    const restored=await domain.open(scope,profile.id), last=restored.messages.at(-1);
+    expect(restored.retry).toBeUndefined();
+    if(scenario!=="lateNotSent") expect(last?.toolActivity?.[0]).toMatchObject({name:"bash",state:"completed"});
+    if(scenario==="lateStop" || scenario==="cold" || scenario==="lateNotSent"){
+      expect(last).toMatchObject({assistantTurnOutcome:{execution:"succeeded",history:"notSaved"},text:expect.stringContaining("Final:")});
+      expect(last?.nativeInterruption).toBeUndefined();
+    }else if(scenario==="earlyStop"){
+      expect(last?.assistantTurnOutcome).toBeUndefined();expect(last?.nativeInterruption).toBe("stopped");
+    }else if(scenario==="declined"){
+      expect(last?.assistantTurnOutcome).toBeUndefined();expect(last?.toolActivity?.at(-1)?.state).toBe("cancelled");
+    }else{
+      expect(last).toMatchObject({assistantTurnOutcome:{execution:"unconfirmed",history:"notSaved"},text:expect.stringContaining("Only evidence:")});
+    }
+    expect(JSON.stringify(last)).not.toContain(secret);expect(ask).toHaveBeenCalledOnce();
+  }finally{proceed();domain.dispose();}
+});
+
+it("does not promote an earlier Claude checkpoint to the current turn on reopen",async()=>{
+  const scope=copy("claude-cp"),{dev,ino}=await lstat(dir,{bigint:true});
+  const cp={ownerKey:"a".repeat(64),sessionId:randomUUID()};
+  const ask=vi.fn<AgentTransport["ask"]>()
+    .mockImplementationOnce(async(_p,wire)=>{
+      wire.claudeSession!.executionOutcome!("succeeded","First.");
+      wire.claudeSession!.stage(cp);return "First.";
+    })
+    .mockImplementationOnce(async(_p,wire)=>{
+      expect(wire.claudeSession!.previous).toEqual(cp);
+      wire.claudeSession!.executionOutcome!("succeeded","Second.");
+      throw Error("Could not obtain the new resume checkpoint");
+    })
+    .mockImplementationOnce(async(_p,wire)=>{
+      expect(wire.claudeSession!.previous).toBeUndefined();return "Third.";
+    });
+  const mount=()=>new AssistantDomain(dir,crypto,async()=>"owner",{ask,supportsClaudeNativeSessions:true,
+    supportsClaudeStockWorkspace:true,probe:async()=>({available:true,message:"ok"})},undefined,undefined,undefined,undefined,
+    async()=>({path:dir,dev,ino}),undefined,{prepare:vi.fn(),execute:vi.fn()},undefined,async()=>true,
+    undefined,{shell:async()=>({env:{},secrets:[]}),demo:async()=>undefined});
+  let domain=mount();try{
+    const profile=await domain.saveConnection(claudeAccount),chat=await domain.open(scope,profile.id);
+    await domain.send(chat.handle,chat.generation,input("1"));
+    await domain.send(chat.handle,chat.generation,input("2"));
+    domain.dispose();domain=mount();
+    const cold=await domain.open(scope,profile.id);
+    expect(cold.messages.filter(m=>m.role==="assistant").map(m=>m.assistantTurnOutcome))
+      .toEqual([{execution:"succeeded",history:"saved"},{execution:"succeeded",history:"notSaved"}]);
+    await domain.send(cold.handle,cold.generation,input("3"));
+    expect(ask).toHaveBeenCalledTimes(3);
+  }finally{domain.dispose();}
+});
 
 it.each([false, true])("opens a native Claude Account workspace with a marked project value: %s", async marked => {
   const { dev, ino } = await lstat(dir, { bigint: true });
@@ -6155,4 +6388,77 @@ it.each(["endpointAuth", "localImage", "noAnswer", "runtimeClosed", "runtimeLimi
     }
     expect(ask).toHaveBeenCalledTimes(1);
   } finally {domain.dispose();}
+});
+
+it.each([claudeAccount, customClaude])("binds actual folder membership on open, not first send; reopens and resets $auth", async (connection) => {
+  const { AssistantSkillLibrary } = await import("../src/host/assistant/skill-library");
+  const folder = join(dir,"external-library"), home = join(dir,"desktop");
+  await mkdir(home,{mode:0o700}); const library = new AssistantSkillLibrary(home);
+  const create = async(name:string) => {await mkdir(join(folder,name),{recursive:true});await writeFile(join(folder,name,"SKILL.md"),"external body: "+name);};
+  await create("original");await create("excluded");
+  const chosen=await library.pick(folder);await library.add(chosen.id,"Team");
+  const scope=copy("skill-fixture"), {dev,ino}=await lstat(dir,{bigint:true});
+  const ask=vi.fn<AgentTransport["ask"]>(async()=> "Model reply, no skill was read");
+  const make=()=>new AssistantDomain(home,crypto,async()=>"bound-owner",{ask,supportsClaudeNativeSessions:true,
+    supportsClaudeStockWorkspace:true,supportsClaudeCustomStockWorkspace:true,supportsClaudeCustomSessions:true,
+    probe:async()=>({available:true,message:"ok"})},undefined,undefined,undefined,undefined,async()=>({path:dir,dev,ino}),
+    undefined,undefined,undefined,async()=>true,undefined,{shell:async()=>({env:{},secrets:[]}),demo:async()=>undefined},
+    false,new AssistantSkillLibrary(home));
+  let domain=make();
+  try {
+    const profile=await domain.saveConnection({...connection,skillExclusions:{[chosen.id]:["excluded"]}});
+    let chat=await domain.open(scope,profile.id);
+    expect(chat.skillCommands?.filter(r=>r.folder)).toEqual([{command:"/original",label:"original",folder:"Team"}]);
+    expect(chat.skillCommands?.some(r=>r.command==="/goga-demonstration")).toBe(true);
+    expect(JSON.stringify(chat.skillCommands)).not.toContain(folder);
+    await create("after-open");
+    await domain.saveConnection({...connection,id:profile.id,skillExclusions:{[chosen.id]:["original"]}});
+    const offered=async()=>{await domain.send(chat.handle,chat.generation,input("ordinary request"));return ask.mock.calls.at(-1)![1].externalSkills??[];};
+    expect((await offered()).map(x=>x.skillName)).toEqual(["original"]);
+    domain.dispose();domain=make();chat=await domain.open(scope,profile.id);
+    expect((await offered()).map(x=>x.skillName)).toEqual(["original"]);
+    chat=await domain.clear(chat.handle,chat.generation);
+    await create("after-reset");
+    const fromNewChat=await offered();expect(fromNewChat.map(x=>x.skillName)).toEqual(["after-open","excluded"]);
+    expect(chat.skillCommands?.filter(r=>r.folder).map(r=>r.command)).toEqual(["/after-open","/excluded"]);
+    const cap=fromNewChat.find(s=>s.skillName==="excluded")!;
+    await writeFile(join(folder,"excluded","SKILL.md"),"latest");
+    expect(await cap.read()).toBe("latest");
+    await rm(folder,{recursive:true});await expect(cap.read()).rejects.toThrow();
+    expect(await library.list()).toMatchObject([{id:chosen.id, unavailable:true}]);
+    expect((await offered()).map(x=>x.skillName)).toEqual(["after-open","excluded"]);
+    chat=await domain.clear(chat.handle,chat.generation);expect(await offered()).toEqual([]);
+    expect(JSON.stringify(chat.messages)).not.toContain(folder);
+  }finally{domain.dispose();}
+});
+
+it.each([claudeAccount,customClaude])("rejects an ambiguous slash locally, including live steering, without reading instructions ($auth)",async connection=>{
+  const { AssistantSkillLibrary }=await import("../src/host/assistant/skill-library");
+  const home=join(dir,"desktop");await mkdir(home,{mode:0o700});
+  const lib=new AssistantSkillLibrary(home), read=vi.fn(async()=>"never read");
+  const members=["First","Second"].map((folderName,i)=>({name:"user-review-"+i,skillName:"review",folderName,path:join(dir,"source","SKILL.md"),read}));
+  vi.spyOn(lib,"forChat").mockResolvedValue(members);
+  const scope=copy("ambiguous-skill"),{dev,ino}=await lstat(dir,{bigint:true});
+  let finish!:()=>void, started!:()=>void;
+  const ready=new Promise<void>(resolve=>{started=resolve}),pending=new Promise<void>(resolve=>{finish=resolve});
+  const ask=vi.fn<AgentTransport["ask"]>(async()=>{started();await pending;return "done"});
+  const domain=new AssistantDomain(home,crypto,async()=>"owner",{ask,supportsClaudeNativeSessions:true,
+    supportsClaudeStockWorkspace:true,supportsClaudeCustomStockWorkspace:true,supportsClaudeCustomSessions:true,
+    probe:async()=>({available:true,message:"ok"})},undefined,undefined,undefined,undefined,async()=>({path:dir,dev,ino}),
+    undefined,undefined,undefined,async()=>true,undefined,{shell:async()=>({env:{},secrets:[]}),demo:async()=>undefined},false,lib);
+  const token=randomUUID();
+  try{
+    const p=await domain.saveConnection(connection),chat=await domain.open(scope,p.id);
+    const blocked=domain.send(chat.handle,chat.generation,input("/review Check this"));
+    // A broken implementation must not hang this test waiting for the model.
+    const result=await Promise.race([blocked.then(()=>"",e=>String(e)),ready.then(()=>"unexpected model request")]);
+    expect(result).toContain("/first:review");expect(result).toContain("/second:review");
+    expect(ask).not.toHaveBeenCalled();expect(read).not.toHaveBeenCalled();
+    expect((await domain.open(scope,p.id)).messages).toHaveLength(0);
+    const active=domain.send(chat.handle,chat.generation,input("normal message"),token);
+    await ready;
+    expect(await domain.steer(chat.handle,chat.generation,token,randomUUID(),input("/review help"))).toBe("idle");
+    finish();await active;
+    expect(ask).toHaveBeenCalledTimes(1);expect(read).not.toHaveBeenCalled();
+  }finally{finish();domain.dispose();}
 });

@@ -134,13 +134,15 @@ function skillId(args: unknown): string | undefined {
 // a receipt, not a loaded skill; it has no revision header or instructions.
 const skillDeclined = "The user rejected this action. Do not repeat it or work around the rejection.";
 const declinedSkillResult = JSON.stringify({error:{type:"permission.rejected",message:skillDeclined},content:[]});
-function isDeclinedSkillResult(output: unknown) {
+const unavailableUserSkillResult=JSON.stringify({error:{type:"permission.rejected",
+  message:"Desktop could not read this enabled skill. Check that its folder and SKILL.md are available."},content:[]});
+function isDeclinedSkillResult(output: unknown, external: boolean) {
   const text = typeof output === "string" ? output
     : Array.isArray(output) && output.length === 1 && object(output[0]) &&
       output[0].type === "input_text" ? output[0].text : undefined;
   // Match the entire stock receipt. No agent/user-provided content or extra
   // output blocks may be smuggled past the revision check via error text.
-  return text === declinedSkillResult;
+  return text === declinedSkillResult || (external && text === unavailableUserSkillResult);
 }
 
 function currentSkillResult(output: unknown, skill: string, digest: string) {
@@ -297,7 +299,7 @@ export function projectOpenCodeResponses(
       }
       if (matched.skill) {
         const digest = skills?.get(matched.skill);
-        if (!digest || !(isDeclinedSkillResult(item.output) || currentSkillResult(item.output,matched.skill,digest))) {
+        if (!digest || !(isDeclinedSkillResult(item.output,digest==="live:"+matched.skill) || currentSkillResult(item.output,matched.skill,digest))) {
           retired.add(matched.item);
           retired.add(item);
         }
@@ -354,7 +356,8 @@ export function projectOpenCodeResponses(
       const properties = entry.parameters.properties;
       if (!object(properties) || !object(properties.id) || properties.id.type !== "string") return;
       entry.parameters = { ...entry.parameters, properties: {
-        ...properties, id: { ...properties.id, enum: [...skills.keys()] },
+        ...properties, id: { ...properties.id, enum: Array.isArray(properties.id.enum) &&
+          properties.id.enum.length===1 && skills.has(properties.id.enum[0]) ? properties.id.enum : [...skills.keys()] },
       } };
     } else if (ignoredCallbacks.has(entry.name) || (direct && ignoredDirectCallbacks.has(entry.name))) continue;
     else if (entry.name === question) {

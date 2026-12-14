@@ -544,7 +544,7 @@ it("switches granted sessions across projects while catalog/root I/O is blocked"
   await expect(f.call({ kind: "activate", ...b })).resolves.toBe(true);
   expect(f.catalog.authorize).not.toHaveBeenCalled();
   expect(f.sessions.verifyPresentation).not.toHaveBeenCalled();
-  expect(f.surface.show).toHaveBeenLastCalledWith(b.ref, bounds);
+  expect(f.surface.show).toHaveBeenLastCalledWith(b.ref, bounds, true);
   await expect(f.call({ kind: "activate", ...a, scope: "q" })).resolves.toBe(
     false,
   );
@@ -655,4 +655,66 @@ it("reads excerpts only for the presented session, current owner and currently s
   const wait=f.call(req);await vi.waitFor(()=>expect(resume).toBeTypeOf("function"));
   await f.call({kind:"hide"});resume(evidence);await expect(wait).rejects.toThrow();
   expect(f.surface.excerpt).toHaveBeenCalledTimes(3); f.dispose();
+});
+
+it("captures the selected previously shown terminal while folded without presenting or opening it", async () => {
+  const f = fixture();
+  const request = { kind: "excerpt", ...target, ref, folded: true };
+  const show = { kind: "show", ...target, ref, bounds: { x: 0, y: 0, width: 600, height: 200 } };
+  try {
+    await expect(f.call(request)).rejects.toThrow();
+    await f.call(show);
+    await expect(f.call(request)).rejects.toThrow();
+    await f.call({ kind: "hide" });
+    await expect(f.call(request)).resolves.toBe("safe output");
+    expect(f.surface.excerpt).toHaveBeenCalledExactlyOnceWith(ref, true);
+    expect(f.surface.show).toHaveBeenCalledTimes(1);
+    expect(f.sessions.open).not.toHaveBeenCalled();
+    await expect(f.call({ ...request, scope: "neighbor" })).rejects.toThrow();
+    await expect(f.call({ ...request, tabId: "other" })).rejects.toThrow();
+    await expect(f.call({ ...request, revision: crypto.randomUUID() })).rejects.toThrow();
+    await expect(f.call({ ...request, ref: { ...ref, generation: crypto.randomUUID() } })).rejects.toThrow();
+    expect(f.surface.excerpt).toHaveBeenCalledTimes(1);
+    f.navigate();
+    await expect(f.call(request)).rejects.toThrow();
+  } finally { f.dispose(); }
+});
+
+it("discards a folded capture if the catalog changes while the terminal responds", async () => {
+  const f = fixture();
+  const request = { kind: "excerpt", ...target, ref, folded: true };
+  try {
+    await f.call({ kind: "show", ...target, ref, bounds: { x: 0, y: 0, width: 600, height: 200 } });
+    await f.call({ kind: "hide" });
+    let finish!: (output: TerminalExcerpt) => void;
+    f.surface.excerpt.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const result = f.call(request).then(() => "delivered", () => "denied");
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    f.catalog.read.mockResolvedValueOnce({ revision: crypto.randomUUID(), context: session.context, tabs: [tab], selectedId: "different", initialized: true });
+    finish("output from former selection");
+    expect(await result).toBe("denied");
+  } finally { f.dispose(); }
+});
+
+it("preserves the workspace focus for both a new and a retained dock tab", async () => {
+  const f = fixture();
+  const bounds = { x: 20, y: 450, width: 500, height: 220 };
+  const screen = { ...target, ref, bounds, preserveFocus: true };
+  await f.call({ kind: "show", ...screen });
+  expect(f.surface.show).toHaveBeenLastCalledWith(ref, bounds, false);
+  await f.call({ kind: "hide" });
+  await expect(f.call({ kind: "activate", ...screen })).resolves.toBe(true);
+  expect(f.surface.show).toHaveBeenNthCalledWith(2, ref, bounds, false);
+});
+
+it("focuses an already granted tab without opening a process or changing its generation", async () => {
+  const f = fixture();
+  try {
+    const bounds = {x:30,y:380,width:560,height:180}, screen = {...target,ref,bounds};
+    await expect(f.call({kind:"activate",...screen,takeFocus:true})).resolves.toBe(false);
+    await f.call({kind:"show",...screen,preserveFocus:true});
+    await expect(f.call({kind:"activate",...screen,takeFocus:true})).resolves.toBe(true);
+    expect(f.surface.show).toHaveBeenLastCalledWith(ref,bounds,"explicit");
+    expect(f.sessions.open).not.toHaveBeenCalled();
+  } finally { f.dispose(); }
 });

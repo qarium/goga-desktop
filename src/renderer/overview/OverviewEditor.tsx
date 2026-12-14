@@ -22,6 +22,7 @@ import {
   resolveNavigationLanguage,
 } from "./languages";
 
+import { sourceTheme } from "./source-token-theme";
 import { createNavigation } from "./navigation/extension";
 import type { NavigationPresentation } from "./navigation/types";
 
@@ -49,24 +50,6 @@ export interface OverviewEditorProps {
   /** Commands belong to this mounted file; stale handles become inert on cleanup. */
   commands?: Ref<OverviewEditorCommands>;
 }
-
-const sourceTheme = EditorView.theme({
-  "&.cm-focused": { outline: "none", boxShadow: "none" },
-  ".overview-comment": { color: "#879ab3", fontStyle: "italic" },
-  ".overview-keyword, .overview-atom": { color: "#c9aff5" },
-  ".overview-string, .overview-regexp": { color: "#b8d99b" },
-  ".overview-number": { color: "#efb88c" },
-  ".overview-type": { color: "#efcf97" },
-  ".overview-variable": { color: "#d7e2f2" },
-  ".overview-property, .overview-tag, .overview-function": { color: "#8dc9ff" },
-  ".overview-punctuation": { color: "#adbed3" },
-  ".overview-meta": { color: "#efcf97" },
-  ".overview-heading": { color: "#8dc9ff", fontWeight: "bold" },
-  ".overview-emphasis": { fontStyle: "italic" },
-  ".overview-strong": { fontWeight: "bold" },
-  ".overview-link": { color: "#8dc9ff", textDecoration: "underline" },
-  ".overview-invalid": { color: "#ff9d9d" },
-});
 
 export function OverviewEditor(props: OverviewEditorProps) {
   const owner = useRef({ memory: props.memory, version: 0 });

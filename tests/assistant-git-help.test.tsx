@@ -139,6 +139,7 @@ it("does not capture a mismatched batch, or offer an empty selection", async () 
   await expect(capture()).rejects.toThrow();
   v.rerender(<CommitHelp {...initial} commit={{ paths: [] } as any} />);
   expect(options.disabled).toBe(true);
+  expect(options.label).toBe("Отметьте файлы, чтобы передать их изменения ассистенту");
 });
 const conflictProps = () => {
   const doc = {
@@ -347,6 +348,82 @@ it("never reads conflict sides when there is no focus, excludes protected paths,
     paths: [],
   });
   expect(readRequest).not.toHaveBeenCalled();
+});
+it("keeps the commit assistant available for the checked paths while inspecting an unchecked file and after closing its diff", async () => {
+  const previous = window.goga;
+  const state = { ...snapshot("none", ["selected.txt", "inspected.txt"]), root: "/fixture", branch: "main" };
+  const host = {
+    readGitWorkspace: vi.fn(async () => state),
+    readGitDiff: vi.fn(async (request) => ({
+      ...request, changes: { kind: "patch", text: "+only in inspected preview" },
+    })),
+    prepareGitCommit: vi.fn(),
+    executeGitCommit: vi.fn(),
+  };
+  vi.mocked(readRequest).mockResolvedValue([
+    { scope: "project", revision: "r", path: "selected.txt", changes: { kind: "patch", text: "+selected" } },
+  ] as any);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const onClose = vi.fn();
+  window.goga = host as any;
+  try {
+    render(<GitWorkspace scope="project" open bodyContainer={container} onOpen={vi.fn()} onClose={onClose} revision={0} />);
+    const inspected = await screen.findByRole("button", { name: "inspected.txt" });
+    const checked = screen.getByRole<HTMLInputElement>("checkbox", { name: /inspected\.txt/ });
+    expect(checked.checked).toBe(true);
+    fireEvent.click(checked);
+    fireEvent.click(inspected);
+    await waitFor(() => expect(container.textContent).toContain("+only in inspected preview"));
+    const source = { kind: "git-commit", files: [{ path: "selected.txt", change: "patch", text: "+selected" }] };
+    expect(options.intent).toBe("changes.commit-message");
+    expect((await capture()).gitContext).toEqual(source);
+    fireEvent.click(screen.getByRole("button", { name: /Закрыть файл: inspected\.txt/ }));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(inspected);
+    expect(inspected.getAttribute("aria-pressed")).toBe("false");
+    expect(checked.checked).toBe(false);
+    expect((await capture()).gitContext).toEqual(source);
+    for (const call of vi.mocked(readRequest).mock.calls)
+      expect(call).toEqual(["readGitDiffBatch", { scope: "project", revision: "r", paths: ["selected.txt"] }]);
+    expect(host.prepareGitCommit).not.toHaveBeenCalled();
+    expect(host.executeGitCommit).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+    container.remove();
+    window.goga = previous;
+  }
+});
+it.each(["pending", "failed"])("commit assistance can read the open diff's checked files while discard recovery inspection is %s, without a write", async (inspection) => {
+  const previous = window.goga;
+  const container = document.createElement("div");
+  document.body.append(container);
+  const state = { ...snapshot("none", ["one.txt"]), root: "/fixture", branch: "main" };
+  const diff = { scope: "project", revision: "r", path: "one.txt", changes: { kind: "patch", text: "+checked change" } };
+  const inspect = vi.fn(() => inspection === "failed" ? Promise.reject(Error("recovery inspection failed")) : new Promise(() => {}));
+  const write = vi.fn();
+  window.goga = {
+    readGitWorkspace: async () => state, readGitDiff: async () => diff,
+    inspectGitDiscardRecovery: inspect,
+    prepareGitCommit: write, executeGitCommit: write, prepareGitDiscard: write, executeGitDiscard: write,
+  } as any;
+  vi.mocked(readRequest).mockResolvedValue([diff] as any);
+  try {
+    render(<GitWorkspace scope="project" open bodyContainer={container} onOpen={vi.fn()} onClose={vi.fn()} revision={0} />);
+    fireEvent.click(await screen.findByRole("button", { name: "one.txt" }));
+    await waitFor(() => expect(container.textContent).toContain("+checked change"));
+    expect(inspect).toHaveBeenCalledExactlyOnceWith("project");
+    if (inspection === "failed") await screen.findByText("recovery inspection failed");
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: /one\.txt/ }).checked).toBe(true);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Отменить изменения…" }).disabled).toBe(true);
+    expect((await capture()).gitContext).toEqual({ kind: "git-commit", files: [{ path: "one.txt", change: "patch", text: "+checked change" }] });
+    expect(readRequest).toHaveBeenCalledExactlyOnceWith("readGitDiffBatch", { scope: "project", revision: "r", paths: ["one.txt"] });
+    expect(write).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+    container.remove();
+    window.goga = previous;
+  }
 });
 it("Changes header offers conflicts, not a disabled commit helper, even with no open file or a normal open file", async () => {
   const previous = window.goga;

@@ -315,3 +315,25 @@ it("changes an open paste confirmation without replacing the screen, touching it
   expect(f.bridge.input).not.toHaveBeenCalled();
   f.stop();
 });
+
+it("reads retained parsed rows from a folded terminal without showing or focusing it", () => {
+  const f = fixture();
+  f.bridge.excerpt = vi.fn();
+  f.command({kind:"grant", grant});
+  f.command({kind:"select", grant});
+  f.command({kind:"exited", grant});
+  const term = f.terms[0];
+  term.buffer.active = { viewportY:0, baseY:0, cursorY:1,
+    getLine:() => ({translateToString:()=>"archived output"}) };
+  f.command({kind:"select", grant:null});
+  term.focus.mockClear();
+  const requestId = crypto.randomUUID();
+  f.command({kind:"excerpt", grant, requestId});
+  expect(f.bridge.excerpt).toHaveBeenLastCalledWith({...grant, requestId, text:""});
+  f.command({kind:"excerpt", grant, requestId, folded:true});
+  expect(f.bridge.excerpt).toHaveBeenLastCalledWith({...grant, requestId, text:"archived output"});
+  expect((f.root.firstElementChild as HTMLElement).style.display).toBe("none");
+  expect(term.focus).not.toHaveBeenCalled();
+  expect(f.bridge.input).not.toHaveBeenCalled();
+  f.stop();
+});

@@ -87,6 +87,33 @@ const req = (url: URL, headers: Record<string, string> = {}) =>
       .on("error", reject);
   });
 describe("external show viewer", () => {
+  it("highlights the address background without changing its border or the focus ring of other controls", async () => {
+    const f = fixture(), { url, cookie } = await f.claim();
+    const read = async (target: URL) => (await fetch(target, { headers: { cookie } })).text();
+    const viewer = new DOMParser().parseFromString(await read(url), "text/html");
+    const address = viewer.querySelector<HTMLInputElement>("#address")!;
+    const idle = address.cloneNode() as HTMLInputElement;
+    idle.removeAttribute("id");
+    const reload = viewer.querySelector<HTMLButtonElement>("#reload")!;
+    reload.disabled = false;
+    const style = document.createElement("style");
+    style.textContent = await read(new URL("viewer.css", url));
+    document.head.append(style);
+    document.body.append(idle, address, reload);
+    try {
+      address.focus();
+      expect(getComputedStyle(document.documentElement).getPropertyValue("--text-field-focus-overlay").trim()).toBe("rgb(236 241 247 / 3.5%)");
+      const initial = getComputedStyle(idle);
+      const active = getComputedStyle(address);
+      expect(active.outlineStyle === "none" || active.outline === "none").toBe(true);
+      expect([active.backgroundColor, active.backgroundImage]).not.toEqual([initial.backgroundColor, initial.backgroundImage]);
+      expect(active.border).toBe(initial.border);
+      reload.focus();
+      expect(getComputedStyle(reload).outline).toMatch(/solid/);
+    } finally {
+      idle.remove(); address.remove(); reload.remove(); style.remove();
+    }
+  });
   it("redeems a short-lived ticket only once and keeps tokens and project identifiers out of the viewer", async () => {
     const f = fixture(),
       { url, cookie, link } = await f.claim();

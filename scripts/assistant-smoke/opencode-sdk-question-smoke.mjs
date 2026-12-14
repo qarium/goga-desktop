@@ -130,8 +130,8 @@ async function drive(resume) {
   const linked=resume && "Answer to stock question " + resume.question.formId + ": Parallel";
   const modelInput=resume ? linked : marker;
   let returned, rounds=0, approvals=0, workspaceReads=0, finished=false, text="", sessionId, proof=false;
-  const toolResults=[];
-  send({...settings,...(resume ? {resumeSessionId:resume.sessionId} : {plan:true})});
+  const toolResults=[], executionOutcomes=[];
+  send({...settings,executionOutcomes:true,...(resume ? {resumeSessionId:resume.sessionId} : {plan:true})});
   try {
     for await(const line of createInterface({input:child.stdout})) {
       const row=JSON.parse(line);
@@ -200,7 +200,11 @@ async function drive(resume) {
       } else if(row.type==="workspaceRead"){
         assert.deepEqual(row,{type:"workspaceRead",sessionId});
         workspaceReads++;
+      } else if(row.type==="executionOutcome"){
+        assert.equal(row.sessionId,sessionId);
+        executionOutcomes.push(row.outcome);
       } else if(row.type==="parkedQuestion"){
+        assert.deepEqual(executionOutcomes,[],"A parked form does not end the user task");
         assert.ok(!resume);
         assert.equal(row.sessionId,sessionId);
         assert.equal(row.question.toolCallId,callId.question);
@@ -223,6 +227,7 @@ async function drive(resume) {
       } else if(row.type==="complete"){
         assert.ok(resume);
         assert.equal(row.stopReason,rejectPatch?"refusal":"end_turn");
+        assert.deepEqual(executionOutcomes,rejectPatch?[]:["succeeded"]);
         if(rejectPatch){
           finished=true;
           child.stdin.end();

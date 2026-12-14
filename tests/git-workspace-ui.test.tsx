@@ -105,7 +105,7 @@ it("shows one final diff and no staged/working tabs", async () => {
   expect(
     screen.getByText("От последнего коммита до текущего состояния файлов"),
   ).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: /other.txt/ }));
+  fireEvent.click(screen.getByRole("button", { name: "other.txt" }));
   await waitFor(() => expect(portal.textContent).toContain("+p other.txt"));
   expect(screen.queryByRole("button", { name: /Создать коммит/ })).toBeNull();
   expect(api.readGitWorkspace).toHaveBeenCalledTimes(1);
@@ -153,7 +153,7 @@ it.each(["constructor", "toString", "__proto__"])(
 it("keeps selection when closed and reopened, refreshes status and allows Escape", async () => {
   const close = vi.fn();
   const v = render(view("p", true, close));
-  fireEvent.click(await screen.findByRole("button", { name: /other.txt/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "other.txt" }));
   await waitFor(() => expect(portal.textContent).toContain("+p other.txt"));
   v.rerender(view("p", false, close));
   expect(screen.queryByRole("region", { name: "Изменения Git" })).toBeNull();
@@ -161,7 +161,7 @@ it("keeps selection when closed and reopened, refreshes status and allows Escape
   await waitFor(() => expect(api.readGitWorkspace).toHaveBeenCalledTimes(2));
   expect(
     screen
-      .getByRole("button", { name: /other.txt/ })
+      .getByRole("button", { name: "other.txt" })
       .getAttribute("aria-pressed"),
   ).toBe("true");
   fireEvent.keyDown(screen.getByRole("region", { name: "Изменения Git" }), {
@@ -176,7 +176,7 @@ it("ignores a delayed previous file/context result", async () => {
   fireEvent.click(await screen.findByRole("button", { name: /file.txt/ }));
   await waitFor(() => expect(api.readGitDiff).toHaveBeenCalled());
   v.rerender(view("q"));
-  fireEvent.click(await screen.findByRole("button", { name: /other.txt/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "other.txt" }));
   await waitFor(() => expect(portal.textContent).toContain("+q other.txt"));
   await act(async () => first.resolve(diff()));
   expect(portal.textContent).not.toContain("+p file.txt");

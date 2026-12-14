@@ -3,7 +3,6 @@ import "./helpers/overview-browser-fixture";
 import {
   installPrototypeContextFixture,
   openPrototypeLaunch,
-  openPrototypeDocuments,
   executionButton,
   selectPrototypeOwner,
 } from "./helpers/prototype-context-fixture";
@@ -23,7 +22,7 @@ import { EditorView } from "@codemirror/view";
 import { openFirstProject } from "./helpers/open-first-project";
 import { App } from "../src/renderer/App";
 import { LaunchForm } from "../src/renderer/LaunchForm";
-import { ProjectSettings } from "../src/renderer/ProjectSettings";
+import { ProjectFlatDocuments } from "../src/renderer/ProjectFlatDocuments";
 import {
   createSettingsDocuments,
   documentKey,
@@ -32,6 +31,12 @@ import type { AssistantChat } from "../src/shared/assistant";
 import { t } from "../src/shared/i18n";
 import type { OpenCodeEditorTicket } from "../src/shared/opencode-editor-publication";
 import { topicContextRefSchema } from "../src/shared/worktrees";
+// Exercise the file editor with the App-owned document store and real launch/navigation.
+// The Processes UI itself is covered by processes-workspace-app and processes-workspace.
+vi.mock("../src/renderer/processes/ProcessesWorkspace", () => ({
+  ProcessesWorkspace: (props: Omit<React.ComponentProps<typeof ProjectFlatDocuments>, "kind">) =>
+    <ProjectFlatDocuments {...props} kind="pipeline" />,
+}));
 const project = { id: "p", name: "Alpha", path: "/synthetic/alpha" };
 const other = { id: "q", name: "Beta", path: "/synthetic/beta" };
 const raw =
@@ -61,7 +66,7 @@ function changeName(name: string) {
     target: { value: name },
   });
 }
-async function openSettings(primary = false) {
+async function openSourceEditor(primary = false) {
   if (
     primary &&
     screen.queryByRole("button", { name: /^Открыть карточку топика / })
@@ -72,12 +77,12 @@ async function openSettings(primary = false) {
     fireEvent.click(screen.getByRole("row", { name: /^Без топика / }));
   }
   if (!primary && document.querySelector(".launch-panel"))
-    await openPrototypeDocuments();
-  else {
-    click("Настройки проекта");
-    await screen.findByRole("heading", { name: "Настройки проекта" });
-  }
-  click("Конвейеры");
+    await selectPrototypeOwner();
+  click("Процессы");
+  // Returning to a working copy with a dirty source may ask again when we
+  // leave its landing page. Keep the draft; do not save on its behalf.
+  const keep = primary && screen.queryByRole("button", { name: "Без сохранения" });
+  if (keep) fireEvent.click(keep);
   await waitFor(() => expect(api.listProjectPipelines).toHaveBeenCalled());
 }
 async function resumeAfterPipelineSave(readsBeforeReturn: number) {
@@ -89,10 +94,10 @@ async function resumeAfterPipelineSave(readsBeforeReturn: number) {
   await waitFor(() => expect(api.discover).toHaveBeenCalledTimes(readsBeforeReturn + 1));
 }
 async function setup() {
-  render(<App />);
-  await openFirstProject();
-  await screen.findByRole("button", { name: "Настройки проекта" });
-  await openSettings();
+  const store = createSettingsDocuments();
+  const view = render(<ProjectFlatDocuments project={project} kind="pipeline" store={store} />);
+  await waitFor(() => expect(api.listProjectPipelines).toHaveBeenCalled());
+  return { store, view };
 }
 async function create(name: string) {
   click("Создать конвейер");
@@ -245,7 +250,7 @@ it("lists the file as soon as native publication is confirmed, while the model r
     render(<App />);
     await openFirstProject();
     await selectPrototypeOwner();
-    await openSettings();
+    await openSourceEditor();
     await screen.findByRole("button", { name: "Файл .goga/pipelines/existing.yml" });
     const scope = topicContextRefSchema.parse(api.listProjectPipelines.mock.lastCall[0]);
     click(t("assistant.name"));
@@ -323,34 +328,34 @@ it("creates absent pipeline entirely in memory until explicit Save, then refresh
     expect(api.listProjectPipelines.mock.calls.length).toBeGreaterThan(1),
   );
 });
-it("retains named drafts and unfinished name across tabs, Back, and project switching", async () => {
-  await setup();
+it("retains named drafts and unfinished name on return from launch and project switching", async () => {
+  render(<App />);
+  await openFirstProject();
+  await openSourceEditor();
   await create("draft");
   replace(raw);
   click("Создать конвейер");
   changeName("unfinished");
-  click("Конфигурация");
-  click("Конвейеры");
   expect(
     (screen.getByLabelText("Имя конвейера") as HTMLInputElement).value,
   ).toBe("unfinished");
   const opening = openPrototypeLaunch();
   fireEvent.click(await screen.findByRole("button", { name: "Без сохранения" }));
   await opening;
-  await openSettings(true);
-  expect(editor()!.state.doc.toString()).toBe(raw);
+  await openSourceEditor(true);
+  await waitFor(() => expect(editor()?.state.doc.toString()).toBe(raw));
   expect(
     (screen.getByLabelText("Имя конвейера") as HTMLInputElement).value,
   ).toBe("unfinished");
   fireEvent.click(screen.getByRole("button", { name: "Beta" }));
   fireEvent.click(await screen.findByRole("button", { name: "Без сохранения" }));
-  await openSettings(true);
+  await openSourceEditor(true);
   await create("draft");
   replace("# beta");
   fireEvent.click(screen.getByRole("button", { name: "Alpha" }));
   fireEvent.click(await screen.findByRole("button", { name: "Без сохранения" }));
-  await openSettings(true);
-  expect(editor()!.state.doc.toString()).toBe(raw);
+  await openSourceEditor(true);
+  await waitFor(() => expect(editor()?.state.doc.toString()).toBe(raw));
   expect(
     (screen.getByLabelText("Имя конвейера") as HTMLInputElement).value,
   ).toBe("unfinished");
@@ -387,8 +392,7 @@ it("retains usable draft when catalog refresh fails and save conflict preserves 
   await create("draft");
   replace(raw);
   api.listProjectPipelines.mockRejectedValue(Error("catalog unavailable"));
-  click("Конфигурация");
-  click("Конвейеры");
+  click("Обновить");
   await screen.findByText("catalog unavailable");
   expect(editor()!.state.doc.toString()).toBe(raw);
   api.saveProjectDocument.mockRejectedValueOnce(
@@ -464,18 +468,10 @@ it("keys pipeline by project, name and full relative path, distinct from config/
     }),
   );
 });
-it("retains pipeline state through actual settings component remount", async () => {
+it("retains pipeline state through an editor remount", async () => {
   const store = createSettingsDocuments();
-  const props = {
-    project,
-    documents: store,
-    onBack: () => {},
-    onSaved: () => {},
-    guard: { current: null },
-    onBusy: () => {},
-  };
-  const first = render(<ProjectSettings {...props} />);
-  click("Конвейеры");
+  const node = <ProjectFlatDocuments project={project} kind="pipeline" store={store} />;
+  const first = render(node);
   await screen.findByRole("button", {
     name: "Файл .goga/pipelines/existing.yml",
   });
@@ -484,8 +480,7 @@ it("retains pipeline state through actual settings component remount", async () 
   click("Создать конвейер");
   changeName("typing");
   first.unmount();
-  render(<ProjectSettings {...props} />);
-  click("Конвейеры");
+  render(node);
   expect(editor()!.state.doc.toString()).toBe(raw);
   expect(
     (screen.getByLabelText("Имя конвейера") as HTMLInputElement).value,
@@ -517,7 +512,7 @@ it.each(["success", "failure"])(
     );
     selectCatalog(screen.getByLabelText("Рабочий процесс"), "file:existing");
     await waitFor(() => expect(api.preview).toHaveBeenCalledTimes(2));
-    await openSettings();
+    await openSourceEditor();
     await create("new-flow");
     replace(raw);
     api.saveProjectDocument.mockRejectedValueOnce(Error("conflict"));
@@ -606,8 +601,7 @@ it("never overwrites an opened existing draft removed externally and keeps it se
   await reveal("existing");
   replace(raw + "# retained");
   api.listProjectPipelines.mockResolvedValue([]);
-  click("Конфигурация");
-  click("Конвейеры");
+  click("Обновить");
   await waitFor(() =>
     expect(api.listProjectPipelines).toHaveBeenCalledTimes(2),
   );
@@ -680,8 +674,7 @@ it("selects and retains the exact pipeline path when unsupported file shares its
       reason: "Не .yml",
     },
   ]);
-  click("Конфигурация");
-  click("Конвейеры");
+  click("Обновить");
   await waitFor(() =>
     expect(api.listProjectPipelines).toHaveBeenCalledTimes(2),
   );
@@ -710,8 +703,7 @@ it("keeps a loaded draft selectable when its exact file becomes unsupported, wit
     { ...pipeline("README.md"), editable: false, reason },
     pipeline("blocked", false),
   ]);
-  click("Конфигурация");
-  click("Конвейеры");
+  click("Обновить");
   await waitFor(() =>
     expect(api.listProjectPipelines).toHaveBeenCalledTimes(2),
   );
@@ -788,7 +780,7 @@ it.each(["success", "failure"])(
     await openFirstProject();
     await openPrototypeLaunch();
     await waitFor(() => expect(api.discover).toHaveBeenCalledTimes(1));
-    await openSettings();
+    await openSourceEditor();
     await create("new-flow");
     replace(raw);
     await screen.findByRole("button", { name: "Сохранить" });
@@ -817,7 +809,7 @@ it("releases the discovery lock if refresh supersedes a pending initial discover
   await openFirstProject();
   await openPrototypeLaunch();
   await waitFor(() => expect(api.discover).toHaveBeenCalledTimes(1));
-  await openSettings();
+  await openSourceEditor();
   await create("new-flow");
   await screen.findByRole("button", { name: "Сохранить" });
   click("Сохранить");
@@ -853,7 +845,7 @@ it.each(["success", "failure"])(
     );
     click("Сбросить");
     await waitFor(() => expect(api.discover).toHaveBeenCalledTimes(2));
-    await openSettings();
+    await openSourceEditor();
     await create("new-flow");
     api.discover.mockImplementationOnce(
       () => new Promise((r) => (refresh = r)),
@@ -893,32 +885,16 @@ it.each(["success", "failure"])(
   },
 );
 
-it("has exactly nine project tabs and isolates workflow and pipeline drafts with the same namespace stem", async () => {
+it("isolates workflow and pipeline drafts with the same namespace stem", async () => {
   api.listProjectWorkflows = vi.fn(async () => []);
-  await setup();
-  const navigation = screen.getByRole("navigation", {
-    name: "Разделы настроек проекта",
-  });
-  expect(
-    [...navigation.querySelectorAll("button")].map(
-      (button) => button.textContent,
-    ),
-  ).toEqual([
-    "Запуск",
-    "Конфигурация",
-    "Рабочие процессы",
-    "Конвейеры",
-    "Образ",
-    "Спецификации",
-    "История",
-    "Инструменты",
-    "Профили",
-  ]);
+  const { store, view } = await setup();
+  const show = (kind: "workflow" | "pipeline") =>
+    view.rerender(<ProjectFlatDocuments key={kind} project={project} kind={kind} store={store} />);
   await create("review:patch");
   replace(raw);
   click("Создать конвейер");
   changeName("pipeline unfinished");
-  click("Рабочие процессы");
+  show("workflow");
   await screen.findByText("В проекте пока нет рабочих процессов");
   click("Создать рабочий процесс");
   fireEvent.change(screen.getByLabelText("Имя рабочего процесса"), {
@@ -931,7 +907,7 @@ it("has exactly nine project tabs and isolates workflow and pipeline drafts with
   fireEvent.change(screen.getByLabelText("Имя рабочего процесса"), {
     target: { value: "workflow unfinished" },
   });
-  click("Конвейеры");
+  show("pipeline");
   expect(editor()!.state.doc.toString()).toBe(raw);
   expect(
     (screen.getByLabelText("Имя конвейера") as HTMLInputElement).value,
@@ -946,7 +922,7 @@ it("has exactly nine project tabs and isolates workflow and pipeline drafts with
       "missing",
     ),
   );
-  click("Рабочие процессы");
+  show("workflow");
   expect(editor()!.state.doc.toString()).toBe(
     "# independent workflow\nvalue: {{ profile.value }}\n",
   );
@@ -1034,7 +1010,7 @@ it.each(["discover", "preview"])(
     fireEvent.change(screen.getByLabelText("Что нужно сделать?"), {
       target: { value: "unsaved task edit" },
     });
-    await openSettings();
+    await openSourceEditor();
     await create("new-flow");
     api[stage].mockRejectedValueOnce(Error("fresh refresh failed"));
     await screen.findByRole("button", { name: "Сохранить" });
@@ -1079,7 +1055,7 @@ it("blocks a removed selected pipeline and preserves edited task until another p
   fireEvent.change(screen.getByLabelText("Что нужно сделать?"), {
     target: { value: "unsaved task edit" },
   });
-  await openSettings();
+  await openSourceEditor();
   await create("replacement");
   api.discover.mockResolvedValue({
     ...original,
@@ -1141,7 +1117,7 @@ it.each([
     fireEvent.change(screen.getByLabelText("Что нужно сделать?"), {
       target: { value: "unsaved task edit" },
     });
-    await openSettings();
+    await openSourceEditor();
     await create("new-flow");
     let finish!: (value: any) => void, fail!: (error: Error) => void;
     const callsBefore = api[stage].mock.calls.length;
@@ -1158,7 +1134,7 @@ it.each([
     expect(api[stage]).toHaveBeenCalledTimes(callsBefore);
     await openPrototypeLaunch();
     await waitFor(() => expect(api[stage]).toHaveBeenCalledTimes(callsBefore + 1));
-    await openSettings();
+    await openSourceEditor();
     await waitFor(() =>
       expect(
         (screen.getByRole("button", { name: "Сохранить" }) as HTMLButtonElement)
@@ -1261,7 +1237,6 @@ it("preserves standalone new-topic fields, profile, workflow and skip selection 
       documents.projectRevision(project.id),
     );
     const [settings, setSettings] = React.useState(false);
-    const guard = React.useRef<any>(null);
     return (
       <>
         <button onClick={() => setSettings(false)}>Показать форму</button>
@@ -1276,15 +1251,7 @@ it("preserves standalone new-topic fields, profile, workflow and skip selection 
           />
         </div>
         <div hidden={!settings}>
-          <ProjectSettings
-            embedded
-            project={project}
-            documents={documents}
-            guard={guard}
-            onBack={() => setSettings(false)}
-            onSaved={() => {}}
-            onBusy={() => {}}
-          />
+          <ProjectFlatDocuments project={project} kind="pipeline" store={documents} />
         </div>
       </>
     );
@@ -1313,7 +1280,6 @@ it("preserves standalone new-topic fields, profile, workflow and skip selection 
     expect(screen.queryAllByText("проверяем…")).toHaveLength(0),
   );
   click("Показать файлы");
-  click("Конвейеры");
   await waitFor(() => expect(api.listProjectPipelines).toHaveBeenCalled());
   await create("new-flow");
   await screen.findByRole("button", { name: "Сохранить" });
@@ -1394,7 +1360,7 @@ it("isolates primary pipeline saves from an owner form and refreshes only its cl
     context: ref,
   });
   const initialReads = api.discover.mock.calls.length;
-  await openSettings(true);
+  await openSourceEditor(true);
   await create("primary-only");
   await screen.findByRole("button", { name: "Сохранить" });
   click("Сохранить");
@@ -1412,7 +1378,7 @@ it("isolates primary pipeline saves from an owner form and refreshes only its cl
   expect(
     (screen.getByLabelText("Что нужно сделать?") as HTMLTextAreaElement).value,
   ).toBe("owner draft");
-  await openSettings();
+  await openSourceEditor();
   await create("clone-only");
   await screen.findByRole("button", { name: "Сохранить" });
   click("Сохранить");

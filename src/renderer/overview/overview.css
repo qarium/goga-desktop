@@ -67,6 +67,11 @@
   color: #61e0cb;
   background: #203449;
 }
+.ov-search .ov-icon[aria-pressed="true"] {
+  border-color: #367169;
+  background: #173e3b;
+  color: #83edda;
+}
 .ov-icon:disabled {
   opacity: 0.4;
 }
@@ -101,9 +106,6 @@
   color: #7896b1;
   height: 32px;
   flex: none;
-}
-.ov-search:focus-within {
-  border-color: #66839f;
 }
 .ov-search > svg {
   flex: none;
@@ -245,7 +247,9 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  /* Keep stacked panels reachable when even their minimums do not fit. */
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 .ov-map {
   display: flex;
@@ -435,42 +439,25 @@
   background: #6fa1ba;
   border-color: #183143;
 }
-.ov-splitter {
-  background: #142136;
-  flex: none;
-  outline-offset: -1px !important;
-  touch-action: none;
-}
 .ov-x {
   width: 5px;
+  flex: none;
   cursor: col-resize;
+  touch-action: none;
+  background: #142136;
+  outline-offset: -1px !important;
 }
-.ov-y {
-  height: 6px;
-  cursor: row-resize;
-  position: relative;
-}
-.ov-y:after {
-  content: "";
-  display: block;
-  width: 36px;
-  height: 2px;
-  background: #4c647d;
-  position: absolute;
-  left: calc(50% - 18px);
-  top: 2px;
-}
-.ov-splitter:hover {
+.ov-x:hover {
   background: #386d73;
 }
 .ov-document {
   display: flex;
   flex-direction: column;
-  flex: 1;
-  /* Keep source lines beneath the single toolbar and optional search panel. */
+  /* Prefer a useful editor, but share the available height with the map. */
+  flex: 1 1 300px;
   container-type: inline-size;
   container-name: overview-document;
-  min-height: 300px;
+  min-height: 180px;
   min-width: 0;
   overflow: hidden;
   background: #0a1221;
@@ -1147,11 +1134,6 @@
   min-height: 0;
   min-width: 0;
   overflow: hidden;
-}
-
-.ov-source-editor .yaml-code-editor:focus-within {
-  outline: none;
-  box-shadow: none;
 }
 
 .ov-search-results > button.ov-tree-selected {

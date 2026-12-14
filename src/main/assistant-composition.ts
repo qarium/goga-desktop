@@ -13,6 +13,7 @@ import type { TerminalPresetCrypto } from "../host/terminal-preset-store";
 import type { ScopeRef } from "../shared/context";
 
 type DesktopAssistantDependencies = {
+  skillLibrary?:import("../host/assistant/skill-library").AssistantSkillLibrary;
   home: string;
   userData: string;
   appPath: string;
@@ -81,5 +82,6 @@ export async function createDesktopAssistant(deps: DesktopAssistantDependencies)
     { shell: (scope, owner, directory, signal, observe) => service.assistantProjectShell(scope, owner, directory, signal, observe),
       demo: deps.demoAccess ?? (async () => undefined) },
     true, // The shared SDK owns Qwen chat. Never execute it via the legacy ACP domain.
+    deps.skillLibrary,
   );
 }

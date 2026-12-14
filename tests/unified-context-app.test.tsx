@@ -33,8 +33,8 @@ vi.mock("../src/renderer/ProjectSettings", () => ({
   ProjectSettingsConfirmation: () => null,
 }));
 vi.mock("../src/renderer/TerminalSurface", () => ({
-  TerminalSurface: () => (
-    <div data-testid="terminal-screen">Terminal screen</div>
+  TerminalSurface: ({focusRequest,session}: {focusRequest?:{pending:boolean}; session:{sessionId:string}}) => (
+    <div data-testid="terminal-screen" data-session={session.sessionId} data-requested-focus={!!focusRequest?.pending}>Terminal screen</div>
   ),
 }));
 function terminalFixture() {
@@ -795,17 +795,141 @@ it.each(["primary", "clone"])(
     expect(repeat.disabled).toBe(true);
   },
 );
-it("keeps Terminal between Settings and Topics, follows selector context without affecting run tabs", async () => {
+it("opens the full Terminal while pinned and returns the dock to its previous state without replacing the session", async () => {
+  api.terminal = terminalFixture();
+  await mount();
+  const tabs = screen.getByRole("tablist", {name: "Разделы проекта"});
+  const terminal = () => within(tabs).getByRole("button", {name: "Терминал"});
+  const settings = () => within(tabs).getByRole("button", {name: "Настройки проекта"});
+  const panel = () => screen.queryByRole("region", {name: "Панель терминала"});
+  const pin = "Закрепить терминал снизу", unpin = "Открепить терминал";
+  function checkFull() {
+    expect(terminal().getAttribute("aria-pressed")).toBe("true");
+    expect(panel()).toBeNull();
+    expect(screen.getAllByTestId("terminal-screen")).toHaveLength(1);
+  }
+  fireEvent.click(terminal());
+  await screen.findByTestId("terminal-screen");
+  fireEvent.click(screen.getByRole("button", {name: pin}));
+  checkFull();
+  expect(screen.getByRole("button", {name: unpin}).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(settings());
+  const dock = await screen.findByRole("region", {name: "Панель терминала"});
+  expect(within(dock).getByRole("tab", {name: /console/})).toBeTruthy();
+  expect(within(dock).getByTestId("terminal-screen").dataset.requestedFocus).toBe("false");
+
+  fireEvent.click(terminal());
+  checkFull();
+  expect(screen.getByTestId("terminal-screen").dataset.requestedFocus).toBe("true");
+  fireEvent.click(settings());
+  fireEvent.click(within(dock).getByRole("button", {name: "Свернуть панель терминала"}));
+  expect(screen.queryByTestId("terminal-screen")).toBeNull();
+  fireEvent.click(terminal());
+  await screen.findByTestId("terminal-screen");
+  checkFull();
+  fireEvent.click(settings());
+  expect(within(dock).getByRole("button", {name: "Развернуть панель терминала"})).toBeTruthy();
+  expect(screen.queryByTestId("terminal-screen")).toBeNull();
+
+  fireEvent.click(terminal());
+  await screen.findByTestId("terminal-screen");
+  fireEvent.click(screen.getByRole("button", {name: unpin}));
+  checkFull();
+  expect(screen.getByRole("button", {name: pin}).getAttribute("aria-pressed")).toBe("false");
+  fireEvent.click(settings());
+  expect(panel()).toBeNull();
+  const calls = api.terminal.request.mock.calls.map(([op]: any) => op.kind);
+  expect(calls.filter((kind:string)=>kind==="initialize")).toHaveLength(1);
+  expect(calls).not.toContain("close");
+  expect(calls).not.toContain("restart");
+});
+
+it.each([false,true])("hides the pinned terminal on both global pages and restores its prior state (collapsed=%s)", async (collapsed) => {
+  api.terminal = terminalFixture();
+  await mount();
+  await choose("alpha");
+  fireEvent.click(screen.getByRole("button", {name:"Терминал"}));
+  const initial = (await screen.findByTestId("terminal-screen")).dataset.session;
+  expect(initial).toBe(`common-p-${ownerA.contextId}`);
+  fireEvent.click(screen.getByRole("button", {name:"Закрепить терминал снизу"}));
+  fireEvent.click(screen.getByRole("button", {name:"Настройки проекта"}));
+  const dock = () => screen.getByRole("region", {name:"Панель терминала"});
+  if (collapsed) fireEvent.click(within(dock()).getByRole("button", {name:"Свернуть панель терминала"}));
+  for (const name of ["Главная","Настройки"]) {
+    fireEvent.click(screen.getByRole("button", {name}));
+    expect(screen.queryByRole("region", {name:"Панель терминала"})).toBeNull();
+    expect(screen.queryByTestId("terminal-screen")).toBeNull();
+    expect(screen.queryByRole("button", {name:"Развернуть панель терминала"})).toBeNull();
+    fireEvent.click(screen.getByRole("button", {name:"Fixture"}));
+    if (collapsed) {
+      expect(within(dock()).getByRole("button", {name:"Развернуть панель терминала"})).toBeTruthy();
+    } else {
+      expect((await within(dock()).findByTestId("terminal-screen")).dataset.session).toBe(initial);
+    }
+  }
+  if (collapsed) fireEvent.click(within(dock()).getByRole("button", {name:"Развернуть панель терминала"}));
+  expect((await within(dock()).findByTestId("terminal-screen")).dataset.session).toBe(initial);
+  expect(api.terminal.request.mock.calls.filter(([r]:any) => r.kind==="initialize")).toHaveLength(1);
+  expect(api.terminal.request.mock.calls.some(([r]:any) => ["restart","close"].includes(r.kind))).toBe(false);
+});
+
+it("switches the pinned terminal to the destination project's or topic's shell after leaving Home", async () => {
+  api.terminal = terminalFixture();
+  api.listProjects.mockResolvedValue([
+    {id:"p",name:"Fixture",path:"/fixture/project"},
+    {id:"q",name:"Another project",path:"/fixture/other"},
+  ]);
+  await mount();
+  await choose("alpha");
+  fireEvent.click(screen.getByRole("button", {name:"Терминал"}));
+  await screen.findByTestId("terminal-screen");
+  fireEvent.click(screen.getByRole("button", {name:"Закрепить терминал снизу"}));
+  fireEvent.click(screen.getByRole("button", {name:"Настройки проекта"}));
+  const session = async () => (await within(screen.getByRole("region", {name:"Панель терминала"})).findByTestId("terminal-screen")).dataset.session;
+  expect(await session()).toBe(`common-p-${ownerA.contextId}`);
+  fireEvent.click(screen.getByRole("button",{name:"Главная"}));
+  fireEvent.click(screen.getByRole("button",{name:"Another project"}));
+  expect(await session()).toBe("common-q-primary");
+  fireEvent.click(screen.getByRole("button",{name:"Fixture"}));
+  expect(await session()).toBe(`common-p-${ownerA.contextId}`);
+  await choose("Без топика");
+  expect(await session()).toBe("common-p-primary");
+});
+
+it("takes the pinned terminal to the selected run's topic and does not open a shell for a missing working copy", async () => {
+  api.terminal = terminalFixture();
+  api.listTopicContexts.mockResolvedValue([ownerA, {...ownerB, state:"missing"}]);
+  api.runs.mockResolvedValue([ownedRun("alpha-run", ownerA), ownedRun("missing-run", ownerB)]);
+  await mount();
+  fireEvent.click(screen.getByRole("button", {name:"Терминал"}));
+  await screen.findByTestId("terminal-screen");
+  fireEvent.click(await screen.findByRole("button", {name:"Закрепить терминал снизу"}));
+  await act(async () => focusRun("alpha-run"));
+  const dock = screen.getByRole("region", {name:"Панель терминала"});
+  expect((await within(dock).findByTestId("terminal-screen")).dataset.session).toBe(`common-p-${ownerA.contextId}`);
+  await waitFor(() => expect(api.terminal.request).toHaveBeenCalledWith(expect.objectContaining({
+    kind:"read", scope:expect.objectContaining({contextId:ownerA.contextId}),
+  })));
+  api.terminal.request.mockClear();
+  await act(async () => focusRun("missing-run"));
+  await within(dock).findByRole("alert");
+  expect(within(dock).queryByTestId("terminal-screen")).toBeNull();
+  expect(api.terminal.request.mock.calls.filter(([request]: any) => ["read","open","initialize"].includes(request.kind))).toHaveLength(0);
+  fireEvent.click(within(dock).getByRole("button",{name:"Открепить терминал"}));
+  expect(screen.queryByRole("region",{name:"Панель терминала"})).toBeNull();
+});
+
+it("orders project sections with Settings last and follows terminal context without affecting run tabs", async () => {
   api.terminal = terminalFixture();
   await mount();
   const nav = screen.getByRole("tablist", { name: "Разделы проекта" });
   expect(
     within(nav)
       .getAllByRole("button")
-      .slice(0, 4)
+      .slice(0, 5)
       .map((b) => b.textContent),
-  ).toEqual(["Проект", "Настройки", "Терминал", "Топики"]);
-  for (const label of ["Проект", "Настройки проекта", "Терминал", "Топики"]) {
+  ).toEqual(["Проект", "Процессы", "Терминал", "Топики", "Настройки"]);
+  for (const label of ["Проект", "Процессы", "Терминал", "Топики", "Настройки проекта"]) {
     expect(
       within(nav)
         .getByRole("button", { name: label })
@@ -1305,7 +1429,8 @@ it("automatically loads a healthy topic after a schema failure and refreshes the
   expect(api.readOverviewSchema).toHaveBeenCalledWith(scopeRef(ownerA));
   expect(alphaReads).toBe(1);
   await choose("beta");
-  await screen.findByText("Схема отсутствует");
+  fireEvent.click(await screen.findByRole("button", { name: "Показать схему" }));
+  expect(screen.getByRole("heading", { name: "Схема отсутствует" })).toBeTruthy();
   await waitFor(() =>
     expect(api.readOverviewSchema).toHaveBeenLastCalledWith(scopeRef(ownerB)),
   );
@@ -1313,7 +1438,8 @@ it("automatically loads a healthy topic after a schema failure and refreshes the
   expect(alphaReads).toBe(1);
   await choose("alpha");
   await waitFor(() => expect(alphaReads).toBe(2));
-  await waitFor(() => expect(screen.queryByText(failure)).toBeNull());
+  await screen.findByRole("button", { name: "Показать схему" });
+  expect(screen.queryByText(failure)).toBeNull();
   expect(api.readOverviewSchema).toHaveBeenLastCalledWith(scopeRef(ownerA));
   expect(api.listOverviewDirectory).toHaveBeenLastCalledWith(
     scopeRef(ownerA),
@@ -1324,6 +1450,8 @@ it("automatically loads a healthy topic after a schema failure and refreshes the
       .getByRole("button", { name: "Обновить обзор" })
       .hasAttribute("disabled"),
   ).toBe(false);
+  await choose("beta");
+  expect(await screen.findByRole("heading", { name: "Схема отсутствует" })).toBeTruthy();
   expect(api.launch).not.toHaveBeenCalled();
   expect(api.checkoutBranch).not.toHaveBeenCalled();
 });
@@ -1922,4 +2050,91 @@ it("keeps repository feedback after all header icons when navigating between sec
   expect(api.runRepositoryAction).toHaveBeenCalledTimes(1);
   expect(api.launch).not.toHaveBeenCalled();
   expect(api.checkoutBranch).not.toHaveBeenCalled();
+});
+
+it("releases the real topic picker after a one-file Processes save settles, not when the host first writes the file", async () => {
+  const { EditorView } = await import("@codemirror/view");
+  const file = {
+    kind: "pipeline",
+    name: "scoped",
+    origin: "project",
+    editable: true,
+    path: ".goga/pipelines/scoped.yml",
+  };
+  const initial = {
+    exists: true,
+    version: "v1",
+    text: "name: scoped\n",
+    relativePath: file.path,
+  };
+  let disk = initial,
+    finish!: () => void;
+  api.listProcessSources = vi.fn(async () => ({
+    pipelines: [file],
+    workflows: [],
+    profiles: [],
+  }));
+  api.readProjectDocument = api.readProcessSource = vi.fn(async () => disk);
+  api.previewProcess = vi.fn(async () => ({
+    status: "ready",
+    stages: [],
+    renderedWorkflow: null,
+    appliedWorkflow: null,
+    profileName: null,
+    profileSource: null,
+    diagnostic: null,
+    completeness: "static-no-hooks",
+  }));
+  api.saveProcessGroup = vi.fn(async (owner, changes) => {
+    expect(owner).toEqual(contextRef(ownerA));
+    expect(changes).toEqual([
+      {
+        target: { kind: "pipeline", name: file.name },
+        text: "name: updated\n",
+        version: "v1",
+      },
+    ]);
+    disk = { ...initial, text: changes[0].text, version: "v2" };
+    await new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    return [disk];
+  });
+  await mount();
+  await choose("alpha");
+  fireEvent.click(
+    screen.getByRole("button", { name: t("processesWorkspace.title") }),
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "YAML" }));
+  const editor = await waitFor(() => {
+    const host = document.querySelector(".pw-yaml .yaml-code-editor");
+    const content =
+      host?.shadowRoot?.querySelector<HTMLElement>('[role="textbox"]') ??
+      host?.querySelector<HTMLElement>('[role="textbox"]');
+    const view = content && EditorView.findFromDOM(content);
+    if (!view) throw Error("Process editor has not opened yet");
+    return view;
+  });
+  act(() =>
+    editor.dispatch({
+      changes: {
+        from: 0,
+        to: editor.state.doc.length,
+        insert: "name: updated\n",
+      },
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: t("general.save") }));
+  await waitFor(() => expect(api.saveProcessGroup).toHaveBeenCalledTimes(1));
+  const picker = screen.getByRole("button", {
+    name: t("topics.selectAnotherTopic"),
+  }) as HTMLButtonElement;
+  expect(disk.text).toBe("name: updated\n");
+  expect(picker.disabled).toBe(true);
+  expect(picker.hasAttribute("data-project-save-guard")).toBe(true);
+  await act(async () => finish());
+  await waitFor(() => expect(picker.disabled).toBe(false));
+  expect(picker.hasAttribute("data-project-save-guard")).toBe(false);
+  await choose("Без топика");
+  expect(api.saveProcessGroup).toHaveBeenCalledTimes(1);
 });

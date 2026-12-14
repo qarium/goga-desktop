@@ -59,17 +59,18 @@ jobs:
           - arch: arm64
             runner: macos-15
             buildMinutes: 60
-            verifyMinutes: 33
+            verifyMinutes: 35
           - arch: x64
             runner: macos-15-intel
             buildMinutes: 40
-            verifyMinutes: 10
+            verifyMinutes: 12
     runs-on: ${{ matrix.runner }}
     # Cold packaging builds gopls; both released backends then exercise F12 from the mounted DMG.
     timeout-minutes: ${{ matrix.buildMinutes }}
     env:
       EXPECTED_ARCH: ${{ matrix.arch }}
       GOGA_RELEASE_REPORT_DIR: ${{ github.workspace }}/work/release-report
+      GOGA_PROCESSES_DOWNLOAD_CACHE: ${{ github.workspace }}/work/processes-downloads
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
       GOGA_TOPIC_READONLY_CLI: /nonexistent/disabled
       # Ship and validate the same route on tag and validation builds. Intel keeps its existing route.
@@ -115,10 +116,11 @@ jobs:
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
         with:
           path: |
+            work/processes-downloads
             work/terminal-native-build/downloads/electron
             work/terminal-native-build/home/.electron-gyp
             ${{ env.ELECTRON_BUILDER_CACHE }}
-          key: release-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.key }}-${{ hashFiles('package-lock.json', 'scripts/terminal-native-build.mjs') }}
+          key: release-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.key }}-${{ hashFiles('package-lock.json', 'scripts/terminal-native-build.mjs', 'scripts/processes/stage.py') }}
       - name: Install locked dependencies
         run: node scripts/release-step.mjs install
       - run: npm run release:version
@@ -134,7 +136,7 @@ jobs:
         with:
           go-version: "1.26.0"
           cache: false
-      - name: Verify mounted DMG, signature, default assistant route and Python/Go navigation
+      - name: Verify mounted DMG, signature, default assistant route, Processes workspace and Python/Go navigation
         shell: bash
         run: |
           # The synthetic Go module needs a project SDK, not a preinstalled gopls.

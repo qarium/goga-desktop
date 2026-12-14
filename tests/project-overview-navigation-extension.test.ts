@@ -406,6 +406,7 @@ for (const [platform, key] of [
 const wait = (ms = 100) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 function hover(view: EditorView) {
+  view.coordsForChar = () => new DOMRect(0, 0, 10, 10);
   view.posAtCoords = () => call;
   view.contentDOM.dispatchEvent(
     new MouseEvent("mousemove", {

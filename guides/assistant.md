@@ -14,16 +14,17 @@ For other modes, open **Settings → Assistants → Add connection**. Give the c
 
 For **Codex**, choose **Custom server** to use a different public HTTPS service. Enter its base URL, for example `https://models.example.org/v1`, and the exact model ID. The server must support the [streaming Responses API](https://developers.openai.com/api/docs/guides/streaming-responses), not only Chat Completions. Enter a server-specific API key only if the service requires one. The server receives the question and its context when you select **Send**; use only a service you trust. Credentials do not carry over from ChatGPT or to a different server address. For a loopback service, keep using **Local model**.
 
+In **Settings → Assistants → Connections**, open a connection to edit **Additional instructions**. Use this optional field for preferences such as “Answer in Spanish unless I ask for another language.” The text follows Goga’s system instructions for that connection; it is not a chat message and does not change tool permissions. Saving or clearing it applies to your next turn, including in an existing conversation. An answer in progress and other connections using the same account are unchanged. By default the assistant replies in the user's language unless asked otherwise.
+
 Each connection has its own environment and conversations. **Check connection** probes the managed adapter; it does not send a question, authenticate a subscription or prove that the model will answer. Secret values are not echoed when editing settings. The agent does not inherit your shell, personal CLI profile or another connection's credentials. An adapter that is not installed or cannot run with isolation is unavailable: Desktop does not try a global CLI. See [managed runtimes and installation](assistant-runtimes.md). The five preset names do not imply five authenticated providers. Cursor is not qualified for a production turn.
 
 ## Ask from the right place
 
 | Starting point | What you can review or do |
 | --- | --- |
-| Settings editors | Ask about the selected configuration, pipeline, workflow, image, project profile or tool file. For a populated profile, Desktop shares its masked structure and the relevant workflow references, not private scalar values. You can review adding a new boolean setting to a supported YAML mapping; accepting it edits the current draft and preserves existing values. Accept an applicable proposal into the editor, then review and click **Save** to write it. |
+| Project Settings editors | Ask about the selected configuration, image or tool file. Review any changes before saving. |
 | Title-bar Assistant in a project or topic | Ask to create a new pipeline, such as “Create the debug pipeline.” Review the proposed stages, artifacts and supporting assistants before any YAML. Approving the design is separate from authorizing the file write. **Auto** skips the write confirmation, not the design review. **Plan** cannot write. Creating the file never starts the pipeline or overwrites a file. |
-| Settings → Pipelines | Click the sparkle in the file list for ideas about designing or changing a pipeline. The sparkle in an open pipeline gives examples for that file, such as adding a stage or changing the order of a review. These are hints, not commands: nothing is sent or inserted into your question. |
-| Settings → Workflows | For a new workflow, click **Create a draft with the assistant** and ask for a proposal. In **With approval** or **Auto** mode, review the name and YAML, then click **Create file** when ready. |
+| Processes | Use the toolbar sparkle to attach the pipeline, workflow and project profile folders to a question. In YAML view, use the sparkle on one document to ask about that file instead. Review the attachments before sending. |
 | Project | Add selected passages from multiple files to a single question, ask about the project map or ask about the visible file tree. Removing fragments is not the same as clearing the chat. |
 | Usages and History | Enter a question, prepare matching sources and inspect them before sending. Links refer to the reviewed sources. |
 | Terminal | Attach a limited excerpt from the active terminal in this workspace, not the contents of other tabs. Selecting output is not permission to run a command. |
@@ -34,7 +35,7 @@ The assistant chooses its instructions from the current screen or the source you
 
 ### Design a new pipeline
 
-Ask from the project chat or the Pipelines file list. For example: “Design a pipeline that turns a bug report and available logs into an investigation report. Do not change code.” The assistant starts with a decision that affects the design, not a request to name stages. If the brief is already complete, it checks one concrete case: “If a log records a timeout but there is no matching trace, should the report say the cause is unknown?”
+Ask from the project chat or the **Processes** toolbar. For example: “Design a pipeline that turns a bug report and available logs into an investigation report. Do not change code.” The assistant starts with a decision that affects the design, not a request to name stages. If the brief is already complete, it checks one concrete case: “If a log records a timeout but there is no matching trace, should the report say the cause is unknown?”
 
 After the interview, review one scheme in chat, not a YAML draft. It shows:
 

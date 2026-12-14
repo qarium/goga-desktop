@@ -88,6 +88,7 @@ function connectPublication(): OpenCodeEditorPublicationAPI {
 }
 const publication = process.argv.includes(openCodePublicationArgument) ? connectPublication() : undefined;
 const api: DesktopAPI = {
+  ...(process.argv.includes("--goga-assistant-debug-ui") && {reportAssistantTraceObservation:(value:import("../shared/assistant-trace-observation").AssistantTraceObservation)=>ipcRenderer.send("goga:assistant-trace-ui",value)}),
   ...(publication && { openCodeEditorPublication: publication }),
   assistant: {
     ...(process.argv.includes(desktopDiagnosticsArgument) && {
@@ -109,6 +110,10 @@ const api: DesktopAPI = {
     signOutClaudeNativeAccount:(id)=>id === undefined
       ? invoke("assistant-native-claude-sign-out")
       : invoke("assistant-native-claude-sign-out", id),
+    assistantSkillFolders:()=>invoke("assistant-skill-folders"),
+    assistantPickSkillFolder:()=>invoke("assistant-pick-skill-folder"),
+    assistantAddSkillFolder:(id,name)=>invoke("assistant-add-skill-folder",id,name),
+    assistantRemoveSkillFolder:id=>invoke("assistant-remove-skill-folder",id),
     listConnections:()=>invoke("assistant-list-connections"),
     savedConnectionsLocked:()=>invoke("assistant-saved-connections-locked"),
     unlockSavedConnections:()=>invoke("assistant-unlock-saved-connections"),
@@ -311,11 +316,17 @@ const api: DesktopAPI = {
   resolveProjectDockerfile: (id) => invoke("resolve-project-dockerfile", id),
   listProjectPipelines: (id) => invoke("list-project-pipelines", id),
   listProjectWorkflows: (id) => invoke("list-project-workflows", id),
+  listProcessSources: (scope) => invoke("list-process-sources",scope),
+  readProcessSource: (scope,source) => invoke("read-process-source",scope,source),
+  previewProcess: (scope,request) => invoke("preview-process",scope,request),
+  saveProcessGroup: (scope,changes) => invoke("save-process-group",scope,changes),
   listWorkflowSuggestions: (id) => invoke("list-workflow-suggestions", id),
   reportOverviewCloseState: (paths, busy) =>
     invoke("overview-close-state", paths, busy),
   listOverviewDirectory: (scope, path) =>
     invoke("list-overview-directory", scope, path),
+  scanOverviewContracts: (scope, directories) =>
+    invoke("scan-overview-contracts", scope, directories),
   searchOverviewFiles: (scope, path, query) =>
     invoke("search-overview-files", scope, path, query),
   startOverviewNavigation: (scope, lease) => invoke("start-overview-navigation", scope, lease),

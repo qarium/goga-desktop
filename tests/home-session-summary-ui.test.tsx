@@ -38,6 +38,7 @@ it("opens existing text only on explicit access, read-only, without reading disk
     if (target.kind !== "document") throw Error();
     const onClose = vi.fn();
     render(<SessionBuffer store={store} target={target} onClose={onClose} />);
+    expect(screen.getByRole("textbox").hasAttribute("data-editor-surface")).toBe(true);
     expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(
       "unsaved draft",
     );

@@ -1,3 +1,4 @@
+import { claudeFailureMessages } from "../../shared/claude-turn-failure";
 import type { ClaudeTurnFailureReason } from "../../shared/assistant";
 import type {StopReason} from "@agentclientprotocol/sdk";
 import { t } from "../../shared/i18n";
@@ -25,15 +26,6 @@ export class AssistantRequestNotSentError extends Error {
 }
 
 /** A trusted observation for the current native Claude turn. Never carry wire text. */
-const claudeFailureMessages = {
-  localImage:"assistantHost.customClaude.localImage", accountAuth:"assistantHost.claudeAccountAuthRequired",
-  endpointAuth:"assistantHost.claudeEndpointAuthRequired", noAnswer:"assistantHost.claudeStop.noAnswer",
-  max_tokens:"assistantHost.claudeStop.maxTokens", max_turn_requests:"assistantHost.claudeStop.maxRequests",
-  refusal:"assistantHost.claudeStop.refusal", cancelled:"assistantHost.claudeStop.cancelled",
-  runtimeClosed:"assistantHost.claudeStop.runtimeClosed", runtimeLimit:"assistantHost.claudeStop.runtimeLimit",
-  runtimeStream:"assistantHost.claudeStop.runtimeStream",
-} as const satisfies Record<ClaudeTurnFailureReason,string>;
-
 export class ClaudeTurnFailure extends AssistantInferenceError {
   constructor(readonly reason: ClaudeTurnFailureReason) {
     super(t(claudeFailureMessages[reason]), false);

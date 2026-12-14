@@ -12,6 +12,7 @@ import {
   within,
 } from "@testing-library/react";
 import { EditorView } from "@codemirror/view";
+import { language as languagesFacet } from "@codemirror/language";
 import type { DesktopAPI } from "../src/shared/bridge";
 import type { OverviewAPI } from "../src/renderer/overview/store";
 import { ProjectOverview } from "../src/renderer/overview/ProjectOverview";
@@ -362,4 +363,128 @@ it("keeps the compact message shrinkable without displacing save status or addin
     /\.ov-status \.ov-navigation-message\s*\{[^}]*text-overflow:\s*ellipsis/,
   );
   expect(css).toMatch(/\.ov-status \.ov-save-status\s*\{[^}]*flex-shrink:\s*0/);
+});
+
+it("Cmd previews only confirmed project definitions, including the entire Go import under a stationary pointer", async () => {
+  const { desktop, changeDisk, api } = fixture();
+  const module = "example.org/demo/foo-bar";
+  const value = `package alpha\nimport (\n api "${module}"\n)\nvar x api.Widget\nvar y missing\n`;
+  changeDisk(value);
+  const start = vi.fn(async () => ({
+    kind: "ready" as const,
+    language: "golang" as const,
+  }));
+  const target = {
+    path: "api/widget.go",
+    start: { line: 0, character: 0 },
+    end: { line: 0, character: 1 },
+  };
+  const definition = vi.fn<DesktopAPI["overviewDefinition"]>(
+    async (_scope, _lease, _docs, _file, point) =>
+      point.line === 2 || point.line === 4
+        ? { kind: "found", targets: [target] }
+        : { kind: "missing", reason: "no-definition" },
+  );
+  Object.assign(desktop, {
+    startOverviewNavigation: start,
+    overviewDefinition: definition,
+    stopOverviewNavigation: vi.fn(async () => {}),
+  });
+  vi.spyOn(window.navigator, "platform", "get").mockReturnValue("MacIntel");
+  render(<ProjectOverview scope="A" api={desktop} />);
+  await open("file.go");
+  await waitFor(() =>
+    expect(editor().state.facet(languagesFacet)?.name).toBe("go"),
+  );
+  const view = editor();
+  let offset = value.indexOf("foo-bar") + 3;
+  view.posAtCoords = () => offset;
+  view.coordsForChar = () => new DOMRect(0, 0, 10, 10);
+  const move = (cmd: boolean) =>
+    fireEvent.mouseMove(view.contentDOM, {
+      metaKey: cmd,
+      clientX: 5,
+      clientY: 5,
+    });
+  const mark = () => view.dom.querySelector(".nav-symbol");
+  const origin = view.state.selection;
+  move(false);
+  expect(definition).not.toHaveBeenCalled();
+  fireEvent.keyDown(document, { key: "Meta", metaKey: true });
+  await waitFor(() => expect(mark()?.textContent).toBe(module));
+  expect(definition).toHaveBeenCalledTimes(1);
+  expect(definition.mock.calls[0][2][0].text).toBe(value);
+  offset = value.indexOf("/demo");
+  move(true);
+  await act(async () => {
+    await new Promise((done) => setTimeout(done, 110));
+  });
+  expect(definition).toHaveBeenCalledTimes(1);
+  expect(view.state.selection).toBe(origin);
+  expect(api.readOverviewFile).toHaveBeenCalledTimes(1);
+  expect(button(backName).disabled).toBe(true);
+  expect(view.dom.querySelector('[role="dialog"]')).toBeNull();
+  expect(
+    document.querySelector(".ov-status [role='status']")?.textContent ?? "",
+  ).toBe("");
+  fireEvent.keyUp(document, { key: "Meta" });
+  expect(mark()).toBeNull();
+
+  offset = value.indexOf("Widget") + 2;
+  move(true);
+  await waitFor(() => expect(mark()?.textContent).toBe("Widget"));
+  fireEvent.blur(view.contentDOM);
+  expect(mark()).toBeNull();
+  move(true);
+  await waitFor(() => expect(mark()?.textContent).toBe("Widget"));
+  fireEvent(window, new Event("blur"));
+  expect(mark()).toBeNull();
+
+  let resume!: (
+    value: Awaited<ReturnType<DesktopAPI["overviewDefinition"]>>,
+  ) => void;
+  definition.mockImplementationOnce(
+    () =>
+      new Promise((done) => {
+        resume = done;
+      }),
+  );
+  move(true);
+  await waitFor(() => expect(resume).toBeTypeOf("function"));
+  fireEvent.mouseLeave(view.contentDOM);
+  await act(async () => {
+    resume({ kind: "found", targets: [target] });
+  });
+  expect(mark()).toBeNull();
+  offset = value.indexOf("missing") + 2;
+  move(true);
+  await waitFor(() => expect(definition).toHaveBeenCalledTimes(5));
+  expect(mark()).toBeNull();
+  expect(api.readOverviewFile).toHaveBeenCalledTimes(1);
+  expect(
+    document.querySelector(".ov-status [role='status']")?.textContent ?? "",
+  ).toBe("");
+
+  // Hover must not supersede F12: the host cancels its last definition query.
+  definition.mockImplementationOnce(
+    () =>
+      new Promise((done) => {
+        resume = done;
+      }),
+  );
+  act(() => view.dispatch({ selection: { anchor: value.indexOf("Widget") } }));
+  fireEvent.keyDown(view.contentDOM, { key: "F12" });
+  await waitFor(() => expect(definition).toHaveBeenCalledTimes(6));
+  offset = value.indexOf(module);
+  move(true);
+  await act(async () => {
+    await new Promise((done) => setTimeout(done, 100));
+  });
+  expect(definition).toHaveBeenCalledTimes(6);
+  await act(async () => {
+    resume({ kind: "found", targets: [target] });
+  });
+  await waitFor(() =>
+    expect(editor().contentDOM.getAttribute("aria-label")).toBe(target.path),
+  );
 });

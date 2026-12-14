@@ -30,6 +30,7 @@ export function SessionBuffer({
         <>
           <p className="hint">{msg("shell.thePreviousWorkspaceIsUnavailableOrHasChangedYouCan")}</p>
           <textarea
+            data-editor-surface=""
             style={{ width: "100%", minHeight: "12rem" }}
             aria-label={msg("shell.unsavedText")}
             value={text}

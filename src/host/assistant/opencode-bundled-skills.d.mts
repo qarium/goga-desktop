@@ -3,7 +3,7 @@ export type OpenCodeBundledSkill = Readonly<{
   description: string;
   when: string;
   dependencies: readonly Readonly<{ id: string; when: string }>[];
-  relatedSources?: readonly ("pipeline-catalog" | "pipeline-file" | "git-conflict")[];
+  relatedSources?: readonly ("pipeline-catalog" | "pipeline-file" | "workflow-catalog" | "profile-catalog" | "git-conflict")[];
   content: string;
   sha256: string;
 }>;

@@ -33,10 +33,15 @@ export function useGitDiscard(
   const [previewRevision, setPreviewRevision] = useState<string | null>(null);
   const [result, setResult, resultSource] = useOperationResult(scope, msg("assistantErrors.gitDiscard"), "git.discard");
   const [uncertain, setUncertain] = useState(false);
+  // Even an unchanged discard retains a host journal. Only a new confirmed
+  // discard may reuse it; committing requires a separate acknowledgement.
+  const [retainedRecovery, setRetainedRecovery] = useState(false);
   const [recovery, setRecovery] = useState<GitDiscardRecovery | null>(null);
   const [recoveryPreview, setRecoveryPreview] =
     useState<GitDiscardRecoveryPreview | null>(null);
   const [inspectionError, setInspectionError] = useState("");
+  const [inspectionNeedsSnapshot, setInspectionNeedsSnapshot] = useState(false);
+  const [switchResult, setSwitchResult] = useState(false);
   const [inspecting, setInspecting] = useState(false);
   const [inspectionVersion, setInspectionVersion] = useState(0);
   const inspectionRead = useRef<AbortController | null>(null);
@@ -65,9 +70,12 @@ export function useGitDiscard(
     setPreviewRevision(null);
     setResult("");
     setUncertain(false);
+    setRetainedRecovery(false);
     setRecovery(null);
     setRecoveryPreview(null);
     setInspectionError("");
+    setInspectionNeedsSnapshot(false);
+    setSwitchResult(false);
     setInspecting(false);
     inspectedRevision.current = null;
     return () => {
@@ -98,6 +106,7 @@ export function useGitDiscard(
       setRecovery(null);
       setRecoveryPreview(null);
       setInspectionError("");
+      setInspectionNeedsSnapshot(false);
       const valid = () =>
         alive.current &&
         currentOwner.current === owner &&
@@ -115,13 +124,15 @@ export function useGitDiscard(
             documentScopeId(value.scope) !== owner ||
             value.revision !== snapshot.revision
           ) {
+            setInspectionNeedsSnapshot(true);
             setInspectionError(
-              msg("git.discardStateChangedDuringVerificationCheckAgain"),
+              msg("git.changesChangedDuringRecoveryCheck"),
             );
             return;
           }
           setRecovery(value);
-          setUncertain(value.state === "partial" || value.state === "blocked");
+          setRetainedRecovery(value.state !== "clear");
+          setUncertain(value.state !== "clear" && value.state !== "unchanged");
         })
         .catch((error) => {
           if (valid()) setInspectionError(topicError(error));
@@ -148,8 +159,7 @@ export function useGitDiscard(
     (inspecting ||
       !!inspectionError ||
       !recovery ||
-      recovery.state === "partial" ||
-      recovery.state === "blocked");
+      (recovery.state !== "clear" && recovery.state !== "unchanged"));
   const prepare = async (snapshot: GitWorkspaceSnapshot, paths: string[]) => {
     if (
       flight.current ||
@@ -168,6 +178,7 @@ export function useGitDiscard(
     const epoch = generation.current;
     flight.current = true;
     setPending("prepare");
+    setSwitchResult(false);
     setResult("");
     const controller = new AbortController();
     read.current = controller;
@@ -268,11 +279,13 @@ export function useGitDiscard(
     }
   };
   const prepareRecovery = async (snapshot: GitWorkspaceSnapshot) => {
+    const switchReview = recovery?.state === "switch-review";
     if (
       flight.current ||
       inspecting ||
       !recoveryActionsSupported ||
-      recovery?.state !== "partial" ||
+      !recovery ||
+      (recovery.state !== "partial" && recovery.state !== "unchanged" && !switchReview) ||
       recovery.revision !== snapshot.revision ||
       documentScopeId(snapshot.scope) !== owner
     )
@@ -282,16 +295,20 @@ export function useGitDiscard(
     read.current = controller;
     flight.current = true;
     setPending("recovery-prepare");
+    setSwitchResult(switchReview);
     setResult("");
     try {
       const value = await readWithSignal(
         controller.signal,
         "prepareGitDiscardRecovery",
-        { scope, revision: snapshot.revision },
+        { scope, revision: snapshot.revision, ...(switchReview ? { operation: "switch" as const } : {}) },
       );
       if (!current(epoch)) return;
       if (
         documentScopeId(value.scope) !== owner ||
+        value.root !== snapshot.root ||
+        value.operation !== (switchReview ? "switch" : undefined) ||
+        (switchReview && (value.branch !== snapshot.branch || value.head !== snapshot.head)) ||
         value.revision !== snapshot.revision ||
         inspectedRevision.current !== snapshot.revision
       )
@@ -322,7 +339,7 @@ export function useGitDiscard(
       inspectedRevision.current !== submitted.revision
     ) {
       setRecoveryPreview(null);
-      setResult(msg("git.confirmationIsOutOfDateCheckTheDiscardStateAgain"), false);
+      setResult(msg(submitted.operation === "switch" ? "git.switchReviewExpired" : "git.confirmationIsOutOfDateCheckTheDiscardStateAgain"), false);
       return;
     }
     const epoch = generation.current;
@@ -336,7 +353,8 @@ export function useGitDiscard(
       if (!current(epoch)) return;
       if (
         documentScopeId(value.scope) !== owner ||
-        value.status !== "recovered"
+        value.status !== "recovered" ||
+        value.operation !== submitted.operation
       )
         throw Error(
           msg("git.keepingTheCurrentStateWasNotConfirmedForThisContext"),
@@ -360,6 +378,8 @@ export function useGitDiscard(
     recoveryActionsSupported,
     inspecting,
     inspectionError,
+    inspectionNeedsSnapshot,
+    switchResult,
     inspectionVersion,
     inspect,
     prepareRecovery,
@@ -373,6 +393,10 @@ export function useGitDiscard(
     previewRevision,
     result, resultSource,
     uncertain,
+    commitBlocked: uncertain || retainedRecovery || inspecting,
+    // A background read does not own the user's draft. Only an active
+    // transaction/confirmation freezes which files and message they can edit.
+    draftLocked: !!pending || !!preview || !!recoveryPreview,
     canDiscard: !recoveryLocked,
     locked:
       !!pending ||
@@ -410,6 +434,7 @@ export function GitDiscardFooter({
   disabled,
   visible,
   ready = true,
+  refreshSnapshot,
 }: {
   discard: DiscardState;
   snapshot: GitWorkspaceSnapshot | null;
@@ -417,6 +442,7 @@ export function GitDiscardFooter({
   disabled: boolean;
   visible: boolean;
   ready?: boolean;
+  refreshSnapshot?: () => void;
 }) {
   useLocale();
   useEffect(() => {
@@ -452,6 +478,8 @@ export function GitDiscardFooter({
       snapshot.revision !== discard.previewRevision ||
       documentScopeId(snapshot.scope) !==
         documentScopeId(discard.preview.scope));
+  const switchReview = discard.recovery?.state === "switch-review";
+  const switchPreview = discard.recoveryPreview?.operation === "switch";
   return (
     <>
       <div className="git-discard-footer">
@@ -477,9 +505,9 @@ export function GitDiscardFooter({
               : discard.pending === "recovery-prepare"
                 ? msg("git.verifyingTheCurrentState")
                 : discard.pending === "recovery-execute"
-                  ? msg("git.finishingVerificationOfThePreviousDiscard")
+                  ? msg(discard.switchResult ? "git.finishingSwitchReview" : "git.finishingVerificationOfThePreviousDiscard")
                   : discard.inspecting
-                    ? msg("git.checkingThePreviousDiscard")
+                    ? msg("git.checkingPreviousGitOperation")
                     : discard.inspectionError ||
                       discard.recovery?.message ||
                       (discard.uncertain
@@ -490,10 +518,10 @@ export function GitDiscardFooter({
           <button
             type="button"
             disabled={!!discard.pending || !ready}
-            onClick={discard.retryInspection}
-          >{msg("git.checkDiscardAgain")}</button>
+            onClick={discard.inspectionNeedsSnapshot && refreshSnapshot ? refreshSnapshot : discard.retryInspection}
+          >{msg(discard.inspectionNeedsSnapshot && refreshSnapshot ? "git.refreshChangesAndRecheck" : "git.checkDiscardAgain")}</button>
         )}
-        {discard.recovery?.state === "partial" && (
+        {(discard.recovery?.state === "partial" || discard.recovery?.state === "unchanged" || switchReview) && (
           <button
             type="button"
             disabled={
@@ -505,7 +533,10 @@ export function GitDiscardFooter({
             onClick={() => {
               if (snapshot) void discard.prepareRecovery(snapshot);
             }}
-          >{msg("git.keepCurrentState")}</button>
+          >{msg(switchReview ? "git.reviewBranchSwitch" : "git.keepCurrentState")}</button>
+        )}
+        {discard.recovery?.state === "unchanged" && (
+          <p>{msg("git.keepPreviousDiscardBeforeCommit")}</p>
         )}
         {(discard.recovery?.state === "partial" ||
           discard.recovery?.state === "blocked") && (
@@ -524,18 +555,30 @@ export function GitDiscardFooter({
       </div>
       {visible && discard.recoveryPreview && (
         <TopicModal
-          title={msg("git.keepCurrentState2")}
+          title={msg(switchPreview ? "git.confirmCurrentBranchState" : "git.keepCurrentState2")}
           closeLabel={msg("git.closeCurrentStateConfirmation")}
           className="git-commit-modal git-discard-confirmation"
           onClose={discard.closeRecoveryPreview}
         >
           <div className="git-commit-preview">
             <p>{discard.recoveryPreview.message}</p>
-            <p>{msg("git.thisRemovesTheRecoverySnapshotAndReleasesThePreviousDiscard")}</p>
-            <p>{msg("git.filesWillRemainAsTheyAreNowThisDoesNot")}</p>
+            {switchPreview ? (
+              <p>{msg("git.keepBranchStateExplanation")}</p>
+            ) : (
+              <>
+                <p>{msg("git.thisRemovesTheRecoverySnapshotAndReleasesThePreviousDiscard")}</p>
+                <p>{msg("git.filesWillRemainAsTheyAreNowThisDoesNot")}</p>
+              </>
+            )}
             <dl>
               <dt>{msg("git.workingDirectory")}</dt>
               <dd>{discard.recoveryPreview.root}</dd>
+              {switchPreview && <>
+                <dt>{msg("git.branch2")}</dt>
+                <dd>{discard.recoveryPreview.branch ?? msg("git.detachedHEAD")}</dd>
+                <dt>HEAD</dt>
+                <dd>{discard.recoveryPreview.head ?? msg("git.noCommits")}</dd>
+              </>}
             </dl>
             <RecoveryPaths paths={discard.recoveryPreview.paths} />
             <div className="git-discard-confirm-actions">
@@ -550,7 +593,7 @@ export function GitDiscardFooter({
                     documentScopeId(discard.recoveryPreview.scope)
                 }
                 onClick={() => void discard.executeRecovery()}
-              >{msg("git.keepCurrentStateAndContinue")}</button>
+              >{msg(switchPreview ? "git.keepCurrentBranchAndContinue" : "git.keepCurrentStateAndContinue")}</button>
             </div>
           </div>
         </TopicModal>
@@ -621,8 +664,8 @@ export function GitDiscardFooter({
       )}
       {visible && discard.result && (
         <TopicModal
-          title={msg("git.discardResult")}
-          closeLabel={msg("git.closeDiscardResult")}
+          title={msg(discard.switchResult ? "git.switchReviewResult" : "git.discardResult")}
+          closeLabel={msg(discard.switchResult ? "git.closeSwitchReviewResult" : "git.closeDiscardResult")}
           className="git-workspace-error"
           onClose={discard.closeResult}
         >

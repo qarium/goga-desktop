@@ -5,6 +5,7 @@ import { t } from "../../shared/i18n";
 import { subscribeAssistantLiveAnswer } from "./live-answer";
 import { scrub } from "./redaction";
 import { assistantSystemPrompt } from "./system-prompt";
+import { withConnectionInstructions } from "./connection-instructions";
 import { AssistantInferenceError } from "./inference-error";
 import type { AssistantEvidenceInput } from "./domain";
 
@@ -48,6 +49,7 @@ export async function finishTextOnly(
   signal: AbortSignal,
   secrets: readonly string[],
   onPreview?: (text: string) => void,
+  connectionInstructions?: string,
 ): Promise<string> {
   const response = await request(relay.endpoint + "/responses", {
     method: "POST",
@@ -64,7 +66,7 @@ export async function finishTextOnly(
       model,
       stream: true,
       store: false,
-      instructions: assistantSystemPrompt() + "\n\n" + evidenceOnlyInstructions,
+      instructions: withConnectionInstructions(assistantSystemPrompt() + "\n\n" + evidenceOnlyInstructions, connectionInstructions),
       tools: [],
       tool_choice: "none",
       ...(effort && { reasoning: { effort } }),

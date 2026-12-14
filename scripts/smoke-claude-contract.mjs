@@ -16,6 +16,7 @@ import { isolatedEnvironment, assertDisposableRoot } from "./packaged-app-smoke.
 import { runSmokeCommand } from "./smoke-command.mjs";
 import { fixturePhase, observeClaudePhases, routeBudget, scenarios as foregroundScenarios } from "./claude-contract-progress.mjs";
 
+import {createClaudeSkillReadsFixture} from "./claude-skill-reads-fixture.mjs";
 import {createServer as createHttpServer} from "node:http";
 import {claudeRoutes,signedCandidateIdentity} from "./native-tool-contract-routes.mjs";
 import {fixtureProcesses} from "./claude-fixture-processes.mjs";
@@ -24,6 +25,7 @@ import {nativeBackgroundFixture} from "./native-background-contract-fixture.mjs"
 import {exerciseDiagramScreenshot} from "./claude-diagram-shot-fixture.mjs";
 import {startClaudeDemo} from "./claude-demonstration-fixture.mjs";
 import {exerciseToolFinalization} from "./claude-tool-finalization-fixture.mjs";
+import {exerciseClaudeCommitOutcome} from "./claude-commit-outcome-fixture.mjs";
 import {exerciseClaudeEmptyTurn} from "./claude-empty-turn-fixture.mjs";
 import { reply,createClaudeTurn, initial, inspectionStage } from "./claude-custom-turn-fixture.mjs";
 
@@ -107,7 +109,7 @@ function selectedRoutes({customOnly,backgroundAuth,route}){
   return selection==="all"?claudeRoutes:[selection];
 }
 
-async function runContract({ host, paths, root, runtimeFixture, customOnly = false, backgroundAuth,route }, daemon) {
+async function runContract({ host, paths, root, runtimeFixture, customOnly = false, backgroundAuth,route,skillsOnly=false }, daemon) {
   fixturePhase("project");
   const owned = await lstat(root);
   assert.equal(await realpath(root), root);
@@ -145,6 +147,7 @@ async function runContract({ host, paths, root, runtimeFixture, customOnly = fal
   await writeFile(authCanary,randomUUID(),{mode:0o600,flag:"wx"});
   await new DesktopStateStore(home, data).addProject({ id: scope, name: "Claude production contract", path: project });
 
+  const skillFixture=skillsOnly && await createClaudeSkillReadsFixture({root,home,AssistantSkillLibrary:host.AssistantSkillLibrary});
   const privateRoot = path.join(data, "assistant-private-runtimes");
   const pin = JSON.parse(await readFile(new URL("../resources/assistant/distributions/private-claude-standalone.json", import.meta.url), "utf8"));
   // The orchestrator prepared the public component before this route's
@@ -224,6 +227,7 @@ exec docker "$@"\n`, { mode: 0o500 });
       assert.ok(names.every(safeName));
       current.responses.push(names);
     }
+    if(skillFixture)return skillFixture.respond(packet,foreground);
     if(current.jobs){
       const ids=packet.messages.filter(m=>m.role==="user").flatMap(m=>Array.isArray(m.content)?m.content:[])
         .filter(b=>b.type==="tool_result").map(b=>String(b.tool_use_id).replace(/^toolu_/,""));
@@ -267,6 +271,7 @@ exec docker "$@"\n`, { mode: 0o500 });
   try {
     const makeAssistant=(demo, routeState)=>createDesktopAssistant({
     ...paths, home, userData: data, packaged: true, privateRuntimeRoot: privateRoot, service,
+    ...(skillFixture && {skillLibrary:skillFixture.library}),
     ...(demo && {demoAccess:async scope=>{
       assert.deepEqual(scope,routeState.selected,"Wrong workspace requested the demonstration");
       return demo.access();
@@ -311,14 +316,14 @@ exec docker "$@"\n`, { mode: 0o500 });
       try {
         // Each route runs in a different topic. A hung CDP client must fail
         // that route, not retain the show/lease or an ACP session of the next.
-        if(!backgroundAuth) {fixturePhase("demo");demo=await startClaudeDemo({root,...paths});}
+        if(!backgroundAuth && !skillFixture) {fixturePhase("demo");demo=await startClaudeDemo({root,...paths});}
         fixturePhase("host");
         assistant=await makeAssistant(demo,current);
         turn = current.turn = createClaudeTurn({cwd, project,authCanary,demo,progress:fixturePhase,dockerMarker:daemon.dockerMarker, connections:()=>daemon.count()-start,lastReply:daemon.lastReply});
         current.phase = "save connection";
         const scenarios=foregroundScenarios.filter(s=>s!=="provider401" || auth==="claude-custom");
         if(auth==="claude-account")fixturePhase("account-model");
-        if (auth === "claude-account") model = await localAccountModel({root,home,config:accountConfig,entry:path.join(privateRoot,pin.id,"claude-agent-acp"),respond,expectedSessions:jobs?3:2+scenarios.length});
+        if (auth === "claude-account") model = await localAccountModel({root,home,config:accountConfig,entry:path.join(privateRoot,pin.id,"claude-agent-acp"),respond,expectedSessions:skillFixture?4:jobs?3:3+scenarios.length});
         const connectionTemplate=auth === "claude-account"
           ? { name: "Account fixture", agent: "claude", auth, claudeNativeAccountId: fixtureAccount, endpoint: "", model: "" }
           : auth==="claude-custom"?{name:"Custom fixture",agent:"claude",auth,endpoint:customBase,model:"glm-5.4"}:
@@ -331,7 +336,9 @@ exec docker "$@"\n`, { mode: 0o500 });
         const chat = await assistant.open(selected, connection.id);
         current.phase = "start workspace turn";
         const prompt = {question, intent:"screen.help", attachments:[]};
-        if(jobs){
+        if(skillFixture){
+          fixturePhase("workspace-turn");await skillFixture.exercise(assistant,chat,randomUUID(),prompt,()=>assistant.open(selected,connection.id));
+        }else if(jobs){
           fixturePhase("background");
           let requestsAtShutdown;
           await jobs.run({api:assistant,chat,debug:()=>current.jobTrace??[],send:(c,f)=>assistant.send(c.handle,c.generation,{...prompt,question:f?question+" Reply while jobs run.":question},randomUUID()),
@@ -358,6 +365,21 @@ exec docker "$@"\n`, { mode: 0o500 });
               catch(err){failures.push(scenario+": "+String(err?.message??err));}
             }
             assert.equal(failures.length,0,failures.join("; "));
+            if(auth==="claude-account" || auth==="claude-custom"){
+              const separate=await assistant.saveConnection({...connectionTemplate,name:"Cold commit fixture "+auth});
+              turn.report.confirmedGitCommit=await exerciseClaudeCommitOutcome({
+                assistant,chat:await assistant.open(selected,separate.id),cwd,question,
+                install:fixture=>{current.finalization=fixture;},
+                reopenCold:async()=>{
+                  assistant.dispose();
+                  assistant=await makeAssistant(demo,current);
+                  await assistant.unlockSavedConnections();
+                  const reopened=await assistant.open(selected,separate.id);
+                  assert.equal((await assistant.permissions(reopened.handle,reopened.generation)).length,0);
+                  return reopened;
+                },
+              });
+            }
           }
         }
       } catch (err) {
@@ -374,7 +396,7 @@ exec docker "$@"\n`, { mode: 0o500 });
       }
       if(expired)current.error="Route deadline reached before completion";
       const report = inspect(auth,current.session,current.responses,cwd,current.phase);
-      if(jobs)report.background=jobs.report;else report.turn=turn?.report;
+      if(skillFixture)report.skills=skillFixture.report;else if(jobs)report.background=jobs.report;else report.turn=turn?.report;
       report.modelFixture = auth === "claude-account" ? "loopback Messages at Account process launch; no OAuth" : "disposable Custom upstream";
       if (current.error) report.failures.push(current.error);
       reports.push(report);
@@ -392,6 +414,7 @@ async function main() {
   assert.equal(process.platform, "darwin", "Native macOS required");
   assert.equal(process.arch, "arm64", "Apple Silicon required");
   const args = process.argv.slice(2);
+  const skillFlag=args.indexOf("--skills");const skillsOnly=skillFlag!==-1;if(skillsOnly)args.splice(skillFlag,1);
   const prepare=args.at(-1)==="--prepare-runtime";
   if(prepare)args.pop();
   const route=args.at(-1)?.startsWith("--route=")?args.pop().slice("--route=".length):undefined;
@@ -400,6 +423,7 @@ async function main() {
   if(backgroundAuth)assert.ok(backgroundAuth==="all"||claudeRoutes.includes(backgroundAuth));
   const customOnly = args.at(-1) === "--custom-only";
   if (customOnly) args.pop();
+  if(skillsOnly)assert.ok(!backgroundAuth&&!prepare,"Select one fixture mode");
   if(route)assert.ok(!backgroundAuth&&!customOnly,"Select a single fixture mode");
   const [bundleArg, fixtureArg, ...unexpected] = args;
   if (bundleArg === "--inside") {
@@ -427,13 +451,13 @@ async function main() {
       return;
     }
     const reports = await runClaudeToolContract({
-      host, paths, root, runtimeFixture, customOnly, backgroundAuth,route,
+      host, paths, root, runtimeFixture, customOnly, backgroundAuth,route,skillsOnly,
     });
     console.log(JSON.stringify(reports));
     return;
   }
-  if (!bundleArg || unexpected.length || prepare && fixtureArg) throw Error("Usage: node scripts/smoke-claude-contract.mjs APP [--prepare-runtime | [public-runtime] [--route=CONNECTION | --background=CONNECTION|--background=all]]");
-  const result=await qualifyClaudeContract(bundleArg,{fixtureArg,backgroundAuth,customOnly,route,prepare});
+  if (!bundleArg || unexpected.length || prepare && fixtureArg) throw Error("Usage: node scripts/smoke-claude-contract.mjs APP [--prepare-runtime | [public-runtime] [--route=CONNECTION [--skills] | --background=CONNECTION|--background=all]]");
+  const result=await qualifyClaudeContract(bundleArg,{fixtureArg,backgroundAuth,customOnly,route,prepare,skillsOnly});
   if(prepare){process.stdout.write(result+"\n");return;}
   process.stdout.write(JSON.stringify(result,null,2)+"\n");
   const failed=result.filter(r=>r.failures.length);
@@ -445,7 +469,7 @@ async function main() {
 
 // Both CLI contracts use the same per-route process owner. No outer process
 // timer may terminate another connection that has not even started.
-export async function qualifyClaudeContract(bundleArg,{fixtureArg,backgroundAuth,customOnly,route,prepare=false}={}) {
+export async function qualifyClaudeContract(bundleArg,{fixtureArg,backgroundAuth,customOnly,route,prepare=false,skillsOnly=false}={}) {
   const bundle = await realpath(bundleArg);
   assert.ok(bundle.endsWith(".app"));
   const signedCandidate=signedCandidateIdentity(bundle);
@@ -465,7 +489,7 @@ export async function qualifyClaudeContract(bundleArg,{fixtureArg,backgroundAuth
     try{
       await assertDisposableRoot(root);
       for(const dir of ["app-home","app-data","app-tmp"])await mkdir(path.join(root,dir),{mode:0o700});
-      const result=await runSmokeCommand(executable,[fileURLToPath(import.meta.url),"--inside","--",root,bundle,source,argument],{
+      const result=await runSmokeCommand(executable,[fileURLToPath(import.meta.url),"--inside","--",root,bundle,source,argument,...(skillsOnly&&mode!=="prepare"?["--skills"]:[])],{
         cwd:root,env:{...isolatedEnvironment(root),ELECTRON_RUN_AS_NODE:"1"},
         timeout:routeBudget(mode),maxBuffer:96_000,onStderr:watch.stderr,
       });

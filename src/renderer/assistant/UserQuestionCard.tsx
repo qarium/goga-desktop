@@ -7,6 +7,7 @@ import type {
 } from "../../shared/assistant";
 import { t } from "../../shared/i18n";
 import { AssistantMarkdown } from "./AssistantMarkdown";
+import { assistantComposerKey } from "./ComposerControls";
 
 const binaryChoices = [
   { id: "yes", label: "assistant.clarificationYes" },
@@ -202,6 +203,14 @@ export function UserQuestionCard({
                 maxLength={600}
                 value={text}
                 disabled={busy}
+                onKeyDown={(event) => {
+                  const action = assistantComposerKey(event);
+                  if (action !== "send" && action !== "suppress") return;
+                  event.preventDefault();
+                  if (action === "send" && canAnswer && !busy) {
+                    event.currentTarget.form?.requestSubmit();
+                  }
+                }}
                 onChange={({ target }) => {
                   setText(target.value);
                   if (!multiple && target.value.trim()) setSelected([]);

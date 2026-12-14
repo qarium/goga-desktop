@@ -8,7 +8,8 @@ import type { MessageKey } from "../shared/locale-packs.generated";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import {RunActionButton} from "./RunActionButton";
-import {Activity, Cable, RotateCcw, Square} from "lucide-react";
+import {ProcessesWorkspace} from "./processes/ProcessesWorkspace";
+import {Workflow as WorkflowIcon, Activity, Cable, RotateCcw, Square} from "lucide-react";
 import {AttachPanelDialog,PanelRefreshButton,useAttachedPanels} from "./AttachedPanels";
 import {sameDashboardOwner,type AttachedDashboard} from "../shared/attached-dashboard";
 import {demoScopeKey, DEMO_EMBEDDED_START_ERROR} from "../shared/demonstrations";
@@ -60,6 +61,7 @@ import { WorkspaceLeaveDialog } from "./WorkspaceLeaveDialog";
 import { getOverviewLeaveFiles, externalDraftConflict } from "./overview-leave-drafts";
 import { getProjectLeaveFiles } from "./project-leave-drafts";
 import { TerminalWorkspace } from "./TerminalWorkspace";
+import { TerminalDock } from "./TerminalDock";
 import {
   readCatalogCache,
   writeCatalogCache,
@@ -222,6 +224,23 @@ function gitOwnerFlag(
   return next;
 }
 
+type WorkspacePage =
+  | "home"
+  | "overview"
+  | "project"
+  | "launch"
+  | "settings"
+  | "project-settings"
+  | "processes"
+  | "topics"
+  | "terminal"
+  | "build"
+  | "context-runs"
+  | "context-preparation"
+  | "demonstration"
+  | "changes"
+  | "commits";
+
 export function App() {
   useLocale();
   const notifications = useNotifications();
@@ -266,7 +285,7 @@ export function App() {
     [runsError, setRunsError] = useState(""),
     [runsAttempt, retryRuns] = useState(0);
   const runStreamVersion = useRef(0);
-  const settingsBack = useRef<"home" | "project-settings" | "terminal" | "demonstration">("home");
+  const settingsBack = useRef<WorkspacePage>("home");
   const [demoCloseOpen, setDemoCloseOpen] = useState(false);
   const settingsTerminalOwner = useRef<string | null>(null);
   const [globalSettingsTab, setGlobalSettingsTab] = useState<string>(DEFAULT_SETTINGS_TAB);
@@ -327,6 +346,17 @@ export function App() {
     return () => { alive = false; };
   }, [publication]);
   const [specificationsState] = useState(createSpecificationsState);
+  type ProcessEntry={kind:"workflow"|"pipeline"|"profile";name?:string;requestId:number};
+  const [processEntries,setProcessEntries]=useState<Record<string,ProcessEntry>>({});
+  const processRequestSeq=useRef(0);
+  function processEntry(scope:AssistantOwner,tab:string){
+    const kind=tab==="workflows"?"workflow":tab==="pipelines"?"pipeline":tab==="profiles"?"profile":null;
+    if(!kind)return false;
+    const name=(kind==="pipeline"?settingsDocuments.pipelineState(scope):kind==="workflow"?settingsDocuments.workflowState(scope):settingsDocuments.projectProfileState(scope)).selected||undefined;
+    const entry:ProcessEntry={kind,name,requestId:++processRequestSeq.current};
+    setProcessEntries(previous=>({...previous,[documentScopeId(scope)]:entry}));
+    return true;
+  }
   const [projectSettingsTabs, setProjectSettingsTabs] = useState<Record<string, string>>({});
   const documentActivity = useSyncExternalStore(
     settingsDocuments.subscribe,
@@ -336,22 +366,7 @@ export function App() {
     [projectId, setProjectId] = useState(""),
     [runs, setRuns] = useState<Run[]>([]),
     [selected, setSelected] = useState<string | null>(null),
-    [page, setPage] = useState<
-      | "home"
-      | "overview"
-      | "project"
-      | "launch"
-      | "settings"
-      | "project-settings"
-      | "topics"
-      | "terminal"
-      | "build"
-      | "context-runs"
-      | "context-preparation"
-      | "demonstration"
-      | "changes"
-      | "commits"
-    >("home"),
+    [page, setPage] = useState<WorkspacePage>("home"),
     [error, setErrorText] = useState(""),
     [viewFailures, setViewFailures] = useState<Record<string, { error: string; diagnosticRef?: string }>>({});
   const viewErrors = useMemo(() => Object.fromEntries(
@@ -852,8 +867,9 @@ export function App() {
       owner:scope,
       current,
       collect: () => [
-        ...(all || from === "project-settings"
+        ...(all || from === "project-settings" || from === "processes"
           ? getProjectLeaveFiles(settingsDocuments, scope, (tab) => {
+              if (processEntry(scope,tab)) { setPage("processes"); return; }
               setProjectSettingsTabs((t) => ({ ...t, [id]: tab }));
               setPage("project-settings");
             })
@@ -1316,10 +1332,13 @@ export function App() {
     // Never await presentation cleanup to enable the error's close controls.
     if (error) void dismissActiveTopicPopup().catch(() => {});
   }, [error]);
+  const [terminalPinned, setTerminalPinned] = useState(false);
+  const [terminalCollapsed, setTerminalCollapsed] = useState(false);
+  const [dockDialog, setDockDialog] = useState(false);
   const canShowDashboard =
     !!run && dashboardReady(run) && !run.error && !viewErrors[run.id];
   const visibleRun =
-    !handoff.candidate && !dialogVisible &&
+    !handoff.candidate && !dialogVisible && !dockDialog &&
     !projectRemoval &&
     !demoCloseOpen && !projectCreationOpen && !organizationModal &&
     !pendingNavigation && !leave.view &&
@@ -1331,7 +1350,7 @@ export function App() {
       ? attached ? attached.id : run && canShowDashboard && !showLogs[run.id] ? run.id : null
       : null;
   const notificationView =
-    page === "project" &&
+    !dockDialog && page === "project" &&
     run &&
     dashboardRecoveryAllowed(run) &&
     !error &&
@@ -1915,6 +1934,29 @@ export function App() {
           owner ? contextKey(owner) : "primary",
         ])
       : null;
+  // Global pages have no terminal owner. Hiding the outlet leaves the project's
+  // sessions and the user's pin/collapse choices intact for the return trip.
+  const terminalKey = projectPageVisible && window.goga.terminal ? sectionKey("terminal", displayOwner) : null;
+  const terminalMode = !terminalKey ? "hidden" : page === "terminal" ? "section" : terminalPinned ? "pinned" : "hidden";
+  const terminalPresented = terminalMode === "section" || (terminalMode === "pinned" && !terminalCollapsed);
+  const [terminalFocus, setTerminalFocus] = useState<{
+    key: string; ticket: { pending: boolean };
+  } | null>(null);
+  // Explicit keyboard intent is single-use and expires on navigation, even
+  // when the previous owner has not finished opening its native surface yet.
+  useLayoutEffect(() => {
+    if (!terminalFocus) return;
+    if (terminalMode !== "section" || terminalKey !== terminalFocus.key) {
+      terminalFocus.ticket.pending = false;
+      setTerminalFocus(null);
+    }
+  }, [terminalKey, terminalMode, terminalFocus]);
+  function openTerminal() {
+    navigate(() => {
+      if (terminalKey) setTerminalFocus({key: terminalKey, ticket: {pending: true}});
+      setPage("terminal");
+    });
+  }
   const openGitView = (target: "changes" | "commits") =>
     navigate(() => {
       if (contextUnavailable && !(pausedRebase && target === "changes")) return;
@@ -2237,9 +2279,13 @@ export function App() {
             setSessionBuffer(target);
             return;
           }
-          if (opened.page === "project-settings")
-            setProjectSettingsTabs((old) => ({ ...old, [pid]: opened.tab }));
-          next = opened.page;
+          if (opened.page === "project-settings" && processEntry(owner ? contextRef(owner) : pid, opened.tab)) {
+            next = "processes";
+          } else {
+            if (opened.page === "project-settings")
+              setProjectSettingsTabs((old) => ({ ...old, [pid]: opened.tab }));
+            next = opened.page;
+          }
         } else if (target.kind === "draft") {
           const exists = live.some(
             (e) =>
@@ -2510,7 +2556,7 @@ export function App() {
                     setSelected(null);
                     setPage(
                       pageRef.current === "demonstration" || pageRef.current === "overview" ||
-                        pageRef.current === "project-settings" ||
+                        pageRef.current === "processes" || pageRef.current === "project-settings" ||
                         pageRef.current === "topics" ||
                         pageRef.current === "changes" ||
                         pageRef.current === "commits"
@@ -2533,7 +2579,7 @@ export function App() {
                     setSelected(null);
                     setPage(
                       pageRef.current === "demonstration" || pageRef.current === "overview" ||
-                        pageRef.current === "project-settings" ||
+                        pageRef.current === "processes" || pageRef.current === "project-settings" ||
                         pageRef.current === "topics" ||
                         pageRef.current === "changes" ||
                         pageRef.current === "commits"
@@ -2682,15 +2728,9 @@ export function App() {
                 <FolderOpen size={16} aria-hidden="true" />{msg("shell.overview")}</button>
             )}
             {project && (
-              <button
-                type="button"
-                className="topics-nav"
-                aria-label={msg("project.projectSettings")}
-                aria-pressed={page === "project-settings"}
-                disabled={settingsBusy}
-                onClick={() => {if (page!=="project-settings") navigate(() => setPage("project-settings"));}}
-              >
-                <SettingsIcon size={16} aria-hidden="true" />{msg("shell.project2")}</button>
+              <button type="button" className="topics-nav" aria-pressed={page==="processes"} disabled={settingsBusy}
+                onClick={()=>{if(page!=="processes")navigate(()=>setPage("processes"));}}>
+                <WorkflowIcon size={16} aria-hidden="true"/>{msg("shell.processes")}</button>
             )}
             {project && window.goga.terminal && (
               <button
@@ -2698,7 +2738,7 @@ export function App() {
                 className="topics-nav"
                 aria-pressed={page === "terminal"}
                 disabled={settingsBusy}
-                onClick={() => navigate(() => setPage("terminal"))}
+                onClick={openTerminal}
               >
                 <SquareTerminal size={16} aria-hidden="true" />{msg("shell.terminal")}</button>
             )}
@@ -2711,6 +2751,17 @@ export function App() {
                 onClick={() => navigate(() => setPage("topics"))}
               >
                 <Layers size={16} aria-hidden="true" />{msg("shell.topics")}</button>
+            )}
+            {project && (
+              <button
+                type="button"
+                className="topics-nav"
+                aria-label={msg("project.projectSettings")}
+                aria-pressed={page === "project-settings"}
+                disabled={settingsBusy}
+                onClick={() => {if (page!=="project-settings") navigate(() => setPage("project-settings"));}}
+              >
+                <SettingsIcon size={16} aria-hidden="true" />{msg("shell.project2")}</button>
             )}
             {projectPageVisible&&demoShowId&&<DemoRunTab key={demoShowId} store={demonstrations} showId={demoShowId}
               selected={page==="demonstration"} disabled={settingsBusy} onSelect={()=>navigate(()=>setPage("demonstration"))} onModalChange={setDemoCloseOpen} onError={setError}/>}
@@ -2900,7 +2951,7 @@ export function App() {
                 );
               })}
           </div>
-          <div className="run-context" data-document-section={page === "project-settings" || undefined}>
+          <div className="run-context" data-document-section={page === "project-settings" || page === "processes" || undefined}>
             <WorkspacePath
               project={project}
               owner={selectedContext}
@@ -3156,7 +3207,7 @@ export function App() {
           <div
             ref={dashboardViewport}
             className="scroll-area"
-            hidden={page === "changes" || page === "commits"}
+            hidden={page === "changes" || page === "commits" || page === "terminal"}
           >
             {dialogVisible&&<AttachPanelDialog key={attachmentKey} scope={activePanelScope} ownerLabel={project!.name+(selectedContext?" · "+selectedContext.topic:"")} onClose={()=>setAttachDialog(null)}
               onOpen={r=>{setAttachDialog(null);if(r.kind==="managed"){const match=runsRef.current.find(v=>v.id===r.id);
@@ -3369,7 +3420,7 @@ export function App() {
                   />
                 )
               )}
-            {page === "project-settings" && contextUnavailable && (
+            {(page === "project-settings" || page === "processes") && contextUnavailable && (
               <section
                 className="context-stage"
                 aria-label={msg("shell.contextUnavailable")}
@@ -3377,6 +3428,11 @@ export function App() {
                 <p role="status">{contextUnavailable}</p>
               </section>
             )}
+            <RetainedViews activeKey={page==="processes" && !contextUnavailable ? sectionKey("processes") : null} retain={retainProjectView}>
+              {project && <ProcessesWorkspace project={project} owner={selectedContext?contextRef(selectedContext):undefined}
+                store={settingsDocuments} savedSettingsVersion={settingsRevision[project.id]}
+                initialDocument={processEntries[documentScopeId(selectedContext?contextRef(selectedContext):project.id)]}/>}
+            </RetainedViews>
             <ProjectDocumentStatusOutlet.Provider value={documentStatusOutlet}>
               <RetainedViews
                 activeKey={
@@ -3391,7 +3447,7 @@ export function App() {
                     embedded
                     documents={settingsDocuments}
                     specificationsState={specificationsState}
-                    selectedTab={projectSettingsTabs[project.id]}
+                    selectedTab={projectSettingsTabs[project.id] ?? "launch"}
                     onTabChange={(tab) => setProjectSettingsTabs(values => ({ ...values, [project.id]: tab }))}
                     key={documentScopeId(
                       selectedContext ? contextRef(selectedContext) : project.id,
@@ -3658,43 +3714,7 @@ export function App() {
                 </div>
               ),
             )}
-            <RetainedViews
-              activeKey={
-                page === "terminal" && window.goga.terminal
-                  ? sectionKey("terminal", displayOwner)
-                  : null
-              }
-              retain={retainProjectView}
-            >
-              {project && window.goga.terminal && (
-                <TerminalWorkspace
-                  suspendOpen={deletion.busy || topicRemoval.busy}
-                  api={window.goga.terminal}
-                  onPresetSettings={() => navigate(() => {
-                    settingsBack.current="terminal";
-                    settingsTerminalOwner.current=sectionKey("terminal", displayOwner);
-                    setGlobalSettingsTab("terminal");
-                    setPage("settings");
-                    setError("");
-                  },false,"workspace")}
-                  scope={displayOwner ? contextRef(displayOwner) : project.id}
-                  blocked={contextUnavailable || undefined}
-                  obscured={Boolean(
-                    error ||
-                    handoff.candidate ||
-                    topicCard ||
-                    projectRemoval ||
-                    projectCreationOpen || organizationModal ||
-                    pendingNavigation || leave.view ||
-                    repeatPending ||
-                    repositoryActions.failures.length ||
-                    gitModals.size || demoCloseOpen ||
-                    deletion.operation ||
-                    topicRemoval.operation,
-                  )}
-                />
-              )}
-            </RetainedViews>
+
             <RetainedViews
               activeKey={
                 page === "topics" && project
@@ -3759,7 +3779,7 @@ export function App() {
             page === "terminal" ||
             page === "topics" ||
             (project &&
-              (page === "project-settings" ||
+              (page === "project-settings" || page==="processes" ||
                 page === "build")) ? null : !project ? (
               <div className="empty-state">
                 <div className="empty-symbol">⌘</div>
@@ -3817,6 +3837,46 @@ export function App() {
             </RetainedViews>
           </div>
         </div>
+        <TerminalDock mode={terminalMode} pinned={terminalPinned} collapsed={terminalCollapsed}
+          onPin={() => { setTerminalCollapsed(false); setTerminalPinned(true); }}
+          onUnpin={() => { setTerminalPinned(false); setTerminalCollapsed(false); }}
+          onToggleCollapsed={() => setTerminalCollapsed(value => !value)}>
+            <RetainedViews
+              activeKey={terminalMode !== "hidden" ? terminalKey : null}
+              retain={retainProjectView}
+            >
+              {project && window.goga.terminal && (
+                <TerminalWorkspace
+                  suspendOpen={deletion.busy || topicRemoval.busy}
+                  api={window.goga.terminal}
+                  focusRequest={terminalMode === "section" && terminalFocus && terminalFocus.key === terminalKey ? terminalFocus.ticket : undefined}
+                  onConfirmationChange={terminalMode === "pinned" ? setDockDialog : undefined}
+                  onPresetSettings={() => navigate(() => {
+                    settingsBack.current = terminalPinned ? (page === "settings" ? settingsBack.current : page) : "terminal";
+                    settingsTerminalOwner.current=sectionKey("terminal", displayOwner);
+                    setGlobalSettingsTab("terminal");
+                    setPage("settings");
+                    setError("");
+                  },false,"workspace")}
+                  scope={displayOwner ? contextRef(displayOwner) : project.id}
+                  blocked={contextUnavailable || undefined}
+                  obscured={Boolean(
+                    error || projectAddMenu || sessionBuffer || dialogVisible || notifications.open || notificationOpen ||
+                    handoff.candidate ||
+                    topicCard ||
+                    projectRemoval ||
+                    projectCreationOpen || organizationModal ||
+                    pendingNavigation || leave.view ||
+                    repeatPending ||
+                    repositoryActions.failures.length ||
+                    gitModals.size || demoCloseOpen ||
+                    deletion.operation ||
+                    topicRemoval.operation,
+                  )}
+                />
+              )}
+            </RetainedViews>
+        </TerminalDock>
       </main>
       {topicCard && (
         <TopicCardComponent
@@ -3950,7 +4010,7 @@ export function App() {
   return (
     <ContextDeletionProvider value={deletion.execute}>
       <TopicRemovalProvider value={topicRemoval.execute}>
-        <NativeTopicPopupProvider value={(!!visibleRun && !viewErrors[visibleRun]) || page === "terminal"}>
+        <NativeTopicPopupProvider value={(!!visibleRun && !viewErrors[visibleRun]) || terminalPresented}>
           <AssistantProvider owner={projectPageVisible && project ? activePanelScope : null}
             label={projectPageVisible && project ? project.name + " · " + headerTopic : msg("assistant.general")}
             screen={page} section={page==="project-settings"?(projectSettingsTabs[projectId]??"launch"):undefined}
@@ -3959,7 +4019,7 @@ export function App() {
             workspaceDirty={assistantWorkspaceDirty}
             publishOpenCodeFile={publication ? publishOpenCodeFile : undefined}
             onFileCreated={assistantFileCreated}
-            settings={()=>navigate(()=>{settingsBack.current=page==="terminal"?"terminal":page==="demonstration"?"demonstration":page==="home"||!project?"home":"project-settings";settingsTerminalOwner.current=page==="terminal"?sectionKey("terminal",displayOwner):null;setGlobalSettingsTab("assistants");setPage("settings");},false,"workspace")}
+            settings={()=>navigate(()=>{settingsBack.current=page==="terminal"||page==="demonstration"||page==="processes"?page:page==="home"||!project?"home":"project-settings";settingsTerminalOwner.current=page==="terminal"?sectionKey("terminal",displayOwner):null;setGlobalSettingsTab("assistants");setPage("settings");},false,"workspace")}
             navigate={(target,admitted,declined)=>{
               cancelAssistantNav();if(navigationBlocked()){declined();return;}
               assistantNavCancel.current=declined;

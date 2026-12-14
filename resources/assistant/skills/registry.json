@@ -19,6 +19,18 @@
       ]
     },
     {
+      "id": "goga-workflow-yaml",
+      "when": "Create or edit a Goga project workflow or explain its pipeline stage overlays",
+      "relatedSources": ["workflow-catalog"],
+      "dependencies": []
+    },
+    {
+      "id": "goga-profile-yaml",
+      "when": "Create or edit a Goga project profile for a workflow template",
+      "relatedSources": ["profile-catalog"],
+      "dependencies": []
+    },
+    {
       "id": "goga-git-conflict-resolution",
       "when": "Investigate or resolve a specific Git conflict in a project or topic",
       "relatedSources": ["git-conflict"],

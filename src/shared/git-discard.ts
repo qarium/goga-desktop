@@ -10,10 +10,9 @@ export const gitDiscardRequestSchema = z
       .array(gitFilePathSchema)
       .min(1)
       .max(1000)
-      .refine(
-        (paths) => new Set(paths).size === paths.length,
-        { error: () => gitMessage("gitHost.duplicatePaths") },
-      )
+      .refine((paths) => new Set(paths).size === paths.length, {
+        error: () => gitMessage("gitHost.duplicatePaths"),
+      })
       .refine(
         (paths) => paths.reduce((sum, p) => sum + p.length, 0) <= 256 * 1024,
         { error: () => gitMessage("gitHost.tooManyPaths") },
@@ -52,17 +51,25 @@ export interface GitDiscardResult {
 export interface GitDiscardRecovery {
   scope: ScopeRef;
   revision: string;
-  state: "clear" | "unchanged" | "partial" | "blocked";
+  state: "clear" | "unchanged" | "partial" | "blocked" | "switch-review";
+  operation?: "switch";
   message: string;
   paths: { path: string; state: "unchanged" | "restored" | "changed" }[];
 }
 export const gitDiscardRecoveryRequestSchema = z
-  .object({ scope: scopeRefSchema, revision: gitRevisionSchema })
+  .object({
+    scope: scopeRefSchema,
+    revision: gitRevisionSchema,
+    operation: z.literal("switch").optional(),
+  })
   .strict();
 export type GitDiscardRecoveryRequest = z.infer<
   typeof gitDiscardRecoveryRequestSchema
 >;
 export interface GitDiscardRecoveryPreview {
+  operation?: "switch";
+  branch?: string | null;
+  head?: string | null;
   token: string;
   scope: ScopeRef;
   root: string;
@@ -74,5 +81,6 @@ export interface GitDiscardRecoveryPreview {
 export interface GitDiscardRecoveryResult {
   scope: ScopeRef;
   status: "recovered";
+  operation?: "switch";
   message: string;
 }

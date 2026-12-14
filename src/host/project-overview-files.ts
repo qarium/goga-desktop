@@ -2,6 +2,8 @@ import { t as tr } from "../shared/i18n";
 import path from "node:path";
 import { lstat, mkdir, opendir } from "node:fs/promises";
 import {
+  overviewContractDirectoriesSchema,
+  type OverviewContractBatch,
   isOverviewPath,
   type OverviewDirectory,
   type OverviewEntry,
@@ -62,6 +64,60 @@ export async function listOverviewDirectory(
       a.name.localeCompare(b.name),
   );
   return { path: relative, entries, truncated };
+}
+/** Tree navigation tolerates external moves below (never including) the registered root.
+ * Other consumers of the strict listing, including recursive searches, retain their errors. */
+export async function listOverviewTreeDirectory(root: string, relative: string): Promise<OverviewDirectory> {
+  try {
+    return await listOverviewDirectory(root, relative);
+  } catch (error) {
+    if (!relative || (error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+    assertReadActive();
+    const checked = await sourceDirectories(root, relative, true);
+    if (!checked.missing) throw error;
+    await verifySourceDirectories(checked.identities);
+    return {path: relative, entries: [], truncated: false, missing: true};
+  }
+}
+/**
+ * Discover contract rows without reading source text or applying the ordinary
+ * tree's per-directory display cap. Every returned folder is a continuation;
+ * one active renderer read at a time keeps broad projects cancelable.
+ */
+export async function scanOverviewContracts(root: string, paths: string[]): Promise<OverviewContractBatch> {
+  overviewContractDirectoriesSchema.parse(paths);
+  const result: OverviewContractBatch = { entries: [], directories: [], partial: false };
+  for (const relative of paths) {
+    assertReadActive();
+    const inUsages = relative.split("/").includes(".usages");
+    try {
+      const { identities } = await sourceDirectories(root, relative, false);
+      const entries: OverviewEntry[] = [];
+      const children: string[] = [];
+      for await (const item of await opendir(path.join(root, relative))) {
+        assertReadActive();
+        const name = item.name;
+        if (!item.isDirectory() && !inUsages && name !== ".usages" && name !== "CODEMANIFEST") continue;
+        const p = relative ? relative + "/" + name : name;
+        if (!isOverviewPath(p) || item.isSymbolicLink()) continue;
+        if (item.isDirectory()) {
+          children.push(p);
+          if (inUsages || name === ".usages") entries.push({ path: p, name, kind: "directory" });
+        } else if (item.isFile() && (inUsages || name === ".usages" || name === "CODEMANIFEST")) {
+          entries.push({ path: p, name, kind: "file" });
+        }
+      }
+      await verifySourceDirectories(identities);
+      for (const e of entries) result.entries.push(e);
+      for (const p of children) result.directories.push(p);
+    } catch (error) {
+      // An unreadable or concurrently removed child must not mask its siblings.
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (!relative || !["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes(code)) throw error;
+      result.partial = true;
+    }
+  }
+  return result;
 }
 export async function searchOverviewFiles(
   root: string,

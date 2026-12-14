@@ -35,6 +35,7 @@ export { desktopNativeOpenCodeManifestSHA } from "./opencode-native-build-seal";
 /** Install only for a deliberately qualified, signed Desktop build. This is
  * the same AssistantAPI, panel and runtime for every admitted model provider. */
 export function mountDesktopOpenCode(input: {
+  skillLibrary?:import("../host/assistant/skill-library").AssistantSkillLibrary;
   ipc: IpcMain;
   window: BrowserWindow;
   shellURL: string;
@@ -111,6 +112,7 @@ export function mountDesktopOpenCode(input: {
     }, signal);
   };
   const mounted = composeOpenCodeAssistant(input.legacy, {
+    skillLibrary:input.skillLibrary,
     home: input.home,
     crypto: input.crypto,
     nativeModes: runtime.type === "sdk",

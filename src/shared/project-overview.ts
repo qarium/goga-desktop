@@ -17,6 +17,14 @@ export const overviewPathSchema = z.string().refine((v) => isOverviewPath(v));
 export const overviewDirectorySchema = z
   .string()
   .refine((v) => isOverviewPath(v, true));
+// One bounded, cancelable read; the renderer continues with the discovered folders.
+export const CONTRACT_DIRECTORY_BATCH_SIZE = 32;
+export const overviewContractDirectoriesSchema = z.array(overviewDirectorySchema).min(1).max(CONTRACT_DIRECTORY_BATCH_SIZE);
+export interface OverviewContractBatch {
+  entries: OverviewEntry[];
+  directories: string[];
+  partial: boolean;
+}
 export const overviewTextSchema = z.string().max(1024 * 1024);
 export const overviewVersionSchema = z
   .string()
@@ -32,6 +40,8 @@ export interface OverviewDirectory {
   path: string;
   entries: OverviewEntry[];
   truncated: boolean;
+  /** Tree-only result: a descendant disappeared; not an empty readable folder. */
+  missing?: true;
 }
 /** Inclusive whole-preview budget. Editing is governed separately by the document service. */
 export const OVERVIEW_WHOLE_BYTES = 20 * 1024 * 1024;

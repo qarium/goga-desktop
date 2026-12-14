@@ -54,7 +54,7 @@ export class TerminalViews {
   private view: WebContentsView;
   private entries = new Map<string, Entry>();
   private retired = new Set<string>();
-  private capture?: {id:string; entry:Entry; epoch:number; liveAtRequest:boolean; finish:(value?:TerminalExcerpt)=>void};
+  private capture?: {id:string; entry:Entry; epoch:number; folded:boolean; liveAtRequest:boolean; finish:(value?:TerminalExcerpt)=>void};
   private ready = false;
   private selected?: Entry;
   private presentation = 0;
@@ -184,7 +184,7 @@ export class TerminalViews {
       const parsed=terminalExcerptReplySchema.safeParse(raw), cap=this.capture;
       if(!parsed.success||!cap||parsed.data.requestId!==cap.id) return;
       const entry=this.authorized(parsed.data);
-      if (entry!==cap.entry || entry!==this.selected || entry.interactive===false ||
+      if (!entry || entry!==cap.entry || !this.canReadExcerpt(entry, cap.folded) ||
           this.presentation!==cap.epoch) return cap.finish();
       const command = parsed.data.commandExcerpt;
       if (command && (!entry.source.commandToken || ("running" in command && !cap.liveAtRequest))) return;
@@ -361,6 +361,7 @@ export class TerminalViews {
     ref: TerminalSessionRef,
     rawBounds: { x: number; y: number; width: number; height: number },
     interactive = true,
+    requestFocus: boolean | "explicit" = true,
   ): void {
     let entry: Entry, bounds: ReturnType<typeof boundsSchema.parse>;
     try {
@@ -387,8 +388,8 @@ export class TerminalViews {
     });
     this.selected = entry;
     this.view.setVisible(true);
-    if (changed || inputChanged) {
-      const focus = interactive && (this.options.canFocus?.() ?? true);
+    if (changed || inputChanged || requestFocus === "explicit") {
+      const focus = interactive && requestFocus !== false && (this.options.canFocus?.() ?? true);
       this.command({
         kind: "select",
         grant: entry.flow.grant,
@@ -398,9 +399,15 @@ export class TerminalViews {
       if (focus) this.view.webContents.focus();
     }
   }
-  async excerpt(ref:TerminalSessionRef):Promise<TerminalExcerpt>{
+  private canReadExcerpt(entry: Entry, folded: boolean): boolean {
+    // The caller has checked the selected catalog tab, its owner and generation.
+    // Folding detaches the native view; it does not retire the xterm parser.
+    return entry.interactive !== false &&
+      (this.selected === entry || (folded && !this.selected));
+  }
+  async excerpt(ref:TerminalSessionRef, folded = false):Promise<TerminalExcerpt>{
     const entry=this.entry(ref);
-    if(this.capture||this.lost||this.disposed||!this.ready||this.selected!==entry||entry.interactive===false) throw Error(t("assistantPlaces.scopeError"));
+    if(this.capture||this.lost||this.disposed||!this.ready||!this.canReadExcerpt(entry,folded)) throw Error(t("assistantPlaces.scopeError"));
     const id=randomUUID();
     return new Promise<TerminalExcerpt>((resolve,reject)=>{
       const finish=(value?:TerminalExcerpt)=>{
@@ -408,8 +415,8 @@ export class TerminalViews {
         if(value===undefined)reject(Error(t("assistantPlaces.scopeError")));else resolve(value);
       };
       const timer=setTimeout(()=>finish(),1000);
-      this.capture={id,entry,epoch:this.presentation,liveAtRequest:!entry.exited,finish};
-      this.command({kind:"excerpt",grant:entry.flow.grant,requestId:id});
+      this.capture={id,entry,epoch:this.presentation,folded,liveAtRequest:!entry.exited,finish};
+      this.command({kind:"excerpt",grant:entry.flow.grant,requestId:id,...(folded && {folded:true})});
     });
   }
   hide(): void {
@@ -423,6 +430,7 @@ export class TerminalViews {
   remove(ref: TerminalSessionRef): void {
     if (this.disposed) return;
     const entry = this.entry(ref);
+    if (this.capture?.entry === entry) this.capture.finish();
     this.entries.delete(ref.sessionId);
     this.retired.add(this.key(ref));
     entry.flow.dispose();
@@ -448,6 +456,7 @@ export class TerminalViews {
   private lose = () => {
     if (this.lost || this.disposed) return;
     this.lost = true;
+    this.capture?.finish();
     this.settleReady();
     for (const entry of this.entries.values()) entry.flow.rendererLost();
   };

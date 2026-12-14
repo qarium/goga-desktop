@@ -147,7 +147,9 @@ export function mountTerminalRenderer(
         if (!decided) cancelConfirmation = cancel;
       };
       container.addEventListener("paste", paste, true);
-      const canExcerpt = () => shown && !disposed && !cancelConfirmation;
+      // TerminalScreens checks the selected grant before asking the parser for
+      // parsed cells. The view itself may be detached for a folded dock.
+      const canExcerpt = () => !disposed && !cancelConfirmation;
       return {
         commandExcerpt: (live) => captured && canExcerpt()
           ? captured.snapshot(live)
@@ -225,7 +227,7 @@ export function mountTerminalRenderer(
     try {
       switch (command.kind) {
         case "excerpt": {
-          const excerpt = screens.excerpt(command.grant);
+          const excerpt = screens.excerpt(command.grant, command.folded);
           bridge.excerpt?.({
             ...command.grant, requestId:command.requestId,
             ...(typeof excerpt === "string" ? {text:excerpt} : {commandExcerpt:excerpt}),

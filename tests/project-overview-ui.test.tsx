@@ -41,6 +41,7 @@ vi.mock("../src/renderer/overview/SchemaGraph", () => ({
 vi.mock("../src/renderer/overview/FileTree", () => ({
   FileTree: ({
     onFile,
+    directories,
     setExpanded,
     load,
     onNavigate,
@@ -49,6 +50,7 @@ vi.mock("../src/renderer/overview/FileTree", () => ({
   }: any) => {
     renderCounts.tree++;
     return <>
+      <output aria-label="tree-rows">{Object.values(directories).flatMap((dir: any) => dir.entries.map((e: any) => e.path)).join(",")}</output>
       <button onClick={() => onFile("main.go")}>main.go</button>
       <button onClick={() => onFile("src/" + "b".repeat(96) + ".py")}>Open long test path</button>
       {scope !== "B" && (
@@ -119,12 +121,18 @@ const schema = [
 function setup(
   schemaValue: import("../src/shared/project-architecture").SchemaCell[] = schema,
   workspacePath?: string,
+  treeRows: import("../src/shared/project-overview").OverviewEntry[] = [],
 ) {
   const api = {
     listOverviewDirectory: vi.fn(async (_scope: string, _path: string) => ({
       path: "",
-      entries: [],
+      entries: treeRows,
       truncated: false,
+    })),
+    scanOverviewContracts: vi.fn(async (_scope: unknown, directories: string[]) => ({
+      directories: directories.includes("") ? ["src", "unrelated"] : [],
+      entries: directories.includes("src") ? [{ name: "CODEMANIFEST", path: "src/CODEMANIFEST", kind: "file" }] : [],
+      partial: false,
     })),
     searchOverviewFiles: vi.fn(async () => ({ entries: [] })),
     readOverviewPage: vi.fn(async (_scope: unknown, _path: string, _version: string, _offset: number, _anchor: string) =>
@@ -436,7 +444,7 @@ it("keeps all source actions in one nonwrapping file toolbar with a truncating p
   }
 });
 
-it("neutralizes only the Overview host focus glow even when shared editor styles load last", async () => {
+it("keeps shared editor frames unchanged on focus and preserves keyboard focus on toolbar buttons", async () => {
   const styles = document.createElement("style");
   styles.textContent =
     readFileSync(
@@ -450,20 +458,13 @@ it("neutralizes only the Overview host focus glow even when shared editor styles
     setup();
     fireEvent.click(screen.getByText("main.go"));
     await waitFor(() => expect(overviewEditor()?.state.readOnly).toBe(false));
-    const scoped = Array.from(styles.sheet!.cssRules).find(
-      (rule) =>
-        "selectorText" in rule &&
-        rule.selectorText ===
-          ".ov-source-editor .yaml-code-editor:focus-within",
-    ) as CSSStyleRule | undefined;
-    expect(scoped?.style.boxShadow).toBe("none");
-    expect(scoped?.style.outline).toBe("none");
-    const shared = Array.from(styles.sheet!.cssRules).find(
-      (rule) =>
-        "selectorText" in rule &&
-        rule.selectorText === ".yaml-code-editor:focus-within",
-    ) as CSSStyleRule;
-    expect(shared.style.boxShadow).toBe("0 0 0 2px #6da9ff66");
+    // Shadow editors supply their own focus feedback; a second ring on their HTML host is unwanted.
+    for (const rule of Array.from(styles.sheet!.cssRules) as CSSStyleRule[]) {
+      if (!rule.selectorText?.includes(".yaml-code-editor:focus-within")) continue;
+      expect(rule.style.getPropertyValue("box-shadow")).toMatch(/^(none)?$/);
+      expect(rule.style.getPropertyValue("outline")).toMatch(/^(none)?$/);
+      expect(rule.style.getPropertyValue("border-color")).toBe("");
+    }
     const find = screen.getByRole("button", { name: "Найти в файле" });
     fireEvent.keyDown(document, { key: "Tab", code: "Tab" });
     find.focus();
@@ -1185,4 +1186,45 @@ it("uses a paged reader for a large document, without treating it as empty Markd
   expect(document.querySelector(".yaml-code-editor")).toBeNull();
   expect((screen.getByRole("button",{name:"Заменить в файле"}) as HTMLButtonElement).disabled).toBe(true);
   expect((screen.getByRole("button",{name:"Сохранить"}) as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("leaves an externally moved folder for its nearest existing parent instead of trapping the user on Retry", async () => {
+  const api = setup();
+  await waitFor(() => expect(api.readOverviewSchema).toHaveBeenCalled());
+  let moved = false;
+  api.listOverviewDirectory.mockImplementation(async (_scope, path) => {
+    if (moved && (path === "src/api/internal" || path === "src/api"))
+      return { path, entries: [], truncated: false, missing: true };
+    return {path, entries: [], truncated: path === "src"};
+  });
+  fireEvent.click(screen.getByText("В папку internal"));
+  expect(await screen.findByRole("button", {name: "internal"})).toBeTruthy();
+  moved = true;
+  // Same user-visible folder navigation now sees the deletion. A truncated
+  // ancestor must not prevent returning from a folder confirmed missing on disk.
+  fireEvent.click(screen.getByText("В папку internal"));
+  await screen.findByRole("button", {name: "src"});
+  expect(screen.queryByRole("button", {name: /Повторить загрузку/})).toBeNull();
+  expect(screen.queryByText(/ENOENT/)).toBeNull();
+});
+
+it("toggles contract-only tree and search without closing an open source tab or changing normal listings", async () => {
+  const api = setup([], undefined, [{name: "main.go", path: "main.go", kind: "file"}]);
+  await waitFor(() => expect(screen.getByLabelText("tree-rows").textContent).toContain("main.go"));
+  fireEvent.click(screen.getByRole("button", { name: "main.go" }));
+  const tab = await screen.findByRole("tab", { name: "main.go" });
+  const toggle = screen.getByRole("button", {name: "Только CODEMANIFEST и .usages"});
+  expect(api.scanOverviewContracts).not.toHaveBeenCalled();
+  fireEvent.click(toggle);
+  await waitFor(() => expect(screen.getByLabelText("tree-rows").textContent?.split(",").sort()).toEqual(["src","src/CODEMANIFEST"]));
+  expect(toggle.getAttribute("aria-pressed")).toBe("true");
+  const search = screen.getByRole("textbox", {name: "Поиск файлов"});
+  fireEvent.change(search, {target: {value: "mani"}});
+  expect(await screen.findByText("src/CODEMANIFEST", { selector: ".ov-search-results small" })).toBeTruthy();
+  expect(api.searchOverviewFiles).not.toHaveBeenCalled();
+  fireEvent.change(search, {target: {value: ""}});
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  expect(screen.getByLabelText("tree-rows").textContent).toBe("main.go");
+  expect(tab.getAttribute("aria-selected")).toBe("true");
 });

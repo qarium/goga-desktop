@@ -303,6 +303,8 @@ jobs:
       - run: npm run build
       - run: npm run assistant:stage
       - run: npm run navigation:stage
+      - run: npm run processes:stage
+      - run: npm run processes:schema-ui
       - name: Build the normal Apple Silicon app bundle
         run: |
           npm exec -- electron-builder --mac dir --arm64 --publish never "--config.directories.output=$RUNNER_TEMP/goga-claude-contract"
@@ -314,6 +316,12 @@ jobs:
           fixture="$(node scripts/smoke-claude-contract.mjs "$APP" --prepare-runtime)"
           [[ "$fixture" = /* && -d "$fixture" && "$fixture" != *$'\n'* && "$fixture" != *$'\r'* ]]
           printf 'GOGA_CI_CLAUDE_FIXTURE=%s\n' "$fixture" >> "$GITHUB_ENV"
+      - name: Verify Processes compiler and workspace in the signed app
+        shell: bash
+        run: |
+          APP="$RUNNER_TEMP/goga-claude-contract/mac-arm64/Goga Desktop.app"
+          npm run processes:qualify -- "$APP/Contents/Resources/processes-runtime"
+          npm run processes:smoke -- "$APP"
       - name: Verify every selectable native connection on the signed app
         shell: bash
         run: |
@@ -321,6 +329,13 @@ jobs:
           # Report all failed routes in one run, but never mark a missing route green.
           failed=0
           node scripts/ci-claude-foreground.mjs "$APP" "$GOGA_CI_CLAUDE_FIXTURE" > "$RUNNER_TEMP/claude-bash.json" || failed=1
+          mkdir "$RUNNER_TEMP/claude-live-skills"
+          for route in claude-account claude-custom claude-api claude-local; do
+            node scripts/smoke-claude-contract.mjs "$APP" "$GOGA_CI_CLAUDE_FIXTURE" "--route=$route" --skills > "$RUNNER_TEMP/claude-live-skills/$route.json" || {
+              echo "::error title=Packaged Claude skill verification failed::route=$route"
+              failed=1
+            }
+          done
           node scripts/smoke-demo.mjs --embedded --claude-app "$APP" || failed=1
           mkdir "$RUNNER_TEMP/opencode-bash"
           for provider in chatgpt codex-api codex-local codex-custom qwen-api qwen-local opencode-api opencode-local; do
@@ -331,6 +346,21 @@ jobs:
             }
           done
           exit "$failed"
+      - name: Check OpenCode turn recovery, questions and approvals against the bundled runtime
+        shell: bash
+        run: |
+          export GOGA_OPENCODE_SDK_FIXTURE_ROOT="$RUNNER_TEMP/goga-claude-contract/mac-arm64/Goga Desktop.app/Contents/Resources"
+          SDK="$GOGA_OPENCODE_SDK_FIXTURE_ROOT/assistant-runtimes/opencode-sdk-arm64"
+          GOGA_OPENCODE_SDK_FIXTURE_SHA="$(shasum -a 256 "$SDK/integrity.json" | cut -d ' ' -f 1)"
+          export GOGA_OPENCODE_SDK_FIXTURE_SHA
+          npm test -- tests/assistant-opencode-direct-integration.test.ts -t 'one real commit survives cold reopen'
+          npm test -- tests/assistant-opencode-direct-integration.test.ts -t 'multi-round reply still remembers|stock SDK checkpoints only'
+          npm test -- tests/assistant-opencode-direct-integration.test.ts -t 'missing SDK Bash result'
+          npm test -- tests/assistant-opencode-direct-integration.test.ts -t 'stock question asks for an answer without an approval'
+          npm test -- tests/assistant-opencode-direct-integration.test.ts -t 'registered Git skill folders'
+          for scenario in pipeline terminal; do
+            GOGA_SMOKE_SCENARIO="$scenario" node scripts/assistant-smoke/opencode-sdk-question-smoke.mjs "$SDK/worker.mjs" "$SDK/node_modules"
+          done
       - name: Require fresh decisions and process results on every selectable connection
         run: |
           node scripts/verify-native-bash-evidence.mjs "$RUNNER_TEMP/claude-bash.json" "$RUNNER_TEMP/opencode-bash/"*.json >> "$GITHUB_STEP_SUMMARY"

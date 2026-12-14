@@ -222,25 +222,27 @@ export function subscribeAssistantLiveAnswer(
   let last = "";
   let lastPhase: AssistantTurnProgress["phase"];
   let closed = false;
+  const flush = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    if (closed) return;
+    const output = read();
+    const next = typeof output === "string" ? projectLiveAnswer(output, protectedValues, format)
+      : projectLiveMessages(output, protectedValues, format);
+    if (!next || !next.text.startsWith(last) || (next.text === last && next.phase === lastPhase)) return;
+    last = next.text;
+    lastPhase = next.phase;
+    try {
+      if (next.phase) publish(next.text, next.phase);
+      else publish(next.text);
+    } catch {
+      // A presentation callback cannot fail the authoritative final reply.
+    }
+  };
   return {
+    flush,
     update() {
-      if (closed || timer !== undefined) return;
-      timer = setTimeout(() => {
-        timer = undefined;
-        if (closed) return;
-        const output = read();
-        const next = typeof output === "string" ? projectLiveAnswer(output, protectedValues, format)
-          : projectLiveMessages(output, protectedValues, format);
-        if (!next || !next.text.startsWith(last) || (next.text === last && next.phase === lastPhase)) return;
-        last = next.text;
-        lastPhase = next.phase;
-        try {
-          if (next.phase) publish(next.text, next.phase);
-          else publish(next.text);
-        } catch {
-          // A presentation callback cannot fail the authoritative final reply.
-        }
-      }, previewIntervalMs);
+      if (!closed && timer === undefined) timer = setTimeout(flush, previewIntervalMs);
     },
     close() {
       closed = true;

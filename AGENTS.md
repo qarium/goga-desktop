@@ -58,6 +58,8 @@ Report what actually passed and what was not run. When adding, removing, or movi
 
 ## Publication boundaries
 
+Keep the configured Git author. Do not add an AI assistant or model as a commit co-author, either when working on Desktop or in commits it creates for users. Preserve human co-authors supplied by the user.
+
 Public documentation is in English; keep localized UI strings and their test fixtures intact. Use synthetic data, including in screenshots. Never commit personal paths, credentials, account details or actual user configurations. Do not publish build output or directories named `docs` (any case or depth). Do not publish, rewrite history, or perform destructive Git operations without separate permission. For user-facing text and language packs, follow the [localization guide](guides/localization.md). To update the README animation, follow the [tour recording guide](guides/readme-tour.md). For commits, tags or packaging, follow the [release guide](guides/releases.md).
 
 

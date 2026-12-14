@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import React from "react";
+import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   act,
@@ -33,6 +34,24 @@ const editor = () =>
       .querySelector(".yaml-code-editor")!
       .shadowRoot!.querySelector(".cm-content") as HTMLElement,
   )!;
+it("leaves the file canvas without a decorative frame", () => {
+  const styles = document.createElement("style");
+  styles.textContent = readFileSync("src/renderer/YamlEditor.css", "utf8");
+  document.head.append(styles);
+  try {
+    const { container } = render(<YamlEditor value="a: 1" onChange={vi.fn()} />);
+    const host = container.querySelector(".yaml-code-editor")!;
+    const css = getComputedStyle(host);
+    for (const side of ["top", "right", "bottom", "left"]) {
+      const border = css.getPropertyValue(`border-${side}-style`);
+      const width = css.getPropertyValue(`border-${side}-width`);
+      expect(["", "none", "hidden"].includes(border) || width === "0px").toBe(true);
+    }
+  } finally {
+    styles.remove();
+  }
+});
+
 it("styles the native scrollbar inside the shared editor's shadow root", () => {
   render(<YamlEditor value={"key: value\n".repeat(200)} onChange={vi.fn()} />);
   const scroller = editor().scrollDOM;
@@ -109,6 +128,18 @@ it("applies an explicitly changed external value without onChange feedback", () 
   rendered.rerender(<YamlEditor value={"next: [\r\n"} onChange={onChange} />);
   expect(editor()).toBe(view);
   expect(view.state.doc.toString()).toBe("next: [\r\n");
+  expect(onChange).not.toHaveBeenCalled();
+});
+it("keeps a Processes selection on external reload and clamps it when the file shrinks", () => {
+  const onChange = vi.fn();
+  const source = (value: string) => <YamlEditor value={value} onChange={onChange} preserveSelectionOnReload />;
+  const app = render(source("key: value\n"));
+  const view = editor();
+  act(() => view.dispatch({selection: EditorSelection.single(8, 5)}));
+  app.rerender(source("key: value\nextra: 1\n"));
+  expect([view.state.selection.main.anchor, view.state.selection.main.head]).toEqual([8, 5]);
+  app.rerender(source("key: 1"));
+  expect([view.state.selection.main.anchor, view.state.selection.main.head]).toEqual([6, 5]);
   expect(onChange).not.toHaveBeenCalled();
 });
 it("highlights YAML token categories without interpreting content as HTML or scalar schema", () => {

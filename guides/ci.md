@@ -2,6 +2,10 @@
 
 Use this guide when changing tests, the build, or CI itself. The checked-in [ARM workflow](../.github/workflows/ci.yml), [Intel workflow](../.github/workflows/intel-tests.yml) and [domain map](../scripts/ci-test-domains.json) are authoritative for the current matrix and limits. Successful local tests are not a successful GitHub run.
 
+## Processes workspace
+
+The documents domain owns the workspace, source, schema, preview and transaction tests. On macOS the packaged-contract job stages the pinned compiler, reuses the normal signed app for the compiler, three-editor layout, and saving a hidden workflow together with its profile, and tests keyboard/pointer graph interactions separately. The release runs the compiler and signed-app workspace checks again from the actual mounted ARM64 and Intel DMGs before accepting either installer. All inputs and profiles are temporary. See [Processes qualification](../scripts/processes/README.md).
+
 ## What blocks a release?
 
 Pushes to `main` and pull requests run the full Vitest suite on macOS arm64, the lower-Git compatibility tests, CI/release contract tests, TypeScript and the native build. The final `complete` job requires **all** these dependencies to succeed. Independent jobs can overlap. Downstream jobs using `!cancelled()` may run after an ordinary upstream failure; this must not let a failed dependency pass the final gate.
@@ -63,3 +67,7 @@ The additional [Git compatibility suite](../scripts/test-git-compatibility.mjs) 
 The target is 15 minutes end to end for automatic CI, including setup; job limits and local timings are not evidence that this was met. Check a complete remote run. ARM test/build jobs normally have 15-minute limits, with a separate compatibility limit; manual Intel jobs have 60-minute ceilings. The [manual diagnostic workflow](../.github/workflows/ci-diagnostics.yml) compares one, two and three workers on the same four heavy cases. Do not run it against the same runner slots during final CI.
 
 Historical context, **not** configuration: extra workers sped up local Git samples but oversubscribed remote conflict tests. Splitting independent files and giving measured cases finite budgets proved more useful than raising all timeouts. Prior timeouts also exposed a real difference in empty-ref behavior between Git versions and a terminal fixture that detected command delivery before the prompt was ready. Preserve the resulting checks; do not infer current capacity, budgets or a successful run from those incidents.
+
+## Packaged terminal panel check
+
+With a local macOS build and an installed Goga CLI, run `node scripts/terminal-dock-smoke.mjs "/path/to/Goga Desktop.app" "/path/to/goga"`. The check uses its own temporary home, projects and loopback dashboard. It keeps commands running in separate terminal tabs while changing project, topic and run. It checks the pin in the terminal toolbar, the rightmost collapse/expand arrow and navigation into the full Terminal section without a second panel. Home and the app’s general Settings must hide both the expanded panel and its collapsed bar. The test observes a foreground command finish while Home is open, then verifies that returning to the project restores the prior panel state, terminal tabs and sessions. The project’s own Settings and the run dashboard keep the panel visible; unpinning does not stop commands.

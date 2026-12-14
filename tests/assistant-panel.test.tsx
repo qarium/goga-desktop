@@ -10,12 +10,13 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AssistantHeader,
   AssistantIcon,
   AssistantProvider,
 } from "../src/renderer/assistant/AssistantContext";
+import { ProcessesHelp } from "../src/renderer/assistant/ProcessesHelp";
 import { ToolActivity } from "../src/renderer/assistant/ToolReceipt";
 import { workspaceReplacePreview } from "../src/host/assistant/workspace-write";
 import { AssistantArchives } from "../src/renderer/assistant/Archives";
@@ -24,6 +25,7 @@ import { setLocale, t } from "../src/shared/i18n";
 import { installHistoryWorker } from "./helpers/history-worker";
 import "./helpers/overview-browser-fixture";
 import { ProjectFlatDocuments } from "../src/renderer/ProjectFlatDocuments";
+import { ProjectCatalogHelp } from "../src/renderer/assistant/ProjectCatalogHelp";
 import { createSettingsDocuments } from "../src/renderer/settings-documents";
 import type { ScopeRef } from "../src/shared/context";
 import type {
@@ -361,6 +363,30 @@ const switchConnection = (connection: string) =>
   fireEvent.change(screen.getByRole("combobox", { name: "Connection" }), {
     target: { value: connection },
   });
+
+it("offers only the current chat’s skills and inserts a keyboard choice without sending it", async () => {
+  const { api, store, reply } = fixture();
+  for (const [connection, names] of [["first", ["one:review", "two:review"]], ["second", ["other"]]] as const) {
+    const handle = scopeKey(owner("B")) + connection;
+    store.set(handle, { handle, generation: 0, messages: [], skillCommands: names.map(name => ({ command: "/" + name, label: name })) });
+  }
+  render(<View />); click("Assistant");
+  const box = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Question for the assistant" });
+  await waitFor(() => expect(api.open).toHaveBeenCalledWith(owner("B"), "first"));
+  fireEvent.focus(box);
+  fireEvent.change(box, { target: { value: "/rev" } });
+  expect(within(await screen.findByRole("listbox", { name: "Skills in this chat" })).getAllByRole("option").map(o => o.textContent)).toEqual(["/one:review", "/two:review"]);
+  fireEvent.keyDown(box, { key: "ArrowDown" });
+  fireEvent.keyDown(box, { key: "Enter" });
+  expect(box.value).toBe("/two:review ");
+  expect(api.send).not.toHaveBeenCalled();
+  fireEvent.keyDown(box, { key: "Enter" }); await waitFor(() => expect(api.send).toHaveBeenCalledOnce());
+  await act(async () => reply("complete"));
+  switchConnection("second"); await waitFor(() => expect(api.open).toHaveBeenCalledWith(owner("B"), "second"));
+  fireEvent.focus(box); fireEvent.change(box, { target: { value: "/" } });
+  const menu = await screen.findByRole("listbox", { name: "Skills in this chat" });
+  expect(within(menu).getAllByRole("option").map(o => o.textContent)).toEqual(["/other"]);
+});
 
 it.each(["switching connections", "closing", "stopping"])(
   "does not dispatch a prepared send after explicitly leaving its chat by %s",
@@ -878,6 +904,78 @@ it("replaces the live card with one saved answer during continuation", async () 
   expect(api.send).not.toHaveBeenCalled();
 });
 
+it("opens the standalone archive immediately, retries listing and ignores a late conversation", async () => {
+  installHistoryWorker();
+  const { api } = fixture();
+  const archives = [
+    { id: "a", ownerLabel: "Project", label: "A", generation: 7 },
+    { id: "b", ownerLabel: "Project", label: "B", generation: 9 },
+  ];
+  vi.mocked(api.listSavedArchives)
+    .mockRejectedValueOnce(new Error("Temporary archive failure"))
+    .mockResolvedValue(archives);
+  let old!: (chat: AssistantChat) => void;
+  vi.mocked(api.readSavedArchive).mockImplementation(async (id) =>
+    id === "a"
+      ? new Promise((resolve) => {
+          old = resolve;
+        })
+      : {
+          handle: "b",
+          generation: 9,
+          messages: [{ role: "assistant", text: "Only archive B" }],
+        },
+  );
+  render(<AssistantArchives api={api} standalone />);
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "Temporary archive failure",
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: t("general.retryLoading") }),
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Project · A" }));
+  fireEvent.click(screen.getByRole("button", { name: "Project · B" }));
+  await screen.findByText("Only archive B");
+  await act(async () =>
+    old({
+      handle: "a",
+      generation: 7,
+      messages: [{ role: "assistant", text: "Late archive A" }],
+    }),
+  );
+  expect(screen.queryByText("Late archive A")).toBeNull();
+  expect(screen.getByText("Only archive B")).toBeTruthy();
+  expect(api.listSavedArchives).toHaveBeenCalledTimes(2);
+});
+
+it("clears only the confirmed archive at the listed generation", async () => {
+  const { api } = fixture();
+  vi.mocked(api.listSavedArchives).mockResolvedValue([
+    { id: "a", ownerLabel: "Project", label: "A", generation: 7 },
+    { id: "b", ownerLabel: "Project", label: "B", generation: 8 },
+  ]);
+  render(<AssistantArchives api={api} standalone />);
+  const label = t("assistant.clearArchive", { name: "Project · A" });
+  fireEvent.click(await screen.findByRole("button", { name: label }));
+  fireEvent.click(
+    within(screen.getByRole("dialog", { name: label })).getByRole("button", {
+      name: t("assistant.cancel"),
+    }),
+  );
+  expect(api.clearSavedArchive).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: label }));
+  fireEvent.click(
+    within(screen.getByRole("dialog", { name: label })).getByRole("button", {
+      name: t("assistant.clearNow"),
+    }),
+  );
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Project · A" })).toBeNull(),
+  );
+  expect(api.clearSavedArchive).toHaveBeenCalledExactlyOnceWith("a", 7);
+  expect(screen.getByRole("button", { name: "Project · B" })).toBeTruthy();
+});
+
 it("keeps resolved clarification context visible and read-only in saved archives", async () => {
   installHistoryWorker();
   const { api } = fixture();
@@ -898,6 +996,49 @@ it("keeps resolved clarification context visible and read-only in saved archives
   expect(screen.getByText("Proceed?")).toBeTruthy();
   expect(screen.getByText("Your answer: Yes")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /^(Yes|No|Skip|Answer)$/ })).toBeNull();
+});
+
+it("uses Shift+Enter for a newline and Enter for the clarification, not the composer draft", async () => {
+  const { api, answer, reply } = questionFixture(clarification({ mode: "multiple" }));
+  const user = userEvent.setup();
+  const card = await openQuestion();
+  const composer = screen.getByRole("textbox", { name: "Question for the assistant" });
+  fireEvent.change(composer, { target: { value: "Unsent follow-up" } });
+  await user.click(within(card).getByRole("checkbox", { name: "Brief" }));
+  const input = within(card).getByRole("textbox", { name: "Add to your answer" });
+  await user.type(input, "One{Shift>}{Enter}{/Shift}Two");
+  expect(input).toHaveProperty("value", "One\nTwo");
+  expect(answer).not.toHaveBeenCalled();
+
+  await user.keyboard("{Enter}");
+  expect(answer).toHaveBeenCalledExactlyOnceWith(questionHandle, 0, "clarification-1", {
+    action: "accept", optionIds: ["brief"], text: "One\nTwo",
+  });
+  await act(async () => reply("done"));
+  expect(composer).toHaveProperty("value", "Unsent follow-up");
+  expect(screen.queryByRole("region", { name: "Message queue" })).toBeNull();
+  expect(api.send).toHaveBeenCalledTimes(1);
+});
+
+it("ignores empty, composing and repeated Enter before submitting a text clarification once", async () => {
+  const { answer, reply } = questionFixture(clarification({ mode: "text", options: [] }));
+  const card = await openQuestion();
+  const input = within(card).getByRole("textbox", { name: "Your answer" });
+  fireEvent.change(input, { target: { value: "  " } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(answer).not.toHaveBeenCalled();
+
+  fireEvent.change(input, { target: { value: "  Ready  " } });
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+  fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+  fireEvent.keyDown(input, { key: "Enter", repeat: true });
+  expect(answer).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Enter" });
+  fireEvent.keyDown(input, { key: "Enter", repeat: true });
+  expect(answer).toHaveBeenCalledExactlyOnceWith(questionHandle, 0, "clarification-1", {
+    action: "accept", text: "Ready",
+  });
+  await act(async () => reply("done"));
 });
 
 it("submits a standalone text answer, then skips a different question without submitting text", async () => {
@@ -2821,6 +2962,99 @@ it.each(["none", "running", "complete"] as const)("keeps Help at Undo expiry wit
   } finally {
     vi.useRealTimers();
   }
+});
+
+it.each([true, false])("keeps Processes Help local to the visible topic (configured connection: %s)", async configured => {
+  const {api, store} = fixture();
+  if (!configured) vi.mocked(api.listConnections).mockResolvedValue([]);
+  const topic = owner("B");
+  function panel(scope: ScopeRef) {
+    return <AssistantProvider owner={scope} label="Fixture" screen="processes" settings={() => {}} navigate={() => {}}>
+      <AssistantHeader />
+      <ProcessesHelp owner={scope} />
+    </AssistantProvider>;
+  }
+  const {rerender} = render(panel(topic));
+  click("Processes assistant");
+  const title = t("assistantPlaces.processesTitle");
+  await screen.findByRole("region", {name:title});
+  if (configured) {
+    expect(api.open).toHaveBeenCalledWith(topic, "first");
+    const saved = store.get(scopeKey(topic) + "first");
+    expect(saved?.messages).toEqual([]);
+    expect(JSON.stringify(saved)).not.toContain(title);
+  } else {
+    expect(screen.getByRole("option", {name:t("assistant.noConnection")})).toBeDefined();
+    click(t("assistant.close"));
+    await act(async () => click(t("assistant.name")));
+    expect(screen.queryByRole("region", {name:title})).toBeNull();
+    await act(async () => click("Processes assistant"));
+    await act(async () => click("Processes assistant"));
+    expect(screen.getAllByRole("region", {name:title})).toHaveLength(1);
+    for (const name of ["Pipelines", "Workflows", "Profiles"])
+      expect(screen.getAllByRole("button", {name:"Remove " + name})).toHaveLength(1);
+  }
+  rerender(panel(topic.projectId));
+  if (configured) await waitFor(() => expect(api.open).toHaveBeenCalledWith(topic.projectId, "first"));
+  else {
+    expect(api.open).not.toHaveBeenCalled();
+    expect(api.saveComposer).not.toHaveBeenCalled();
+    expect(store.size).toBe(0);
+  }
+  expect(screen.queryByRole("region", {name:title})).toBeNull();
+  expect(screen.queryByRole("button", {name:"Preview Profiles"})).toBeNull();
+  expect(api.send).not.toHaveBeenCalled();
+});
+
+it.each([
+  {stock:false, setup:false}, {stock:true, setup:false}, {stock:false, setup:true}, {stock:true, setup:true},
+])("honors local folder removal after connecting (stock: $stock, via settings: $setup)", async ({stock, setup}) => {
+  const {api, store} = fixture();
+  const list = vi.mocked(api.listConnections);
+  const connections = await list();
+  list.mockResolvedValue([]);
+  const topic = owner("B");
+  const handle = scopeKey(topic) + "first";
+  store.set(handle, {handle, generation:0, messages:[],
+    ...(stock && {backend:"opencode-native-exa", nativeStockExecution:true}),
+    ...(!setup && {composer:{question:"Earlier draft", intent:"screen.help", locale:"en",
+      attachments:[{kind:"workflow-catalog", title:".goga/workflows/", text:".goga/workflows/"}]}}),
+  });
+  const note = {kind:"fragment", title:"Explicit note", text:"An unrelated user selection"};
+  render(<AssistantProvider owner={topic} label="Fixture" screen="processes" settings={() => {}} navigate={() => {}}>
+    <AssistantHeader /><ProcessesHelp owner={topic} />
+    <AssistantIcon owner={topic} intent="editor.fragments" label="Include note"
+      prepare={() => ({title:note.title, text:"", fragments:[note], shareFragments:true})} />
+  </AssistantProvider>);
+  if (setup) await act(async () => click("Include note"));
+  click("Processes assistant");
+  const remove = await screen.findByRole("button", {name:"Remove Workflows"});
+  fireEvent.click(remove);
+  expect(screen.queryByRole("button", {name:"Preview Workflows"})).toBeNull();
+  expect(api.open).not.toHaveBeenCalled();
+  expect(api.saveComposer).not.toHaveBeenCalled();
+  if (setup) click(t("assistant.configure"));
+  else if (stock) await act(async () => click("Include note")); // replacing the source must not resurrect a removed folder
+  list.mockResolvedValue(connections);
+  await act(async () => {
+    if (setup) click(t("assistant.name"));
+    else window.dispatchEvent(new Event("goga-assistant-connections"));
+  });
+  if (setup) click(t("assistant.restore"));
+  await waitFor(() => expect(api.open).toHaveBeenCalledWith(topic, "first"));
+  expect(screen.queryByRole("button", {name:"Preview Workflows"})).toBeNull();
+  for (const name of ["Pipelines", "Profiles"])
+    expect(screen.getAllByRole("button", {name:"Preview " + name})).toHaveLength(1);
+  if (setup) {
+    // Reread the exact conversation through the generic composer, which exposes
+    // local non-native attachments (the stock payload is text-only on save).
+    if (stock) {
+      store.set(handle, {...store.get(handle)!, backend:undefined, nativeStockExecution:undefined});
+      await act(async () => window.dispatchEvent(new Event("goga-assistant-connections")));
+    }
+    expect(screen.getByRole("button", {name:"Preview " + note.title})).toBeDefined();
+  }
+  expect(api.send).not.toHaveBeenCalled();
 });
 
 it("restores read-only Help with the visible Undo history and keeps it out of other workspaces", async () => {
@@ -5259,6 +5493,85 @@ const previewBadge = (name: string) => t("assistant.contextPreview", { name });
 const badgeInput = () => screen.getByRole("textbox", { name: t("assistant.question") });
 const messageRow = (question: string) => within(screen.getByText(question).closest("article")!);
 
+it.each([
+  { name: "Claude Custom", agent: "claude", auth: "claude-custom" },
+  { name: "Claude Account", agent: "claude", auth: "claude-account" },
+  ...directSteeringProfiles,
+] as const)(
+  "steers catalog and editor badges into the active $name turn as evidence, not draft bindings", async connection => {
+    const claude = connection.agent === "claude";
+    const { api, store, reply } = claude ? liveClaudeFixture(true, connection.auth) : sdkAssistantFixture(true, true);
+    const scope = owner("B"), handle = scopeKey(scope) + "first";
+    if (claude && connection.auth === "claude-custom") store.get(handle)!.claudeLiveDiagnostics = true;
+    if (!claude) vi.mocked(api.listConnections).mockResolvedValue([
+      { ...connection, id: "first", model: "fixture", envKeys: [] },
+    ]);
+    const applyDraft = vi.fn(() => true);
+    const steer = vi.fn<NonNullable<AssistantAPI["steer"]>>().mockResolvedValue("accepted");
+    api.steer = steer;
+    const path = ".goga/pipelines/report.yml", raw = "name: report";
+    render(<AssistantProvider owner={scope} label="Fixture" screen="project-settings" section="pipelines"
+      navigate={() => {}} settings={() => {}}>
+      <AssistantHeader />
+      <ProjectCatalogHelp kind="pipeline" owner={scope} active disabled={false} catalog={[]} store={createSettingsDocuments()} />
+      <AssistantIcon owner={scope} intent="project.document" label="Attach editor" prepare={() => ({
+        kind:"pipeline", title:path, text:raw, nativeSource:{kind:"pipeline-file", path},
+        draftRef:{kind:"pipeline", path, version:"a".repeat(64), digest:"b".repeat(64)}, applyDraft,
+      })} />
+    </AssistantProvider>);
+    click("Assistant");
+    await chooseMode("Auto");
+    await ask("Review the configuration");
+    await waitFor(() => expect(api.send).toHaveBeenCalledOnce());
+    const token = vi.mocked(api.send).mock.calls[0][3];
+    for (const [i, [button, correction]] of [
+      ["Pipeline catalog assistant", "Not config, the pipelines folder"],
+      ["Attach editor", "Use this pipeline"],
+    ].entries()) {
+      click(button);
+      const badgeName = i === 0 ? claude ? ".goga/pipelines/" : "Pipelines" : path;
+      await screen.findByRole("button", { name: removeBadge(badgeName) });
+      fireEvent.change(badgeInput(), { target: { value: correction } });
+      fireEvent.keyDown(badgeInput(), { key: "Enter" });
+      await waitFor(() => expect(steer).toHaveBeenCalledTimes(i + 1));
+      const [h, g, turn, , p] = steer.mock.calls[i]!;
+      expect([h, g, turn, p.question]).toEqual([handle, 0, token, correction]);
+      expect(p).not.toHaveProperty("draftRef");
+      expect(p).not.toHaveProperty("operationMode");
+      if (claude) expect(p.attachments).toContainEqual(i === 0
+        ? {kind:"pipeline",title:".goga/pipelines/",text:".goga/pipelines/"}
+        : {kind:"pipeline",title:path,text:raw});
+      else expect(p.nativeContext).toContainEqual(i === 0 ? {kind:"pipeline-catalog"} : {kind:"pipeline-file", path});
+      await waitFor(() => expect(screen.queryByRole("region", {name:"Message queue"})).toBeNull());
+      expect(messageRow(correction).getByRole("button", { name: previewBadge(badgeName) })).toBeTruthy();
+    }
+    await act(async () => reply("Done"));
+    expect(api.send).toHaveBeenCalledOnce();
+    expect(applyDraft).not.toHaveBeenCalled();
+  },
+);
+
+it("delivers a clarification after the host acknowledges a live Auto switch without waiting for another tool event", async () => {
+  const { api, reply } = liveClaudeFixture();
+  let confirmMode!: (applied: boolean) => void;
+  api.setLiveAuto = vi.fn(() => new Promise<boolean>(resolve => { confirmMode = resolve; }));
+  api.steer = vi.fn<NonNullable<AssistantAPI["steer"]>>().mockResolvedValue("accepted");
+  render(<View />);
+  click("Assistant");
+  await ask("First task");
+  await waitFor(() => expect(api.send).toHaveBeenCalledOnce());
+  await chooseMode("Auto");
+  await waitFor(() => expect(api.setLiveAuto).toHaveBeenCalledOnce());
+  fireEvent.change(badgeInput(), { target: { value: "While you work" } });
+  fireEvent.keyDown(badgeInput(), { key: "Enter" });
+  expect(api.steer).not.toHaveBeenCalled();
+  await act(async () => confirmMode(true));
+  await waitFor(() => expect(api.steer).toHaveBeenCalledOnce());
+  expect(vi.mocked(api.steer).mock.calls[0][4]).not.toHaveProperty("operationMode");
+  await act(async () => reply("Done"));
+  expect(api.send).toHaveBeenCalledOnce();
+});
+
 it("sends a file follow-up to native inbox without deciding an open approval", async () => {
   const { api, reply } = sdkAssistantFixture(true, true);
   const permission: AssistantPermission = {
@@ -5534,6 +5847,18 @@ it.each(["qwen", "codex"] as const)("shows model attempts and a connection-speci
     expect(notice.textContent).toMatch(/API key/i);
     expect(notice.textContent).not.toMatch(/ChatGPT/);
   } else expect(notice.textContent).toMatch(/Reconnect.*account/i);
+});
+
+it.each([true,false])("shows counted inference attempts and the observed forwarding boundary after a read failure (%s)", async forwarded => {
+  const {store,native} = sdkAssistantFixture();
+  const handle = scopeKey(owner("B")) + "first";
+  store.set(handle,native({handle,generation:0,messages:[
+    {role:"user",text:"Hi"}, {role:"assistant",text:"",nativeInterruption:"disconnected",
+      nativeIssue:{kind:"streamConnectionLost",status:200,round:1,attempts:2,streamForwarded:forwarded}},
+  ]}));
+  render(<View />); click("Assistant");
+  expect((await screen.findByRole("alert")).textContent).toContain("HTTP 200 · Model request 1 · Attempts: 2 · " +
+    (forwarded ? "Response data forwarded to the agent" : "No response data forwarded to the agent"));
 });
 
 it.each(["completed", "unknown"] as const)(
@@ -6420,5 +6745,42 @@ it("renders the saved Claude turn failure in its own history row with Tools", as
   expect(alert.textContent).toBe("Local gateway did not send the image.");
   expect(alert.parentElement?.textContent).toMatch(/Tools.*1/);
   expect(screen.getAllByText(alert.textContent!)).toHaveLength(1);
+  expect(api.send).not.toHaveBeenCalled();
+});
+
+describe.each(["claude-account","claude-custom"] as const)("Claude turn outcome in reopened %s chat", auth => {
+  it.each([
+    ["succeeded","saved","Reply complete · Session saved"],
+    ["succeeded","notSaved","Claude Code finished the reply. Desktop could not save the session for continuation."],
+    ["unconfirmed","notSaved","Claude Code did not confirm that the turn finished."],
+  ] as const)("keeps the command separate from %s/%s", async (execution, history, label) => {
+    const {api,handle,store}=liveClaudeFixture(true,auth);
+    store.get(handle)!.messages=[{role:"user",text:"Commit this change"},{role:"assistant",
+      text:"Recorded commit.", assistantTurnOutcome:{execution,history},
+      ...(execution==="unconfirmed" && {claudeFailure:"runtimeClosed" as const}),
+      toolActivity:[{id:1,name:"bash",state:"completed"}]}];
+    render(<View />);
+    click("Assistant");
+    const row=(await screen.findByText("Recorded commit.")).closest("article")!;
+    expect(within(row).getByText(label,{exact:false})).toBeDefined();
+    expect(within(row).getByText(/Tools · 1/)).toBeDefined();
+    if (execution==="unconfirmed") {
+      expect(within(row).getByText(/Communication with Claude Code ended/)).toBeDefined();
+      expect(within(row).getByText("Session state was not saved.")).toBeDefined();
+    }
+    expect(api.send).not.toHaveBeenCalled();
+    expect(api.decide).not.toHaveBeenCalled();
+  });
+});
+
+it.each(["claude-account","claude-custom"] as const)("shows an explicit Stop, not a service error, in reopened %s history", async auth => {
+  const {api,handle,store}=liveClaudeFixture(true,auth);
+  store.get(handle)!.messages=[{role:"user",text:"Commit this change"},{role:"assistant",text:"",nativeInterruption:"stopped",
+    toolActivity:[{id:1,name:"bash",state:"completed"}]}];
+  render(<View />);
+  click("Assistant");
+  const status=await screen.findByText("Stopped. Earlier actions will not be repeated automatically.");
+  expect(status.getAttribute("role")).toBe("status");
+  expect(within(status.closest("article")!).getByText(/Tools · 1/)).toBeDefined();
   expect(api.send).not.toHaveBeenCalled();
 });

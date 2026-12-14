@@ -212,9 +212,28 @@ const retirementReceiptSchema = z
     currentRevision: hash,
   })
   .strict();
+// Unlike a verified discard, an unverified switch must retain its entire
+// original journal and fence. This is durable user evidence, not a receipt.
+const switchArchiveSchema = retirementReceiptSchema
+  .omit({ recordHash: true })
+  .extend({
+    schemaVersion: z.literal(3),
+    kind: z.literal("switch-recovery-archive"),
+    mode: z.literal("preserve-current"),
+    recordRaw: z.string(),
+  })
+  .strict();
+type PreserveCurrentOptions = {
+  root: string;
+  owner: NativeGitOwner;
+  fingerprint: string;
+  expectedCurrent: NativeGitState;
+  capture(): Promise<NativeGitState>;
+};
 const archiveSchema = z.discriminatedUnion("schemaVersion", [
   legacyArchiveSchema,
   retirementReceiptSchema,
+  switchArchiveSchema,
 ]);
 class PrivateFileEncodingError extends Error {}
 type PinnedFile = { raw: string; identity: string; preparedTwin?: string };
@@ -296,9 +315,7 @@ interface Options {
   now?: () => number;
 }
 const blocked = () =>
-  Error(
-    gitMessage("gitHost.theGitJournalNeedsReviewTheOperationIsIncomplete"),
-  );
+  Error(gitMessage("gitHost.theGitJournalNeedsReviewTheOperationIsIncomplete"));
 /** Only host preflight code may issue this after every started probe has settled.
  * It never stands for a failed/unknown worktree-mutating Git command. */
 export class NativeGitPreflightRejection extends Error {}
@@ -773,13 +790,13 @@ export class NativeGitJournal {
       await handle.close();
     }
   }
-  private discardRetirementPath(
+  private retirementPath(
     binding: Binding,
     record: PinnedFile & { value: RecordValue },
   ) {
     return (
       this.recordPath(binding) +
-      `.discard-recovery-${record.value.id}-${digest(JSON.stringify([record.raw, record.identity]))}.json`
+      `.${record.value.operation}-recovery-${record.value.id}-${digest(JSON.stringify([record.raw, record.identity]))}.json`
     );
   }
   private discardSelection(record: RecordValue, intentDetails: string) {
@@ -804,7 +821,7 @@ export class NativeGitJournal {
       throw blocked();
     return selected;
   }
-  private assertDiscardCurrent(
+  private assertRecoveryCurrent(
     record: RecordValue,
     current: NativeGitState,
     mode: NativeGitDiscardRecoveryMode,
@@ -825,7 +842,11 @@ export class NativeGitJournal {
     // Their revision is checked as CURRENT, never adopted as successful old-operation
     // verification. This operation itself does not touch any Git/user bytes.
   }
-  private async discardEvidence(root: string, owner: NativeGitOwner) {
+  private async recoveryEvidence(
+    root: string,
+    owner: NativeGitOwner,
+    operation: "discard" | "switch",
+  ) {
     const binding = { root, owner, ...(await nativeGitPhysicalIdentity(root)) };
     let directoryIdentity: string;
     try {
@@ -850,8 +871,28 @@ export class NativeGitJournal {
       !pending
     )
       return null;
+    // A settled switch can be acknowledged only through its distinct route.
+    // Read-only probing a different operation falls back to its normal handler.
+    if (operation === "switch" && value.operation !== "switch") return null;
     if (
-      value.operation !== "discard" ||
+      operation === "switch" &&
+      (value.state !== "uncertain" ||
+        value.result?.exitCode !== 0 ||
+        value.result.signal !== null ||
+        value.result.recovery !== "retained" ||
+        value.result.recoveryPath !== this.recordPath(binding) ||
+        value.result.verifiedUnrelatedData ||
+        value.result.conflicts.length ||
+        value.result.beforeHead !== value.recovery?.head ||
+        !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.result.afterHead ?? "") ||
+        value.diagnostic?.stage !== "verify" ||
+        value.attemptFingerprint !== value.intentFingerprint ||
+        value.checkpoint ||
+        value.resolvedModes)
+    )
+      throw blocked();
+    if (
+      value.operation !== operation ||
       !["uncertain", "completed", "rejected"].includes(value.state) ||
       !value.recovery ||
       !value.result ||
@@ -866,11 +907,7 @@ export class NativeGitJournal {
       // A durable receipt (or legacy archive) is the sole witness after an interrupted
       // pending-first retirement. A missing fence alone never grants authority.
       const witness = (
-        await this.discardRetirementWitnesses(
-          binding,
-          record,
-          directoryIdentity,
-        )
+        await this.retirementWitnesses(binding, record, directoryIdentity)
       )[0];
       if (!witness) throw blocked();
       proof = {
@@ -901,7 +938,7 @@ export class NativeGitJournal {
     root: string,
     owner: NativeGitOwner,
   ): Promise<NativeGitDiscardRecovery | null> {
-    const found = await this.discardEvidence(root, owner);
+    const found = await this.recoveryEvidence(root, owner, "discard");
     if (!found) return null;
     const r = found.record.value;
     return {
@@ -915,6 +952,19 @@ export class NativeGitJournal {
       state: z.enum(["uncertain", "completed", "rejected"]).parse(r.state),
       result: r.result!,
       ...(r.diagnostic ? { diagnostic: r.diagnostic } : {}),
+    };
+  }
+  /** Inspection grants no permission; no process is replayed or declared successful. */
+  async readSettledSwitchRecovery(root: string, owner: NativeGitOwner) {
+    const found = await this.recoveryEvidence(root, owner, "switch");
+    if (!found) return null;
+    await assertNoNativeGitLocks(root);
+    await this.assertNoRecoveryControls(root);
+    return {
+      operation: "switch" as const,
+      fingerprint: found.fingerprint,
+      snapshot: found.record.value.recovery!,
+      id: found.record.value.id,
     };
   }
   private async syncStorage() {
@@ -967,7 +1017,7 @@ export class NativeGitJournal {
   /** Only published .json names are witnesses. A failed private .prepared file
    * is retained but grants no authority. Legacy incomplete canonical JSON is also
    * retained; a fresh explicit acknowledgement may publish a complete alternate. */
-  private async discardRetirementWitnesses(
+  private async retirementWitnesses(
     binding: Binding,
     record: PinnedFile & { value: RecordValue },
     directoryIdentity: string,
@@ -975,7 +1025,7 @@ export class NativeGitJournal {
   ) {
     if ((await this.storage(binding, false)) !== directoryIdentity)
       throw blocked();
-    const base = path.basename(this.discardRetirementPath(binding, record));
+    const base = path.basename(this.retirementPath(binding, record));
     const entries = await fs.readdir(this.options.directory);
     if (entries.length > 16384) throw blocked();
     const names = entries
@@ -1019,9 +1069,11 @@ export class NativeGitJournal {
         };
         pendingSchema.parse(JSON.parse(proof.raw));
         if (
-          (archive.schemaVersion === 1
-            ? archive.recordRaw !== record.raw
-            : archive.recordHash !== digest(record.raw)) ||
+          (archive.schemaVersion === 3) !==
+            (record.value.operation === "switch") ||
+          (archive.schemaVersion === 2
+            ? archive.recordHash !== digest(record.raw)
+            : archive.recordRaw !== record.raw) ||
           archive.recordIdentity !== record.identity ||
           archive.directoryIdentity !== directoryIdentity ||
           discardFingerprint(record, proof, directoryIdentity) !==
@@ -1032,7 +1084,7 @@ export class NativeGitJournal {
           continue;
         if (archive.schemaVersion === 1) {
           this.discardSelection(record.value, archive.intentDetails);
-          this.assertDiscardCurrent(
+          this.assertRecoveryCurrent(
             record.value,
             validateNativeGitState(archive.current),
             archive.mode,
@@ -1147,7 +1199,7 @@ export class NativeGitJournal {
     );
     return receiptPath;
   }
-  private async assertNoDiscardControls(root: string) {
+  private async assertNoRecoveryControls(root: string) {
     for (const name of [
       "MERGE_HEAD",
       "CHERRY_PICK_HEAD",
@@ -1172,19 +1224,44 @@ export class NativeGitJournal {
    * a temporary content-free crash receipt never repeats Git or installs
    * old bytes in the worktree/index. Portable Node retains the same-user hostile
    * unlink race boundary documented by owned-lock. */
-  async retireDiscardRecovery(options: {
-    root: string;
-    owner: NativeGitOwner;
-    fingerprint: string;
-    expectedCurrent: NativeGitState;
-    intentDetails: string;
-    mode: NativeGitDiscardRecoveryMode;
-    capture(): Promise<NativeGitState>;
-  }): Promise<void> {
-    hash.parse(options.fingerprint);
+  async retireDiscardRecovery(
+    options: PreserveCurrentOptions & {
+      intentDetails: string;
+      mode: NativeGitDiscardRecoveryMode;
+    },
+  ): Promise<void> {
     discardRecoveryModeSchema.parse(options.mode);
+    return this.retireRecovery({ ...options, operation: "discard" });
+  }
+  /** The outer host must consume fresh, one-use consent for this exact current
+   * state. Archive the original evidence indefinitely; never rerun the switch. */
+  async preserveSettledSwitchRecovery(
+    options: PreserveCurrentOptions,
+  ): Promise<void> {
+    return this.retireRecovery({
+      ...options,
+      operation: "switch",
+      mode: "preserve-current",
+    });
+  }
+  private async retireRecovery(
+    options: PreserveCurrentOptions &
+      (
+        | {
+            operation: "discard";
+            intentDetails: string;
+            mode: NativeGitDiscardRecoveryMode;
+          }
+        | { operation: "switch"; mode: "preserve-current" }
+      ),
+  ) {
+    hash.parse(options.fingerprint);
     const expected = validateNativeGitState(options.expectedCurrent);
-    const initial = await this.discardEvidence(options.root, options.owner);
+    const initial = await this.recoveryEvidence(
+      options.root,
+      options.owner,
+      options.operation,
+    );
     if (
       !initial ||
       initial.fingerprint !== options.fingerprint ||
@@ -1199,23 +1276,36 @@ export class NativeGitJournal {
     let released = false,
       removedRecord = false;
     try {
-      const found = await this.discardEvidence(options.root, options.owner);
+      const found = await this.recoveryEvidence(
+        options.root,
+        options.owner,
+        options.operation,
+      );
       if (
         !found ||
         found.fingerprint !== options.fingerprint ||
         found.directoryIdentity !== initial.directoryIdentity
       )
         throw blocked();
-      this.discardSelection(found.record.value, options.intentDetails);
+      if (options.operation === "discard")
+        this.discardSelection(found.record.value, options.intentDetails);
       await assertNoNativeGitLocks(options.root);
-      await this.assertNoDiscardControls(options.root);
+      await this.assertNoRecoveryControls(options.root);
       const current = validateNativeGitState(await options.capture());
       assertNativeGitState(expected, current);
-      this.assertDiscardCurrent(found.record.value, current, options.mode);
+      this.assertRecoveryCurrent(found.record.value, current, options.mode);
       const raw = JSON.stringify({
-        schemaVersion: 2,
-        kind: "discard-retirement",
-        recordHash: digest(found.record.raw),
+        ...(options.operation === "switch"
+          ? {
+              schemaVersion: 3,
+              kind: "switch-recovery-archive",
+              recordRaw: found.record.raw,
+            }
+          : {
+              schemaVersion: 2,
+              kind: "discard-retirement",
+              recordHash: digest(found.record.raw),
+            }),
         recordIdentity: found.record.identity,
         pendingRaw: found.pending.raw,
         pendingIdentity: found.pending.identity,
@@ -1225,8 +1315,12 @@ export class NativeGitJournal {
         mode: options.mode,
         currentRevision: current.revision,
       });
-      if (Buffer.byteLength(raw) > 8192) throw blocked();
-      const witnesses = await this.discardRetirementWitnesses(
+      if (
+        Buffer.byteLength(raw) >
+        (options.operation === "switch" ? MAX_RECORD * 2 + 65536 : 8192)
+      )
+        throw blocked();
+      const witnesses = await this.retirementWitnesses(
         found.binding,
         found.record,
         found.directoryIdentity,
@@ -1242,16 +1336,20 @@ export class NativeGitJournal {
         );
       } else {
         await this.publishRetirementReceipt(
-          this.discardRetirementPath(found.binding, found.record),
+          this.retirementPath(found.binding, found.record),
           raw,
           found.binding,
           found.directoryIdentity,
         );
       }
       // Recheck evidence and current state after durable receipt publication and
-      // before each journal unlink. No old/current content is copied into it.
+      // before each journal unlink. Switch archives must survive each step.
       const revalidate = async () => {
-        const actual = await this.discardEvidence(options.root, options.owner);
+        const actual = await this.recoveryEvidence(
+          options.root,
+          options.owner,
+          options.operation,
+        );
         if (
           !actual ||
           actual.fingerprint !== found.fingerprint ||
@@ -1259,8 +1357,22 @@ export class NativeGitJournal {
         )
           throw blocked();
         await assertNoNativeGitLocks(options.root);
-        await this.assertNoDiscardControls(options.root);
+        await this.assertNoRecoveryControls(options.root);
         assertNativeGitState(expected, await options.capture());
+        if (options.operation === "switch") {
+          const witnesses = await this.retirementWitnesses(
+            actual.binding,
+            actual.record,
+            actual.directoryIdentity,
+            actual.pending,
+          );
+          if (
+            !witnesses.some(
+              (w) => w.archive.schemaVersion === 3 && w.file.raw === raw,
+            )
+          )
+            throw blocked();
+        }
       };
       await revalidate();
       if (found.pendingPresent) {
@@ -1286,12 +1398,20 @@ export class NativeGitJournal {
         throw blocked();
       // Only new, exact-match receipts are disposable. Historical v1 archives
       // may contain the sole copy of user edits and are never blindly removed.
-      const receipts = await this.discardRetirementWitnesses(
+      const receipts = await this.retirementWitnesses(
         found.binding,
         found.record,
         found.directoryIdentity,
         found.pending,
       );
+      if (
+        options.operation === "switch" &&
+        !receipts.some(
+          (entry) =>
+            entry.archive.schemaVersion === 3 && entry.file.raw === raw,
+        )
+      )
+        throw blocked();
       for (const receipt of receipts) {
         if (receipt.archive.schemaVersion !== 2) continue;
         await this.finishReceiptPublication(

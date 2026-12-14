@@ -1,4 +1,5 @@
 {
+  "processes": "Процессы",
   "starting": "Запускается",
   "running": "Работает",
   "processFinished": "Процесс завершён",

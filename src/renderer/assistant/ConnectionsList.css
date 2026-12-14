@@ -1,0 +1,144 @@
+.assistant-settings .assistant-connection-list:has(.assistant-connection-item) {
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  container-type: inline-size;
+}
+.assistant-connection-item {
+  position: relative;
+  min-width: 0;
+}
+.assistant-connection-item + .assistant-connection-item {
+  border-top: 1px solid var(--line);
+}
+.assistant-connection-item-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+  padding-inline-end: 8px;
+}
+.assistant-connection-item-edit {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  grid-template-columns: 32px minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+  padding: 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  text-align: start;
+}
+.assistant-connection-item-edit:hover:enabled {
+  background: var(--surface);
+}
+.assistant-connection-item-edit:focus-visible {
+  outline-offset: -2px;
+}
+.assistant-connection-agent-mark {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--muted);
+}
+.assistant-connection-identity,
+.assistant-connection-source {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.assistant-connection-identity strong {
+  font-size: 14px;
+  font-weight: 550;
+}
+.assistant-connection-source small,
+.assistant-connection-identity small {
+  font-size: 12px;
+}
+.assistant-connection-commands {
+  position: relative;
+}
+button.assistant-connection-more {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  border-color: transparent;
+}
+.assistant-connection-menu {
+  position: absolute;
+  inset-inline-end: 0;
+  top: 100%;
+  z-index: 4;
+  display: grid;
+  padding: 4px;
+  width: max-content;
+  min-width: 160px;
+  max-width: min(240px, 72cqw);
+  color: var(--overlay-fg);
+  background: var(--overlay-bg);
+  border: 1px solid var(--overlay-line);
+  border-radius: 8px;
+  box-shadow: var(--menu-shadow);
+}
+.assistant-connection-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  padding: 8px 10px;
+}
+.assistant-connection-menu button svg {
+  flex: none;
+}
+.assistant-connection-menu button:last-child {
+  color: var(--feedback-error-fg);
+}
+.assistant-connection-receipt {
+  padding: 0 12px 10px 56px;
+  overflow-wrap: anywhere;
+}
+.assistant-connection-remove-dialog {
+  width: min(430px, calc(100vw - 32px));
+}
+.assistant-connection-remove-dialog p {
+  overflow-wrap: anywhere;
+}
+.assistant-connection-remove-dialog .assistant-connection-actions {
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+@container (max-width:560px) {
+  .assistant-connection-item-edit {
+    grid-template-columns: 28px minmax(0, 1fr);
+    gap: 3px 10px;
+  }
+  .assistant-connection-agent-mark {
+    grid-row: 1 / span 2;
+    width: 28px;
+    height: 28px;
+  }
+  .assistant-connection-source {
+    grid-column: 2;
+    display: block;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .assistant-connection-source small:not(:empty)::before {
+    content: " · ";
+  }
+}

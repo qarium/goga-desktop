@@ -12,6 +12,7 @@ import {
   type DashboardViewport,
 } from "../shared/dashboard-viewport";
 import {
+  overviewContractDirectoriesSchema,
   overviewDirectorySchema,
   overviewPathSchema, overviewPageVersionSchema, overviewOffsetSchema, overviewPageAnchorSchema, overviewSearchQuerySchema, overviewSearchDirectionSchema,
   overviewTextSchema,
@@ -227,6 +228,8 @@ const launch = pipeline
     { error: () => t("native.noTopicInvalid") },
   );
 interface Dependencies {
+  skillLibrary?:import("../host/assistant/skill-library").AssistantSkillLibrary;
+  pickSkillDirectory?:()=>Promise<string|null>;
   importPrivateClaude?:()=>Promise<"installed"|"cancelled">;
   privateClaudeRuntime?: Pick<ReturnType<typeof import("../host/assistant/private-claude").createPrivateClaudeInstaller>, "status" | "install" | "cancel">;
   nativeClaudeAccount?: Pick<ReturnType<typeof import("../host/assistant/claude-native-accounts").createClaudeNativeAccounts>, "list" | "status" | "signIn" | "cancel" | "signOut">;
@@ -393,6 +396,15 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
     const parsed = claudeAccountArgs.parse(args);
     return d.nativeClaudeAccount?.signOut(...parsed) ?? claudeUnsupported;
   });
+  const skills=()=>{if(!d.skillLibrary)throw Error(t("assistantHost.unavailable"));return d.skillLibrary};
+  handle("assistant-skill-folders",(...args)=>{z.tuple([]).parse(args);return skills().list()});
+  let choosingSkills=false;
+  handle("assistant-pick-skill-folder",async(...args)=>{
+    z.tuple([]).parse(args);const library=skills();if(!d.pickSkillDirectory||choosingSkills)throw Error(t("assistantHost.busy"));
+    choosingSkills=true;try{const chosen=await d.pickSkillDirectory();return chosen===null?null:await library.pick(chosen)}finally{choosingSkills=false}
+  });
+  handle("assistant-add-skill-folder",(...args)=>{const [id,name]=z.tuple([z.uuid(),z.string().trim().min(1).max(96)]).parse(args);return skills().add(id,name)});
+  handle("assistant-remove-skill-folder",(...args)=>{const [id]=z.tuple([z.uuid()]).parse(args);return skills().remove(id)});
   handle("assistant-list-connections",()=>assistant().listConnections());
   handle("assistant-saved-connections-locked",()=>assistant().savedConnectionsLocked?.()??false);
   handle("assistant-unlock-saved-connections",()=>assistant().unlockSavedConnections?.()??[]);
@@ -1064,6 +1076,11 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
     const directoryPath = overviewDirectorySchema.parse(p);
     return readCall(input, () => d.service.listOverviewDirectory(input, directoryPath), directoryPath);
   });
+  handleRead("scanOverviewContracts", (scope, directories) => {
+    const input = scopeRefSchema.parse(scope);
+    const paths = overviewContractDirectoriesSchema.parse(directories);
+    return readCall(input, () => d.service.scanOverviewContracts(input, paths), paths[0]);
+  });
   handleRead("searchOverviewFiles", (scope, p, query) => {
     const input = scopeRefSchema.parse(scope);
     const directoryPath = overviewDirectorySchema.parse(p);
@@ -1158,6 +1175,27 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
     const document = documentTarget.parse(target);
     return readCall(input, () => d.service.readProjectDocument(input, document));
   });
+  // Validate all five inputs before resolving the working copy in Main. The
+  // renderer never supplies a filesystem path or executable for this feature.
+  const processSourceTarget=z.discriminatedUnion("kind",[
+    z.object({kind:z.literal("pipeline"),name:z.string().refine(isProjectPipelineName)}).strict(),
+    z.object({kind:z.literal("workflow"),name:z.string().refine(isProjectWorkflowName)}).strict(),
+    z.object({kind:z.literal("profile"),name:z.string().refine(isProjectProfileName)}).strict()
+  ]);
+  const origin=z.enum(["project","home"]);
+  handle("list-process-sources",scope=>d.service.listProcessSources(scopeRefSchema.parse(scope)));
+  handle("read-process-source",(scope,value)=>{
+    const source=z.object({kind:z.enum(["pipeline","workflow","profile"]),name:z.string(),origin}).strict().parse(value);
+    const target=processSourceTarget.parse({kind:source.kind,name:source.name});return d.service.readProcessSource(scopeRefSchema.parse(scope),{...target,origin:source.origin});
+  });
+  handle("preview-process",(scope,value)=>d.service.previewProcess(scopeRefSchema.parse(scope),z.object({
+    pipeline:z.string().refine(isProjectPipelineName),workflow:z.union([z.literal(""),z.string().refine(isProjectWorkflowName)]).nullable(),
+    profile:z.union([z.literal(""),z.string().refine(isProjectProfileName)]).nullable(),
+    drafts:z.object({pipeline:documentText.optional(),workflow:documentText.optional(),profile:documentText.optional()}).strict().optional(),
+    pipelineOrigin:origin.optional(),profileOrigin:origin.optional(),draftProfileName:z.string().refine(isProjectProfileName).optional(),
+    draftWorkflowName:z.string().refine(isProjectWorkflowName).optional()
+  }).strict().parse(value)));
+  handle("save-process-group",(scope,value)=>d.service.saveProcessGroup(scopeRefSchema.parse(scope),z.array(z.object({target:processSourceTarget,text:documentText,version:id}).strict()).nonempty().parse(value)));
   handle("save-project-document", (projectId, target, text, version) =>
     d.service.saveProjectDocument(
       scopeRefSchema.parse(projectId),

@@ -137,7 +137,7 @@ try {
   };
   console.log("Going to Settings");
   await click("button", "Settings");
-  await click(".settings-panel button", "Assistant connections");
+  await click("[data-settings-tabs] button", "Assistants");
   await click("button", "Add connection");
   await ui(
     'const s=document.querySelector(".assistant-settings select");Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,"value").set.call(s,"claude");s.dispatchEvent(new Event("change",{bubbles:true}));true',

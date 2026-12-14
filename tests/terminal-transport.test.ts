@@ -292,3 +292,26 @@ it("keeps the selected native view alive and visible across geometry updates", a
   f.transport.show(first.ref, { ...bounds, width: 600 });
   expect(f.views[0].hide).not.toHaveBeenCalled();
 });
+
+it("presents a dock tab with input enabled independently from focus or preview", async () => {
+  const f = fixture(), tab = await prepared(f);
+  tab.screen.bind(source());
+  const bounds = { x: 12, y: 540, width: 640, height: 220 };
+  f.transport.show(tab.ref, bounds, false);
+  expect(f.views[0].show).toHaveBeenLastCalledWith(tab.ref, bounds, true, false);
+  f.transport.preview(tab.ref, bounds);
+  expect(f.views[0].show).toHaveBeenLastCalledWith(tab.ref, bounds, false, false);
+  f.transport.show(tab.ref, bounds);
+  expect(f.views[0].show).toHaveBeenLastCalledWith(tab.ref, bounds, true, true);
+});
+
+it("passes the folded read intent to the already-bound screen without presenting it", async () => {
+  const f = fixture();
+  const a = await prepared(f);
+  a.screen.bind(source());
+  const view = f.views[0];
+  view.excerpt = vi.fn(async () => "retained output");
+  await expect(f.transport.excerpt(a.ref, true)).resolves.toBe("retained output");
+  expect(view.excerpt).toHaveBeenCalledExactlyOnceWith(a.ref, true);
+  expect(view.show).not.toHaveBeenCalled();
+});

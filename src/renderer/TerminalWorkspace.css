@@ -7,16 +7,20 @@
   position: relative;
   gap: 12px;
 }
+.terminal-workspace-output:not([hidden]),
+.terminal-workspace-output > .retained-view:not([hidden]),
+.terminal-workspace-output > .retained-view > .retained-content { display: contents; }
+.terminal-workspace-output[hidden] { display: none; }
 .terminal-heading {
   margin: 0 0 8px;
   font-size: 21px;
   font-weight: 550;
 }
 .terminal-tabs-row {
+  border-bottom: 1px solid var(--line, #26334a);
   display: flex;
   align-items: center;
   gap: 2px;
-  border-bottom: 1px solid var(--line, #26334a);
   min-width: 0;
 }
 .terminal-tabs {

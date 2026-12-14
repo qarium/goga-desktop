@@ -16,6 +16,16 @@
   --line: #26334b;
   --muted: #93a3ba;
   --teal: #20d4bf;
+  --text-field-focus-overlay: color-mix(in srgb, var(--text) 3.5%, transparent);
+  --text-field-focus-fill: linear-gradient(var(--text-field-focus-overlay), var(--text-field-focus-overlay));
+  --text-field-focus-outline: none;
+}
+@media (prefers-contrast: more) {
+  :root { --text-field-focus-overlay: color-mix(in srgb, var(--text) 16%, transparent); }
+}
+/* System high-contrast themes can remove background images entirely. */
+@media (forced-colors: active) {
+  :root { --text-field-focus-outline: 2px solid Highlight; }
 }
 * {
   box-sizing: border-box;
@@ -51,10 +61,76 @@ button:disabled:where(:not([data-project-save-guard], [data-post-save-refresh]))
 }
 button:focus-visible,
 input:focus-visible,
-select:focus-visible,
-textarea:focus-visible {
+select:focus-visible {
   outline: 2px solid var(--teal);
   outline-offset: 2px;
+}
+/* Tint the existing surface rather than changing its border (including error
+   borders). Compound fields paint the entire shell just once, not its buttons. */
+:root :is(textarea:where(:not([data-editor-surface])), input:where(:not([type]), [type=""], [type="text"], [type="search"],
+  [type="email"], [type="url"], [type="tel"], [type="password"], [type="number"])):focus,
+:root .text-field-shell:has(> input:focus) {
+  background-image: var(--text-field-focus-fill);
+  outline: var(--text-field-focus-outline);
+  outline-offset: 2px;
+}
+:root .text-field-shell > input:focus {
+  background-image: none;
+  outline: none;
+}
+/* Document editors use the caret and selection rather than a framed field. */
+:root [data-editor-surface] {
+  border: 0;
+  outline: none;
+}
+/* Keep the resize target wide without painting the whole hit area. */
+.panel-row-splitter {
+  position: relative;
+  height: 8px;
+  flex: none;
+  cursor: row-resize;
+  touch-action: none;
+}
+.panel-row-splitter::before,
+.panel-row-splitter::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+}
+.panel-row-splitter::before {
+  inset-inline: 0;
+  top: calc(50% - 1px);
+  height: 1px;
+  background: var(--line);
+}
+.panel-row-splitter::after {
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 36px;
+  height: 2px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--muted) 58%, var(--line));
+}
+.panel-row-splitter:is(:hover, :active, :focus-visible)::after {
+  background: var(--muted);
+}
+.panel-row-splitter:focus-visible {
+  outline: none;
+}
+.panel-row-splitter:focus-visible::after {
+  outline: 1px solid var(--text);
+  outline-offset: 1px;
+}
+@media (forced-colors: active) {
+  .panel-row-splitter::before, .panel-row-splitter::after {
+    forced-color-adjust: none;
+    background: GrayText;
+  }
+  .panel-row-splitter:is(:hover, :active, :focus-visible)::after {
+    background: Highlight;
+    outline-color: Highlight;
+  }
 }
 button.primary {
   background: var(--teal);
@@ -107,10 +183,25 @@ select {
   padding-right: 36px;
   min-width: 0;
   text-overflow: ellipsis;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='m1 1 5 5 5-5' fill='none' stroke='%2393a3ba' stroke-width='1.5'/%3E%3C/svg%3E");
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='m1 1 5 5 5-5' fill='none' stroke='%2393a3ba' stroke-width='1.5'/%3E%3C/svg%3E");
+  background-image: var(--select-chevron);
   background-repeat: no-repeat;
   background-position: right 12px center;
   background-size: 12px 8px;
+}
+/* Settings pickers follow the field focus treatment. Keep the native
+   chevron above the tint; searchable pickers draw their own icon in markup. */
+:where(.settings-panel, .project-settings-panel) :is(select, button[role="combobox"]):enabled:focus {
+  outline: var(--text-field-focus-outline);
+  outline-offset: 2px;
+}
+:where(.settings-panel, .project-settings-panel) select:enabled:focus {
+  background-image: var(--select-chevron), var(--text-field-focus-fill);
+  background-position: right 12px center, center;
+  background-size: 12px 8px, 100% 100%;
+}
+:where(.settings-panel, .project-settings-panel) button[role="combobox"]:enabled:focus {
+  background-image: var(--text-field-focus-fill);
 }
 select:disabled {
   color: #b5c2d4;

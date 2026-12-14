@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, expect, test, vi } from "vitest";
 import { AssistantHeader, AssistantIcon, AssistantProvider } from "../src/renderer/assistant/AssistantContext";
 import { AssistantContextBadge } from "../src/renderer/assistant/AssistantContextBadge";
+import { ProcessesHelp } from "../src/renderer/assistant/ProcessesHelp";
 import { FailureHelp } from "../src/renderer/assistant/FailureHelp";
 import { terminalAssistantSource } from "../src/renderer/assistant/terminal-source";
 import { setLocale, t } from "../src/shared/i18n";
@@ -69,6 +70,7 @@ function show(native: boolean, messages: AssistantChat["messages"] = [], retry?:
     return <AssistantProvider owner={app ? null : scope} label="Fixture" screen="overview" section={section} settings={() => {}}
         navigate={(_scope, admit) => admit()}>
       <AssistantHeader />
+      <ProcessesHelp owner={scope} />
       <FailureHelp owner={app ? null : scope} action="Operation" error={attached}
         {...(hasRef ? { diagnosticRef } : { diagnosticOperation: "file.read" })} />
       <button type="button" onClick={() => setSection("history")}>Switch section</button>
@@ -714,7 +716,12 @@ test("rejects a protected file at capture without removing existing badges or se
   expect(api.send).not.toHaveBeenCalled();
 });
 
-test("leaves Help in visual history after Send but not in the request or a reopened panel", async () => {
+test.each([
+  { button: "Open pipeline help", title: "How can I help with pipelines?",
+    copy: "pipelineCatalog", context: [catalogItem] },
+  { button: "Processes assistant", title: "How can I help with processes?",
+    copy: "processes", context: [catalogItem, {kind:"workflow-catalog"}, {kind:"profile-catalog"}] },
+] as const)("$button opens with temporary Help, never included in a request or a reopened panel", async ({button, title, copy, context}) => {
   const earlier: AssistantChat["messages"] = [
     { role: "user", text: "Earlier question" }, { role: "assistant", text: "Earlier answer" },
   ];
@@ -728,29 +735,32 @@ test("leaves Help in visual history after Send but not in the request or a reope
     api.open.mockResolvedValue(next);
     return next;
   });
-  fireEvent.click(screen.getByRole("button", { name: "Open pipeline help" }));
-  const catalog = t("assistantPlaces.pipelineCatalogTitle");
-  const initialHelp = await screen.findByRole("region", { name: catalog });
+  fireEvent.click(screen.getByRole("button", { name: button }));
+  const initialHelp = await screen.findByRole("region", { name: title });
   expect(within(initialHelp).getByRole("button", { name: t("assistant.clear") })).toBeDefined();
   const input = await screen.findByRole("textbox", { name: t("assistant.question") });
   fireEvent.change(input, { target: { value: question } });
   fireEvent.keyDown(input, { key: "Enter" });
 
   await screen.findByText("New answer");
-  const archived = screen.getByRole("region", { name: catalog });
+  const archived = screen.getByRole("region", { name: title });
   expect(within(archived).queryByRole("button", { name: t("assistant.clear") })).toBeNull();
   expect(screen.getByText("Earlier answer").compareDocumentPosition(archived) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(archived.compareDocumentPosition(screen.getByText(question, { exact: true })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(api.send).toHaveBeenCalledTimes(1);
   expect(api.send.mock.calls[0][2]).toEqual({
-    question, intent: "screen.help", locale: "en", attachments: [], nativeContext: [catalogItem],
+    question, intent: "screen.help", locale: "en", attachments: [], nativeContext: context,
   });
-  expect(JSON.stringify(api.saveComposer.mock.calls)).not.toContain(t("assistantPlaces.pipelineCatalogHelp"));
+  for (const text of [title, t(`assistantPlaces.${copy}Help`), t(`assistantPlaces.${copy}Example`)]) {
+    expect(within(archived).getByText(text)).toBeDefined();
+    expect(JSON.stringify(api.send.mock.calls)).not.toContain(text);
+    expect(JSON.stringify(api.saveComposer.mock.calls)).not.toContain(text);
+  }
 
   fireEvent.click(screen.getByRole("button", { name: t("assistant.close") }));
   fireEvent.click(screen.getByRole("button", { name: t("assistant.name") }));
   await screen.findByText("New answer");
-  expect(screen.queryByRole("region", { name: catalog })).toBeNull();
+  expect(screen.queryByRole("region", { name: title })).toBeNull();
   expect(screen.queryByText("Help", { exact: true })).toBeNull();
   expect(api.send).toHaveBeenCalledTimes(1);
 });
@@ -1579,4 +1589,94 @@ test("shows the interrupted outcome rather than an approval on reopening a conve
   expect(screen.queryByRole("button", { name: t("assistant.approveAction") })).toBeNull();
   expect(api.send).not.toHaveBeenCalled();
   expect(api.decide).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["succeeded", "notSaved", "OpenCode finished the reply. Desktop could not save the session for continuation."],
+  ["unconfirmed", "notSaved", "OpenCode did not confirm that the turn finished."],
+  ["failed", "notSaved", "OpenCode reported that the turn failed."],
+  ["interrupted", "notSaved", "OpenCode reported that the turn was interrupted."],
+  ["succeeded", "saved", "Reply complete · Session saved"],
+] as const)("shows the recorded OpenCode outcome %s / %s on opening the chat", async (execution, history, label) => {
+  const api = show(true, [userQuestion, {
+    role:"assistant", text:"Commit recorded.", toolActivity:completedActivity,
+    openCodeOutcome:{execution,history},
+    ...(history === "notSaved" && {nativeInterruption:"disconnected" as const,
+      nativeIssue:{kind:"worker" as const, modelPhase:"completed" as const, status:200,round:5}}),
+  }]);
+  fireEvent.click(screen.getByRole("button", {name:"Include selection"}));
+  const article = (await screen.findByText("Commit recorded.")).closest("article")!;
+  expect(within(article).getByText(label, {exact:false})).toBeDefined();
+  expect(within(article).getByText(/Tools · 1/)).toBeDefined();
+  expect(article.textContent).not.toContain("Desktop could not determine why");
+  if (execution !== "succeeded") expect(within(article).getByText("Session state was not saved.")).toBeDefined();
+  expect(api.retry).not.toHaveBeenCalled();
+  expect(api.send).not.toHaveBeenCalled();
+});
+
+test("a finished reply with a saved edit and a continuation failure is not an interrupted action", async () => {
+  const api = show(true, [userQuestion, {
+    role: "assistant", text: "The artifacts were renamed.", toolActivity: [
+      { id: 1, name: "patch", state: "completed" }, { id: 2, name: "Bash", state: "completed" },
+    ], openCodeOutcome: { execution: "succeeded", history: "notSaved" },
+    nativeInterruption: "disconnected", nativeIssue: { kind: "checkpoint", status: 200, round: 7 },
+  }]);
+  fireEvent.click(screen.getByRole("button", { name: "Include selection" }));
+  const row = within((await screen.findByText("The artifacts were renamed.")).closest("article")!);
+  expect(row.getByText(/could not save the session for continuation/i)).toBeDefined();
+  expect(row.getByText(/Tools · 2/)).toBeDefined();
+  expect(row.queryByText(/before the reply stopped|HTTP 200/i)).toBeNull();
+  expect(row.queryByRole("button", { name: "Use as draft" })).toBeNull();
+  expect(row.queryByRole("alert")).toBeNull();
+  expect(api.send).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["settle", "OpenCode did not confirm it was ready to save the session."],
+  ["capture", "Desktop could not prepare the session for saving."],
+  ["store", "Desktop could not write the session to storage."],
+] as const)("keeps a continuation failure at %s separate from the completed answer", async (continuationStage, diagnostic) => {
+  show(true, [userQuestion, {
+    role: "assistant", text: "Files renamed.", openCodeOutcome: { execution: "succeeded", history: "notSaved" },
+    nativeInterruption: "disconnected", nativeIssue: { kind: "checkpoint", continuationStage },
+  }]);
+  fireEvent.click(screen.getByRole("button", { name: "Include selection" }));
+  const row = within((await screen.findByText("Files renamed.")).closest("article")!);
+  expect(row.getByRole("status").textContent).toContain(diagnostic);
+});
+
+test.each([true,false])("Processes adds three independent project folders, not files or tool calls (stock %s)", async native => {
+  const api = show(native,[],undefined,native,true);
+  await act(async () => { fireEvent.click(screen.getByRole("button",{name:"Attach fixture terminal"})); });
+  const ask = screen.getByRole("button",{name:"Processes assistant"});
+  fireEvent.click(ask);
+  await screen.findByRole("button",{name:"Preview Profiles"});
+  fireEvent.click(ask);
+  await act(async()=>{});
+  for (const name of ["Pipelines","Workflows","Profiles"])
+    expect(screen.getAllByRole("button",{name:"Preview "+name})).toHaveLength(1);
+  const hint = screen.getByRole("region", {name:"How can I help with processes?"});
+  expect(screen.getAllByText("Help", {exact:true})).toHaveLength(1);
+  expect(within(hint).getByText(/pipeline.*workflow.*profile/i)).toBeDefined();
+  expect(screen.getByRole("button",{name:"Preview Fixture shell"})).toBeDefined();
+  fireEvent.click(screen.getByRole("button",{name:"Preview Profiles"}));
+  expect(screen.getByText(".goga/profiles/")).toBeDefined();
+  expect(screen.getByText("goga-profile-yaml")).toBeDefined();
+  fireEvent.click(screen.getByRole("button",{name:"Remove Workflows"}));
+  expect(api.send).not.toHaveBeenCalled();
+  const box = screen.getByRole("textbox",{name:t("assistant.question")});
+  fireEvent.change(box,{target:{value:"Describe the available processes"}});
+  fireEvent.keyDown(box,{key:"Enter"});
+  await waitFor(()=>expect(api.send).toHaveBeenCalledOnce());
+  const prompt = api.send.mock.calls[0][2];
+  expect(prompt.intent).toBe("screen.help");
+  expect(prompt.draftRef).toBeUndefined();
+  if (native) expect(prompt.nativeContext).toEqual([expect.objectContaining({kind:"terminal-output"}),{kind:"pipeline-catalog"},{kind:"profile-catalog"}]);
+  else {
+    const items=prompt.attachments.filter(item=>item.kind.endsWith("-catalog"));
+    expect(items.map(item=>[item.title,item.text])).toEqual([
+      [".goga/pipelines/",".goga/pipelines/"], [".goga/profiles/",".goga/profiles/"],
+    ]);
+    expect(prompt.attachments.some(item=>item.kind==="terminal")).toBe(true);
+  }
 });

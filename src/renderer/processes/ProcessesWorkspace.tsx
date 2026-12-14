@@ -1,0 +1,866 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import {
+  Copy,
+  FileCode2,
+  GitFork,
+  Layers3,
+  Plus,
+  RefreshCw,
+  Save,
+} from "lucide-react";
+import { t } from "../../shared/i18n";
+import type {
+  ProcessCatalog,
+  ProcessPreviewRequest,
+  ProcessPreviewResult,
+  ProcessSource,
+} from "../../shared/processes";
+import type { ScopeRef } from "../../shared/context";
+import type { Project } from "../../shared/types";
+import type { TopicContextRef } from "../../shared/worktrees";
+import { documentScopeId, type SettingsDocuments } from "../settings-documents";
+import { useLocale } from "../useLocale";
+import { useViewActive } from "../RetainedViews";
+import { contextRef } from "../topic-context";
+import { ProcessVariables } from "./ProcessesWorkspaceVariables";
+import { ProcessSchema } from "./ProcessSchema";
+import { ProcessPicker, fileChoices } from "./ProcessesWorkspacePicker";
+import { ProcessCreate, type CreateAction } from "./ProcessesWorkspaceCreate";
+import { ProcessesHelp } from "../assistant/ProcessesHelp";
+import { HintButton } from "../ActionHint";
+import { LoadingState } from "../LoadingBoundary";
+import { ProcessesYaml } from "./ProcessesWorkspaceYaml";
+import { useProcessDocument } from "./ProcessesWorkspaceSource";
+import {
+  forCreation,
+  kindLabel,
+  kinds,
+  localPath,
+  preferred,
+  sourceId,
+  sourceOf,
+  withDrafts,
+  workspaceSession,
+  type DocumentKind,
+  type Selection,
+} from "./ProcessesWorkspaceModel";
+import "./ProcessesWorkspace.css";
+
+interface Props {
+  project: Project;
+  owner?: TopicContextRef;
+  store: SettingsDocuments;
+  savedSettingsVersion?: string;
+  initialDocument?: { kind: DocumentKind; name?: string; requestId?: number };
+}
+const emptyCatalog: ProcessCatalog = {
+  pipelines: [],
+  workflows: [],
+  profiles: [],
+};
+const keyOf = (s: ProcessSource | undefined) => (s ? sourceId(s) : "");
+const err = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const fallback = (diagnostic: string): ProcessPreviewResult => ({
+  status: "error",
+  stages: [],
+  renderedWorkflow: null,
+  appliedWorkflow: null,
+  profileName: null,
+  profileSource: null,
+  diagnostic: { phase: "preview", message: diagnostic },
+  completeness: "static-no-hooks",
+});
+/** The subtree, all pending reads and selection memory are owned by one exact working copy. */
+export function ProcessesWorkspace(props: Props) {
+  const scope = props.owner ? contextRef(props.owner) : props.project.id;
+  return <Workspace key={documentScopeId(scope)} {...props} scope={scope} />;
+}
+function Workspace({
+  scope,
+  store,
+  initialDocument,
+  savedSettingsVersion,
+}: Props & { scope: ScopeRef }) {
+  useLocale();
+  const active = useViewActive(),
+    id = documentScopeId(scope),
+    session = workspaceSession(store, scope);
+  const [sel, setSel] = useState<Selection>(session.selection),
+    [attempt, retry] = useState(0),
+    [catalog, setCatalog] = useState<ProcessCatalog | null>(null),
+    [catalogBusy, setCatalogBusy] = useState(true),
+    [catError, setCatError] = useState(""),
+    [action, setAction] = useState<CreateAction | null>(null),
+    [warning, setWarning] = useState(""),
+    [focus, setFocus] = useState<{ kind: DocumentKind; seq: number }>();
+  const [pickerRequest, setPickerRequest] = useState<{
+    kind: DocumentKind;
+    seq: number;
+  }>();
+  const [yamlToolbarSlot, setYamlToolbarSlot] = useState<HTMLSpanElement | null>(null);
+  const [varsOpen, setVarsOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [rawPreview, setRawPreview] = useState<{
+    key: string;
+    pipeline: string;
+    value: ProcessPreviewResult;
+  } | null>(null);
+  const revision = useSyncExternalStore(store.subscribe, () =>
+    store.projectRevision(scope),
+  );
+  const pDrafts = useSyncExternalStore(
+    store.subscribe,
+    () => store.pipelineState(scope).drafts,
+  );
+  const wDrafts = useSyncExternalStore(
+    store.subscribe,
+    () => store.workflowState(scope).drafts,
+  );
+  const rDrafts = useSyncExternalStore(
+    store.subscribe,
+    () => store.projectProfileState(scope).drafts,
+  );
+  const files = useMemo(
+    () => ({
+      pipeline: withDrafts(
+        (catalog ?? emptyCatalog).pipelines,
+        pDrafts,
+        "pipeline",
+      ),
+      workflow: withDrafts(
+        (catalog ?? emptyCatalog).workflows,
+        wDrafts,
+        "workflow",
+      ),
+      profile: withDrafts(
+        (catalog ?? emptyCatalog).profiles,
+        rDrafts,
+        "profile",
+      ),
+    }),
+    [catalog, pDrafts, wDrafts, rDrafts],
+  );
+  const patch = useCallback(
+    (x: Partial<Selection>) =>
+      setSel((prev) => {
+        const next = { ...prev, ...x };
+        session.selection = next;
+        return next;
+      }),
+    [session],
+  );
+  useEffect(() => {
+    if (!active) return;
+    let live = true;
+    setCatalogBusy(true);
+    setCatError("");
+    window.goga
+      .listProcessSources(scope)
+      .then(
+        (data) => {
+          if (live) setCatalog(data);
+        },
+        (e) => {
+          if (live) setCatError(err(e));
+        },
+      )
+      .finally(() => {
+        if (live) setCatalogBusy(false);
+      });
+    return () => {
+      live = false;
+    };
+  }, [active, id, revision, attempt, savedSettingsVersion]);
+  const pipeline =
+    preferred(files.pipeline, sel.pipeline) ??
+    (sel.pipeline === undefined
+      ? (files.pipeline.find((f) => f.origin === "project") ??
+        files.pipeline[0])
+      : undefined);
+  const workflow =
+    sel.workflow === "@none"
+      ? undefined
+      : preferred(files.workflow, sel.workflow, pipeline?.name);
+  const autoProfile =
+    rawPreview?.pipeline === keyOf(pipeline)
+      ? rawPreview?.value.profileName
+      : null;
+  const profile = preferred(
+    files.profile,
+    sel.profile,
+    autoProfile ?? undefined,
+  );
+  const p = useProcessDocument(
+    "pipeline",
+    pipeline,
+    scope,
+    store,
+    active,
+    revision + attempt,
+  );
+  const w = useProcessDocument(
+    "workflow",
+    workflow,
+    scope,
+    store,
+    active,
+    revision + attempt,
+  );
+  const r = useProcessDocument(
+    "profile",
+    profile,
+    scope,
+    store,
+    active,
+    revision + attempt,
+  );
+  const autoWorkflow = preferred(files.workflow, undefined, pipeline?.name);
+  const extra =
+    autoWorkflow && autoWorkflow.name !== workflow?.name
+      ? autoWorkflow
+      : undefined;
+  const related = useProcessDocument(
+    "workflow",
+    extra,
+    scope,
+    store,
+    active,
+    revision + attempt,
+  );
+  const docs = { pipeline: p, workflow: w, profile: r };
+  const pickerGroup = useRef<HTMLDivElement>(null);
+  const returnToPicker = useRef<DocumentKind | null>(null);
+  useLayoutEffect(() => {
+    const kind = returnToPicker.current;
+    if (!kind) return;
+    returnToPicker.current = null;
+    pickerGroup.current?.querySelector<HTMLButtonElement>(
+      `.pw-picker-${kind} [role="combobox"]`,
+    )?.focus();
+  }, [sel]);
+  useEffect(() => {
+    if (!catalog || !initialDocument || !active) return;
+    const key = JSON.stringify(initialDocument);
+    if (session.lastDocumentRequest === key) return;
+    session.lastDocumentRequest = key;
+    const k = initialDocument.kind;
+    const name = initialDocument.name?.replace(/\.ya?ml$/i, "");
+    if (!name) {
+      setPickerRequest((prev) => ({ kind: k, seq: (prev?.seq ?? 0) + 1 }));
+      return;
+    }
+    const item = preferred(files[k], undefined, name);
+    if (!item) {
+      setWarning(t("processesWorkspace.sourceNotFound", { name }));
+      return;
+    }
+    const associated =
+      k === "workflow" ? preferred(files.pipeline, undefined, name) : undefined;
+    patch({
+      ...(associated && { pipeline: keyOf(associated) }),
+      [k]: keyOf(item),
+      mode: "yaml",
+    });
+    setFocus({ kind: k, seq: Date.now() });
+  }, [active, catalog, initialDocument, session, files, patch]);
+  // Profile discovery is returned by the engine, including environment defaults.
+  // Tag draft contents by the actual source name to avoid applying the previous
+  // profile's buffer while another workflow is resolving its own profile.
+  const req: ProcessPreviewRequest | null =
+    pipeline && p.value
+      ? {
+          pipeline: pipeline.name,
+          pipelineOrigin: pipeline.origin,
+          workflow:
+            sel.workflow === null || sel.workflow === "@none"
+              ? ""
+              : sel.workflow
+                ? (workflow?.name ?? "")
+                : null,
+          profile: sel.profile ? (profile?.name ?? null) : null,
+          profileOrigin: sel.profile ? profile?.origin : undefined,
+          draftWorkflowName: w.file?.name,
+          draftProfileName: r.file?.name,
+          drafts: {
+            pipeline: p.value.text,
+            ...(w.dirty && w.value ? { workflow: w.value.text } : {}),
+            ...(r.dirty && r.value ? { profile: r.value.text } : {}),
+          },
+        }
+      : null;
+  const reqKey = JSON.stringify([
+    id,
+    revision,
+    attempt,
+    req,
+    w.entry?.document?.version,
+    r.entry?.document?.version,
+  ]);
+  useEffect(() => {
+    if (!active || !req) return;
+    let live = true;
+    const token = setTimeout(() => {
+      window.goga.previewProcess(scope, req).then(
+        (value) => {
+          if (live)
+            setRawPreview({ key: reqKey, pipeline: keyOf(pipeline), value });
+        },
+        (e) => {
+          if (live)
+            setRawPreview({
+              key: reqKey,
+              pipeline: keyOf(pipeline),
+              value: fallback(err(e)),
+            });
+        },
+      );
+    }, 120);
+    return () => {
+      live = false;
+      clearTimeout(token);
+    };
+  }, [reqKey, active]);
+  const preview =
+      rawPreview?.pipeline === keyOf(pipeline) ? rawPreview?.value : null,
+    stale = !!preview && reqKey !== rawPreview?.key;
+  const infoError = warning || catError;
+  const openSource = (kind: DocumentKind) => {
+    patch({ mode: "yaml" });
+    setFocus({ kind, seq: (focus?.seq ?? 0) + 1 });
+  };
+  function closeSource(kind: DocumentKind) {
+    // Removing an automatic source also removes the basis for discovering its
+    // neighbours. Keep the other visible files open by their exact identity.
+    const next: Partial<Selection> = { [kind]: null, mode: "yaml" };
+    if (kind === "pipeline" && sel.workflow === undefined)
+      next.workflow = workflow ? sourceId(workflow) : null;
+    if (kind !== "profile" && sel.profile === undefined)
+      next.profile = profile ? sourceId(profile) : null;
+    returnToPicker.current = kind;
+    patch(next);
+  }
+  function select(kind: DocumentKind, value: string) {
+    setWarning("");
+    if (value === "@variables") {
+      setVarsOpen(true);
+      return;
+    }
+    if (kind === "pipeline") {
+      if (sel.pipeline === null) {
+        // Adding a column to an existing YAML arrangement is not switching
+        // from one pipeline to another: honour the remaining picker values.
+        patch({ pipeline: value });
+        return;
+      }
+      if (pipeline)
+        session.combinations.set(keyOf(pipeline), {
+          workflow: sel.workflow,
+          profile: sel.profile,
+        });
+      patch({
+        pipeline: value,
+        workflow: undefined,
+        profile: undefined,
+        ...session.combinations.get(value),
+      });
+      return;
+    }
+    patch({ [kind]: value === "@auto" ? undefined : value });
+  }
+  async function create(name: string, text: string) {
+    if (!action) return;
+    const k = action.kind,
+      c = forCreation(files[k]);
+    const start =
+      k === "profile"
+        ? store.createProjectProfile
+        : k === "workflow"
+          ? store.createWorkflow
+          : store.createPipeline;
+    start(scope, name, c);
+    const source = sourceOf(scope, k, name);
+    store.editProcess(source, text);
+    const selected = sourceId({
+      name,
+      kind: k,
+      origin: "project",
+      editable: true,
+      path: localPath(k, name),
+    });
+    patch({
+      [k]: selected,
+      mode: "yaml",
+      ...(k === "pipeline" ? { workflow: undefined, profile: undefined } : {}),
+    });
+    setFocus({ kind: k, seq: Date.now() });
+    // The user explicitly clicked Create. Write only the requested destination
+    // and use the store's missing-version CAS; keep the draft on a collision.
+    const ok = await store.save(source);
+    if (!ok) {
+      setWarning(store.get(source).error || t("processesWorkspace.notSaved"));
+    } else retry((n) => n + 1);
+  }
+  // A structural edit (including Undo) is valid only for the preview and
+  // working copy it was started from, not a view selected while IO is pending.
+  const editingGeneration = useRef(0);
+  useLayoutEffect(() => {
+    editingGeneration.current++;
+    return () => {
+      editingGeneration.current++;
+    };
+  }, [reqKey, active, sel.mode, extra?.name]);
+  async function editGroup(
+    edits: {
+      kind: DocumentKind;
+      name?: string;
+      before: string;
+      after: string;
+    }[],
+  ) {
+    if (stale || !active) throw Error(t("processesWorkspace.changed"));
+    const generation = editingGeneration.current;
+    const changes = edits.map((e) => {
+      const bound =
+        e.kind === "workflow" && e.name && e.name === extra?.name
+          ? related
+          : docs[e.kind];
+      if (
+        !bound.file ||
+        !bound.local ||
+        !bound.value ||
+        !bound.canEdit() ||
+        bound.conflict ||
+        bound.entry?.text !== e.before ||
+        store.get(bound.local).text !== e.before ||
+        (e.name && bound.file.name !== e.name)
+      )
+        throw Error(t("processesWorkspace.changed"));
+      return { bound, e, local: bound.local };
+    });
+    // Polling refreshes the display; it is not permission to undo over a
+    // newer file. Verify ALL baselines before changing even one buffer.
+    await Promise.all(
+      changes.map(async ({ bound, e }) => {
+        const name = bound.file!.name,
+          disk = await window.goga.readProcessSource(scope, {
+            kind: e.kind,
+            name,
+            origin: "project",
+          });
+        const before = bound.entry!.document;
+        if (
+          !before ||
+          disk.version !== before.version ||
+          disk.exists !== before.exists
+        ) {
+          retry((n) => n + 1);
+          throw Error(t("processesWorkspace.changed"));
+        }
+      }),
+    );
+    if (
+      generation !== editingGeneration.current ||
+      changes.some(
+        ({ local, bound }) =>
+          store.get(local) !== bound.entry || !bound.canEdit(),
+      )
+    )
+      throw Error(t("processesWorkspace.changed"));
+    for (const { local, e } of changes) store.editProcess(local, e.after);
+    if (changes.length > 1) {
+      store.linkProcessGroup(
+        scope,
+        changes.map((c) => ({ kind: c.e.kind, name: c.bound.file!.name })),
+      );
+    }
+  }
+
+  const groupedByDoc = Object.fromEntries(
+    kinds.map((k) => [
+      k,
+      docs[k].local ? store.processGroupTargets(docs[k].local!) : [],
+    ]),
+  ) as Record<DocumentKind, { kind: DocumentKind; name: string }[]>;
+  const readPending = useMemo(
+    () =>
+      store.processSaveReader(
+        scope,
+        kinds.flatMap((k) => (docs[k].local ? [docs[k].local!] : [])),
+      ),
+    [store, id, keyOf(pipeline), keyOf(workflow), keyOf(profile)],
+  );
+  const pending = useSyncExternalStore(store.subscribe, readPending);
+  const blocked = pending.find(
+    ({ target, entry, locked }) =>
+      entry.busy ||
+      entry.deletion ||
+      locked ||
+      files[target.kind].some(
+        (f) => f.origin === "project" && f.name === target.name && !f.editable,
+      ) ||
+      [...kinds.map((k) => docs[k]), related].some(
+        (d) =>
+          d.file?.origin === "project" &&
+          d.file.kind === target.kind &&
+          d.file.name === target.name &&
+          d.conflict,
+      ),
+  );
+  const canSave =
+    active &&
+    !!catalog &&
+    !catError &&
+    !saving &&
+    !blocked &&
+    pending.length > 0;
+  async function saveAll() {
+    if (!canSave || pending !== readPending()) return;
+    setSaving(true);
+    setWarning("");
+    try {
+      const ok = await store.saveProcessGroup(
+        scope,
+        pending.map(({ target, entry }) => ({
+          target,
+          text: entry.text,
+          version: entry.document!.version,
+        })),
+      );
+      if (!ok) {
+        const first = pending[0].target;
+        setWarning(
+          store.get(sourceOf(scope, first.kind, first.name)).error ||
+            t("processesWorkspace.notSaved"),
+        );
+        retry((n) => n + 1);
+      }
+    } catch (e) {
+      setWarning(err(e));
+    } finally {
+      setSaving(false);
+    }
+  }
+  const choice = (k: DocumentKind) => {
+    const source = docs[k].file,
+      defaultValue = k === "pipeline" ? "" : "@auto";
+    const placeholder = {
+      pipeline: "processesWorkspace.select",
+      workflow: "processesWorkspace.selectWorkflow",
+      profile: "processesWorkspace.selectProfile",
+    } as const;
+    const caption = sel[k] === null
+      ? t(placeholder[k])
+      : k === "workflow" && sel.workflow === "@none"
+        ? t("processesWorkspace.noWorkflow")
+        : source?.name ?? t(k === "pipeline" ? placeholder.pipeline : "processesWorkspace.auto");
+    const opts = fileChoices(files[k]);
+    if (k === "profile" && r.value && !r.value.readOnly)
+      opts.push({
+        value: "@variables",
+        primary: t("processesWorkspace.variables"),
+      });
+    if (k !== "pipeline") {
+      opts.unshift({ value: "@auto", primary: t("processesWorkspace.auto") });
+      if (k === "workflow")
+        opts.splice(1, 0, {
+          value: "@none",
+          primary: t("processesWorkspace.noWorkflow"),
+        });
+    }
+    return (
+      <ProcessPicker
+        key={k}
+        activate={pickerRequest?.kind === k ? pickerRequest.seq : undefined}
+        kind={k}
+        entries={opts}
+        detail={
+          source
+            ? k === "profile" &&
+              !sel.profile &&
+              !stale &&
+              preview?.profileActivation
+              ? t("processesWorkspace.profileFrom", {
+                  origin: t(
+                    source.origin === "project"
+                      ? "processesWorkspace.projectSource"
+                      : "processesWorkspace.librarySource",
+                  ),
+                  source: t(
+                    `processesWorkspace.activation.${preview.profileActivation}`,
+                  ),
+                })
+              : k === "workflow" && !sel.workflow
+                ? t("processesWorkspace.auto")
+                : t(
+                    source.origin === "project"
+                      ? "processesWorkspace.projectSource"
+                      : "processesWorkspace.librarySource",
+                  )
+            : undefined
+        }
+        value={sel[k] === null ? "" : sel[k] ?? (k === "pipeline" ? keyOf(source) : defaultValue)}
+        caption={caption}
+        onChoose={(v) => select(k, v)}
+        newItem={t("processesWorkspace.new", { kind: kindLabel(k) })}
+        onNew={() => setAction({ kind: k })}
+        disabled={catalogBusy && !catalog}
+      />
+    );
+  };
+  const showYaml =
+    sel.mode === "yaml" || (!pipeline && (!!workflow || !!profile));
+  const hasYamlDocuments = showYaml && kinds.some((k) => docs[k].file);
+  const refreshLabel = !showYaml && stale
+    ? t("processesWorkspace.updating")
+    : catalog && catalogBusy ? t("processesWorkspace.loading") : null;
+  const copyPipeline = pipeline?.origin === "home" ? (
+    <HintButton
+      type="button"
+      className="quiet pw-icon-action"
+      aria-label={t("processesWorkspace.copy")}
+      hint={t("processesWorkspace.copy")}
+      disabled={!p.value || !active}
+      onClick={() => setAction({ kind: "pipeline", initialName: pipeline.name, copyText: p.value?.text })}
+    >
+      <Copy size={15} aria-hidden="true" />
+    </HintButton>
+  ) : null;
+  const schemaSources = {
+    pipeline: p.value!,
+    workflow: w.value,
+    profile: r.value,
+  };
+  return (
+    <section
+      className="pw-workspace"
+      aria-label={t("processesWorkspace.title")}
+    >
+      <div className="pw-toolbar">
+        <div className="pw-picker-group" ref={pickerGroup}>{kinds.map(choice)}</div>
+        <div className="pw-toolbar-actions">
+          <div
+            className="pw-switch"
+            role="group"
+            aria-label={t("processesWorkspace.viewMode")}
+          >
+            <button
+              type="button"
+              aria-pressed={!showYaml}
+              onClick={() => patch({ mode: "schema" })}
+            >
+              <GitFork size={14} />
+              {t("processesWorkspace.schema")}
+            </button>
+            <button
+              type="button"
+              aria-pressed={showYaml}
+              onClick={() => patch({ mode: "yaml" })}
+            >
+              <FileCode2 size={14} />
+              {t("processesWorkspace.yaml")}
+            </button>
+          </div>
+          <HintButton
+            type="button"
+            className="pw-toolbar-icon pw-save"
+            aria-label={t("general.save")}
+            hint={blocked ? localPath(blocked.target.kind, blocked.target.name) : t("general.save")}
+            disabled={!canSave}
+            onClick={() => void saveAll()}
+          >
+            <Save size={16} aria-hidden />
+          </HintButton>
+          <span className="pw-yaml-toolbar-slot" ref={setYamlToolbarSlot} />
+          <ProcessesHelp owner={scope} disabled={!active} />
+          <HintButton
+            type="button"
+            className="pw-toolbar-icon pw-reload"
+            hint={t("project.refresh")}
+            aria-label={t("project.refresh")}
+            disabled={catalogBusy}
+            onClick={() => retry((n) => n + 1)}
+          >
+            {refreshLabel ? (
+              <span role="status" aria-label={refreshLabel} aria-busy="true">
+                <span className="loading-spinner" aria-hidden="true" />
+              </span>
+            ) : <RefreshCw size={16} aria-hidden />}
+          </HintButton>
+        </div>
+      </div>
+      {(pipeline?.origin === "home" || pending.length > 1) && (
+        <div className="pw-context">
+          {pipeline?.origin === "home" && (
+            <small>{t("processesWorkspace.externalPipeline")}</small>
+          )}
+          {pending.length > 1 && (
+            <small>
+              {t("processesWorkspace.groupFiles", {
+                files: pending
+                  .map(({target}) => localPath(target.kind, target.name))
+                  .join(", "),
+              })}
+            </small>
+          )}
+
+        </div>
+      )}
+      {infoError && (
+        <p role="alert" className="pw-message error">
+          {infoError}
+        </p>
+      )}
+      {!showYaml && kinds.some((k) => docs[k].error || docs[k].conflict) && (
+        <div className="pw-message">
+          {kinds
+            .filter((k) => docs[k].error || docs[k].conflict)
+            .map((k) => (
+              <button
+                key={k}
+                type="button"
+                className="text"
+                onClick={() => openSource(k)}
+              >
+                {kindLabel(k)}:{" "}
+                {docs[k].error || t("processesWorkspace.externalChange")}
+              </button>
+            ))}
+        </div>
+      )}
+      {hasYamlDocuments ? (
+        <ProcessesYaml
+          toolbarSlot={yamlToolbarSlot}
+          saveDisabled={!catalog || !!catError || saving}
+          copyPipeline={copyPipeline}
+          docs={docs}
+          session={session}
+          focus={focus}
+          onClose={closeSource}
+          edit={(k, v) => {
+            const s = docs[k].local;
+            if (s && docs[k].canEdit()) store.editProcess(s, v);
+          }}
+          store={store}
+          onChanged={(kind, name) => {
+            const selected = name
+              ? sourceId({
+                  kind,
+                  name,
+                  origin: "project",
+                  path: localPath(kind, name),
+                  editable: true,
+                })
+              : undefined;
+            patch({
+              [kind]: selected,
+              ...(kind === "pipeline"
+                ? {
+                    workflow: undefined,
+                    profile: undefined,
+                  }
+                : {}),
+            });
+            retry((n) => n + 1);
+          }}
+          groupedKinds={kinds.filter((k) => groupedByDoc[k].length > 1)}
+        />
+      ) : !catalog && catalogBusy ? (
+        <LoadingState label={t("processesWorkspace.loading")} />
+      ) : !catalog && catError ? null : !pipeline && kinds.some((k) => files[k].length) ? (
+        <p className="pw-message">{t("processesWorkspace.chooseDocument")}</p>
+      ) : !pipeline ? (
+        <div className="pw-message">
+          <Layers3 size={22} />
+          <p>{t("processesWorkspace.empty")}</p>
+          {!catalogBusy && !catError && (
+            <button
+              type="button"
+              onClick={() => setAction({ kind: "pipeline" })}
+            >
+              <Plus size={14} />
+              {t("processesWorkspace.new", { kind: kindLabel("pipeline") })}
+            </button>
+          )}
+        </div>
+      ) : !p.value && p.error ? null : !preview || !p.value ? (
+        <LoadingState label={t("processesWorkspace.loading")} />
+      ) : (
+        <>
+          {preview.status !== "ready" && (
+            <div className="pw-message" role="alert">
+              <strong>{t("processesWorkspace.noPreview")}</strong>{" "}
+              {preview.diagnostic && (
+                <span>
+                  {[
+                    preview.diagnostic.phase,
+                    preview.diagnostic.space,
+                    preview.diagnostic.line
+                      ? t("processesWorkspace.line", {
+                          line: preview.diagnostic.line,
+                        })
+                      : "",
+                    preview.diagnostic.message,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+              )}
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => openSource(w.value ? "workflow" : "pipeline")}
+              >
+                {t("processesWorkspace.openSource")}
+              </button>
+            </div>
+          )}
+          <ProcessSchema
+            key={keyOf(pipeline)}
+            diagramActions={copyPipeline}
+            preview={preview}
+            updating={stale}
+            sources={schemaSources}
+            relatedWorkflows={related.value ? [related.value] : []}
+            relatedPending={!!extra && !related.value}
+            onEdit={editGroup}
+            onSource={openSource}
+          />
+        </>
+      )}
+      {varsOpen && r.value && (
+        <ProcessVariables
+          key={keyOf(profile)}
+          source={r.value}
+          onClose={() => setVarsOpen(false)}
+          onApply={(before, after) => {
+            if (
+              !r.local ||
+              !r.canEdit() ||
+              r.conflict ||
+              store.get(r.local).text !== before
+            )
+              throw Error(t("processesWorkspace.changed"));
+            store.editProcess(r.local, after);
+          }}
+        />
+      )}
+      {action && (
+        <ProcessCreate
+          key={action.kind + action.initialName}
+          action={action}
+          files={files[action.kind]}
+          onCreate={create}
+          onClose={() => setAction(null)}
+        />
+      )}
+    </section>
+  );
+}

@@ -246,7 +246,9 @@ export function TooltipButton({
             position: "fixed",
             ...position,
             overflowY: "auto",
-            pointerEvents: "auto",
+            // Short icon labels can overlap a neighbouring control after the layout changes.
+            // Only interactive/scrollable help needs to receive the pointer itself.
+            pointerEvents: native && !overflowing && !description ? "none" : "auto",
           }}
         >
           <strong>{tooltipLabel}</strong>

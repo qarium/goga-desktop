@@ -10,6 +10,7 @@ import {
   rm,
   stat,
   readdir,
+  rename,
 } from "node:fs/promises";
 import * as files from "../src/host/project-overview-files";
 const roots: string[] = [];
@@ -32,6 +33,31 @@ it("lists dotfiles and folders lazily, not .git internals or symlink targets", a
   const d = await files.listOverviewDirectory(root, "");
   expect(d.entries.map((e) => e.path)).toEqual(["src", ".env", "outside"]);
   expect(d.entries.find((e) => e.path === "outside")?.kind).toBe("unsupported");
+});
+it("discovers only real contract artifacts, including unexpanded folders, without following links or truncating a wide directory", async () => {
+  const root = await setup();
+  for (const p of ["src/api/.usages/examples", "other/.usages", "lib", ".git", "unrelated"])
+    await mkdir(root + "/" + p, { recursive: true });
+  for (const p of ["src/api/CODEMANIFEST", "src/api/routes.py", "src/api/.usages/example.md",
+    "src/api/.usages/examples/call.swift", "lib/.usages", "CODEMANIFEST.bak", ".git/CODEMANIFEST", "unrelated/readme.md"])
+    await writeFile(root + "/" + p, p);
+  await symlink(root + "/src/api", root + "/linked");
+  // All matching names count, not just those on the ordinary tree's first 2048 rows.
+  for (let group = 0; group < 33; group++)
+    await Promise.all(Array.from({ length: 64 }, (_, i) => writeFile(root + "/unrelated/f" + (group * 64 + i), "")));
+  await writeFile(root + "/unrelated/CODEMANIFEST", "late");
+  const paths: string[] = [], queue = [""];
+  while (queue.length) {
+    const batch = await files.scanOverviewContracts(root, queue.splice(0, 32));
+    expect(batch.partial).toBe(false);
+    paths.push(...batch.entries.map(e => e.path));
+    queue.push(...batch.directories);
+  }
+  expect(paths.sort()).toEqual(["lib/.usages", "other/.usages", "src/api/.usages",
+    "src/api/.usages/example.md", "src/api/.usages/examples", "src/api/.usages/examples/call.swift",
+    "src/api/CODEMANIFEST", "unrelated/CODEMANIFEST"].sort());
+  for (const unsafe of [".git", "../escape", "linked"])
+    await expect(files.scanOverviewContracts(root, [unsafe])).rejects.toThrow();
 });
 it("roundtrips exact source bytes and executable mode without YAML validation or archives", async () => {
   const root = await setup();
@@ -318,4 +344,19 @@ it("never decodes corrupt binary data as a valid page, and invalidates old large
   await expect(files.searchOverviewFile(root, name, doc.version, "OK", 0, "forward")).rejects.toThrow();
   const fresh = await files.readOverviewPreview(root, name);
   expect((await files.readOverviewPage(root, name, fresh.version, size, "end")).text.endsWith("OK")).toBe(true);
+});
+
+
+it("reports a moved tree folder without hiding missing roots or unsafe paths", async () => {
+  const root = await setup();
+  await mkdir(root + "/old/child", {recursive: true});
+  await rename(root + "/old", root + "/moved");
+  expect(await files.listOverviewTreeDirectory(root, "old/child")).toEqual({
+    path: "old/child", entries: [], truncated: false, missing: true,
+  });
+  expect((await files.listOverviewTreeDirectory(root, "")).entries.map(e => e.path)).toEqual(["moved"]);
+  await expect(files.listOverviewDirectory(root, "old/child")).rejects.toMatchObject({code: "ENOENT"});
+  await expect(files.listOverviewTreeDirectory(root + "/nonexistent", "child")).rejects.toMatchObject({code: "ENOENT"});
+  await symlink(root + "/moved", root + "/link");
+  await expect(files.listOverviewTreeDirectory(root, "link/absent")).rejects.toThrow();
 });

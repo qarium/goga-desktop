@@ -40,6 +40,24 @@ import {
   assertEnvironmentValue,
 } from "../shared/environment-transport";
 
+function launchSettingsDraft({ value, doc, timeoutDraft, inputErrors }: RegistrySettingsDraft) {
+  // Blank input rows belong to the form, not to the persisted environment.
+  // A named variable may intentionally have an empty or whitespace-only value.
+  const toSave = value && {
+    ...value,
+    env: value.env.filter(({ key, value }) => key.trim() !== "" || value !== ""),
+  };
+  const savedTimeout = String(
+    doc?.value.startupTimeoutMinutes ?? DEFAULT_STARTUP_TIMEOUT_MINUTES,
+  );
+  const dirty = !!doc && (
+    timeoutDraft !== savedTimeout ||
+    JSON.stringify(toSave) !== JSON.stringify(doc.value) ||
+    Object.keys(inputErrors).length > 0
+  );
+  return { toSave, savedTimeout, dirty };
+}
+
 export function EnvironmentValueInput({
   value,
   secret,
@@ -236,16 +254,9 @@ export function ProjectSettings({
   const [profileSettled, setProfileSettled] = useState("");
   const alive = useRef(false);
   const inFlight = useRef(false);
-  const savedTimeout = String(
-    doc?.value.startupTimeoutMinutes ?? DEFAULT_STARTUP_TIMEOUT_MINUTES,
-  );
+  const { toSave, savedTimeout, dirty } = launchSettingsDraft(registryDraft);
   const timeoutValid =
     timeoutDraft.trim() !== "" && isStartupTimeoutMinutes(Number(timeoutDraft));
-  const dirty =
-    !!doc &&
-    (timeoutDraft !== savedTimeout ||
-      JSON.stringify(value) !== JSON.stringify(doc.value) ||
-      Object.keys(inputErrors).length > 0);
   const read = useReadScope(loadKey);
   useEffect(() => {
     alive.current = true;
@@ -257,18 +268,11 @@ export function ProjectSettings({
       (d) => {
         if (!current) return;
         documentStore.updateRegistryDraft(scope, (previous) => {
-          const saved = String(
-            previous.doc?.value.startupTimeoutMinutes ??
-              DEFAULT_STARTUP_TIMEOUT_MINUTES,
-          );
           const hasDraft =
             previous.doc &&
             (previous.doc.version !== readBaseVersion ||
               previous.saving ||
-              previous.timeoutDraft !== saved ||
-              JSON.stringify(previous.value) !==
-                JSON.stringify(previous.doc.value) ||
-              Object.keys(previous.inputErrors).length > 0);
+              launchSettingsDraft(previous).dirty);
           // Refresh catalog metadata, not the stale base version of a dirty draft.
           // Host registry CAS must still reject an overwrite after another scope saved.
           return hasDraft
@@ -333,7 +337,7 @@ export function ProjectSettings({
     };
   }, [scopeKey, catalogKey, !!doc, profileCatalogAttempt]);
   async function save() {
-    if (!doc || !value || saving || inFlight.current || registryDraft.conflict)
+    if (!doc || !toSave || saving || inFlight.current || registryDraft.conflict)
       return false;
     // A guarded save can originate from another section; show validation there.
     setTab("launch");
@@ -345,7 +349,7 @@ export function ProjectSettings({
       return false;
     }
     try {
-      assertEnvironmentTransport(value.env);
+      assertEnvironmentTransport(toSave.env);
     } catch (e) {
       setError(
         e instanceof Error ? e.message : msg("project.invalidEnvironmentVariables"),
@@ -365,8 +369,8 @@ export function ProjectSettings({
         scope,
         doc,
         timeoutDraft === savedTimeout
-          ? value
-          : { ...value, startupTimeoutMinutes: Number(timeoutDraft) },
+          ? toSave
+          : { ...toSave, startupTimeoutMinutes: Number(timeoutDraft) },
       );
       if (result.conflict) {
         documentStore.updateRegistryDraft(scope, (previous) => ({
@@ -465,13 +469,10 @@ export function ProjectSettings({
         tabs={[
           ["launch", msg("project.launch")],
           ["config", msg("project.configuration")],
-          ["workflows", msg("project.workflows")],
-          ["pipelines", msg("project.pipelines")],
           ["image", msg("project.image")],
           ["specifications", msg("project.usages")],
           ["history", msg("project.history")],
           ["tools", msg("project.tools")],
-          ["profiles", msg("project.profiles")],
         ]}
         current={tab}
         onChange={setTab}

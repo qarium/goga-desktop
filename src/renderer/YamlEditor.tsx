@@ -298,7 +298,8 @@ const theme = EditorView.theme(
       fontSize: "12px",
       height: "var(--settings-editor-height, auto)",
     },
-    "&.cm-focused": { outline: "2px solid #6da9ff", outlineOffset: "-2px" },
+    // Keep the canvas stable; override CodeMirror's default outer focus ring.
+    "&.cm-focused": { outline: "none" },
     ".cm-scroller": {
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
       lineHeight: "1.75",
@@ -353,6 +354,8 @@ export interface YamlEditorProps {
   onChange: (text: string) => void;
   readOnly?: boolean;
   largePreview?: boolean;
+  /** Keep the Processes pane selection when a source is reread from disk. */
+  preserveSelectionOnReload?: boolean;
   /** Synchronous local store admission; controlled value updates still pass. */
   canEdit?: () => boolean;
   plainText?: boolean;
@@ -374,6 +377,7 @@ export function YamlEditor({
   onChange,
   readOnly = false,
   largePreview = false,
+  preserveSelectionOnReload = false,
   canEdit,
   plainText = false,
   language = "yaml",
@@ -509,13 +513,18 @@ export function YamlEditor({
       }
       editor.dispatch({
         changes: { from: 0, to: editor.state.doc.length, insert: value },
+        selection: preserveSelectionOnReload
+          ? EditorSelection.create(editor.state.selection.ranges.map(({anchor, head}) =>
+              EditorSelection.range(Math.min(anchor, value.length), Math.min(head, value.length))),
+              editor.state.selection.mainIndex)
+          : undefined,
         annotations: [
           externalValue.of(true),
           Transaction.addToHistory.of(false),
         ],
       });
     }
-  }, [value, externalChange]);
+  }, [value, externalChange, preserveSelectionOnReload]);
 
   useEffect(() => {
     view.current?.dispatch({

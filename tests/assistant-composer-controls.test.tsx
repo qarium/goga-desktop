@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import React from "react";
+import React, { useRef, useState } from "react";
+import { SkillCommandInput } from "../src/renderer/assistant/SkillCommandInput";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
@@ -227,4 +228,36 @@ it("uses the Russian labels for the compact buttons and queue", () => {
   );
   expect(screen.getByRole("button", { name: "Отправить" })).toBeTruthy();
   expect(screen.getByText("В очереди · 1")).toBeTruthy();
+});
+
+
+const skills = [
+  {command:"/team:review",label:"review",folder:"Team"},
+  {command:"/юристы:ревью",label:"ревью",folder:"Юристы"},
+];
+function SkillInputFixture({fallback}: {fallback:(e: React.KeyboardEvent<HTMLTextAreaElement>) => void}) {
+  const ref=useRef<HTMLTextAreaElement>(null), [text,edit]=useState("");
+  return <SkillCommandInput inputRef={ref} chatKey="current" commands={skills} disabled={false} value={text} placeholder="" onEdit={edit} onKeyDown={fallback}/>;
+}
+it("filters qualified skills, supports Tab and click, and preserves indentation and ordinary input shortcuts", () => {
+  const fallback=vi.fn(); render(<SkillInputFixture fallback={fallback}/>);
+  const box=screen.getByRole<HTMLTextAreaElement>("textbox");fireEvent.focus(box);
+  const type=(value:string)=>fireEvent.change(box,{target:{value}});
+  type("  /ре");fireEvent.keyDown(box,{key:"Tab"});
+  expect(box.value).toBe("  /юристы:ревью ");expect(fallback).not.toHaveBeenCalled();
+  type("/team:re");const row=screen.getByRole("option");
+  expect(box.getAttribute("aria-activedescendant")).toBe(row.id);
+  fireEvent.mouseDown(row);fireEvent.click(row);expect(box.value).toBe("/team:review ");
+  type("/");fireEvent.keyDown(box,{key:"Escape"});expect(screen.queryByRole("listbox")).toBeNull();
+  fireEvent.keyDown(box,{key:"Enter"});expect(fallback).toHaveBeenCalledTimes(1);
+  for(const value of ["https://host/review","/tmp/review","./review","//review","See /review","/team:review details","    /rev","\t/rev","/missing","/rev\n"]) {
+    type(value);expect(screen.queryByRole("listbox")).toBeNull();
+  }
+  type("/rev");fireEvent.keyDown(box,{key:"Enter",shiftKey:true});
+  expect(box.value).toBe("/rev");expect(fallback).toHaveBeenCalledTimes(2);
+  fireEvent.compositionStart(box);expect(screen.queryByRole("listbox")).toBeNull();
+  fireEvent.keyDown(box,{key:"Enter"});expect(fallback).toHaveBeenCalledTimes(2);
+  fireEvent.compositionEnd(box);expect(screen.getByRole("listbox")).toBeTruthy();
+  fireEvent.keyDown(box,{key:"Enter",keyCode:229});
+  expect(box.value).toBe("/rev");expect(fallback).toHaveBeenCalledTimes(2);
 });

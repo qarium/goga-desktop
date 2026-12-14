@@ -60,14 +60,14 @@ async function observeShellJob(toolCallId, id) {
   runningJobIds.add(id);
   await emit({type:"backgroundStarted",sessionId:session.id,toolCallId,id});
   void (async () => {
-    let state = "unknown", exitCode, preview = {};
+    let state = "unknown", observedReason = "unknown", exitCode, preview = {};
     try {
       const info = await Effect.runPromise(job.service.wait(id), options(lifetime.signal));
       if (info.id !== id || info.metadata?.sessionID !== session.id) throw invalid();
       if (info.status === "exited" && Number.isSafeInteger(info.exit) && info.exit >= 0 && info.exit <= 255) {
-        exitCode = info.exit; state = exitCode === 0 ? "completed" : "failed";
-      } else if (info.status === "killed") state = "cancelled";
-      else if (info.status === "timeout") state = "failed";
+        exitCode = info.exit; observedReason="exited"; state = exitCode === 0 ? "completed" : "failed";
+      } else if (info.status === "killed") { observedReason="killed"; state = "cancelled"; }
+      else if (info.status === "timeout") { observedReason="timeout"; state = "failed"; }
       // Read only the finished native shell's bounded, already redacted
       // stream. A failure to obtain output is not a different exit status.
       if (config.projectShell && !config.applicationDiagnostics) {
@@ -78,6 +78,7 @@ async function observeShellJob(toolCallId, id) {
         }
       }
     } catch { /* An unobserved exit must never be reported as success. */ }
+    traceSdk("background_observed",{callId:toolCallId,jobId:id,reason:observedReason,...(exitCode!==undefined && {exitCode})});
     runningJobIds.delete(id);
     await emit({type:"backgroundResult",sessionId:session.id,id,state,...(exitCode !== undefined && {exitCode}),...preview});
   })().catch(fail);
@@ -316,26 +317,90 @@ function trustedBundledSkills(value) {
     hasKeys(dep,["id","when"]) && ids.has(dep.id) && dep.id !== entry.id && routingLine(dep.when)));
 }
 
-function bundledSkillPlugin(entries) {
+function trustedExternalSkills(entries, bundled) {
+  const ids=new Set((bundled ?? []).map(x=>x.id));
+  if(!Array.isArray(entries))return false;
+  return entries.every(e=>hasKeys(e,["id","description"]) && bytes(e.id,64) && bundledSkillId.test(e.id) &&
+    !ids.has(e.id) && ids.add(e.id) && typeof e.description==="string");
+}
+// A command is resolved from the actual Desktop catalog, not model output.
+function validSkillSelection(row) {
+  return row===undefined || config.direct && !config.applicationDiagnostics &&
+    hasKeys(row,["id","notLoaded"]) && bytes(row.notLoaded,4096) &&
+    [...(config.skills??[]),...(config.externalSkills??[])].some(s=>s.id===row.id);
+}
+function requiredSkill(t){return t?.skillQueue?.[0]}
+function applySteeredSkill(t,item){
+  if(item?.requestedSkill && !item.skillApplied){
+    item.skillApplied=true;
+    t.skillQueue.push(item.requestedSkill);
+  }
+}
+function bundledSkillPlugin(entries, external = []) {
+  const user=new Map(external.map(entry=>[entry.id,entry]));
+
   return {
     id: "goga.bundled-skills",
-    async setup({ skill }) {
+    async setup({ skill, tool }) {
       const registration = await skill.transform(editor => {
         // Only bytes delivered from Main's checked application seal can
         // enter this registry. Local files may never shadow these IDs.
         for (const entry of editor.list()) editor.remove(entry.id);
-        for (const entry of entries) editor.add({
+        for (const entry of entries ?? []) editor.add({
           id: entry.id, name: entry.id, description: entry.description, autoinvoke: true,
           path: `skill://${entry.id}/SKILL.md`,
           content: `Goga Desktop skill revision: ${entry.sha256}\n\n${entry.content}`,
         });
+        for(const entry of external)editor.add({id:entry.id,name:entry.id,description:entry.description,
+          autoinvoke:true,path:`skill://${entry.id}/SKILL.md`,content:""});
+
       });
-      return () => registration.dispose();
+      // Native Skill owns execution/permission, including rejection. It caches
+      // registry content, so publish only a locator there and resolve a successful
+      // result for the exact approved tool call, never when listing the catalog.
+      // Do not execute a different operation (including in Auto), a second
+      // call from the same model step, or another skill after a declined one.
+      // Normal prompts keep the stock tool catalog and policy.
+      const before=await tool.hook("execute.before", e=>{
+        if(e.sessionID!==session?.id)return;
+        const gate=requiredSkill(turn);
+        if(turn?.skillMessages.has(e.messageID) || gate && (gate.call || e.tool!=="skill" || e.input?.id!==gate.id))throw invalid();
+        if(gate){gate.call=join(e.messageID,e.id);turn.skillMessages.add(e.messageID)}
+      });
+      const userRegistration=await tool.hook("execute.after", e=>{
+        const id=e.input?.id;
+        if (e.tool!=="skill" || e.sessionID!==session?.id) return;
+        const key=join(e.messageID,e.id);
+        const gate=requiredSkill(turn), matched=gate && gate.id===id && gate.call===key;
+        if(matched && e.status!=="completed")gate.failed=true;
+        if(!user.has(id)){
+          if(matched && e.status==="completed")turn.skillQueue.shift();
+          return;
+        }
+        const approved=turn?.externalReads.get(key);
+        turn?.externalReads.delete(key);
+        if(e.status!=="completed")return;
+        if(!approved || approved.id!==id || turn.stopping || turn.abort.signal.aborted)throw invalid();
+        const content=externalSkillOutput(id,approved.text);
+        e.result.output={directory:`skill://${id}`,content};
+        e.result.content=[{type:"text",text:content}];
+        // The admitted instructions are complete, not a preview with a pointer
+        // into the disposable worker. Preserve the full authorized Skill result.
+        e.result.metadata={...e.result.metadata,truncated:false};
+        if(matched)turn.skillQueue.shift();
+      });
+      return async()=>{await userRegistration.dispose();await before.dispose();await registration.dispose()};
+
     },
   };
 }
 
-function directToolCatalog({ skills, questions, plan, exa, web, applicationDiagnostics }, shell, search) {
+function externalSkillOutput(id, text) {
+  // The stable locator marks a previously admitted result; it is not a claim
+  // that this revision is still on disk. A second invocation always reads again.
+  return `<skill_content name="${id}">\n# Skill: ${id}\n\nGoga Desktop skill revision: live:${id}\n\n${text}\n</skill_content>`;
+}
+function directToolCatalog({ skills, externalSkills, questions, plan, exa, web, applicationDiagnostics }, shell, search) {
   // Preserve the original OpenCode callbacks; remove unpublished default
   // server tools from discovery before a model request, not after inference.
   const allowed = new Set(applicationDiagnostics ? [] : [
@@ -346,7 +411,7 @@ function directToolCatalog({ skills, questions, plan, exa, web, applicationDiagn
     ...(questions ? ["question"] : []),
     ...(exa ? ["websearch"] : []),
     ...(web ? ["webfetch"] : []),
-    ...(skills?.length ? ["skill"] : []),
+    ...(skills?.length || externalSkills?.length ? ["skill"] : []),
   ]);
   return {
     id: "goga.direct-catalog",
@@ -401,6 +466,8 @@ Use only tools available in this request. For a concrete operation,
 call the appropriate tool and let Desktop handle any required
 Approve / Reject. Agreement on a design does not replace required tool approvals.
 Do not bypass a denial or replay completed actions from history.
+Do not add the assistant or model as a co-author of Git commits. Keep Git's
+configured author and any human co-authors explicitly supplied by the user.
 Verify results when possible. Say what was done and what remains
 unverified or blocked.`;
   const questionPolicy = questions
@@ -478,10 +545,28 @@ function interactionPolicy(input) {
     async setup({ session }) {
       const primary = await session.hook("context", (request) => {
         if (direct) omitRetiredInstructions(request);
-        const accepted = request.tools && Object.hasOwn(request.tools,"skill") ? input.skills : undefined;
+        const accepted = request.tools && Object.hasOwn(request.tools,"skill")
+          ? [...(input.skills ?? []),...(input.externalSkills ?? []).map(e=>({id:e.id,when:"User skill "+e.description,dependencies:[]}))]
+          : undefined;
         request.system.push(SystemPart.make(direct
           ? directInteractionInstructions({ ...input, skills: accepted })
           : instructions));
+        if (input.connectionInstructions) request.system.push(SystemPart.make(input.connectionInstructions));
+        // The event observer runs on a separate fiber. The primary context
+        // already contains the SDK-issued inbox message ID when delivered;
+        // use that evidence before the request, without guessing from text.
+        if(turn && request.sessionID===turn.sessionID)for(const message of request.messages){
+          if(message.role==="user")applySteeredSkill(turn,turn.steers.get(message.id));
+        }
+        const gate=requiredSkill(turn);
+        if(gate && request.sessionID===turn.sessionID) {
+          for(const name of Object.keys(request.tools))if(name!=="skill" || gate.failed)delete request.tools[name];
+          if(request.tools.skill){
+            request.tools.skill.input.properties.id.enum=[gate.id];
+            request.system.push(SystemPart.make("The user explicitly selected the native skill "+JSON.stringify(gate.id)+
+              ". Your first and only action in this step must be the skill tool with that exact id. Read its returned instructions before performing the requested task. Do not treat this request as approval."));
+          } else request.system.push(SystemPart.make("The requested skill was not loaded. Do not attempt the task without it."));
+        }
       }, { providerID: provider });
       const compaction = direct
         ? await session.hook("compaction", omitRetiredInstructions, { providerID: provider })
@@ -494,6 +579,17 @@ function interactionPolicy(input) {
   };
 }
 
+// Diagnostic-only, non-authoritative frames. Never send raw input, output,
+// errors or tool names supplied by a provider. The host validates these
+// metadata again and pseudonymizes all identifiers before persistence.
+function traceSdk(stage, fields) {
+  if (!config?.traceEvents || !session?.id) return;
+  try { Promise.resolve(emit({type:"traceObservation", sessionId:session.id, stage, ...fields})).catch(()=>{}); }
+  catch { /* Diagnostics cannot alter the tool result. */ }
+}
+function traceToolName(name) {
+  return ["shell","read","grep","glob","patch","edit","write","skill","webfetch","websearch","question"].includes(name) ? name : "other";
+}
 function emit(row) {
   const frame = JSON.stringify(row) + "\n";
   const largeModelPost = config?.direct && row.type === "fetch" && row.method === "POST" &&
@@ -529,7 +625,7 @@ function relative(name) {
   return bytes(name, 512) && name.length > 0 && !/[/\\]$|[\x00-\x1f\x7f*?\[\]{},\\]/u.test(name) &&
     name.split("/").every(e => e.length && e !== "." && e !== "..");
 }
-async function openOwnedFile(name, max) {
+async function openOwnedFile(name, max = Infinity) {
   if (await realpath(name) !== name) throw invalid();
   const fd = await open(name, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
@@ -547,6 +643,17 @@ const workerPath = /^\/private\/tmp\/goga-oc-sdk-turn-[A-Za-z0-9]{6}\/owned\/wor
 const maxDbBytes = 32 * 1024 * 1024;
 async function absent(file) {
   try { await lstat(file); throw invalid(); } catch (error) { if (error.code !== "ENOENT") throw error; }
+}
+// A live SQLite file keeps its high-water mark, including pages freed by
+// earlier tool results. Bound the pages VACUUM will copy, not the source
+// file's apparent length. The published image is independently size checked.
+function compactConversation(db, target) {
+  const read = key => db.query("PRAGMA " + key).get()?.[key];
+  const pages = read("page_count"), free = read("freelist_count"), size = read("page_size");
+  if (![pages, free, size].every(Number.isSafeInteger) || pages < 1 ||
+      free < 0 || free >= pages || size < 512 || size > 65_536 ||
+      (size & (size - 1)) !== 0 || pages - free > Math.floor(maxDbBytes / size)) throw invalid();
+  db.query("VACUUM INTO ?").run(target);
 }
 async function settledDatabase(file, id, expectedWorkspace, expectedModel, migrate = false) {
   await (await openOwnedFile(file, maxDbBytes)).close();
@@ -606,6 +713,7 @@ function toolConfig(input, shell, search) {
         rule("execute", "*", "deny"),
         rule("skill", "*", "deny"),
         ...(input.skills ?? []).map(entry => rule("skill",entry.id,inspection)),
+        ...(input.externalSkills ?? []).map(entry => rule("skill",entry.id,"ask")),
       ] : [rule("*", "*", "deny")]),
       ...(input.exa ? [rule("websearch", "*", "ask")] : []),
       ...(input.web ? [rule("webfetch", "*", "ask")] : []), ...(shell ? [rule("shell", "*", "ask")] : []),
@@ -613,7 +721,8 @@ function toolConfig(input, shell, search) {
       ...(allFiles && !input.plan ? [rule("edit", "*", "ask")] : []),
       ...(input.direct && input.plan ? [rule("edit", "*", "deny")] : []),
       ...(input.direct && input.plan && !input.planShell ? [rule("shell", "*", "deny")] : []),
-      ...(input.questions ? [rule("question", "*", inspection)] : []),
+      // The native form collects an answer; opening it is not a workspace operation.
+      ...(input.questions ? [rule("question", "*", "allow")] : []),
       ...(search ? [rule("glob", "*", inspection), rule("grep", "*", inspection)] : []),
       ...(input.plan ? [] : exact.map(name => rule("edit", name, "ask"))),
       ...exact.map(name => rule("read", name, "allow")),
@@ -622,7 +731,7 @@ function toolConfig(input, shell, search) {
       ...["provider.use", "tool.use", "plugin.use", "mcp.use", "skill.use", "integration.connect", "websearch.use"]
         .map(action => rule(action, "*", "deny")),
       rule("provider.use", provider, "allow"),
-      ...(input.skills ?? []).flatMap(entry => [
+      ...[...(input.skills ?? []),...(input.externalSkills ?? [])].flatMap(entry => [
         rule("skill.use",entry.id,"allow"), rule("tool.use","skill:"+entry.id,"allow"),
       ]),
       ...(input.exa ? [rule("tool.use", "websearch:*", "allow"), rule("websearch.use", "exa", "allow")] : []),
@@ -672,6 +781,7 @@ async function createDirectSdk({ plugins, ...options }, shell, skills, projectSh
     close,
     sessions: {
       ...methods(sdk.sessions, ["active", "get", "create", "move", "switchModel", "prompt", "interrupt"]),
+      message: methods(sdk.sessions.message, ["get"]),
       inbox: methods(sdk.sessions.inbox, ["list", "cancel"]),
       form: methods(sdk.sessions.form, ["list", "cancel"]),
     },
@@ -702,7 +812,8 @@ async function quiet(signal = lifetime.signal) {
     throw invalid();
 }
 async function start(input) {
-  if (started || !hasKeys(input, ["type", "model", "resumeSessionId", "selectedFile", "workspaceTools", "questions", "plan", "planShell", "pipelineInfo", "contextWindowTokens", "shell", "exa", "web", "direct", "auto", "skills", "projectShell", "applicationDiagnostics", "demo", "modelProtocol"]) ||
+  if (started || !hasKeys(input, ["type", "model", "executionOutcomes", "traceEvents", "resumeSessionId", "selectedFile", "workspaceTools", "questions", "plan", "planShell", "pipelineInfo", "contextWindowTokens", "shell", "exa", "web", "direct", "auto", "skills", "externalSkills", "projectShell", "applicationDiagnostics", "demo", "modelProtocol", "connectionInstructions"]) ||
+      (input.connectionInstructions !== undefined && (typeof input.connectionInstructions !== "string" || !input.connectionInstructions.trim())) ||
       (input.modelProtocol !== undefined && (input.modelProtocol !== "chat-completions" || input.direct !== true)) ||
       typeof input.model !== "string" || !(input.direct
         ? /^[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,180}$/ : /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/).test(input.model) ||
@@ -718,12 +829,13 @@ async function start(input) {
         input.contextWindowTokens < 8_192 || input.contextWindowTokens > 128_000)) ||
       (input.auto !== undefined && (!input.direct || input.plan || input.auto !== true)) ||
       (input.skills !== undefined && (!input.direct || !trustedBundledSkills(input.skills))) ||
+      (input.externalSkills !== undefined && (!input.direct || input.applicationDiagnostics || !trustedExternalSkills(input.externalSkills,input.skills))) ||
       (input.applicationDiagnostics !== undefined && (input.applicationDiagnostics !== true ||
         !input.direct || !input.plan || input.shell || input.exa || input.web ||
         input.questions || input.auto || input.projectShell || input.skills || input.selectedFile || input.workspaceTools)) ||
       (input.demo !== undefined && (!input.direct || !input.shell || input.plan || input.applicationDiagnostics || !validDemo(input.demo))) ||
       (input.projectShell !== undefined && (!input.direct || !input.shell || (input.plan && !input.planShell) || !validProjectShell(input.projectShell))) ||
-      [input.workspaceTools,input.questions,input.plan,input.direct].some(v => v !== undefined && v !== true)) throw invalid();
+      [input.workspaceTools,input.questions,input.plan,input.direct,input.executionOutcomes,input.traceEvents].some(v => v !== undefined && v !== true)) throw invalid();
   started = true;
   home = await localDirectory(process.env.HOME);
   workspace = await localDirectory(process.env.GOGA_OPEN_CODE_WORKSPACE, !input.direct);
@@ -759,7 +871,7 @@ async function start(input) {
     database: { path: database }, models: { fetch: false, snapshot: false },
     fs: { filewatcher: false, fff: false }, instructions: { claude: false },
     plugins: [interactionPolicy(input), ...(input.direct ? [directToolCatalog(input,shell,search)] : []),
-      ...(input.skills ? [bundledSkillPlugin(input.skills)] : []),
+      ...(input.skills || input.externalSkills ? [bundledSkillPlugin(input.skills,input.externalSkills)] : []),
       ...(!input.direct && input.workspaceTools ? [{
       id:"goga.workspace-eligible-tools",
       async setup({tool}) {
@@ -775,7 +887,7 @@ async function start(input) {
     config: { directory: home, project: false, claude: false, content: JSON.stringify(toolConfig(input, shell, search)) },
     log: { level: "fatal", emit() {} }, fetch: brokerFetch,
   };
-  sdk = input.direct ? await createDirectSdk(sdkOptions, shell, input.skills, input.projectShell, input.planShell, input.demo?.env)
+  sdk = input.direct ? await createDirectSdk(sdkOptions, shell, input.skills || input.externalSkills, input.projectShell, input.planShell, input.demo?.env)
     : await OpenCode.create(sdkOptions, shell ? { overrides: [noPersistentShell] } : undefined);
   session = input.resumeSessionId
     ? await sdk.sessions.get({ sessionID: input.resumeSessionId }, options(lifetime.signal))
@@ -810,7 +922,8 @@ async function start(input) {
 
 function allowedFetch(req) {
   if (!turn || turn.park || turn.stopping || turn.abort.signal.aborted || closing || failed) return false;
-  if (req.url === (config.modelProtocol === "chat-completions" ? chatModelURL : modelURL)) return req.method === "POST";
+  if (req.url === (config.modelProtocol === "chat-completions" ? chatModelURL : modelURL))
+    return !turn.modelEgressRetired && req.method === "POST";
   if (req.url === exaURL) return config.exa && req.method === "POST";
   if (!config.web || req.method !== "GET") return false;
   const url = new URL(req.url);
@@ -846,10 +959,20 @@ async function brokerFetch(input, init) {
     body = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size));
   }
   signal.throwIfAborted();
-  if (active !== turn || active.park || active.stopping || pendingFetch.size >= 4) throw invalid();
+  const model = req.method === "POST" && req.url === (config.modelProtocol === "chat-completions" ? chatModelURL : modelURL);
+  if (active !== turn || active.park || active.stopping || (model && active.modelEgressRetired) || pendingFetch.size >= 4) throw invalid();
+  if(model && body && requiredSkill(active) && !requiredSkill(active).failed){
+    const packet=JSON.parse(body);
+    // Auxiliary calls (e.g. auto-title) do not declare the stock tool.
+    if(Array.isArray(packet.tools) && packet.tools.length===1 &&
+       (packet.tools[0]?.function?.name ?? packet.tools[0]?.name)==="skill"){
+      packet.tool_choice="required";
+      body=JSON.stringify(packet);
+    }
+  }
   const id = "fetch_" + (++fetchSerial);
   return new Promise((resolve, reject) => {
-    const f = { active, signal, resolve, reject, bytes: 0, head: false };
+    const f = { active, model, signal, resolve, reject, bytes: 0, head: false };
     const stop = () => {
       if (!pendingFetch.delete(id)) return;
       signal.removeEventListener("abort", stop);
@@ -953,8 +1076,10 @@ function directPermission(row, { name, input }) {
 }
 async function qualified(row, tool) {
   if (!Array.isArray(row.resources) || !row.resources.length || !object(tool.input)) return;
-  if (config.direct && !config.plan && tool.name === row.action &&
-      ["read", "glob", "grep", "skill", "question"].includes(tool.name)) {
+  const external=config.externalSkills?.some(e=>e.id===tool.input?.id) && tool.name==="skill" && row.action==="skill";
+  if (external && (!hasKeys(tool.input,["id"]) || row.resources.length!==1 || row.resources[0]!==tool.input.id))return;
+  if (config.direct && (!config.plan || external) && tool.name === row.action &&
+      ["read", "glob", "grep", "skill"].includes(tool.name)) {
     const kind = tool.name === "read" ? "read" : ["glob","grep"].includes(tool.name) ? "search" : "other";
     return {kind, title:tool.name, rawInput:{stock:"inspect",name:tool.name,args:tool.input}};
   }
@@ -1075,6 +1200,7 @@ async function permission(t, data) {
   }
   if (t.pending.size >= 8 || tool.reviewed || !strictId(data.source.id)) throw invalid();
   tool.reviewed = true;
+  if (config.direct) bindReceiptId(t,tool,data.source.id);
   t.pending.set(data.id, { key, tool, prompt });
   await notice({ sessionUpdate: "tool_call", ...prompt, toolCallId: data.source.id, status: "pending" });
   await emit({ type: "permission", id: data.id, request: {
@@ -1086,6 +1212,8 @@ async function permission(t, data) {
   } });
 }
 function unavailableFeedback(tool, input) {
+  if(tool==="skill" && config.externalSkills?.some(e=>e.id===input?.id))
+    return "Desktop could not read this enabled skill. Check that its folder and SKILL.md are available.";
   if (config.direct && (tool === "shell" || ["patch", "edit", "write"].includes(tool))) {
     const message = tool === "shell" ? config.plan && !config.planShell
       ? "Protected Bash is not available for this Plan workspace."
@@ -1112,7 +1240,8 @@ function unavailableFeedback(tool, input) {
 }
 async function decision(row) {
   const t = turn;
-  if (!hasKeys(row, ["type", "id", "allow", "reason"]) || !strictId(row.id) || typeof row.allow !== "boolean" ||
+  if (!hasKeys(row, ["type", "id", "allow", "reason", "skillContent", "chunkedSkill"]) ||
+      (row.chunkedSkill!==undefined && (row.chunkedSkill!==true || row.skillContent!==undefined || !row.allow)) || !strictId(row.id) || typeof row.allow !== "boolean" ||
       (row.reason !== undefined && (row.reason !== "unavailable" || row.allow)))
     throw invalid();
   if (!t || t.stopping || t.park || !t.pending.has(row.id)) return;
@@ -1130,7 +1259,19 @@ async function decision(row) {
   if (declinePlan) t.declinedPlanCommands.add(planCommandKey(ballot.prompt.rawInput));
   else if (!row.allow && !corrected) t.rejected = true;
   const permitted = Boolean(renewed && JSON.stringify(renewed) === JSON.stringify(ballot.prompt));
-  if (permitted) ballot.tool.activated = true;
+  const requested=requiredSkill(t);
+  if(!permitted && requested && requested.call===ballot.key)requested.failed=true;
+  if (permitted) {
+    const id=ballot.tool.input?.id;
+    const external=ballot.tool.name==="skill" && config.externalSkills?.some(e=>e.id===id);
+    if(external){
+      const text=row.chunkedSkill ? ballot.skillParts?.join("") : row.skillContent;
+      if(typeof text!=="string" || Boolean(row.chunkedSkill)!==Boolean(ballot.skillParts))throw invalid();
+      t.externalReads.set(ballot.key,{id,text});
+    }
+    else if(row.skillContent!==undefined || row.chunkedSkill)throw invalid();
+    ballot.tool.activated=true;
+  }
   await sdk.permission.reply({ sessionID: session.id, requestID: row.id,
     decision: permitted ? "once" : "reject",
     // A bare Reject leaves this SDK session suspended and liable to automatic
@@ -1145,7 +1286,7 @@ async function decision(row) {
 
 function stockQuestion(t, form) {
   if (!config.questions || !formId(form.id) || t.park || t.rejected ||
-      t.pending.size || [...t.activeTools.values()].some(tool => tool.reviewed && tool.name !== "question") ||
+      t.pending.size || [...t.activeTools.values()].some(tool => tool.reviewed) ||
       !hasKeys(form, ["id","sessionID","title","metadata","fields"]) ||
       !hasKeys(form.metadata, ["kind","tool"]) || form.metadata.kind !== "question" ||
       !hasKeys(form.metadata.tool, ["messageID","id"]) ||
@@ -1262,6 +1403,137 @@ async function recordAnswerText(t, key, ended, value) {
   await notice({sessionUpdate:"agent_message_chunk", content:{type:"text", text:more}});
 }
 
+// Project both live and persisted native results through the same narrow host notices.
+async function finishTool(t, tool, type, d) {
+  if (tool.shadowed) return;
+  if (!t.stopping && d.executed === false && tool?.skillId) {
+    // The skill body belongs to the native agent loop, not the Desktop transcript.
+    await emit({ type: "skillActivity", sessionId: session.id, callId: d.id,
+      skillId: tool.skillId, state: type === "session.tool.success" ? "completed" : "failed" });
+  }
+  if (!t.stopping && tool && workspaceToolNames.has(tool.name)) {
+    if (tool.workspaceActivity && d.executed === false)
+      await emit({ type: "workspaceActivity", sessionId: session.id, callId: d.id,
+        name: tool.name, state: type === "session.tool.success" ? "completed" : "failed" });
+    else if (!tool.workspaceActivity && (!config.direct || config.plan))
+      await emit({ type: "workspaceRead", sessionId: session.id });
+  }
+  if (type === "session.tool.failed")
+    await reportUnavailablePatch(t, tool, d.id);
+  // Cancellation is a turn outcome, not an ACP tool status. Do not
+  // turn an interrupted, possibly unobserved operation into a receipt.
+  if (!tool?.reviewed || t.stopping) return;
+  if (config.direct && type === "session.tool.success" && tool.name === "shell" && d.metadata?.status === "running") {
+    if (!tool.activated) throw invalid();
+    await observeShellJob(d.id, d.metadata.shellID);
+    return;
+  }
+  const exit = d.metadata?.exit;
+  const failedStatus = type !== "session.tool.success" || (tool.name === "shell" && exit !== 0);
+  // The bound SDK event carries the same ID as the permission request.
+  await notice({ sessionUpdate: "tool_call_update", toolCallId: d.id,
+    status: failedStatus ? "failed" : "completed",
+    ...(tool.name === "shell" && Number.isInteger(exit) && exit >= 0 && exit <= 255
+      ? { rawOutput: { metadata: { exit }, ...(config.direct && config.projectShell && !config.applicationDiagnostics &&
+        type === "session.tool.success" ? projectShellPreview(d) : {}) } } : {}),
+  });
+}
+
+// The host journal keys by call ID, the SDK by (assistant message, call ID).
+// Keep the first displayed invocation as its sole owner. A duplicate ID in
+// a later model step still goes through stock tools and the normal approval gate.
+function bindReceiptId(t,tool,id) {
+  if (tool.shadowed===undefined) {
+    tool.shadowed=t.receiptIds.has(id) || t.receiptIds.size>=300;
+    if (!tool.shadowed) t.receiptIds.add(id);
+  }
+  return !tool.shadowed;
+}
+
+function rememberTool(t,key,tool,background) {
+  if (!t.closedTools || tool.shadowed || background || !(tool.activated || tool.workspaceActivity || tool.skillId) ||
+      t.closedTools.size>=300) return; // Host bounds: 100 approvals, 100 reads, 100 skills.
+  const {name,reviewed,activated,workspaceActivity,skillId}=tool;
+  t.closedTools.set(key,{name,reviewed,activated,workspaceActivity,skillId});
+}
+
+// These keys come only from the session's live tool stream after delivery of
+// this turn's unique inbox item. Never list old messages or infer a call by name.
+async function reconcileTools(t, missing=[], beforeForm=false) {
+  const observed=new Map(t.activeTools);
+  const requested=new Set(missing);
+  for (const [key,tool] of t.closedTools ?? [])
+    if (requested.has(JSON.parse(key)[1])) observed.set(key,tool);
+  const messages=new Map();
+  for (const [key,tool] of observed) {
+    if (tool.shadowed || !(tool.activated || (!beforeForm && (tool.workspaceActivity || tool.skillId)))) continue;
+    const [messageID,id]=JSON.parse(key);
+    if (!messages.has(messageID)) messages.set(messageID,new Map());
+    messages.get(messageID).set(id,{key,tool});
+  }
+  const unmatched=config.traceEvents ? new Set(requested) : undefined;
+  for(const calls of messages.values()) for(const id of calls.keys()) unmatched?.delete(id);
+  for(const callId of unmatched ?? []) traceSdk("history_reconcile",{callId,reason:"untracked"});
+  for (const [messageID,calls] of messages) {
+    const report=(callId,reason)=>traceSdk("history_reconcile",{callId,messageId:messageID,reason});
+    if (t.stopping || t.abort.signal.aborted) return;
+    let message;
+    t.historyRead=new AbortController();
+    try {
+      const signal=AbortSignal.any([t.historyRead.signal,t.abort.signal]);
+      message=await sdk.sessions.message.get({sessionID:session.id,messageID},options(signal));
+    }
+    catch { if(config.traceEvents) for(const id of calls.keys()) report(id,"read_error"); continue; } // Unavailable/compacted history is not a tool or execution failure.
+    finally { t.historyRead=undefined; }
+    if (message?.type!=="assistant" || message.id!==messageID || !Array.isArray(message.content)) {
+      if(config.traceEvents) for(const id of calls.keys()) report(id,"message_mismatch");
+      continue;
+    }
+    const parts=new Map();
+    for (const part of message.content) if (part?.type==="tool" && calls.has(part.id))
+      parts.set(part.id,parts.has(part.id) ? null : part); // An ambiguous ID is not evidence.
+    for (const [id,{key,tool}] of calls) {
+      if (t.stopping || t.abort.signal.aborted) return;
+      const part=parts.get(id), state=part?.state;
+      if (part?.name!==tool.name || part.executed!==false ||
+          (state?.status!=="completed" && state?.status!=="error")) {
+        if(config.traceEvents) report(id,part===undefined?"call_missing":part===null?"call_ambiguous":
+          part.name!==tool.name?"wrong_tool":part.executed!==false?"not_local":"nonterminal");
+        continue;
+      }
+      const success=state.status==="completed", background=tool.name==="shell" && success && state.metadata?.status==="running";
+      if (tool.name==="shell" && success && (background ? !jobID(state.metadata?.shellID)
+          : !Number.isInteger(state.metadata?.exit) || state.metadata.exit<0 || state.metadata.exit>255)) {
+        if(config.traceEvents) report(id,background?"invalid_job":"missing_exit");
+        continue;
+      }
+      if(config.traceEvents) report(id,"matched");
+      // The pinned SDK's projector stores the original native result content
+      // and metadata. Only the reviewed project shell has a pre-redacted
+      // preview; no input, error body, file output or attachment is exported.
+      await finishTool(t,tool,success?"session.tool.success":"session.tool.failed",
+        {id,executed:false,metadata:state.metadata,...(tool.name==="shell" && {content:state.content})});
+      t.activeTools.delete(key);
+      rememberTool(t,key,tool,background);
+    }
+  }
+}
+
+async function missingHostTools(t) {
+  // The negotiated host answers on the same ordered pipe. Cancellation or
+  // transport shutdown releases the wait without a deadline on SDK work.
+  const reply=new Promise(resolve=>{t.historyReply=resolve;});
+  const stop=()=>t.historyReply?.([]);
+  t.abort.signal.addEventListener("abort",stop,{once:true});
+  try {
+    await emit({type:"reconcileTools",sessionId:session.id});
+    return await reply;
+  } finally {
+    t.historyReply=undefined;
+    t.abort.signal.removeEventListener("abort",stop);
+  }
+}
+
 async function collect(t) {
   const events = sdk.events.subscribe({ signal: t.abort.signal })[Symbol.asyncIterator]();
   try {
@@ -1276,6 +1548,7 @@ async function collect(t) {
       if (type === "session.inbox.delivered" && t.steers.has(d.inboxID)) {
         const item=t.steers.get(d.inboxID);
         item.delivered=true;
+        applySteeredSkill(t,item);
         await emit({type:"steered",sessionId:session.id,id:item.id,status:"accepted"});
         continue;
       }
@@ -1289,6 +1562,12 @@ async function collect(t) {
         return type;
       if (type === "form.created") {
         if (t.stopping) continue;
+        if (config.direct && !t.pending.size && [...t.activeTools.values()].some(tool=>tool.activated)) {
+          // A previous call may have finished before this form arrived. Keep
+          // the existing guard against parking alongside a genuinely live call.
+          await reconcileTools(t,[],true);
+          if (t.stopping) continue;
+        }
         const park = stockQuestion(t,d.form);
         if (!park) {
           if (t.questionCorrected) throw invalid();
@@ -1315,7 +1594,9 @@ async function collect(t) {
           throw invalid();
         const key = join(d.assistantMessageID, d.ordinal);
         const ended = type === "session.text.ended";
-        await recordAnswerText(t, key, ended, ended ? d.text : d.delta);
+        // Never show an invented "done" before the requested operation's receipt.
+        if(!requiredSkill(t) && !t.skillMessages.has(d.assistantMessageID))
+          await recordAnswerText(t, key, ended, ended ? d.text : d.delta);
         continue;
       }
       if (!type.startsWith("session.tool.")) continue;
@@ -1330,14 +1611,18 @@ async function collect(t) {
         const tool = t.activeTools.get(key);
         if (!tool || tool.input !== undefined || !object(d.input)) throw invalid();
         tool.input = d.input;
+        if(config.traceEvents) traceSdk("requested",{messageId:d.assistantMessageID,callId:d.id,tool:traceToolName(tool.name),
+          ...(tool.name==="shell" && {background:d.input.background===true}),
+          ...(tool.name==="shell" && Number.isSafeInteger(d.input.timeout) && d.input.timeout>=0 && {timeoutMs:d.input.timeout})});
         if (!t.stopping && d.executed === false && !(config.direct && !config.plan) && tool.name === "skill" && hasKeys(d.input, ["id"]) &&
-            Object.hasOwn(d.input, "id") && config.skills?.some(skill => skill.id === d.input.id)) {
+            Object.hasOwn(d.input, "id") && config.skills?.some(skill => skill.id === d.input.id) &&
+            (!config.direct || bindReceiptId(t,tool,d.id))) {
           tool.skillId = d.input.id;
           await emit({ type: "skillActivity", sessionId: session.id, callId: d.id,
             skillId: tool.skillId, state: "running" });
         }
         if (!t.stopping && d.executed === false && config.direct && config.plan && !config.applicationDiagnostics &&
-            workspaceToolNames.has(tool.name)) {
+            workspaceToolNames.has(tool.name) && bindReceiptId(t,tool,d.id)) {
           const argument = workspaceToolArgument(tool.name, d.input);
           tool.workspaceActivity = true;
           await emit({ type: "workspaceActivity", sessionId: session.id, callId: d.id,
@@ -1345,38 +1630,13 @@ async function collect(t) {
         }
       } else if (type === "session.tool.success" || type === "session.tool.failed") {
         const tool = t.activeTools.get(key);
+        if(config.traceEvents) traceSdk("native_result",{messageId:d.assistantMessageID,callId:d.id,tool:traceToolName(tool?.name),
+          reason:!tool?"untracked":type==="session.tool.failed"?"native_failure":tool.name==="shell" && d.metadata?.status==="running"?"background_handoff":"native_success",
+          ...(Number.isInteger(d.metadata?.exit) && d.metadata.exit>=0 && d.metadata.exit<=255 && {exitCode:d.metadata.exit})});
+        if (!tool) continue;
         t.activeTools.delete(key);
-        if (!t.stopping && d.executed === false && tool?.skillId) {
-          // The skill body belongs to the native agent loop, not the Desktop transcript.
-          await emit({ type: "skillActivity", sessionId: session.id, callId: d.id,
-            skillId: tool.skillId, state: type === "session.tool.success" ? "completed" : "failed" });
-        }
-        if (!t.stopping && tool && workspaceToolNames.has(tool.name)) {
-          if (tool.workspaceActivity && d.executed === false)
-            await emit({ type: "workspaceActivity", sessionId: session.id, callId: d.id,
-              name: tool.name, state: type === "session.tool.success" ? "completed" : "failed" });
-          else if (!tool.workspaceActivity && (!config.direct || config.plan))
-            await emit({ type: "workspaceRead", sessionId: session.id });
-        }
-        if (type === "session.tool.failed")
-          await reportUnavailablePatch(t, tool, d.id);
-        // Cancellation is a turn outcome, not an ACP tool status. Do not
-        // turn an interrupted, possibly unobserved operation into a receipt.
-        if (!tool?.reviewed || t.stopping) continue;
-        if (config.direct && type === "session.tool.success" && tool.name === "shell" && d.metadata?.status === "running") {
-          if (!tool.activated) throw invalid();
-          await observeShellJob(d.id, d.metadata.shellID);
-          continue;
-        }
-        const exit = d.metadata?.exit;
-        const failedStatus = type !== "session.tool.success" || (tool.name === "shell" && exit !== 0);
-        // The bound SDK event carries the same ID as the permission request.
-        await notice({ sessionUpdate: "tool_call_update", toolCallId: d.id,
-          status: failedStatus ? "failed" : "completed",
-          ...(tool.name === "shell" && Number.isInteger(exit) && exit >= 0 && exit <= 255
-            ? { rawOutput: { metadata: { exit }, ...(config.direct && config.projectShell && !config.applicationDiagnostics &&
-              type === "session.tool.success" ? projectShellPreview(d) : {}) } } : {}),
-        });
+        await finishTool(t, tool, type, d);
+        rememberTool(t,key,tool,tool.name==="shell" && d.metadata?.status==="running");
       }
     }
   } finally { await events.return?.(); }
@@ -1384,7 +1644,7 @@ async function collect(t) {
 // The stock SDK consumes "steer" items between model steps. With resume:false
 // a late input cannot wake an idle session or start a second execution.
 async function steer(input) {
-  if (!hasKeys(input,["type","sessionId","id","content"]) || input.sessionId!==session.id ||
+  if (!hasKeys(input,["type","sessionId","id","content","requestedSkill"]) || !validSkillSelection(input.requestedSkill) || input.sessionId!==session.id ||
       !strictId(input.id) || !Array.isArray(input.content) || !input.content.length ||
       input.content.length>(config.direct ? 18 : 2) ||
       !input.content.every(p=>hasKeys(p,["type","text"]) && p.type==="text" && bytes(p.text,textLimit))) throw invalid();
@@ -1393,7 +1653,7 @@ async function steer(input) {
   const t=turn, reply=status=>emit({type:"steered",sessionId:session.id,id:input.id,status});
   if (!t || t.closingSteers || t.stopping || t.park) return reply("idle");
   const inboxID="msg_"+randomUUID().replaceAll("-","");
-  const item={id:input.id,delivered:false};
+  const item={id:input.id,delivered:false,requestedSkill:input.requestedSkill};
   t.steers.set(inboxID,item);
   item.admission=(async()=>{
     await t.initial;
@@ -1422,7 +1682,8 @@ async function closeSteers(t) {
   }
 }
 async function prompt(input) {
-  if (!ready || closing || turn || !hasKeys(input, ["type", "content"]) || !Array.isArray(input.content) ||
+  if (!ready || closing || turn || !hasKeys(input, ["type", "content", "toolHistoryRecovery","requestedSkill"]) || !validSkillSelection(input.requestedSkill) ||
+      (input.toolHistoryRecovery!==undefined && (!config.direct || input.toolHistoryRecovery!==true)) || !Array.isArray(input.content) ||
       !input.content.length || input.content.length > (config.direct ? 18 : 2) ||
       !input.content.every(part => hasKeys(part, ["type", "text"]) && part.type === "text" && bytes(part.text, textLimit)))
     throw invalid();
@@ -1430,8 +1691,11 @@ async function prompt(input) {
   if (!text.trim() || !bytes(text, config.direct ? 240_000 : textLimit)) throw invalid();
   const t = {
     abort: new AbortController(), inputId: "msg_" + randomUUID().replaceAll("-", ""),
-    pending: new Map(), seenPerm: new Set(), activeTools: new Map(), parts: new Map(), textRuns: [], textBytes: 0,
+    sessionID:session.id,skillQueue:input.requestedSkill?[input.requestedSkill]:[],skillMessages:new Set(),
+    externalReads:new Map(), pending: new Map(), seenPerm: new Set(), activeTools: new Map(), parts: new Map(), textRuns: [], textBytes: 0,
     declinedPlanCommands: new Set(),
+    closedTools:input.toolHistoryRecovery ? new Map() : undefined,
+    receiptIds:new Set(),
     delivered: false, stopping: false,
   };
   t.steers=new Map();
@@ -1449,11 +1713,38 @@ async function prompt(input) {
       t.accepted = true; t.startedSteers();
       if (t.stopping || t.park) await stopTurn(t);
       const terminal = await events;
+      if(requiredSkill(t) && !t.stopping && !t.park){
+        await recordAnswerText(t,"explicit-skill-not-loaded",true,requiredSkill(t).notLoaded);
+      }
+      // The SDK has no execution ID here: collect subscribes before sending our
+      // unique inbox item, then accepts terminal events only in its delivered
+      // session. Preserve that fact before settling the inbox or checking idle.
+      // Parking a question, stopping, and refusing an action have their own UX.
+      if (config.executionOutcomes && t.delivered && !t.park && !t.stopping &&
+          !t.rejected && !t.declinedPlanCommands.size && !requiredSkill(t)) {
+        const outcome = terminal === "session.execution.succeeded" ? "succeeded"
+          : terminal === "session.execution.failed" ? "failed"
+          : terminal === "session.execution.interrupted" ? "interrupted" : undefined;
+        if (outcome) await emit({type:"executionOutcome", sessionId:session.id, outcome});
+      }
       await closeSteers(t);
       await sdk.experimental.session.wait({ sessionID: session.id }, options(t.abort.signal));
       await quiet(t.abort.signal);
+      if (config.direct && t.delivered && !t.stopping && !t.pending.size && (t.activeTools.size || t.closedTools?.size)) {
+        const missing=t.closedTools?.size ? await missingHostTools(t) : [];
+        await reconcileTools(t,missing);
+      }
       refusal = (t.rejected === true || (!t.park && t.declinedPlanCommands.size > 0)) &&
         terminal !== "session.execution.succeeded";
+      // Even with the session idle, OpenCode can precompute the summary for a
+      // *future* compaction in a background fiber. It is not part of this
+      // completed reply and is not durable SDK state. Retire only this turn's
+      // leftover inference, never another turn, a tool, or an open permission.
+      if (terminal === "session.execution.succeeded" && !t.stopping && !t.park &&
+          !t.pending.size && (config.direct || !t.activeTools.size)) {
+        t.modelEgressRetired = true;
+        for (const f of pendingFetch.values()) if (f.active === t && f.model) f.stop();
+      }
       if (t.pending.size || pendingFetch.size) throw invalid();
       if (!t.stopping && t.park) {
         if (terminal !== "session.execution.interrupted" || !t.park.revoked || !t.park.interrupted || refusal)
@@ -1468,7 +1759,7 @@ async function prompt(input) {
   }
   if (t.park && !t.stopping)
     await emit({ type:"parkedQuestion", sessionId:session.id, question:parkedQuestion(t) });
-  else await emit({ type: "complete", stopReason: t.stopping ? "cancelled" : refusal ? "refusal" : "end_turn" });
+  else await emit({ type: "complete", stopReason: t.stopping ? "cancelled" : refusal || requiredSkill(t) ? "refusal" : "end_turn" });
 }
 async function stopTurn(t) {
   if (!t.accepted || t.interrupting) return;
@@ -1485,6 +1776,8 @@ async function cancel() {
   const t = turn;
   if (!t || t.stopping) return;
   t.stopping = true;
+  t.historyRead?.abort();
+  t.historyReply?.([]);
   t.pending.clear(); // Revokes every unanswered prompt locally even before the SDK bus confirms.
   for (const f of pendingFetch.values()) if (f.active === t) f.stop();
   await stopTurn(t);
@@ -1497,11 +1790,11 @@ async function checkpoint() {
   // Snapshot the settled conversation without giving the *next* SDK worker
   // any live job recovery authority. Do not change the active DB.
   if (ownedJobs.size) {
-    await (await openOwnedFile(database,maxDbBytes)).close();
+    await (await openOwnedFile(database)).close();
     const target = database + ".conversation";
     await absent(target);
     const source = new Database(database,{readonly:true});
-    try { source.query("VACUUM INTO ?").run(target); } finally { source.close(); }
+    try { compactConversation(source, target); } finally { source.close(); }
     await chmod(target,0o600);
     const copy = new Database(target,{create:false,readwrite:true});
     try {
@@ -1516,7 +1809,7 @@ async function checkpoint() {
   }
   await sdk.close();
   sdk = undefined;
-  await (await openOwnedFile(database, maxDbBytes)).close();
+  await (await openOwnedFile(database)).close();
   const candidate = database + ".checkpoint-" + randomUUID();
   await absent(candidate);
   const db = new Database(database, { create: false, readwrite: true });
@@ -1525,7 +1818,7 @@ async function checkpoint() {
     if (wal?.busy !== 0 || wal?.log !== 0 || wal?.checkpointed !== 0) throw invalid();
     // The SDK may retain an idle SQLite descriptor until this process exits.
     // A separate VACUUM snapshot puts every committed page in one rollback-mode file.
-    db.query("VACUUM INTO ?").run(candidate);
+    compactConversation(db, candidate);
   } finally { db.close(); }
   await chmod(candidate, 0o600);
   await settledDatabase(candidate, session.id, workspace, config.model);
@@ -1546,11 +1839,27 @@ async function checkpoint() {
 
 function dispatch(row) {
   if (!object(row) || typeof row.type !== "string" || failed) throw invalid();
+  if (row.type==="reconcileTools") {
+    if (!ready || !config.direct || !hasKeys(row,["type","sessionId","callIds"]) ||
+        row.sessionId!==session.id || !Array.isArray(row.callIds) || row.callIds.length>100 ||
+        !row.callIds.every(strictId) || new Set(row.callIds).size!==row.callIds.length) throw invalid();
+    turn?.historyReply?.(row.callIds);
+    return;
+  }
   if (row.type === "start") { void guarded(() => start(row)); return; }
   if (["fetchHead", "fetchChunk", "fetchEnd", "fetchError"].includes(row.type)) { fetchFrame(row); return; }
   if (ready && config?.direct && row.type === "stopBackground") { void guarded(() => stopShellJob(row)); return; }
   if (ready && row.type === "steer") { void guarded(()=>steer(row)); return; }
   if (!ready || closing) throw invalid();
+  if(row.type==="skillPart"){
+    if(!hasKeys(row,["type","id","text"]) || !strictId(row.id) || typeof row.text!=="string" ||
+        !row.text.length || row.text.length>32_768)throw invalid();
+    if(!turn || turn.stopping || turn.park)return;
+    const ballot=turn.pending.get(row.id);
+    if(!ballot || ballot.tool.name!=="skill" || !config.externalSkills?.some(e=>e.id===ballot.tool.input?.id))throw invalid();
+    (ballot.skillParts??=[]).push(row.text);
+    return;
+  }
   if (row.type === "prompt") void guarded(() => prompt(row));
   else if (row.type === "decision") void guarded(() => decision(row));
   else if (row.type === "cancel" && hasKeys(row, ["type"])) void guarded(cancel);

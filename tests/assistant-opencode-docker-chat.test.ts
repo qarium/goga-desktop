@@ -75,6 +75,9 @@ test('hydrates the exact native session before opening ACP and checkpoints that 
     nativeState: { sessionId: 'ses_fixtureSession', bytes: persisted },
   }, signal);
   expect(launch.calls).toEqual(['configure', 'restore', 'gateway-relay', 'native-acp']);
+  expect(launch.gateway.mock.calls.at(-1)?.[6]).toEqual({
+    guestConnectionInstructions:"Reply in the user's language unless they ask for another language.",
+  });
   expect(launch.snapshot.restore).toHaveBeenCalledWith('ses_fixtureSession', persisted, expect.any(AbortSignal));
   expect(launch.connect).toHaveBeenCalledWith(undefined, expect.objectContaining({ resumeSessionId: 'ses_fixtureSession' }));
   await expect(worker.captureNativeState(signal)).resolves.toEqual(persisted);

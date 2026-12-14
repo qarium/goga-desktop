@@ -1,0 +1,58 @@
+.assistant-archive-pane {
+  min-width: 0;
+}
+.assistant-archive-content {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.assistant-archive-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+  padding-block: 4px;
+}
+button.assistant-archive-open {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  text-align: start;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  padding: 8px 6px;
+  color: var(--text);
+  background: transparent;
+  border: 0;
+}
+.assistant-archive-open svg,
+.assistant-archive-clear {
+  flex: none;
+}
+button.assistant-archive-clear {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+}
+.assistant-archive-confirm,
+.assistant-archive-history {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.assistant-archive-confirm p,
+.assistant-archive-error p {
+  margin: 0 0 8px;
+}
+.assistant-archive-confirm button + button {
+  margin-inline-start: 8px;
+}
+.assistant-archive-history {
+  display: grid;
+  gap: 10px;
+}

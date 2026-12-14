@@ -20,7 +20,7 @@ const examples = (body) =>
 
 test("the canonical entries advertise the YAML dependency and only the native tools", () => {
   const registry = json("resources/assistant/skills/registry.json");
-  assert.deepEqual(registry.skills.map(({ id }) => id), ["goga-pipeline-yaml", "goga-pipeline-create", "goga-git-conflict-resolution", "goga-demonstration"]);
+  assert.deepEqual(registry.skills.map(({ id }) => id), ["goga-pipeline-yaml", "goga-pipeline-create", "goga-workflow-yaml", "goga-profile-yaml", "goga-git-conflict-resolution", "goga-demonstration"]);
   assert.deepEqual(registry.skills[0].dependencies, []);
   assert.equal(registry.skills[1].dependencies[0].id, "goga-pipeline-yaml");
   for (const { id } of registry.skills) {
@@ -34,6 +34,8 @@ test("the canonical skill catalog associates screens without changing task trigg
   assert.deepEqual(skills.map(({ id, relatedSources }) => [id, relatedSources]), [
     ["goga-pipeline-yaml", ["pipeline-catalog", "pipeline-file"]],
     ["goga-pipeline-create", ["pipeline-catalog"]],
+    ["goga-workflow-yaml", ["workflow-catalog"]],
+    ["goga-profile-yaml", ["profile-catalog"]],
     ["goga-git-conflict-resolution", ["git-conflict"]],
     ["goga-demonstration", undefined],
   ]);

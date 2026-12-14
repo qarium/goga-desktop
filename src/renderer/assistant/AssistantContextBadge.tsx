@@ -1,3 +1,4 @@
+import { processCatalogs, catalogSkillIds } from "../../shared/assistant-process-catalogs";
 import {
   CircleAlert,
   FileCode,
@@ -149,7 +150,7 @@ export function AssistantContextBadge({
   const trigger = useRef<HTMLButtonElement>(null);
   const [expanded, setExpanded] = useState(false);
   const git = isAssistantGitContext(item) ? item : undefined;
-  const catalog = item.kind === "pipeline-catalog";
+  const catalog = processCatalogs.find(row => row.kind === (item.kind === "composer-attachment" ? item.attachment.kind : item.kind));
   const fragment = item.kind === "fragment";
   const error = item.kind === "desktop-error";
   const terminal = item.kind === "terminal-output";
@@ -174,7 +175,7 @@ export function AssistantContextBadge({
     : undefined;
   const statusId = `${id}-status`;
   const path = catalog
-    ? ".goga/pipelines/"
+    ? catalog.path
     : "path" in item
       ? item.path
       : folder || attachmentFile
@@ -206,7 +207,7 @@ export function AssistantContextBadge({
       })
     : error
       ? type
-      : catalog || path === ".goga/pipelines/"
+      : catalog ? t(catalog.label) : path === ".goga/pipelines/"
         ? t("project.pipelines")
         : path === ".goga/workflows/"
           ? t("project.workflows")
@@ -358,6 +359,13 @@ export function AssistantContextBadge({
                 )}
               </p>
             )
+          ) : catalog ? (
+            <>
+              <code>{catalog.path}</code>
+              <p>{t("assistant.contextFolderNote")}</p>
+              <p>{t("assistant.processRelatedSkills")}</p>
+              <ul>{catalogSkillIds(catalog.kind).map(id => <li key={id}><code>{id}</code></li>)}</ul>
+            </>
           ) : item.kind === "composer-attachment" ? (
             item.attachment.text ? (
               <pre tabIndex={0}>{item.attachment.text}</pre>
@@ -369,13 +377,7 @@ export function AssistantContextBadge({
           ) : (
             <>
               <code>{path}</code>
-              <p>
-                {t(
-                  catalog
-                    ? "assistant.contextFolderNote"
-                    : "assistant.contextFileNote",
-                )}
-              </p>
+              <p>{t("assistant.contextFileNote")}</p>
             </>
           ))}
       </section>

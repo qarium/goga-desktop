@@ -7,6 +7,7 @@ import { t as msg } from "../../shared/i18n";
 import { useLocale } from "../useLocale";
 import type { HomeSessions } from "../home/session-summary";
 import { selectOverviewRows } from "./selection";
+import { searchContractTree, useContractTree } from "./contract-tree";
 import { createOverviewTransport } from "./transport";
 import { createProjectNavigation } from "./navigation/project";
 import {
@@ -20,6 +21,7 @@ import {
   type CSSProperties,
 } from "react";
 import {
+  ListFilter,
   FilePlus2,
   FolderPlus,
   ChevronsDownUp,
@@ -121,7 +123,7 @@ function Splitter({
       aria-label={label}
       aria-orientation={axis === "x" ? "vertical" : "horizontal"}
       aria-valuenow={value}
-      className={"ov-splitter ov-" + axis}
+      className={axis === "y" ? "ov-splitter ov-y panel-row-splitter" : "ov-splitter ov-x"}
       onKeyDown={(e) => {
         const d =
           e.key === "ArrowRight" || e.key === "ArrowDown"
@@ -172,11 +174,13 @@ export function ProjectOverview({
   onCloseState?: (paths: string[], busy: boolean) => void;
 }) {
   useLocale();
+  const [treeRevision, setTreeRevision] = useState(0);
+  const invalidateContractTree = () => setTreeRevision(n => n + 1);
   const callback = useRef(onMutation);
   callback.current = onMutation;
   const [transport] = useState(() => createOverviewTransport(api));
   const [store] = useState(() =>
-    createOverviewStore(transport.api, scope, () => callback.current?.(), editorLeases),
+    createOverviewStore(transport.api, scope, () => { invalidateContractTree(); callback.current?.(); }, editorLeases),
   );
   const state = useSyncExternalStore(store.subscribe, store.getPresentation);
   const active = useViewActive();
@@ -200,18 +204,54 @@ export function ProjectOverview({
     [pasteActivity, setPasteActivity] = useState<OverviewPasteActivity | null>(
       null,
     ),
-    [expanded, setExpanded] = useState<string[]>([]),
+    [contractsOnly, setContractsOnly] = useState(false),
+    [normalExpanded, setNormalExpanded] = useState<string[]>([]),
+    [contractExpanded, setContractExpanded] = useState<string[]>([]),
     [search, setSearch] = useState(""),
-    [results, setResults] = useState<OverviewEntry[] | null>(null),
+    [normalResults, setResults] = useState<OverviewEntry[] | null>(null),
     [searchNotice, setSearchNotice] = useState("");
+  const expanded = contractsOnly ? contractExpanded : normalExpanded;
+  const setExpanded = contractsOnly ? setContractExpanded : setNormalExpanded;
+  const contractTree = useContractTree(transport, scope, treeScope, contractsOnly && active && scopeReady, treeRevision, fileCreation?.revision);
+  const directories = contractsOnly ? contractTree.directories : state.directories;
+  const contractSearch = useMemo(() => contractsOnly ? searchContractTree(directories, search) : null, [contractsOnly, directories, search]);
+  const results = contractsOnly ? contractSearch?.entries ?? null : normalResults;
+  const treeSelection = contractsOnly ? selectedPaths.filter(path => {
+    if (contractSearch) return contractSearch.entries.some(row => row.path === path);
+    const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+    return directories[parent]?.entries.some(row => row.path === path);
+  }) : selectedPaths;
+  const refreshOverview = () => { invalidateContractTree(); void store.refreshAll(); };
+  useEffect(() => store.onDirectoriesRemoved(removed => {
+    // Navigation follows the nearest surviving parent. An editor tab and its
+    // unsaved content are independent of whether its tree row still exists.
+    const survivingParent = (path: string) => {
+      let parent = "";
+      for (const part of path.split("/")) {
+        const next = parent ? parent + "/" + part : part;
+        if (removed.has(next)) return parent;
+        parent = next;
+      }
+      return path;
+    };
+    const survives = (p: string) => survivingParent(p) === p;
+    setTreeScope(survivingParent);
+    setNormalExpanded(paths => paths.filter(survives));
+    setContractExpanded(paths => paths.filter(survives));
+    setSelectedPaths(paths => paths.filter(survives));
+    setSelection(path => path && !survives(path) ? null : path);
+    setFileMenu(menu => menu && (!survives(menu.parent) || !menu.paths.every(survives)) ? null : menu);
+  }), [store]);
   const [treeWidth, setTreeWidth] = useState(270),
     [contractWidth, setContractWidth] = useState(400),
     [graphHeight, setGraphHeight] = useState(390),
-    [graphCollapsed, setGraphCollapsed] = useState(false),
+    [graphCollapseChoice, setGraphCollapseChoice] = useState<boolean>(),
     [previews, setPreviews] = useState<Set<string>>(() => new Set()),
     [width, setWidth] = useState(1000),
     [full, setFull] = useState<"graph" | "file" | null>(null),
     [compactTab, setCompactTab] = useState<"graph" | "contract">("graph");
+  // The retained view belongs to one project or topic. Only a user action overrides its schema default.
+  const graphCollapsed = graphCollapseChoice ?? (state.schema?.length === 0 && !state.schemaError);
   useEffect(() => {
     if (!sessions || !retainedViewKey) return;
     return sessions.attachOverview(store, retainedViewKey, path => {
@@ -410,11 +450,11 @@ export function ProjectOverview({
   ) => {
     setTreeScope(directory);
     changeFileFilter(query, paths);
-    void store.loadDirectory(directory);
+    if (!contractsOnly) void store.loadDirectory(directory);
   };
   useEffect(() => {
     let current = true;
-    if (!active) {
+    if (!active || contractsOnly) {
       transport.cancel("search");
       return;
     }
@@ -450,7 +490,7 @@ export function ProjectOverview({
       clearTimeout(timer);
       transport.cancel("search");
     };
-  }, [api, JSON.stringify(scope), search, treeScope, state.refreshing, active, fileCreation]);
+  }, [api, JSON.stringify(scope), search, treeScope, state.refreshing, active, fileCreation, contractsOnly]);
   const select = useCallback(
     (p: string) => {
       setSelection(p);
@@ -475,11 +515,11 @@ export function ProjectOverview({
     showFileDirectory(p === "." ? "" : p);
     setSelection(p);
   };
-  const navigateFromTree = (p: string) => {
+  const navigateFromTree = (p: string, showOnGraph = false) => {
     const owner = ownerForPath(state.schema ?? [], p);
     showFileDirectory(p, [p]);
     setGraphScope(Object.hasOwn(index.cells, p) ? p : (owner ?? projectScope));
-    setGraphCollapsed(false);
+    if (showOnGraph || (graphCollapsed && state.schema?.length)) setGraphCollapseChoice(false);
     setCompactTab("graph");
   };
   const closeFileMenu = useCallback(() => setFileMenu(null), []);
@@ -575,6 +615,10 @@ export function ProjectOverview({
     }
   };
   const expandAll = async () => {
+    if (contractsOnly) {
+      setContractExpanded(Object.keys(contractTree.directories));
+      return;
+    }
     const queue = [treeScope];
     const folders = new Set(expanded),
       visited = new Set<string>();
@@ -685,9 +729,9 @@ export function ProjectOverview({
               <strong>{msg("overview.files")}</strong>
               <div className="ov-tree-tools">
                 <OverviewTreeHelp owner={scope} directory={treeScope} store={store} api={api}
-                  selected={selectedPaths} enabled={assistantReady&&!fileActionBusy}
+                  selected={treeSelection} enabled={assistantReady&&!fileActionBusy}
                   entries={()=>{
-                    const dirs=store.getSnapshot().directories;
+                    const dirs=contractsOnly ? directories : store.getSnapshot().directories;
                     const displayed=[treeScope,...expanded.filter(p=>p!==treeScope&&(!treeScope||p.startsWith(treeScope+"/")))];
                     const data=displayed.flatMap(p=>dirs[p]?.entries??[]);
                     return {rows:search.trim()?results??[]:data,partial:true};
@@ -721,6 +765,7 @@ export function ProjectOverview({
                 </IconButton>
                 <IconButton
                   label={msg("overview.expandFileTree")}
+                  disabled={contractsOnly && contractTree.loading}
                   onClick={() => void expandAll()}
                 >
                   <ChevronsUpDown size={15} />
@@ -734,7 +779,7 @@ export function ProjectOverview({
                 </IconButton>
               </div>
             </header>
-            <div className="ov-search">
+            <div className="ov-search text-field-shell">
               <Search size={15} />
               <input
                 aria-label={msg("overview.searchFiles")}
@@ -750,6 +795,18 @@ export function ProjectOverview({
                   <X size={13} />
                 </IconButton>
               )}
+              <IconButton
+                label={msg("overview.contractsOnly")}
+                pressed={contractsOnly}
+                onClick={() => {
+                  setContractsOnly(!contractsOnly);
+                  changeFileFilter(search);
+                  if (!contractsOnly) setContractExpanded(normalExpanded);
+                  else if (!state.directories[treeScope]) void store.loadDirectory(treeScope);
+                }}
+              >
+                <ListFilter size={15} />
+              </IconButton>
             </div>
             {active && pasteActivity?.owner === JSON.stringify(scope) && (
               <div
@@ -798,14 +855,20 @@ export function ProjectOverview({
               {treeScope && Object.hasOwn(index.cells, treeScope) && (
                 <IconButton
                   label={msg("overview.showCurrentFolderOnGraph")}
-                  onClick={() => navigateFromTree(treeScope)}
+                  onClick={() => navigateFromTree(treeScope, true)}
                 >
                   <Network size={15} />
                 </IconButton>
               )}
             </div>
             <div className="ov-directory-notices">
-              {[...new Set([treeScope, ...expanded])]
+              {contractsOnly && contractTree.loading && <p className="ov-hint" role="status">{msg("overview.scanningContracts")}</p>}
+              {contractsOnly && contractTree.partial && <p className="ov-notice" role="status">
+                {contractTree.error || msg("overview.contractScanPartial")} <button onClick={invalidateContractTree}>{msg("overview.retry")}</button>
+              </p>}
+              {contractsOnly && !contractTree.loading && !contractTree.partial && !directories[treeScope]?.entries.length &&
+                <p className="ov-hint" role="status">{msg("overview.noContractFiles")}</p>}
+              {!contractsOnly && [...new Set([treeScope, ...expanded])]
                 .filter((p) => {
                   if (p === treeScope) return true;
                   if (treeScope && !p.startsWith(treeScope + "/")) return false;
@@ -841,9 +904,9 @@ export function ProjectOverview({
                 {results.map((e) => (
                   <button
                     key={e.path}
-                    aria-pressed={selectedPaths.includes(e.path)}
+                    aria-pressed={treeSelection.includes(e.path)}
                     className={
-                      selectedPaths.includes(e.path) ? "ov-tree-selected" : ""
+                      treeSelection.includes(e.path) ? "ov-tree-selected" : ""
                     }
                     onDoubleClick={(event) => {
                       if (event.metaKey || event.ctrlKey || event.shiftKey)
@@ -853,10 +916,10 @@ export function ProjectOverview({
                     onContextMenu={(event) => {
                       event.preventDefault();
                       event.stopPropagation();
-                      const paths = selectedPaths.includes(e.path)
-                        ? selectedPaths
+                      const paths = treeSelection.includes(e.path)
+                        ? treeSelection
                         : [e.path];
-                      if (!selectedPaths.includes(e.path))
+                      if (!treeSelection.includes(e.path))
                         searchAnchor.current = e.path;
                       setSelectedPaths(paths);
                       setFileMenu({
@@ -872,7 +935,7 @@ export function ProjectOverview({
                     onClick={(event) => {
                       const next = selectOverviewRows(
                         results.map((row) => row.path),
-                        selectedPaths,
+                        treeSelection,
                         searchAnchor.current,
                         e.path,
                         event,
@@ -901,11 +964,12 @@ export function ProjectOverview({
             ) : (
               <FileTree
                 scope={treeScope}
-                directories={state.directories}
+                key={contractsOnly ? "contracts" : "files"}
+                directories={directories}
                 expanded={expanded}
                 setExpanded={setExpanded}
                 selection={selection ?? state.active}
-                selectedPaths={selectedPaths}
+                selectedPaths={treeSelection}
                 onSelectedPaths={setSelectedPaths}
                 onNavigate={navigateFromTree}
                 onContextMenu={setFileMenu}
@@ -920,13 +984,13 @@ export function ProjectOverview({
                 }}
                 onContract={showContract}
                 hasContract={(p) => Object.hasOwn(index.cells, p)}
-                load={store.loadDirectory}
+                load={contractsOnly ? async () => {} : store.loadDirectory}
                 dirty={dirty}
               />
             )}{" "}
-            {searchNotice && (
+            {(contractSearch?.truncated || searchNotice) && (
               <p className="ov-notice" role="status">
-                {searchNotice}
+                {contractSearch?.truncated ? msg("overview.onlySomeResultsAreShownNarrowTheNameOrSearch") : searchNotice}
               </p>
             )}
             <footer className="ov-status">
@@ -990,7 +1054,7 @@ export function ProjectOverview({
               <IconButton
                 label={full === "graph" ? msg("overview.restoreGraphSize") : msg("overview.expandGraph")}
                 onClick={() => {
-                  setGraphCollapsed(false);
+                  setGraphCollapseChoice(false);
                   setFull(full === "graph" ? null : "graph");
                 }}
               >
@@ -1004,7 +1068,7 @@ export function ProjectOverview({
                 label={graphCollapsed ? msg("overview.showGraph") : msg("overview.collapseGraph")}
                 onClick={() => {
                   setFull(null);
-                  setGraphCollapsed((v) => !v);
+                  setGraphCollapseChoice(!graphCollapsed);
                 }}
               >
                 {graphCollapsed ? (
@@ -1016,7 +1080,7 @@ export function ProjectOverview({
               <IconButton
                 label={msg("overview.refreshOverview")}
                 disabled={state.refreshing}
-                onClick={() => void store.refreshAll()}
+                onClick={refreshOverview}
               >
                 <RefreshCw
                   size={16}
@@ -1059,7 +1123,7 @@ export function ProjectOverview({
             {state.schemaError && (
               <p className="ov-notice" role="alert">
                 {state.schemaError}{state.schemaFailure && <FailureHelp {...state.schemaFailure} error={state.schemaError}/> }
-                <button onClick={() => void store.refreshAll()}>{msg("overview.retry")}</button>
+                <button onClick={refreshOverview}>{msg("overview.retry")}</button>
               </p>
             )}
             {state.stale && (
@@ -1107,7 +1171,7 @@ export function ProjectOverview({
               <IconButton
                 label={msg("overview.refreshOverview")}
                 disabled={state.refreshing}
-                onClick={() => void store.refreshAll()}
+                onClick={refreshOverview}
               >
                 <RefreshCw size={16} />
               </IconButton>
@@ -1202,6 +1266,10 @@ export function ProjectOverview({
                     const parent = p.includes("/")
                       ? p.slice(0, p.lastIndexOf("/"))
                       : "";
+                    if (contractsOnly && !directories[parent]?.entries.some(row => row.path === p)) {
+                      setContractsOnly(false);
+                      void store.loadDirectory(parent);
+                    }
                     showFileDirectory(parent, [p]);
                     select(p);
                   }}
@@ -1395,11 +1463,11 @@ export function ProjectOverview({
         filePaneRef={filePaneRef}
         filePaneVisible={!treeHidden}
         treeScope={treeScope}
-        selectedPaths={selectedPaths}
+        selectedPaths={treeSelection}
         menu={fileMenu}
         onCloseMenu={closeFileMenu}
         onCreate={(kind, parent) => startCreate(kind, undefined, parent)}
-        onNavigate={navigateFromTree}
+        onNavigate={(p) => navigateFromTree(p, true)}
         onBusy={setFileActionBusy}
         onPasteActivity={setPasteActivity}
         onApplied={(kind, paths, destination) => {

@@ -1,9 +1,11 @@
+import { assistantTraceEnabled, traceAssistantEvent } from "./assistant-debug-trace";
 import {nativeJobDirectory,readClaudeNativeJobOutput} from "./claude-native-job-output";
 import { closeClaudeBackgroundOwner } from "./claude-background-owner";
 import { ClaudeBackgroundTasks } from "./claude-background-tasks";
 import { usesClaudeEndpoint } from "../../shared/assistant";
 import { flatAssistantToolName } from "./tool-names";
-import { assistantSystemPrompt, modelFacingAssistantInstructions } from "./system-prompt";
+import { assistantSystemPrompt, commitAuthorshipInstructions, modelFacingAssistantInstructions } from "./system-prompt";
+import { assistantReplyLanguageRule, withConnectionInstructions } from "./connection-instructions";
 import { pipelineAuthoringPolicy } from "./pipeline-authoring";
 import { conversationReaderName } from "./conversation-reader";
 import { isRetiredAssistantTool, mayUseAssistantTool, pipelineAuthoringGuideToolName } from "./execution-policy";
@@ -52,6 +54,8 @@ import { ClaudeAcpResponse } from "./claude-acp-response";
 import { subscribeAssistantLiveAnswer, type AssistantPreviewListener } from "./live-answer";
 import { assistantConnectionSecretValues } from "./redaction";
 import { maskAssistantSecrets } from "./env-secret-values";
+import { claudeExplicitSkillRequest, ClaudeExplicitSkillReceipts } from "./claude-native-skill-command";
+import {createClaudeSkillReads, type ClaudeSkillReads} from "./claude-native-skill-files";
 import { codexElicitation } from "./codex-elicitation";
 import type { ClaudeFileActivityReason } from "../../shared/assistant";
 import { claudeBashTerminalOutput, claudeBashTerminalResult, claudeNativeFileFailure, claudeNativeActivityArgument, claudeNativeActivityName,
@@ -482,13 +486,23 @@ export async function encodeAssistantACPPrompt(
  * Never let an idle steer start a detached turn; the owner will send it normally. */
 export function claudeTurnSteering(info: unknown, channel: Pick<ClientSideConnection, "extMethod" | "signal">,
   sessionId: string, active: () => boolean, protectedValues: readonly string[],
-  accepted: (packet: string) => void, signal = channel.signal) {
+  accepted: (packet: string) => void, signal = channel.signal,
+  skillRequest?: (question:string) => ReturnType<typeof claudeExplicitSkillRequest>,
+  receipts?: ClaudeExplicitSkillReceipts) {
   if ((info as {_meta?: {steering?: {supported?: unknown}}} | null)?._meta?.steering?.supported !== true)
     return undefined;
   const lifetime = AbortSignal.any([signal,channel.signal]);
-  return async ({text}: {text: string; messageId: string}): Promise<"accepted" | "idle"> => {
+  return async ({text,question}: {text: string; messageId: string; question?: string}): Promise<"accepted" | "idle"> => {
     if (lifetime.aborted || !active()) return "idle";
-    const packet = maskAssistantSecrets(text, protectedValues);
+    // Do not parse a user-supplied JSON string to discover a command: only
+    // the distinct question supplied by the chat owner is actionable.
+    const explicitSkill = question === undefined ? undefined : skillRequest?.(question);
+    const delivered = explicitSkill && question !== undefined ? receipts?.begin(question,explicitSkill) : undefined;
+    const masked = maskAssistantSecrets(text, protectedValues);
+    const packet = explicitSkill ? JSON.stringify({
+      question: maskAssistantSecrets(question!,protectedValues),
+      ...(text !== question && {messageWithAttachments:masked}), explicitSkill,
+    }) : masked;
     let lost!: () => void;
     const closed = new Promise<never>((_,reject) => { lost=()=>reject(failed()); });
     lifetime.addEventListener("abort",lost,{once:true});
@@ -497,7 +511,7 @@ export function claudeTurnSteering(info: unknown, channel: Pick<ClientSideConnec
       // An unanswered write is uncertain, never "idle" and never retryable.
       const result = await Promise.race([closed,channel.extMethod("session/steering", {sessionId,
         prompt:[{type:"text",text:packet}], _meta:{steering:{idleBehavior:"promptRequired"}}})]);
-      if (result?.outcome === "injected") { accepted(packet); return "accepted"; }
+      if (result?.outcome === "injected") { delivered?.(); accepted(packet); return "accepted"; }
       if (result?.outcome === "promptRequired" && result.reason === "noRunningTurn") return "idle";
       throw failed();
     } finally { lifetime.removeEventListener("abort",lost); }
@@ -714,7 +728,7 @@ export class ManagedACP implements AgentTransport {
     const relay = await chatgptModelGateway({ ...p, model: account.model }, token, signal, this.upstream);
     try {
       const answer = await finishTextOnly(relay, account.model, p.reasoningEffort ?? "low", input,
-        signal, [token, relay.token, ...assistantConnectionSecretValues(p.env, p.secretEnvKeys)], onPreview);
+        signal, [token, relay.token, ...assistantConnectionSecretValues(p.env, p.secretEnvKeys)], onPreview, p.systemPrompt);
       const cause = planDiagnostic(relay, signal, account.model);
       if (cause) throw cause;
       return answer;
@@ -771,6 +785,8 @@ export class ManagedACP implements AgentTransport {
       tools: undefined, nativeQuestions: !!interaction && !claudeStock.workspace.autonomous, askTool: false,
       system: [
         "You are the Goga Desktop assistant using the native Claude Code harness. Continue the user's task in this project or topic using only the native tools offered by Claude.",
+        commitAuthorshipInstructions,
+        assistantReplyLanguageRule,
         "Use Read, Glob, Grep, Bash, Edit and Write as available; a screen, file, or attachment is context, not permission. Never replay an earlier operation or bypass a rejected tool.",
         "When relevant to the request, load Goga Desktop guidance through native Skill using the namespaced name goga-desktop:<skill-id> (for example, goga-desktop:goga-pipeline-create). Related skills on a context label are only hints, not a reason to load a skill by themselves.",
         interaction && !claudeStock.workspace.autonomous
@@ -784,7 +800,7 @@ export class ManagedACP implements AgentTransport {
         ...(claudeStock.workspace.plan ? ["Plan allows investigation only; do not edit files or take actions with side effects."] : []),
         'Use the project executable as "$GD_GOGA_BIN" when available. Verify pipeline stage declarations with `"$GD_GOGA_BIN" pipeline <name> --info` without running stages. For schema errors, a separate `"$GD_GOGA_BIN" lint` may help.',
         "Use the actual Bash result, not a list of allowed sockets, to determine whether the check ran. Static YAML does not verify the effective stages. If the command, a Docker build or a hook already started, or the outcome is uncertain, do not retry automatically.",
-        "Write your final response as plain Markdown in the user's language. Distinguish completed and unverified work. Do not emit a JSON answer envelope or simulated tool calls.",
+        "Write your final response as plain Markdown. Distinguish completed and unverified work. Do not emit a JSON answer envelope or simulated tool calls.",
         claudeDemoInstructions(claudeStock.workspace.demo, claudeStock.workspace.plan, claudeStock.workspace.demoUnavailable),
       ].filter(Boolean).join("\n\n"),
       // Keep legacy Desktop tool / structured-output guides off this route.
@@ -794,6 +810,12 @@ export class ManagedACP implements AgentTransport {
     if (customWorkspaceBroker && policy.tools)
       policy.system += "\n\n" + claudeToolCatalogueSystemTag;
     if (useNativeWeb) policy.system += "\n\n" + claudeNativeWebSystemTag + "\n" + claudeNativeWebGuidance;
+    if (p.agent === "claude")
+      policy.system += "\n\nThe packet's language field identifies the Desktop interface language, not a requested reply language.";
+    // Map Desktop tool names only in instructions we own, never in the user's text.
+    policy.system = withConnectionInstructions(
+      modelFacingAssistantInstructions(policy.system, policy.tools?.list ?? [], p.agent), p.systemPrompt,
+    );
     const access = { names: (policy.tools?.list ?? []).map(tool => tool.name), nativeQuestion: policy.nativeQuestions };
     if (p.auth === "claude-account") {
       if (Object.keys(p.env).length) throw unsupported();
@@ -1079,7 +1101,8 @@ export class ManagedACP implements AgentTransport {
     const nativeTurn = claudeAccount || customSession ? turn?.prompt.claudeSession : undefined;
     const sessionRoot = customSession ? this.claudeCustomSessionRoot ?? this.claudeSessionRoot : this.claudeSessionRoot;
     const requestedStock = turn?.claudeStock;
-    const stock = requestedStock?.backgroundTask ? {...requestedStock,
+    let skillReads: ClaudeSkillReads | undefined;
+    let stock = requestedStock?.backgroundTask ? {...requestedStock,
       workspace:{...requestedStock.workspace, background:true as const}} : requestedStock;
     const home = path.join(root, "home"),
       tmp = path.join(root, "tmp"),
@@ -1089,10 +1112,20 @@ export class ManagedACP implements AgentTransport {
     let child: ChildProcessByStdio<Writable, Readable, Readable | null> | undefined,
       preview: ReturnType<typeof subscribeAssistantLiveAnswer> | undefined,
       probeTimeout: ReturnType<typeof setTimeout> | undefined,
-      rejectStop: ((e: Error) => void) | undefined,
+      settleClosed: ((outcome: Error | string) => void) | undefined,
+      confirmedNativeReply: string | undefined,
       server: Awaited<ReturnType<typeof createToolServer>> | undefined,
       ended = false,
       prompting = false, promptSettled = false;
+    // Scope to a real Claude turn; omit connection probes and never trace model text,
+    // raw permission payloads, location, stdout/stderr or the adapter's error strings.
+    const debugClaude = p.agent === "claude" && !!turn && assistantTraceEnabled();
+    const traceRoute = p.auth==="claude-account" || p.auth==="claude-custom" ? p.auth : turn?.claudeEndpointKind ?? "claude-local";
+    let sessionId = "";
+    const trace = (event:string,fields:Record<string,unknown>) => {
+      if (debugClaude) traceAssistantEvent(event,{route:traceRoute,turnId:turn?.prompt.debugTurnId,sessionId,
+        source:"native",...fields});
+    };
     let observedClaudeFailure:ClaudeTurnFailure|undefined;
     let jobs:ClaudeBackgroundTasks|undefined;
     let retained=false, hadNativeJob=false, disposed=false;
@@ -1111,23 +1144,30 @@ export class ManagedACP implements AgentTransport {
       }
       if(!preserveRuntimeFiles) await rm(root, { recursive:true, force:true });
     };
-    const stop = (reason: Error) => {
+    const stop = (outcome: Error | string) => {
       ended = true;
       jobs?.disconnect();
       preview?.close();
       terminate(child);
-      rejectStop?.(reason);
+      settleClosed?.(outcome);
     };
     const stopBoundary = (reason:"runtimeClosed"|"runtimeStream"|"runtimeLimit")=>{
-      if (stock && prompting && !promptSettled && !disposed && !ended && !signal.aborted)
+      if (!disposed && !ended) trace("claude.transport",{state:"closed",reason});
+      if (stock && prompting && !promptSettled && !disposed && !ended && !signal.aborted) {
+        // An unexpected EOF can beat the preview timer; publish only what its
+        // normal incomplete-text filter permits, without claiming completion.
+        preview?.flush();
         observedClaudeFailure ??= new ClaudeTurnFailure(reason);
-      stop(observedClaudeFailure ?? failed());
+      }
+      // Once the native prompt has returned a validated answer, losing the peer
+      // can invalidate its checkpoint, not that answer. An explicit Stop still wins.
+      stop(!signal.aborted && confirmedNativeReply !== undefined ? confirmedNativeReply : observedClaudeFailure ?? failed());
     };
     const interaction =
       turn?.prompt.autonomous === true ? undefined : turn?.interaction;
-    const { tools, nativeQuestions, askTool, system: instructions, sectionGuide: guide } =
+    const { tools, nativeQuestions, askTool, system: baseSystem, sectionGuide: guide } =
       turn?.policy ?? assistantTransportTurnPolicy(undefined, undefined, false);
-    const system = modelFacingAssistantInstructions(instructions, tools?.list ?? [], p.agent);
+    let system=baseSystem;
     const sectionGuide = modelFacingAssistantInstructions(guide, tools?.list ?? [], p.agent);
     const abort = () => stop(failed());
     signal.addEventListener("abort", abort, { once: true });
@@ -1135,6 +1175,17 @@ export class ManagedACP implements AgentTransport {
       await Promise.all(
         [home, tmp, scratch].map((p) => mkdir(p, { mode: 0o700 })),
       );
+      const protectedValues = turn
+        ? [...(turn.previewSecrets ?? []), ...(turn.prompt.protectedValues ?? []),
+            ...(stock?.workspace.secrets ?? []),
+            ...(stock?.workspace.demo ? [stock.workspace.demo.endpoint,
+              new URL(stock.workspace.demo.endpoint).pathname.split("/").at(-1)!] : []),
+            ...assistantConnectionSecretValues(turn.env, p.secretEnvKeys)] : [];
+      if(stock && turn?.prompt.externalSkills?.length){
+        skillReads=await createClaudeSkillReads(root,turn.prompt.externalSkills,protectedValues);
+        stock={...stock,workspace:{...stock.workspace,skillReadDirectory:skillReads.directory}};
+        system+="\n\n"+skillReads.guidance;
+      }
       await writeFile(policy, system, { mode: 0o400 });
       // Never write even a stub into the user's working directory.
       await writeFile(path.join(scratch, ".env"), "", { mode: 0o400 });
@@ -1342,20 +1393,13 @@ export class ManagedACP implements AgentTransport {
           });
       child.stderr?.resume();
       child.stdin.on("error", () => stopBoundary("runtimeClosed"));
-      const closed = new Promise<never>((_r, j) => {
-        rejectStop = j;
+      const closed = new Promise<string>((resolve, reject) => {
+        settleClosed = outcome => typeof outcome === "string" ? resolve(outcome) : reject(outcome);
       });
       void closed.catch(() => {});
       child.once("close", () => stopBoundary("runtimeClosed"));
       child.once("error", () => stopBoundary("runtimeClosed"));
-      let output = "",
-        sessionId = "";
-      const protectedValues = turn
-        ? [...(turn.previewSecrets ?? []), ...(turn.prompt.protectedValues ?? []),
-            ...(stock?.workspace.secrets ?? []),
-            ...(stock?.workspace.demo ? [stock.workspace.demo.endpoint,
-              new URL(stock.workspace.demo.endpoint).pathname.split("/").at(-1)!] : []),
-            ...assistantConnectionSecretValues(turn.env, p.secretEnvKeys)] : [];
+      let output = "";
       const claudeMessages = claudeAccount || (usesClaudeEndpoint(p) && (tools?.claudeLiveActions || nativeTurn || turn?.nativeWeb))
         ? new ClaudeAcpResponse(protectedValues) : undefined;
       const publishPreview = turn?.onPreview;
@@ -1394,7 +1438,11 @@ export class ManagedACP implements AgentTransport {
         stock?.backgroundTask ? (event)=>{
           // The job belongs to the original live session even while the
           // separate, inert checkpoint session is replayed for verification.
-          if (event.sessionId===sessionId && !ended) jobs?.receive(event);
+          if (event.sessionId===sessionId && !ended) {
+            if (event.kind==="start") trace("claude.background",{stage:"received",state:"running",jobId:event.id,callId:event.toolCallId});
+            if (event.kind==="finished") trace("claude.background",{stage:"received",state:event.state,jobId:event.id});
+            jobs?.receive(event);
+          }
         } : undefined, stock?.backgroundTask ? path.join(root,nativeJobDirectory) : undefined,
         () => stopBoundary("runtimeLimit"),
       );
@@ -1403,6 +1451,7 @@ export class ManagedACP implements AgentTransport {
       let activeFetch: string | undefined;
       type StockCall = {name:string; nativeFileTool?: "Edit" | "Write"; argument?:string; bashOutput?:string; terminal:boolean; approval?:AbortController};
       const stockCalls = new Map<string,StockCall>();
+      const skillReceipts = new ClaudeExplicitSkillReceipts();
       const backgroundDecisions=new Set<string>();
       let releaseRetained:Promise<void>|undefined;
       const releaseWhenIdle=async()=>{
@@ -1427,8 +1476,9 @@ export class ManagedACP implements AgentTransport {
           releaseRetained=undefined;throw error;
         });
       };
-      if (stock?.backgroundTask) jobs=new ClaudeBackgroundTasks(
-        id=>backgroundDecisions.has(id),job=>{hadNativeJob=true;stock.backgroundTask!(job);},async id=>{
+      const backgroundTask=stock?.backgroundTask;
+      if (backgroundTask) jobs=new ClaudeBackgroundTasks(
+        id=>backgroundDecisions.has(id),job=>{hadNativeJob=true;backgroundTask(job);},async id=>{
           if (!sessionId || ended) return false;
           const response=await channel.extMethod("session/async_task/stop",{sessionId,asyncTaskId:id});
           return response?.stopped===true;
@@ -1437,6 +1487,7 @@ export class ManagedACP implements AgentTransport {
       );
       const publishStock = (toolCallId:string, call:StockCall,
         state:"running"|"completed"|"failed"|"cancelled", result?:string, exitCode?:number, fileReason?:ClaudeFileActivityReason) => {
+        skillReceipts.finish(toolCallId,state);
         stock?.tool({toolCallId,name:call.name,state,...(call.argument !== undefined && {argument:call.argument}),
           ...(call.nativeFileTool && {nativeFileTool:call.nativeFileTool}), ...(fileReason && {fileReason}),
           ...(result !== undefined && {result}), ...(exitCode !== undefined && {exitCode})});
@@ -1447,6 +1498,7 @@ export class ManagedACP implements AgentTransport {
         if (previous) {
           const observed = claudeNativeActivityName(name);
           if (observed && (observed !== previous.name || (previous.nativeFileTool && name !== previous.nativeFileTool))) return;
+          skillReceipts.observe(toolCallId,name,raw);
           if (!previous.terminal && previous.argument === undefined) {
             const argument = claudeNativeActivityArgument(previous.name,cwd,raw,protectedValues,locations);
             if (argument !== undefined) {
@@ -1458,6 +1510,7 @@ export class ManagedACP implements AgentTransport {
         }
         const normalized = claudeNativeActivityName(name);
         if (!normalized || stockCalls.size >= assistantToolCallLimit) return;
+        skillReceipts.observe(toolCallId,name,raw);
         const argument = claudeNativeActivityArgument(normalized,cwd,raw,protectedValues,locations);
         const call: StockCall = {name: normalized, argument, terminal:false,
           ...((name === "Write" || name === "Edit") && {nativeFileTool:name})};
@@ -1467,17 +1520,19 @@ export class ManagedACP implements AgentTransport {
       };
       const decideStock = async (request: RequestPermissionRequest): Promise<RequestPermissionResponse> => {
         if (!stock || request.sessionId !== activeSession() || replay) return cancelledNativePermission();
+        const skillFile=request.toolCall._meta?.[claudeAcpToolNameKey]==="Read" ? skillReads?.match(request.toolCall.rawInput) : undefined;
         const review = claudeNativeWorkspaceReview(sessionId,cwd,request,stock.workspace.plan,protectedValues, reason => {
           // This is Desktop declining before a user decision, not a Reject
           // or a process exit. Preserve why even if ACP later just says denied.
           const { toolCallId, _meta, rawInput } = request.toolCall;
+          trace("claude.permission",{stage:"native",state:"not-granted",reason,callId:toolCallId});
           const call = stockCall(toolCallId,_meta?.[claudeAcpToolNameKey],rawInput);
           if (!call || call.approval || call.terminal) return;
           call.terminal = true;
           if (reason === "bashReviewTooLarge" || reason === "bashReviewUnsafeText")
             publishStock(toolCallId,call,"failed",t(`assistantHost.${reason}`));
           else publishStock(toolCallId,call,"failed",undefined,undefined,reason);
-        }, !!stock.workspace.reviewedShell, !!jobs);
+        }, !!stock.workspace.reviewedShell, !!jobs, !!skillFile);
         if (!review) return cancelledNativePermission();
         const { toolCallId } = review;
         const call = stockCall(toolCallId,request.toolCall._meta?.[claudeAcpToolNameKey],request.toolCall.rawInput,request.toolCall.locations);
@@ -1504,6 +1559,11 @@ export class ManagedACP implements AgentTransport {
             catch { fileReason = "review-changed"; return cancelledNativePermission(); }
           }
           if (active.aborted || request.sessionId !== activeSession()) return cancelledNativePermission();
+          if(skillFile && skillReads){
+            await skillReads.present(toolCallId,skillFile,active);
+            await stock.assertCurrent();
+            if(active.aborted || request.sessionId!==activeSession()) return cancelledNativePermission();
+          }
           if (permission.nativeBashBackground) backgroundDecisions.add(toolCallId);
           approved = true;
           if(request.toolCall._meta?.[claudeAcpToolNameKey]==="Read") turn?.imageTurn?.approve(toolCallId);
@@ -1511,6 +1571,7 @@ export class ManagedACP implements AgentTransport {
         } catch { return cancelledNativePermission(); }
         finally {
           if (!approved) {
+            if(skillFile) await skillReads?.finish(toolCallId).catch(()=>{});
             operation.abort();
             if (!call.terminal) {
               call.terminal = true;
@@ -1580,10 +1641,25 @@ export class ManagedACP implements AgentTransport {
           requestPermission: async (p) => {
             if (replay) return cancelledNativePermission();
             const name = p.toolCall._meta?.[claudeAcpToolNameKey];
-            if (turn?.nativeWeb && (name === "WebSearch" || name === "WebFetch"))
-              return decideNativeWeb(p);
-            if (stock) return decideStock(p);
-            return permissions.decide(sessionId,p);
+            const decide = () => turn?.nativeWeb && (name === "WebSearch" || name === "WebFetch")
+              ? decideNativeWeb(p) : stock ? decideStock(p) : permissions.decide(sessionId,p);
+            if (!debugClaude) return decide();
+            const raw=p.toolCall.rawInput;
+            const opts=name==="Bash" && raw && typeof raw==="object" ? raw as Record<string,unknown> : undefined;
+            const fields={callId:p.toolCall.toolCallId,tool:claudeNativeActivityName(name) ?? "other",
+              ...(opts && {timeoutMs:typeof opts.timeout==="number" ? opts.timeout:undefined,background:opts.run_in_background===true})};
+            trace("claude.permission",{...fields,state:"requested"});
+            try {
+              const result=await decide();
+              // A protocol cancellation is not necessarily a user's Reject.
+              const permit=result.outcome.outcome==="selected" && p.options.some(option=>
+                result.outcome.outcome==="selected" && option.optionId===result.outcome.optionId &&
+                (option.kind==="allow_once" || option.kind==="allow_always"));
+              trace("claude.permission",{...fields,state:permit?"allowed":"not-granted"});
+              return result;
+            } catch (error) {
+              trace("claude.permission",{...fields,state:"failed",reason:"transport-error"});throw error;
+            }
           },
           sessionUpdate: async (frame) => {
             const update = frame.update;
@@ -1594,6 +1670,10 @@ export class ManagedACP implements AgentTransport {
               return;
             }
             if (!sessionId || frame.sessionId !== sessionId || promptSettled) return;
+            if (debugClaude && (update.sessionUpdate==="tool_call" || update.sessionUpdate==="tool_call_update") &&
+                (update.status==="in_progress" || update.status==="pending" || update.status==="completed" || update.status==="failed"))
+              trace("claude.tool",{stage:"received",callId:update.toolCallId,state:update.status,
+                tool:claudeNativeActivityName(update._meta?.[claudeAcpToolNameKey]) ?? stockCalls.get(update.toolCallId)?.name ?? "other"});
             if (stock && activeSession() &&
                 (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")) {
               const name = update._meta?.[claudeAcpToolNameKey];
@@ -1601,6 +1681,8 @@ export class ManagedACP implements AgentTransport {
               const call = turn?.nativeWeb && (name === "WebSearch" || name === "WebFetch" ||
                 reviewedNativeCalls.has(update.toolCallId)) ? undefined : stockCall(update.toolCallId,name,update.rawInput,update.locations);
               const status = update.status;
+              if(skillReads && (status==="completed" || status==="failed"))
+                await skillReads.finish(update.toolCallId);
               if (call?.name === "bash" && !call.terminal) {
                 const output = claudeBashTerminalOutput(update,protectedValues);
                 if (output !== undefined) call.bashOutput = output;
@@ -1701,6 +1783,7 @@ export class ManagedACP implements AgentTransport {
         });
         const s = candidate ? candidate.session : await channel.newSession(setup);
         sessionId = s.sessionId;
+        trace("claude.session",{state:"opened"});
         const modeId = claudeNativeConsentMode(stock?.workspace.plan);
         if ((server || turn.nativeWeb || stock) && p.agent === "claude" && s.modes?.currentModeId !== modeId) {
           if (!s.modes?.availableModes.some((m) => m.id === modeId)) throw unsupported();
@@ -1743,7 +1826,16 @@ export class ManagedACP implements AgentTransport {
           );
           // Identify this exact stored turn even if the user sent identical
           // messages before. This is a nonce, never a capability or a secret.
-          const packet = candidate ? JSON.stringify({ ...JSON.parse(encoded), desktopTurnId: randomUUID() }) : encoded;
+          const skillRequest = stock ? (q:string) => claudeExplicitSkillRequest(q,skillReads?.catalog ?? [],protectedValues) : undefined;
+          const explicitSkill = skillRequest?.(turn.prompt.question);
+          if (explicitSkill) skillReceipts.begin(turn.prompt.question,explicitSkill)();
+          const packet = candidate || skillReads || explicitSkill ? JSON.stringify({
+            ...JSON.parse(encoded),
+            ...(explicitSkill && {explicitSkill}),
+            ...(skillReads && {availableUserSkills:skillReads.catalog.filter(row=>maskAssistantSecrets(row.file_path,protectedValues)===row.file_path).map(row=>({...row,
+              name:maskAssistantSecrets(row.name,protectedValues),skill:maskAssistantSecrets(row.skill,protectedValues),folder:maskAssistantSecrets(row.folder,protectedValues)}))}),
+            ...(candidate && {desktopTurnId:randomUUID()}),
+          }) : encoded;
           turn.imageTurn?.begin(packet,!!(candidate && previous));
           signal.throwIfAborted();
           const steeredPackets: string[] = [];
@@ -1759,10 +1851,11 @@ export class ManagedACP implements AgentTransport {
           if (p.agent === "claude" && turn.prompt.onSteerReady) {
             const steer = claudeTurnSteering(info, channel, sessionId,
               () => activeSession() === sessionId, protectedValues, packet => { steeredPackets.push(packet); },
-              AbortSignal.any([signal,steeringLifetime.signal]));
+              AbortSignal.any([signal,steeringLifetime.signal]),skillRequest,skillReceipts);
             if (steer) turn.prompt.onSteerReady(steer);
           }
           const result = await pendingResult.catch((error: unknown) => {
+            if (stock && !signal.aborted && !ended) preview?.flush();
             if ((claudeAccount || p.auth === "claude-custom") && error && typeof error === "object" &&
                 "code" in error && error.code === -32000 && "message" in error && error.message === claudeAcpAuthMarker)
               throw new ClaudeTurnFailure(claudeAccount ? "accountAuth" : "endpointAuth");
@@ -1772,12 +1865,20 @@ export class ManagedACP implements AgentTransport {
             throw error;
           });
           promptSettled=true;
+          trace("claude.reply",{state:"received",reason:result.stopReason});
           if (p.agent === "codex" && p.auth === "chatgpt" && result.stopReason !== "end_turn")
             throw new CodexStopError(result.stopReason, p.model);
-          const stockReply = stock && claudeMessages ? maskAssistantSecrets(claudeMessages.preview().join("\n\n"),protectedValues) : undefined;
-          if (stockReply !== undefined && !signal.aborted) {
+          const nativeText = stock && claudeMessages ? maskAssistantSecrets(claudeMessages.preview().join("\n\n"),protectedValues) : undefined;
+          const missingSkills = skillReceipts.missing();
+          const stockReply = nativeText && missingSkills.length ? [nativeText,...missingSkills.map(command =>
+            t("assistantErrors.skillSlashNotLoaded",{command:maskAssistantSecrets(command,protectedValues)}))].join("\n\n") : nativeText;
+          if (stockReply !== undefined) {
+            signal.throwIfAborted();
+            if (ended) throw observedClaudeFailure ?? failed();
             const failure=nativeClaudeTurnFailure(result.stopReason,stockReply);
+            nativeTurn?.executionOutcome?.(failure ? (result.stopReason === "cancelled" ? "interrupted" : "failed") : "succeeded", stockReply);
             if (failure) throw failure;
+            confirmedNativeReply = stockReply;
           } else if ((claudeAccount || nativeTurn || turn.nativeWeb) && result.stopReason !== "end_turn") throw failed();
           if (candidate && nativeTurn) {
             // Closing a live session to verify its storage would kill its jobs.
@@ -1799,18 +1900,22 @@ export class ManagedACP implements AgentTransport {
               try {
                 await channel.extMethod(claudeCloseSessionMethod, { sessionId: id });
                 const status = await channel.extMethod(claudeSessionStatusMethod, { sessionId: id });
-                if (status?.status !== "saved") return false;
+                if (status?.status !== "saved") {
+                  trace("claude.checkpoint",{state:"unverified",reason:"not-saved"});return false;
+                }
                 // Replay is storage verification only. Never connect tools
                 // or forward these events to the model, preview, or UI.
                 await channel.loadSession({ ...setup, mcpServers: [], sessionId: id });
                 await channel.extMethod(claudeCloseSessionMethod, { sessionId: id });
-                return replay.verified();
-              } catch { return false; }
+                const verified=replay.verified();
+                trace("claude.checkpoint",{state:verified?"verified":"unverified",...(!verified && {reason:"replay-mismatch"})});
+                return verified;
+              } catch { trace("claude.checkpoint",{state:"unverified",reason:"verification-error"});return false; }
               finally { replay = undefined; }
             } });
             // Preserve the useful answer if the adapter did not prove its
             // own write. The next turn will bootstrap from visible history.
-            if (checkpoint) nativeTurn.stage(checkpoint);
+            if (checkpoint && !ended && !signal.aborted) nativeTurn.stage(checkpoint);
           }
           // Adapter diagnostics must not turn the final JSON envelope into plain chat
           // text on local connections; apply the same filter as the live preview.
@@ -1839,6 +1944,7 @@ export class ManagedACP implements AgentTransport {
       throw failed();
     } finally {
       steeringLifetime.abort();
+      await skillReads?.close();
       settleTurn();
       if (retained) {
         // Hand back the answer; only the owned background task keeps ACP

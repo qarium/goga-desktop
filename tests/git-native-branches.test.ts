@@ -1390,3 +1390,192 @@ it.each(["abort", "continue"] as const)(
   }),
   gitIntegrationBudget(15000),
 );
+
+it(
+  "deletes only the confirmed unmerged local branch while keeping dirty files, the index and other refs",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    await f.git(["switch", "-c", "old"]);
+    await f.git(["commit", "--allow-empty", "-m", "unmerged"]);
+    const tip = (await f.git(["rev-parse", "HEAD"])).stdout.trim();
+    const base = (await f.git(["rev-parse", "main"])).stdout.trim();
+    expect(tip).not.toBe(base);
+    await f.git(["update-ref", "refs/remotes/origin/old", base]);
+    await f.git(["switch", "main"]);
+    await f.git(["config", "branch.old.remote", "origin"]);
+    await f.git(["config", "branch.old.merge", "refs/heads/old"]);
+    await f.git(["config", "branch.old.child.description", "keep"]);
+    await fs.writeFile(path.join(f.root, "a"), "staged\n");
+    await f.git(["add", "a"]);
+    await fs.writeFile(path.join(f.root, "a"), "working\n");
+    const status = (await f.git(["status", "--porcelain=v1"])).stdout;
+    const index = (await f.git(["ls-files", "--stage"])).stdout;
+    const hook = path.join(f.root, ".git/hooks/reference-transaction");
+    await fs.mkdir(path.dirname(hook), { recursive: true });
+    await fs.writeFile(hook, "#!/bin/sh\ntouch .git/unexpected-delete-hook\n", {
+      mode: 0o755,
+    });
+    const p = await f.prepare({
+      action: "delete-local",
+      ref: "refs/heads/old",
+    });
+    expect(p.toOid).toBe(tip);
+    expect((await f.git(["rev-parse", "refs/heads/old"])).stdout.trim()).toBe(
+      tip,
+    );
+    expect(f.mutations()).toBe(0);
+    const r = await f.actions.execute(p.token);
+    expect(r, r.message).toMatchObject({ status: "success" });
+    expect(f.mutations()).toBe(1);
+    await expect(
+      fs.stat(path.join(f.root, ".git/unexpected-delete-hook")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await f.git(["branch", "--list", "old"])).stdout).toBe("");
+    expect(
+      (await f.git(["rev-parse", "refs/remotes/origin/old"])).stdout.trim(),
+    ).toBe(base);
+    expect((await f.git(["branch", "--show-current"])).stdout.trim()).toBe(
+      "main",
+    );
+    expect((await f.git(["status", "--porcelain=v1"])).stdout).toBe(status);
+    expect((await f.git(["ls-files", "--stage"])).stdout).toBe(index);
+    expect(await fs.readFile(path.join(f.root, "a"), "utf8")).toBe("working\n");
+    expect(
+      (
+        await f.git(["config", "--get", "branch.old.child.description"])
+      ).stdout.trim(),
+    ).toBe("keep");
+    await expect(
+      f.git(["config", "--get", "branch.old.remote"]),
+    ).rejects.toThrow();
+    await expect(f.actions.execute(p.token)).rejects.toThrow();
+  }),
+  gitIntegrationBudget(20000),
+);
+
+it(
+  "rejects current, other-worktree, remote and changed deletion targets",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    await f.git([
+      "worktree",
+      "add",
+      "-b",
+      "busy",
+      path.join(path.dirname(f.root), "other"),
+    ]);
+    for (const ref of [
+      "refs/heads/main",
+      "refs/heads/busy",
+      "refs/remotes/origin/main",
+    ]) {
+      await expect(
+        f.prepare({ action: "delete-local", ref }),
+      ).rejects.toThrow();
+    }
+    await f.git(["branch", "old"]);
+    const p = await f.prepare({
+      action: "delete-local",
+      ref: "refs/heads/old",
+    });
+    await f.git(["commit", "--allow-empty", "-m", "move"]);
+    await f.git(["branch", "-f", "old", "main"]);
+    const result = await f.actions.execute(p.token);
+    expect(result.status).toBe("error");
+    expect((await f.git(["branch", "--list", "old"])).stdout).toContain("old");
+    expect(f.mutations()).toBe(0);
+  }),
+  gitIntegrationBudget(20000),
+);
+
+it(
+  "releases the journal when Git refuses deletion and the branch is unchanged",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    await f.git(["branch", "old"]);
+    const p = await f.prepare({
+      action: "delete-local",
+      ref: "refs/heads/old",
+    });
+    const lock = path.join(f.root, ".git/refs/heads/old.lock");
+    f.fault(() => fs.writeFile(lock, ""));
+    const result = await f.actions.execute(p.token);
+    expect(result).toMatchObject({
+      status: "error",
+      changed: false,
+      native: { outcome: "rejected" },
+    });
+    expect((await f.git(["branch", "--list", "old"])).stdout).toContain("old");
+    f.fault(async () => {});
+    await fs.unlink(lock);
+    const next = await f.prepare({
+      action: "delete-local",
+      ref: "refs/heads/old",
+    });
+    expect((await f.actions.execute(next.token)).status).toBe("success");
+  }),
+  gitIntegrationBudget(20000),
+);
+
+it(
+  "does not report complete deletion if Git could not clean the branch's local config",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    await f.git(["branch", "old"]);
+    await f.git([
+      "config",
+      "branch.old.description",
+      "keep track of local metadata",
+    ]);
+    const p = await f.prepare({
+      action: "delete-local",
+      ref: "refs/heads/old",
+    });
+    const lock = path.join(f.root, ".git/config.lock");
+    f.fault(() => fs.writeFile(lock, "another Git client"));
+    const result = await f.actions.execute(p.token);
+    expect(result.status).toBe("uncertain");
+    expect(await fs.readFile(lock, "utf8")).toBe("another Git client");
+    expect((await f.git(["branch", "--list", "old"])).stdout).toBe("");
+    expect(
+      (await f.git(["config", "--get", "branch.old.description"])).stdout,
+    ).toContain("local metadata");
+  }),
+  gitIntegrationBudget(20000),
+);
+
+it.each(["unchanged", "changed", "appeared"] as const)(
+  "verifies a switch that exposes only unchanged previously ignored files (%s)",
+  fixtureScope.run(async (kind) => {
+    const f = await fixture();
+    await fs.writeFile(path.join(f.root, ".gitignore"), "drafts/\nstill-ignored/\n");
+    await f.git(["add", ".gitignore"]);
+    await f.git(["commit", "-m", "ignore drafts"]);
+    await f.git(["switch", "-c", "target"]);
+    await fs.writeFile(path.join(f.root, ".gitignore"), "still-ignored/\ndrafts/hidden/\n");
+    await f.git(["add", ".gitignore"]);
+    await f.git(["commit", "-m", "show drafts"]);
+    await f.git(["switch", "main"]);
+    await fs.mkdir(path.join(f.root, "drafts", "hidden"), { recursive: true });
+    await fs.mkdir(path.join(f.root, "still-ignored"));
+    const name = "drafts/file.txt", file = path.join(f.root, name);
+    await fs.writeFile(file, "existing bytes\n");
+    // Unrelated ignored caches must not become recovery payloads.
+    const cache = path.join(f.root, "still-ignored", "large");
+    await fs.writeFile(cache, "");
+    await fs.truncate(cache, 9 * 1024 * 1024);
+    await fs.writeFile(path.join(f.root, "drafts", "hidden", "preserve"), "hidden");
+    const p = await f.prepare({ action: "switch-local", ref: "refs/heads/target" });
+    f.afterNative(async (args, result) => {
+      if (args.includes("switch") && kind === "changed") await fs.writeFile(file, "new bytes\n");
+      if (args.includes("switch") && kind === "appeared") await fs.writeFile(path.join(f.root, "drafts", "new"), "unproven");
+      return result;
+    });
+    expect((await f.actions.execute(p.token)).status).toBe(kind === "unchanged" ? "success" : "uncertain");
+    const receipt = await f.record();
+    if (kind === "unchanged") expect(receipt).toMatchObject({ state: "completed", recovery: null });
+    else expect(receipt.recovery.files.map((v: { path: string }) => v.path)).toEqual([name]);
+    expect(await fs.readFile(file, "utf8")).toBe(kind === "changed" ? "new bytes\n" : "existing bytes\n");
+  }),
+  gitIntegrationBudget(20000),
+);

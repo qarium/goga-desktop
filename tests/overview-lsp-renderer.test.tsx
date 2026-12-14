@@ -413,3 +413,14 @@ it.each([
     expect(foot()).toMatch(/только в этом файле/i);
   },
 );
+
+
+it("explains when the resolved definition is outside the active workspace", async () => {
+  const { api, content } = fixture();
+  render(content("first"));
+  await open("a.py");
+  api.overviewDefinition.mockResolvedValueOnce({ kind: "missing", reason: "outside-workspace" });
+  fireEvent.click(go());
+  await waitFor(() => expect(foot()).toMatch(/за пределами/i));
+  expect(back().disabled).toBe(true);
+});

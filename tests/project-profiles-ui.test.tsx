@@ -77,8 +77,8 @@ function mountSettings() {
     />,
   );
 }
-it("uses exact nine-tab order and one profile empty screen, then creates a memory-only draft with relative path", async () => {
-  const v = mountSettings();
+it("exposes only settings-specific sections in project settings", async () => {
+  mountSettings();
   await screen.findByLabelText("Исполняемый файл");
   expect(
     within(screen.getByRole("navigation", { name: "Разделы настроек проекта" }))
@@ -87,15 +87,15 @@ it("uses exact nine-tab order and one profile empty screen, then creates a memor
   ).toEqual([
     "Запуск",
     "Конфигурация",
-    "Рабочие процессы",
-    "Конвейеры",
     "Образ",
     "Спецификации",
     "История",
     "Инструменты",
-    "Профили",
   ]);
-  click("Профили");
+});
+it("shows one empty profile screen and retains a memory-only draft with its relative path", async () => {
+  const node = <ProjectFlatDocuments kind="profile" project={project} store={store} />;
+  const v = render(node);
   await screen.findByText("В проекте пока нет профилей");
   expect(v.container.querySelectorAll(".empty-file")).toHaveLength(1);
   expect(screen.getByText(/^Проектный профиль имеет приоритет/)).toBeTruthy();
@@ -109,8 +109,8 @@ it("uses exact nine-tab order and one profile empty screen, then creates a memor
   expect(api.readProjectDocument).not.toHaveBeenCalled();
   expect(api.saveProjectDocument).not.toHaveBeenCalled();
   act(() => store.edit(source("new-profile"), "# exact\r\nvalue: 1\r\n"));
-  click("Запуск");
-  click("Профили");
+  v.unmount();
+  render(node);
   expect(store.get(source("new-profile")).text).toBe("# exact\r\nvalue: 1\r\n");
   await screen.findByRole("button", { name: "Сохранить" });
   click("Сохранить");

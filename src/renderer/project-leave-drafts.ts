@@ -67,6 +67,9 @@ export function getProjectLeaveFiles(
             checkDraft();
           },
           async save() {
+            // Saving another member of a grouped graph edit can have saved this exact buffer.
+            const live=store.get(source);
+            if (live.savedAt && live!==captured && live.document?.text===captured.text && live.text===captured.text) return;
             checkDraft();
             if (!(await store.save(source)))
               throw new Error(

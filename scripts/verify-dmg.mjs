@@ -175,7 +175,8 @@ export async function runPackagedUI(
 // runtime without consuming the existing packaging/UI/navigation allowance.
 const mountedProviderTimeoutMs = 180_000;
 export function dmgWorkBudgetMs({ui, directOpenCode}) {
-  return (ui ? 400_000 : 160_000) + (directOpenCode ? openCodeRoutes.length * mountedProviderTimeoutMs : 0);
+  // Give the mounted Processes runtime and real editor their own 2 × 90 s.
+  return (ui ? 580_000 : 160_000) + (directOpenCode ? openCodeRoutes.length * mountedProviderTimeoutMs : 0);
 }
 export function createDmgWorkBudget(options, {run: execute = run, now} = {}) {
   return smokeBudget(dmgWorkBudgetMs(options), {
@@ -187,6 +188,24 @@ export async function verifyMountedOpenCodeProviders(app, root, env, command) {
   const script = fileURLToPath(new URL("./smoke-opencode-chatgpt.mjs", import.meta.url));
   for (const provider of openCodeRoutes)
     await command(process.execPath,[script,app,provider],{cwd:root,env,timeout:mountedProviderTimeoutMs});
+}
+// Both native architectures exercise the compiler actually shipped in the DMG,
+// then drive the signed UI over normal preload/main IPC in a separate profile.
+export async function verifyMountedProcesses(app, root, command) {
+  const smoke = name => fileURLToPath(new URL("./processes/" + name, import.meta.url));
+  const home = path.join(root, "home");
+  const options = {
+    cwd: root, timeout: 90_000,
+    env: {HOME: home, CFFIXED_USER_HOME: home, TMPDIR: root,
+      PATH: process.env.PATH || "/usr/bin:/bin", LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8"},
+  };
+  await command(process.execPath, [smoke("qualify.mjs"), path.join(app, "Contents/Resources/processes-runtime")], options);
+  const {stdout} = await command(process.execPath, [smoke("packaged.mjs"), app], options);
+  const result = JSON.parse(stdout);
+  assert.equal(result.ok, true, "Processes smoke must report a completed real UI transaction");
+  assert.equal(result.yamlEditors, 3);
+  assert.equal(result.sourcesRewrittenBySwitch, 0);
+  return result;
 }
 // Drive the signed renderer from the mounted release, not an app or servers from the checkout.
 export async function verifyPackagedNavigation(app, arch, root, command) {
@@ -322,7 +341,7 @@ export async function verifyDmg(
   delete env.ELECTRON_RUN_AS_NODE;
   const started = performance.now();
   let verified = false;
-  let navigation;
+  let navigation, processes;
   try {
     const result = await withMountedDmg(
       path.resolve(dmg),
@@ -417,6 +436,7 @@ export async function verifyDmg(
         }
         if (ui) {
           await runPackagedUI(executable, root, version, arch, asar, command);
+          processes = await verifyMountedProcesses(app, root, command);
           navigation = await verifyPackagedNavigation(app, arch, root, command);
         }
         budget.check();
@@ -430,6 +450,7 @@ export async function verifyDmg(
           ...(directOpenCode && { directOpenCodeChatGPT: true }),
           packagedUI: ui,
           navigation,
+          processes,
           uiRuntime: ui
             ? "real packaged executable; production main/preload/renderer, Git, PTY and normal shutdown"
             : "not tested",
@@ -456,6 +477,7 @@ export async function verifyDmg(
             packagedUI: ui,
             expectedDirectOpenCode: directOpenCode,
             navigation,
+            processes,
           }) + "\n",
           { mode: 0o600, flag: "wx" },
         );

@@ -6,6 +6,8 @@ import type { MessageKey } from "../../shared/locale-packs.generated";
 // Display copy for bundled skills only. A third-party skill with the same
 // suffix is not the Goga skill. New/unrecognised IDs remain visible verbatim.
 const bundledCopy = new Map<string, readonly [MessageKey, MessageKey]>([
+  ["goga-workflow-yaml", ["assistant.skillWorkflowName", "assistant.skillWorkflowPurpose"]],
+  ["goga-profile-yaml", ["assistant.skillProfileName", "assistant.skillProfilePurpose"]],
   ["goga-demonstration", ["assistant.skillDemoName", "assistant.skillDemoPurpose"]],
   ["goga-pipeline-yaml", ["assistant.skillYamlName", "assistant.skillYamlPurpose"]],
   ["goga-pipeline-create", ["assistant.skillCreateName", "assistant.skillCreatePurpose"]],

@@ -348,7 +348,11 @@ export const overviewSearch = [
       opacity: "0.45",
       cursor: "default",
     },
-    ".cm-overview-search input:focus-visible, .cm-overview-search button:focus-visible":
+    ".cm-overview-search input:focus": {
+      outline: "var(--text-field-focus-outline, none)", outlineOffset: "-2px",
+      backgroundImage: "var(--text-field-focus-fill)",
+    },
+    ".cm-overview-search button:focus-visible":
       { outline: "1px solid #20cab8", outlineOffset: "1px" },
     ".cm-searchMatch": { backgroundColor: "#4c4a28" },
     ".cm-searchMatch-selected": { backgroundColor: "#376a65" },

@@ -75,7 +75,7 @@ export const terminalExcerptReplySchema = terminalGrantSchema.extend({
   commandExcerpt: terminalCommandExcerptSchema.optional(),
 }).strict().refine(value => (value.text === undefined) !== (value.commandExcerpt === undefined));
 export const terminalScreenCommandSchema = z.discriminatedUnion("kind", [
-  z.object({kind:z.literal("excerpt"),grant:terminalGrantSchema,requestId:z.string().uuid()}).strict(),
+  z.object({kind:z.literal("excerpt"),grant:terminalGrantSchema,requestId:z.string().uuid(),folded:z.literal(true).optional()}).strict(),
   z.object({ kind: z.literal("language"), language: z.string().max(35) }).strict(),
   z.object({
     kind: z.literal("grant"), grant: terminalGrantSchema,

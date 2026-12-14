@@ -48,6 +48,8 @@ export function createOverviewTransport(api: DesktopAPI) {
       ...api,
       listOverviewDirectory: (scope, p) =>
         read("dir:" + p, "listOverviewDirectory", scope, p),
+      scanOverviewContracts: (scope, directories) =>
+        read("contracts-tree", "scanOverviewContracts", scope, directories),
       searchOverviewFiles: (scope, p, q) =>
         read("search", "searchOverviewFiles", scope, p, q),
       readOverviewFile: (scope, p) =>

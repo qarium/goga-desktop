@@ -3,10 +3,11 @@ import { TooltipButton } from "../ActionHint";
 
 /** Compact Overview controls use the same hover, keyboard and disabled-state hints as the workspace toolbar. */
 export function IconButton({
-  label, hint, onClick, onDoubleClick, disabled = false, className = "ov-icon", children,
+  label, hint, pressed, onClick, onDoubleClick, disabled = false, className = "ov-icon", children,
 }: {
   label: string;
   hint?: string;
+  pressed?: boolean;
   onClick: MouseEventHandler<HTMLButtonElement>;
   onDoubleClick?: MouseEventHandler<HTMLButtonElement>;
   disabled?: boolean;
@@ -20,7 +21,7 @@ export function IconButton({
     label={label}
     tooltipLabel={hint || label}
     onClick={onClick}
-    tabProps={{ onDoubleClick }}
+    tabProps={{ onDoubleClick, "aria-pressed": pressed }}
     fitViewport
   >{children}</TooltipButton>;
 }

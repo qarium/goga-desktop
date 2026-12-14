@@ -89,12 +89,12 @@ test("release gates native two-architecture builds and narrowly scoped publisher
     {
       arch: "arm64",
       runner: "macos-15",
-      buildMinutes: 60, verifyMinutes: 33,
+      buildMinutes: 60, verifyMinutes: 35,
     },
     {
       arch: "x64",
       runner: "macos-15-intel",
-      buildMinutes: 40, verifyMinutes: 10,
+      buildMinutes: 40, verifyMinutes: 12,
     },
   ]);
   assert.equal(w.jobs.publish.needs, "build");
@@ -813,4 +813,24 @@ test("the ordinary signed ARM64 gate cannot pass on missing native background de
     [reports[0],{...reports[1],background:{...bg,naturalExit:{...bg.naturalExit,code:null}}}],
     [reports[0],{...reports[1],background:{...bg,chatAvailable:false}}]])
     assert.throws(()=>checkBackgroundEvidence(invalid,routes,sig));
+});
+
+test("Processes cannot ship without staging its pinned compiler and real signed-bundle checks", async () => {
+  const pkg = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8"));
+  for (const hook of ["prepackage", "prepackage:release"])
+    assert.match(pkg.scripts[hook], /npm run processes:stage(?: &&|$)/);
+  assert.deepEqual(pkg.build.extraResources.find(resource => resource.to === "processes-runtime"), {
+    from: "dist-electron/processes-runtime", to: "processes-runtime",
+  });
+  const ci = await load("ci");
+  const steps = ci.jobs["claude-packaged-contract"].steps;
+  const index = fragment => steps.findIndex(step => (step.run || "").includes(fragment));
+  const stage = index("npm run processes:stage"), pack = index("electron-builder --mac dir");
+  const signature = index("codesign --verify"), qualify = index("npm run processes:qualify");
+  assert.ok(stage >= 0 && stage < pack && pack < signature && signature < qualify);
+  for (const step of [steps[stage], steps[qualify]])
+    assert.equal(step["continue-on-error"], undefined);
+  assert.match(steps[qualify].run, /npm run processes:qualify -- "\$APP\/Contents\/Resources\/processes-runtime"/);
+  assert.match(steps[qualify].run, /npm run processes:smoke -- "\$APP"/);
+  assert.ok(index("npm run processes:schema-ui") >= 0);
 });

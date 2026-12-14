@@ -183,7 +183,7 @@
   "personal": "personal",
   "refreshProfiles": "Refresh profiles",
   "theSavedProfileWasNotFoundChooseAnAvailableProfile": "The saved profile was not found. Choose an available profile or automatic selection.",
-  "thisIsTheDefaultProfileYouCanOverrideItIn": "This is the default profile. You can override it in the launch form. Edit personal profiles in Settings and project profiles in the Profiles tab. Project profiles take precedence over personal profiles of the same name.",
+  "thisIsTheDefaultProfileYouCanOverrideItIn": "You can choose another profile when launching. Edit project profiles in Processes and personal profiles in the app settings. If both have the same name, the project profile takes precedence.",
   "startupTimeout": "Startup timeout",
   "timeLimitForOpeningTheDashboardNotForTheEntire": "Time limit for opening the dashboard, not for the entire pipeline.",
   "pipelineStartupTimeout": "Pipeline startup timeout",

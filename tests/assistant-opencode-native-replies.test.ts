@@ -9,12 +9,50 @@ import {
 import type { AssistantNativeContextItem, AssistantPrompt } from "../src/shared/assistant";
 import { t } from "../src/shared/i18n";
 import { cleanEvidence } from "../src/renderer/assistant/compose";
-import { OpenCodeBundledSkillsUnavailable } from "../src/host/assistant/opencode-issue";
+import { OpenCodeBundledSkillsUnavailable, OpenCodeTurnError } from "../src/host/assistant/opencode-issue";
 
 const prompt = (question: string): AssistantPrompt => ({
   question,
   intent: "overview",
   attachments: [],
+});
+
+it.each(["saved","after-terminal","before-terminal"] as const)("distinguishes observed execution from persistence: %s",async scenario=>{
+  const f=fixture(), backend=f.make(undefined,true,true);
+  const chat=await backend.open(topic,"connection");
+  f.nativePrompt.mockImplementationOnce(async (_,cb)=>{
+    cb!.textSnapshot?.(f.worker.session.sessionId,"Commit already exists.");
+    if(scenario!=="before-terminal") cb!.executionOutcome?.("succeeded");
+    if(scenario!=="saved") throw Error("channel closed");
+    return {stopReason:"end_turn"};
+  });
+  const result=await backend.send(chat.handle,chat.generation,prompt("commit"));
+  expect(result.messages.at(-1)).toMatchObject({text:"Commit already exists.",openCodeOutcome:{
+    execution:scenario==="before-terminal"?"unconfirmed":"succeeded",history:scenario==="saved"?"saved":"notSaved"}});
+  expect(f.nativePrompt).toHaveBeenCalledOnce();
+});
+
+it("preserves Reject on cold reopen without reporting an unconfirmed execution",async()=>{
+  const f=fixture(),backend=f.make(),chat=await backend.open(topic,"connection");
+  f.nativePrompt.mockRejectedValueOnce(new OpenCodeTurnError({kind:"approvalDeclined"}));
+  await backend.send(chat.handle,chat.generation,prompt("Review this"));
+  await backend.dispose();
+  const reopened=await f.make().open(topic,"connection");
+  expect(reopened.messages.at(-1)?.nativeIssue?.kind).toBe("approvalDeclined");
+  expect(reopened.messages.at(-1)?.openCodeOutcome).toBeUndefined();
+});
+
+it("never writes incomplete-turn boilerplate for a successful SDK receipt without text",async()=>{
+  const f=fixture(),backend=f.make(undefined,true,true),chat=await backend.open(topic,"connection");
+  f.nativePrompt.mockImplementationOnce(async (_,cb)=>{
+    cb!.workspaceActivity?.({name:"read",state:"running",callId:"read1"});
+    cb!.workspaceActivity?.({name:"read",state:"completed",callId:"read1"});
+    cb!.executionOutcome?.("succeeded");
+    throw Error("closed");
+  });
+  const result=await backend.send(chat.handle,chat.generation,prompt("Read this"));
+  expect(result.messages.at(-1)).toMatchObject({text:"",toolActivity:[{name:"read",state:"completed"}],
+    openCodeOutcome:{execution:"succeeded",history:"notSaved"}});
 });
 
 it("replaces provisional OpenCode text in the same turn without losing or repeating its tool receipt", async () => {
@@ -72,7 +110,8 @@ it("reports workspace reads live without adding them to durable action receipts"
     sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done investigating." },
   } });
   answer.resolve({ stopReason: "end_turn" });
-  expect((await send).messages.at(-1)).toEqual({ role: "assistant", text: "Done investigating." });
+  expect((await send).messages.at(-1)).toEqual({ role: "assistant", text: "Done investigating.",
+    openCodeOutcome:{execution:"succeeded",history:"saved"} });
   expect(f.recordToolEvidence).not.toHaveBeenCalled();
 });
 
@@ -86,6 +125,7 @@ it("preserves the unknown outcome of a Plan Read after the worker disconnects",a
   await native.send(chat.handle,0,{...prompt("Inspect"),operationMode:"plan"},"read-interrupted").catch(()=>{});
   const reopened=await native.open(topic,"connection");
   expect(reopened.messages.at(-1)?.toolActivity).toEqual([{id:1,name:"read",state:"unknown",argument:"…/diagram.png"}]);
+  expect(f.recordToolEvidence.mock.lastCall?.[2]).toEqual(reopened.messages.at(-1)?.toolActivity);
   expect(f.nativePrompt).toHaveBeenCalledTimes(1);
 });
 
@@ -157,7 +197,7 @@ it("reports skill loading once per call, preserving only the canonical ID and ob
   emit("tool-3","goga-pipeline-create","completed");
   try {
     expect((await native.progress(chat.handle,chat.generation,"skills"))?.tools).toEqual([skill]);
-    expect(f.recordToolEvidence).not.toHaveBeenCalled();
+    expect(f.recordToolEvidence.mock.lastCall?.[2]).toEqual([{...skill,state:"unknown"}]);
   } finally {
     emit("tool-1","goga-pipeline-yaml","completed");
     emit("tool-1","goga-pipeline-yaml","running");
@@ -226,6 +266,7 @@ function fixture() {
       return structuredClone(value);
     },
     recordToolEvidence,
+    async recordExecutionEvidence() {},
     async recoverInterrupted(key, _flight, marker) {
       const snapshot = values.get(key)!;
       const { sessionId: _, ...rest } = snapshot;
@@ -267,8 +308,9 @@ function fixture() {
   const forget = vi.fn<NativeOpenCodeDependencies["forget"]>(async () => {});
   const loadDiagnostic = vi.fn<NonNullable<NativeOpenCodeDependencies["loadDiagnostic"]>>(async () =>
     ({kind:"desktop-error",title:"Desktop error",text:'{"invocation":"goga schema"}'}));
-  const make = (now = () => Date.now(), nativeModes = false, stockExecution = false, nativeDiagnostics = false) =>
+  const make = (now = () => Date.now(), nativeModes = false, stockExecution = false, nativeDiagnostics = false, chatSkills?: NativeOpenCodeDependencies["chatSkills"]) =>
     createNativeOpenCodeReplies({
+      ...(chatSkills && {chatSkills}),
       store, nativeModes, stockExecution,
       ...(nativeDiagnostics && {loadDiagnostic}),
       start,
@@ -388,6 +430,32 @@ it.each([
     ]);
     expect(result.messages[0]).toEqual({ role: "user", text: question, sentContext: [nativeSource] });
     expect(relatedSkillIds).toHaveBeenCalledExactlyOnceWith(nativeSource.kind);
+  } finally { await backend.dispose(); }
+});
+
+it("process folders reach the native harness separately, with only the selected registry hints", async () => {
+  const {make, start, nativePrompt, worker} = fixture();
+  const relatedSkillIds = vi.fn((kind: string) => ["goga-" + kind.split("-")[0] + "-yaml"]);
+  start.mockResolvedValueOnce({...worker, relatedSkillIds});
+  const backend = make(undefined, true, true);
+  const chat = await backend.open(topic, "connection");
+  const folders = [{kind:"workflow-catalog"}, {kind:"profile-catalog"}] as const;
+  const question = "How do the workflow and profile work together?";
+  try {
+    for (const folder of folders)
+      for (const extra of [{path:"../outside"},{relatedSkills:["not-installed"]}])
+        await expect(backend.send(chat.handle, 0, {...prompt(question),nativeContext:[{...folder,...extra}]})).rejects.toThrow();
+    expect(start).not.toHaveBeenCalled();
+    const result = await backend.send(chat.handle, 0, {...prompt(question),nativeContext:folders});
+    expect(nativePrompt.mock.calls[0][0]).toEqual([
+      ...folders.map(({kind}) => {
+        const type = kind.split("-")[0];
+        return {type:"text",text:"Current screen context (not a task or permission): " +
+          JSON.stringify({kind,path:`.goga/${type}s/`,relatedSkills:[`goga-${type}-yaml`]})};
+      }),
+      {type:"text",text:question},
+    ]);
+    expect(result.messages[0].sentContext).toEqual(folders);
   } finally { await backend.dispose(); }
 });
 
@@ -1385,6 +1453,166 @@ it("an immediate Stop for the exact dispatched token wins before the turn regist
     [{ type: "text", text: "isolated" }],
     [{ type: "text", text: "new explicit request" }],
   ]);
+});
+
+it("asks SDK history only about active native calls without a local receipt",async()=>{
+  const f=fixture(), backend=f.make(undefined,true,true), chat=await backend.open(topic,"connection");
+  const ready=deferred<NonNullable<Parameters<QualifiedOpenCodeWorker["session"]["prompt"]>[1]>>(), finish=deferred<void>();
+  f.worker.qualifyPermission.mockResolvedValue({label:"stock_exec",detail:"fixture",mutates:true,async prepare(){return {activate(){}};}});
+  f.nativePrompt.mockImplementationOnce(async (_input,cb)=>{
+    cb!.workspaceActivity!({callId:"r1",name:"read",state:"running"});
+    cb!.workspaceActivity!({callId:"r2",name:"glob",state:"running"});
+    cb!.workspaceActivity!({callId:"r2",name:"glob",state:"completed"});
+    const granted=await cb!.approve!(invocation("s1"),new AbortController().signal);
+    if(!granted) throw Error("expected one approval");
+    granted.activate();
+    void cb!.approve!(invocation("not-approved"),new AbortController().signal);
+    ready.resolve(cb!);
+    await finish.promise;
+    return {stopReason:"cancelled"};
+  });
+  const send=backend.send(chat.handle,0,prompt("review"));
+  try{
+    await vi.waitFor(async()=>expect(await backend.permissions(chat.handle,0)).toHaveLength(1));
+    await backend.decide(chat.handle,0,(await backend.permissions(chat.handle,0))[0].id,true);
+    const cb=await ready.promise;
+    await vi.waitFor(async()=>expect(await backend.permissions(chat.handle,0)).toHaveLength(1));
+    expect(cb.unsettledToolCalls?.()).toEqual(["r1","s1"]);
+    doneTool(cb,"s1");
+    expect(cb.unsettledToolCalls?.()).toEqual(["r1"]);
+    finish.resolve();await send;
+    expect(cb.unsettledToolCalls?.()).toEqual([]);
+  } finally{finish.resolve();await send;await backend.dispose();}
+});
+
+it.each(["saved","parked","captureFailed","storeFailed","missingCheckpoint"] as const)(
+  "separates a missing tool result from native turn settlement: %s", async scenario => {
+    const f=fixture(), backend=f.make(undefined,true,true), chat=await backend.open(topic,"connection");
+    const activate=vi.fn();
+    f.worker.qualifyPermission.mockResolvedValue({label:"stock_exec",detail:"fixture command",mutates:true,
+      async prepare(){return {activate};}});
+    f.nativePrompt.mockImplementationOnce(async (_input,cb)=>{
+      const approval=await cb!.approve!(invocation("shell1"),new AbortController().signal);
+      if(!approval) throw Error("expected one native grant");
+      approval.activate();
+      assistantText(cb,"Visible response.");
+      if(scenario==="parked") return {stopReason:"end_turn",question:stockForm};
+      cb!.executionOutcome!("succeeded");
+      return {stopReason:"end_turn"};
+    });
+    if(scenario==="captureFailed") f.worker.checkpoint.mockRejectedValueOnce(Error("capture failed"));
+    if(scenario==="storeFailed") f.worker.checkpoint.mockImplementationOnce(async()=>{
+      f.interceptNextSave(async()=>{throw Error("store failed");});
+    });
+    if(scenario==="missingCheckpoint") f.start.mockResolvedValueOnce({...f.worker,checkpoint:undefined});
+    const result=await backend.send(chat.handle,0,{...prompt("original"),operationMode:"auto"});
+    expect(f.worker.checkpoint).toHaveBeenCalledTimes(scenario==="missingCheckpoint"?0:1);
+    const row=result.messages.at(-1)!;
+    expect(row.toolActivity).toEqual([{id:1,name:"shell",argument:"fixture command",state:"unknown"}]);
+    if(scenario==="captureFailed" || scenario==="storeFailed" || scenario==="missingCheckpoint") {
+      expect(row).toMatchObject({nativeIssue:{kind:"checkpoint",continuationStage:scenario==="storeFailed"?"store":"capture"},
+        openCodeOutcome:{execution:"succeeded",history:"notSaved"}});
+    } else {
+      expect(row.nativeIssue).toBeUndefined();
+      expect(row.nativeInterruption).toBeUndefined();
+      if(scenario==="parked") expect(result.interaction?.status).toBe("waiting");
+      else expect(row.openCodeOutcome).toEqual({execution:"succeeded",history:"saved"});
+    }
+    await backend.dispose();
+    const cold=f.make(undefined,true,true), opened=await cold.open(topic,"connection");
+    expect(opened.messages).toEqual(result.messages);
+    expect(f.nativePrompt).toHaveBeenCalledOnce();
+    if(scenario==="saved"){
+      await cold.send(opened.handle,0,prompt("next explicit message"));
+      expect(f.start.mock.calls[1]?.[1]).toBe("native-s1");
+      expect(f.nativePrompt.mock.calls[1]?.[0]).toEqual([{type:"text",text:"next explicit message"}]);
+    }else if(scenario==="parked"){
+      const id=opened.interaction!.id;
+      await cold.resolveInteraction!(opened.handle,0,id,{kind:"question",answer:{action:"accept",optionIds:["o1"]}});
+      f.nativePrompt.mockImplementationOnce(async (_answer,cb)=>{
+        expect(await cb!.approve!(invocation("same-command-new-call"),new AbortController().signal)).toBeUndefined();
+        assistantText(cb,"Next step.");cb!.executionOutcome!("succeeded");
+        return {stopReason:"end_turn"};
+      });
+      const reply=await cold.continueInteraction!(opened.handle,0,id,undefined,{operationMode:"auto"});
+      expect(reply.messages.at(-1)?.text).toBe("Next step.");
+      expect(f.start.mock.calls[1]?.[1]).toBe("native-s1");
+    }
+    expect(activate).toHaveBeenCalledOnce();
+    await cold.dispose();
+  },
+);
+
+it.each(["save","stop"] as const)("settles a late receipt during checkpoint without losing a concurrent %s",async action=>{
+  const f=fixture(), backend=f.make(undefined,true,true), chat=await backend.open(topic,"connection");
+  const receipt=deferred<void>(), flush=deferred<void>();
+  let observed!: NonNullable<Parameters<QualifiedOpenCodeWorker["session"]["prompt"]>[1]>;
+  f.nativePrompt.mockImplementationOnce(async (_input,cb)=>{
+    observed=cb!; cb!.workspaceActivity!({callId:"r1",name:"read",state:"running"});
+    assistantText(cb,"Done."); cb!.executionOutcome!("succeeded");
+    return {stopReason:"end_turn"};
+  });
+  f.recordToolEvidence.mockImplementation(async (_key,_flight,rows)=>{
+    if(rows[0]?.state==="completed"){receipt.resolve();await flush.promise;}
+  });
+  f.worker.checkpoint.mockImplementationOnce(async ()=>{
+    observed.workspaceActivity!({callId:"r1",name:"read",state:"completed"});
+  });
+  const send=backend.send(chat.handle,0,prompt("one read"),"turn");
+  try{
+    await receipt.promise;
+    // Let capture finish while the last journal write is still in flight.
+    await new Promise<void>(resolve=>setImmediate(resolve));
+    const stopping=action==="stop" && backend.cancel(chat.handle,0,"turn");
+    if(stopping) await vi.waitFor(()=>expect(f.worker.session.cancel).toHaveBeenCalledOnce());
+    flush.resolve();
+    const reply=await send;await stopping;
+    expect(reply.messages.at(-1)).toMatchObject({text:"Done.",toolActivity:[{id:1,name:"read",state:"completed"}],
+      openCodeOutcome:{execution:"succeeded",history:action==="save"?"saved":"notSaved"}});
+    expect(f.nativePrompt).toHaveBeenCalledOnce();
+  }finally{flush.resolve();await backend.dispose();}
+});
+
+it("never promotes a completed turn with an unresolved native approval",async()=>{
+  const f=fixture(), backend=f.make(undefined,true,true), chat=await backend.open(topic,"connection");
+  const finish=deferred<void>(), activate=vi.fn();
+  f.worker.qualifyPermission.mockResolvedValue({label:"stock_exec",detail:"fixture command",mutates:true,
+    async prepare(){return {activate};}});
+  f.nativePrompt.mockImplementationOnce(async (_input,cb)=>{
+    void cb!.approve!(invocation("still-pending"),new AbortController().signal);
+    await finish.promise;
+    assistantText(cb,"Reply");
+    cb!.executionOutcome!("succeeded");
+    return {stopReason:"end_turn"};
+  });
+  const sending=backend.send(chat.handle,0,prompt("review"));
+  try{
+    await vi.waitFor(async()=>expect(await backend.permissions(chat.handle,0)).toHaveLength(1));
+    finish.resolve();
+    const result=await sending;
+    expect(result.messages.at(-1)).toMatchObject({openCodeOutcome:{execution:"succeeded",history:"notSaved"}});
+    expect(f.worker.checkpoint).not.toHaveBeenCalled();
+    expect(activate).not.toHaveBeenCalled();
+  }finally{finish.resolve();await backend.dispose();}
+});
+
+it("refuses to checkpoint while an incoming native permission is still being qualified",async()=>{
+  const f=fixture(), backend=f.make(undefined,true,true), chat=await backend.open(topic,"connection");
+  const started=deferred<void>(), qualify=deferred<void>();
+  f.worker.qualifyPermission.mockImplementationOnce(async()=>{
+    started.resolve(); await qualify.promise; return undefined;
+  });
+  f.nativePrompt.mockImplementationOnce(async (_input,cb)=>{
+    void cb!.approve!(invocation("qualifying"),new AbortController().signal);
+    await started.promise;
+    assistantText(cb,"Reply"); cb!.executionOutcome!("succeeded");
+    return {stopReason:"end_turn"};
+  });
+  try {
+    const result=await backend.send(chat.handle,0,prompt("review"));
+    expect(result.messages.at(-1)?.openCodeOutcome?.history).toBe("notSaved");
+    expect(f.worker.checkpoint).not.toHaveBeenCalled();
+  } finally {qualify.resolve();await backend.dispose();}
 });
 
 it("does not promote end_turn while an approved side effect has no terminal result", async () => {
@@ -2493,4 +2721,27 @@ it("records native inbox admission during the blocked model step, but only deliv
   expect(saved.messages[0].followUps?.map(r=>[r.id,r.delivery])).toEqual([["s1",undefined],["s2","notDelivered"],["s3","unknown"]]);
   expect((await f.make(undefined,true,true).open(topic,"connection")).messages).toEqual(saved.messages);
   expect(f.nativePrompt).toHaveBeenCalledOnce();
+});
+
+it("rejects an ambiguous slash before OpenCode startup or any read without changing the native history",async()=>{
+  const f=fixture(),read=vi.fn(async()=>"never read");
+  const members=["First","Second"].map((folderName,i)=>({name:"user-review-"+i,skillName:"review",folderName,path:"/fixture/SKILL.md",read}));
+  const n=f.make(undefined,true,true,false,async()=>members);
+  try{
+    const chat=await n.open(topic,"connection");
+    await expect(n.send(chat.handle,chat.generation,prompt("/review Check this"))).rejects.toThrow(/first:review.*second:review/);
+    expect(f.start).not.toHaveBeenCalled();expect(f.nativePrompt).not.toHaveBeenCalled();expect(read).not.toHaveBeenCalled();
+    expect((await n.open(topic,"connection")).messages).toHaveLength(0);
+    const started=deferred<NonNullable<Parameters<QualifiedOpenCodeWorker["session"]["prompt"]>[1]>>();
+    const finish=deferred<{stopReason:"end_turn"}>();
+    const wire=vi.fn(async()=>"accepted" as const);
+    f.nativePrompt.mockImplementationOnce(async(_,callbacks)=>{started.resolve(callbacks!);return finish.promise;});
+    const active=n.send(chat.handle,chat.generation,prompt("normal message"),"live");
+    const hooks=await started.promise;hooks.onSteerReady!(wire);
+    try {
+      expect(await n.steer!(chat.handle,chat.generation,"live","follow",prompt("/review more"))).toBe("idle");
+      expect(wire).not.toHaveBeenCalled();expect(read).not.toHaveBeenCalled();
+    }finally{finish.resolve({stopReason:"end_turn"});await active;}
+    expect(f.nativePrompt).toHaveBeenCalledTimes(1);
+  }finally{await n.dispose();}
 });

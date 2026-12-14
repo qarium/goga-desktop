@@ -1,4 +1,8 @@
 {
+  "switchNeedsReview": "Git завершил переключение ветки, но Desktop не смог подтвердить состояние файлов. Перед следующей операцией Git проверьте текущее состояние.",
+  "keepSwitchedWorkspace": "Оставить текущую ветку, файлы и индекс без изменений и снова разрешить операции Git. Переключение ветки не повторится.",
+  "switchReviewComplete": "Текущее состояние сохранено. Теперь можно сделать коммит. Ветка не переключалась повторно.",
+  "cannotDeleteCheckedOutBranch": "Эту ветку нельзя удалить: она открыта в рабочей копии.",
   "upstreamRemoteIsMissingOrAmbiguous": "Upstream remote отсутствует или неоднозначен.",
   "theRemoteContainsUnsupportedOrUnsafeSettings": "Remote содержит неподдерживаемые или небезопасные настройки.",
   "theRemoteOrRefspecIsAmbiguous": "Remote или refspec неоднозначен.",

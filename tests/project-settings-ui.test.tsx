@@ -22,6 +22,7 @@ import {
 } from "@testing-library/react";
 import { openFirstProject } from "./helpers/open-first-project";
 import { App } from "../src/renderer/App";
+import { validateProjectSettings } from "../src/host/desktop-state";
 const project = { id: "p", name: "Project Alpha", path: "/tmp/alpha" };
 const other = { id: "q", name: "Project Beta", path: "/tmp/beta" };
 const settings = {
@@ -168,6 +169,60 @@ it("opens during an active run and returns to the same native run without reload
   act(() => focusRun("run"));
   await waitFor(() => expect(api.selectRun).toHaveBeenLastCalledWith("run"));
   expect(api.launch).not.toHaveBeenCalled();
+});
+it("leaves settings without saving when only empty variable rows were added", async () => {
+  render(<App />);
+  await openFirstProject();
+  await openSettings();
+  const add = screen.getByRole("button", { name: "＋ Добавить переменную" });
+  fireEvent.click(add);
+  fireEvent.click(add);
+  fireEvent.change(screen.getByLabelText("Имя 2"), { target: { value: "  " } });
+  fireEvent.click(screen.getByLabelText("Секретная переменная 3"));
+  expect((screen.getByRole("button", { name: "Сохранить" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Project Beta" }));
+  expect(await screen.findByRole("heading", { name: "Project Beta" })).toBeTruthy();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(api.saveProjectSettings).not.toHaveBeenCalled();
+});
+it("saves real edits on exit without empty variable rows, preserving named empty values", async () => {
+  api.saveProjectSettings.mockImplementationOnce(async (_scope: unknown, value: unknown) => ({
+    ...settings, version: "v2", value: validateProjectSettings(value),
+  }));
+  render(<App />);
+  await openFirstProject();
+  await openSettings();
+  const add = screen.getByRole("button", { name: "＋ Добавить переменную" });
+  fireEvent.click(add);
+  fireEvent.click(add);
+  fireEvent.change(screen.getByLabelText("Имя 3"), { target: { value: "EMPTY" } });
+  fireEvent.click(screen.getByRole("button", { name: "Project Beta" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Сохранить и перейти" }));
+  expect(await screen.findByRole("heading", { name: "Project Beta" })).toBeTruthy();
+  expect(api.saveProjectSettings).toHaveBeenCalledTimes(1);
+  expect(api.saveProjectSettings).toHaveBeenCalledWith("p", {
+    ...settings.value,
+    env: [...settings.value.env, { key: "EMPTY", value: "", secret: false, runtime: true }],
+  }, "v1");
+});
+it("preserves an unnamed variable with an entered value for correction", async () => {
+  api.saveProjectSettings.mockImplementationOnce(async (_scope: unknown, value: unknown) => ({
+    ...settings, version: "v2", value: validateProjectSettings(value),
+  }));
+  render(<App />);
+  await openFirstProject();
+  await openSettings();
+  fireEvent.click(screen.getByRole("button", { name: "＋ Добавить переменную" }));
+  fireEvent.change(screen.getByLabelText("Значение 2"), { target: { value: " " } });
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+  expect(await screen.findByRole("alert")).toBeTruthy();
+  expect((screen.getByLabelText("Значение 2") as HTMLInputElement).value).toBe(" ");
+  fireEvent.change(screen.getByLabelText("Имя 2"), { target: { value: "SPACE" } });
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(api.saveProjectSettings).toHaveBeenLastCalledWith("p", {
+    ...settings.value,
+    env: [...settings.value.env, { key: "SPACE", value: " ", secret: false, runtime: true }],
+  }, "v1"));
 });
 it("masks persisted secret values and keeps independent secret/runtime choices", async () => {
   render(<App />);

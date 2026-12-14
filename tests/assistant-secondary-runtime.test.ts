@@ -123,9 +123,10 @@ describe("native Claude session checkpoints", () => {
 
   it("forks a previous checkpoint into a different candidate without replay or changing the committed checkpoint", async () => {
     const { previous, channel, setup, verifyStored, args } = fixture();
-    const candidate = await openClaudeSessionCandidate({ ...args, previous });
+    const currentSetup = { ...setup, _meta: { ...setup._meta, systemPrompt: "Updated connection instructions" } };
+    const candidate = await openClaudeSessionCandidate({ ...args, setup: currentSetup, previous });
     expect(channel.forkSession).toHaveBeenCalledExactlyOnceWith({
-      ...setup, sessionId: oldId, cwd: args.address.cwd,
+      ...currentSetup, sessionId: oldId, cwd: args.address.cwd,
     });
     expect(candidate.sessionId).toBe(nextId);
     expect(await candidate.commit({ stopReason: "cancelled", verifyStored })).toBeUndefined();
@@ -2569,11 +2570,14 @@ it.skipIf(process.env.GOGA_ASSISTANT_SECONDARY_FIXTURE !== "1").each(["qwen", "c
     const question = "Explain this synthetic context.";
     const make = (intent: string) => ({ question, intent, attachments: [] });
     const intents = ["terminal.question", "project.document.catalog.workflow"];
+    const marker = "Use workspace_read as a literal glossary entry.";
     const requests: { user: string; system: string; tools: unknown }[] = [];
     const appSystem = modelFacingAssistantInstructions(assistantTransportTurnPolicy(make(intents[0]), offered, false).system, offered.list, agent);
     await withAssistantModel([], async port => {
-      for (const intent of intents)
-        await runtime.ask(info(agent, port), make(intent), [], AbortSignal.timeout(45_000), offered);
+      for (const intent of intents) {
+        const profile = { ...info(agent, port), id: "fixture-" + intent, systemPrompt: intent === intents[0] ? marker : "" };
+        await runtime.ask(profile, make(intent), [], AbortSignal.timeout(45_000), offered);
+      }
     }, raw => {
       const p = JSON.parse(raw);
       const text = (v: unknown) => typeof v === "string" ? v : Array.isArray(v) ? v.map(x => typeof x === "string" ? x : x?.text ?? "").join("\n") : "";
@@ -2590,14 +2594,20 @@ it.skipIf(process.env.GOGA_ASSISTANT_SECONDARY_FIXTURE !== "1").each(["qwen", "c
       expect(system).toContain(appSystem);
       expect(system).not.toMatch(/Which document, which data|For questions about this terminal/);
       expect(user).not.toContain("# Goga Desktop assistant");
+      expect(user).not.toContain(marker);
       const current = intents.find(intent => user.includes('"intent":"' + intent + '"'));
       expect(current).toBeDefined();
       seen.add(current!);
       expect(user).toContain('"sectionGuide":');
       if (current === "terminal.question") {
+        expect(system.split(marker)).toHaveLength(2); // Do not translate tool-name words in user instructions.
+        expect(system.indexOf(marker)).toBeGreaterThan(system.indexOf(appSystem));
         expect(user).toContain("For questions about this terminal");
         expect(user).not.toContain("Which document, which data");
-      } else expect(user).toContain("Which document, which data");
+      } else {
+        expect(system).not.toContain(marker);
+        expect(user).toContain("Which document, which data");
+      }
     }
     expect([...seen]).toEqual(intents);
   }, 120_000,
@@ -2637,10 +2647,15 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
         let last: (()=>Promise<void>) | undefined;
         for (let n=0;n<2;n++) {
           const root=await mkdtemp(path.join(base,"turn-")),tmp=path.join(root,"tmp"),scratch=path.join(root,"workspace");
-          const actual=await prepareNativeClaudeAccount(install,{root,tmp,scratch},ctx,"test",signal);
+          const guidance = "Desktop instructions\n\n" + (n ? "Updated connection guidance" : "Initial connection guidance");
+          const actual=await prepareNativeClaudeAccount(install,{root,tmp,scratch},ctx,guidance,signal);
           const custom=await prepareSecondary({agent:"claude",root,home:path.join(root,"home"),tmp,cwd:scratch,
             policy:path.join(root,"system.md"),bundle,executable,runtimeRoot:path.join(base,"no-bundled-fallback"),
-            importedClaudeRoot:install,port:17501,model:"fixture",env:{},guidance:"test",tools:[],probe:true});
+            importedClaudeRoot:install,port:17501,model:"fixture",env:{},guidance,tools:[]});
+          for (const recipe of [actual, custom]) {
+            expect(recipe.sessionOverrides?._meta?.systemPrompt).toBe(guidance);
+            expect(JSON.stringify([recipe.args,recipe.env])).not.toContain(guidance);
+          }
           expect([actual.executable,custom.executable]).toEqual([entry,entry]);
           expect(actual.assertRuntimeCurrent).toBeTypeOf("function");await actual.assertRuntimeCurrent!();
           expect(custom.assertRuntimeCurrent).toBeTypeOf("function");await custom.assertRuntimeCurrent!();

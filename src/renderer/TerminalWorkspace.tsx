@@ -2,8 +2,8 @@ import { t } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { flushSync } from "react-dom";
 import { LoadingState } from "./LoadingBoundary";
-import { useViewActive } from "./RetainedViews";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { RetainedViews, useViewActive } from "./RetainedViews";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import type { ScopeRef } from "../shared/context";
 import type { DesktopDiagnosticOperation } from "../shared/desktop-diagnostics";
 import {
@@ -19,6 +19,7 @@ import type {
 } from "../shared/terminal-control";
 import { TerminalSurface } from "./TerminalSurface";
 import "./TerminalWorkspace.css";
+import { DockActions, TerminalPinButton, useTerminalDock } from "./TerminalDock";
 import { preparationErrorMessage } from "./preparation-error";
 import { AssistantIcon } from "./assistant/AssistantContext";
 import { FailureHelp } from "./assistant/FailureHelp";
@@ -47,18 +48,28 @@ interface Props {
   obscured?: boolean;
   suspendOpen?: boolean;
   onPresetSettings?: () => void;
+  onConfirmationChange?: (open: boolean) => void;
+  focusRequest?: {pending: boolean};
 }
 type PendingConfirmation = TerminalConfirmation & { closingTabId?: string };
 const errorText = (error: unknown) =>
   error instanceof Error
     ? preparationErrorMessage(error)
     : t("general.terminalOperationFailed");
+// A folded output is detached but retained. Subscribe inside its outlet so
+// the native presentation is released even while its last React props are cached.
+function VisibleTerminalSurface(props: ComponentProps<typeof TerminalSurface>) {
+  const active = useViewActive();
+  return <TerminalSurface {...props} visible={active}/>;
+}
 export function TerminalWorkspace(props: Props) {
+  const dock = useTerminalDock();
   const scope = useMemo(() => props.scope, [JSON.stringify(props.scope)]);
   if (props.blocked)
     return (
       <section className="terminal-workspace project-content">
-        <p role="alert">{props.blocked}</p>
+        <div className="terminal-workspace-toolbar"><TerminalPinButton/><DockActions/></div>
+        <p id={dock?.bodyId} hidden={dock?.mode === "pinned" && dock.collapsed} role="alert">{props.blocked}</p>
       </section>
     );
   return <Workspace key={ownerKey(scope)} {...props} scope={scope} />;
@@ -69,9 +80,18 @@ function Workspace({
   obscured,
   suspendOpen,
   onPresetSettings,
+  onConfirmationChange,
+  focusRequest,
 }: Props) {
   useLocale();
-  const viewActive = useViewActive();
+  const dock = useTerminalDock();
+  const pinned = dock?.mode === "pinned";
+  const ownerActive = useViewActive();
+  const folded = pinned && dock.collapsed;
+  const viewActive = ownerActive && !folded;
+  const ownerActiveRef = useRef(ownerActive); ownerActiveRef.current = ownerActive;
+  const deferredOpen = useRef(false);
+  const [openResume, resumeOpen] = useState(0);
   const activeRef = useRef(viewActive);
   activeRef.current = viewActive;
   const needsRead = useRef(false);
@@ -104,6 +124,23 @@ function Workspace({
   const [presetCreating, setPresetCreating] = useState(false);
   const [opening, setOpening] = useState(false);
   const [confirmation, setConfirmation] = useState<PendingConfirmation>();
+  // An action can finish after the user folds the dock. Reveal its question or
+  // error once, for this owner only; passive catalog reads must not open a dock.
+  const actionNotice = confirmation?.token ?? (failure?.operation && [
+    "terminal.close", "terminal.restart", "terminal.tab.save", "terminal.preset.run", "terminal.menu.open",
+  ].includes(failure.operation) ? failure.occurrenceId : undefined);
+  const lastNotice = useRef(actionNotice);
+  useLayoutEffect(() => {
+    const arrived = actionNotice !== lastNotice.current;
+    lastNotice.current = actionNotice;
+    if (arrived && actionNotice && folded && ownerActive) dock.revealOutput();
+  }, [actionNotice, folded, ownerActive, dock]);
+  const confirmationVisible = viewActive && !!confirmation;
+  useLayoutEffect(() => {
+    if (!confirmationVisible || !onConfirmationChange) return;
+    onConfirmationChange(true);
+    return () => onConfirmationChange(false);
+  }, [confirmationVisible, onConfirmationChange]);
   const live = useRef(true),
     reload = useRef<() => Promise<void>>(async () => {});
   const flight = useRef(false),
@@ -188,7 +225,7 @@ function Workspace({
             needsRead.current = true;
             if (effectCurrent && live.current) setError(errorText(e), operation);
           }
-        } while (again && effectCurrent && live.current && activeRef.current);
+        } while (again && effectCurrent && live.current && ownerActiveRef.current);
         if (again) needsRead.current = true;
       };
       reading = task().finally(() => {
@@ -212,7 +249,7 @@ function Workspace({
         JSON.stringify(change.selectionScope) === JSON.stringify(scope)
       )
         return;
-      if (activeRef.current) void read();
+      if (ownerActiveRef.current) void read();
       else needsRead.current = true;
     });
     void read();
@@ -230,6 +267,10 @@ function Workspace({
     const entered = viewActive && !wasActive.current;
     wasActive.current = viewActive;
     if (!entered) return;
+    if (deferredOpen.current) {
+      deferredOpen.current = false;
+      resumeOpen(epoch => epoch + 1);
+    }
     ensureOnEntry.current = true;
     const empty = !snapshot.current?.tabs.length;
     if (empty) setEnteringEmpty(true);
@@ -237,6 +278,9 @@ function Workspace({
     if (empty || needsRead.current) void reload.current();
     else ensureOnEntry.current = false;
   }, [viewActive]);
+  useLayoutEffect(() => {
+    if (folded && ownerActive && needsRead.current) void reload.current();
+  }, [folded, ownerActive]);
   useEffect(() => {
     // Existing sessions already own a live screen. Selecting one is presentation,
     // never a request to reopen it. New sessions wait for durable selection.
@@ -252,6 +296,9 @@ function Workspace({
       return;
     let current = true;
     if (selected && state) {
+      // Admission only: hiding a screen must not cancel and replay a pending open.
+      if (!activeRef.current) { deferredOpen.current = true; return; }
+      deferredOpen.current = false;
       setOpening(true);
       void api
         .request({
@@ -283,6 +330,7 @@ function Workspace({
     optimisticId,
     restarting,
     suspendOpen,
+    openResume,
   ]);
   async function action(
     work: () => Promise<void>,
@@ -485,13 +533,25 @@ function Workspace({
     obscured;
   const snapshotKey=JSON.stringify([cacheKey,selected?.id,state?.revision,session?.sessionId,session?.generation]);
   const currentSnapshot=useRef<string|null>(null);
-  currentSnapshot.current=viewActive&&!hidden&&validated&&!busy&&selectedId===state?.selectedId?snapshotKey:null;
+  // Folding hides the terminal surface, not the active owner's session toolbar.
+  currentSnapshot.current=ownerActive&&!hidden&&validated&&!busy&&selectedId===state?.selectedId?snapshotKey:null;
   return (
     <section
       className="terminal-workspace project-content"
       aria-label={t("general.projectTerminals")}
     >
-      <h2 className="terminal-heading">{t("general.terminal")}</h2>
+      {!pinned && <h2 className="terminal-heading">{t("general.terminal")}</h2>}
+      <div className="terminal-workspace-toolbar"
+        onClickCapture={event => {
+          if (folded && event.target instanceof Element && event.target.closest(".terminal-tabs button, .terminal-add-split button"))
+            dock.revealOutput();
+        }}
+        onContextMenuCapture={event => {
+          if (folded && event.target instanceof Element && event.target.closest('[role="tab"]')) dock.revealOutput();
+        }}
+        onKeyDownCapture={event => {
+          if (folded && ["F2","ContextMenu","F10"].includes(event.key) && event.target instanceof Element && event.target.closest('[role="tab"]')) dock.revealOutput();
+        }}>
       <TerminalTabs
         scope={scope}
         state={state && { ...state, selectedId: selectedId ?? null }}
@@ -502,7 +562,7 @@ function Workspace({
           className="terminal-icon-button" disabled={!usable||!currentSnapshot.current||session?.screen==="lost"}
           prepare={async()=>{
             if(!state||!session||!selected||snapshotKey!==currentSnapshot.current)throw Error(t("assistantPlaces.scopeError"));
-            const raw=await api.request({kind:"excerpt",scope,revision:state.revision,tabId:selected.id,ref:{sessionId:session.sessionId,generation:session.generation}});
+            const raw=await api.request({kind:"excerpt",scope,revision:state.revision,tabId:selected.id,ref:{sessionId:session.sessionId,generation:session.generation},...(folded && {folded:true as const})});
             if(!live.current||snapshotKey!==currentSnapshot.current)throw Error(t("assistantPlaces.scopeError"));
             const source=terminalAssistantSource(selected.name,raw);
             if(!source)throw Error(t("assistantPlaces.selectOutput"));
@@ -511,10 +571,14 @@ function Workspace({
         onChange={change}
         onPresetSettings={onPresetSettings}
         onClose={(id) => void prepare(id)}
-        onRefresh={() => void prepare()}
+        onRefresh={() => { if (folded) dock.revealOutput(); void prepare(); }}
         onError={message => setError(message, "terminal.menu.open")}
       />
-      {presetCreating && (
+      <DockActions/>
+      </div>
+      <div className="terminal-workspace-output" id={dock?.bodyId} hidden={folded}>
+      <RetainedViews activeKey={folded ? null : "output"}>
+      <>{presetCreating && (
         <p className="terminal-preset-progress" role="status">{t("general.openingATabFromAPreset")}</p>
       )}
       {startupMessage && (
@@ -577,7 +641,7 @@ function Workspace({
         !hidden &&
         session.screen !== "lost" &&
         (session.state === "running" || session.state === "exited") && (
-          <TerminalSurface
+          <VisibleTerminalSurface
             api={api}
             enabled={
               validated &&
@@ -585,7 +649,8 @@ function Workspace({
               !needsRead.current &&
               optimisticId === null
             }
-            visible={viewActive}
+            preserveFocus={pinned}
+            focusRequest={viewActive ? focusRequest : undefined}
             scope={scope}
             revision={state!.revision}
             tabId={selected.id}
@@ -643,7 +708,7 @@ function Workspace({
           </div>
         </div>
       )}
-      <div className="terminal-footer">
+      <div className={`terminal-footer${error || startupMessage || session?.screen === "lost" || session?.state === "exited" ? " terminal-footer--attention" : ""}`}>
         <span>
           {selected ? terminalArea(selected) : t("general.noOpenTerminals")}
         </span>
@@ -667,6 +732,8 @@ function Workspace({
             </span>
           </>
         )}
+      </div></>
+      </RetainedViews>
       </div>
     </section>
   );

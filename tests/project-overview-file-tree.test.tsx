@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React, { useState } from "react";
 import { it, expect, vi, afterEach } from "vitest";
-import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, waitFor, within } from "@testing-library/react";
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({ count }: any) => ({
     getTotalSize: () => count * 32,
@@ -139,4 +139,47 @@ it("anchors a newly right-clicked row without collapsing an existing group", () 
   fireEvent.contextMenu(screen.getByText("b.ts"));
   fireEvent.click(screen.getByText("a.ts"), { shiftKey: true });
   expect(document.querySelectorAll(".ov-tree-selected")).toHaveLength(2);
+});
+
+it("shows only real artifacts in lazy folders and restores the original virtualized file tree", async () => {
+  const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises");
+  const { listOverviewDirectory, scanOverviewContracts } = await import("../src/host/project-overview-files");
+  const { ProjectOverview } = await import("../src/renderer/overview/ProjectOverview");
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  const root = await mkdtemp("/private/tmp/goga-contract-filter-");
+  try {
+    await mkdir(root + "/lib/cell/.usages", { recursive: true });
+    await mkdir(root + "/only-code");
+    for (const path of ["README.md", "only-code/main.kt", "lib/cell/parser.py", "lib/cell/CODEMANIFEST", "lib/cell/.usages/call.md"])
+      await writeFile(root + "/" + path, path);
+    const list = vi.fn((_scope, p: string) => listOverviewDirectory(root, p));
+    render(<ProjectOverview scope="p" api={{
+      readOverviewSchema: async () => [], listOverviewDirectory: list,
+      scanOverviewContracts: (_scope: unknown, dirs: string[]) => scanOverviewContracts(root, dirs),
+    } as any} />);
+    const rows = () => within(screen.getByRole("tree"));
+    expect(await rows().findByText("README.md")).toBeTruthy();
+    fireEvent.click(rows().getByText("only-code"));
+    expect(await rows().findByText("main.kt")).toBeTruthy();
+    const toggle = screen.getByRole("button", {name: "Только CODEMANIFEST и .usages"});
+    fireEvent.click(toggle);
+    expect(await rows().findByText("lib")).toBeTruthy();
+    expect(rows().queryByText("only-code")).toBeNull();
+    expect(rows().queryByText("README.md")).toBeNull();
+    fireEvent.click(rows().getByText("lib"));
+    fireEvent.click(await rows().findByText("cell"));
+    expect(await rows().findByText("CODEMANIFEST")).toBeTruthy();
+    expect(rows().queryByText("parser.py")).toBeNull();
+    fireEvent.click(rows().getByText(".usages"));
+    expect(await rows().findByText("call.md")).toBeTruthy();
+    expect(list).not.toHaveBeenCalledWith("p", "lib");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(rows().getByText("main.kt")).toBeTruthy());
+    expect(rows().queryByText("cell")).toBeNull();
+    expect(rows().getByText("README.md")).toBeTruthy();
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
+    await rm(root, { recursive: true, force: true });
+  }
 });

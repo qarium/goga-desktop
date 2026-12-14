@@ -1,3 +1,4 @@
+import * as debugTrace from "../src/host/assistant/assistant-debug-trace";
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
 import { expect, it, vi } from "vitest";
@@ -27,6 +28,27 @@ function wire() {
   return { open, read, write, stop, relay, stdout };
 }
 
+it("returns exactly the journal's missing IDs and admits one matching repaired workspace result",async () => {
+  const {open,read,write,stop}=wire();
+  try {
+    const opening=open({direct:true}); await read(); write({type:"ready",sessionId});
+    const native=await opening, seen=vi.fn(), unsettledToolCalls=vi.fn(()=>["lost"]);
+    const content=[{type:"text" as const,text:"inspect"}];
+    const call=native.prompt(content,{workspaceActivity:seen,unsettledToolCalls});
+    void call.catch(()=>{});
+    expect(await read()).toEqual({type:"prompt",content,toolHistoryRecovery:true});
+    const row={type:"workspaceActivity",sessionId,callId:"lost",name:"read"};
+    write({...row,state:"running"}); write({...row,state:"completed"});
+    write({type:"reconcileTools",sessionId});
+    expect(await read()).toEqual({type:"reconcileTools",sessionId,callIds:["lost"]});
+    write({...row,name:"glob",state:"failed"});
+    write({...row,state:"failed"}); write({...row,state:"failed"});
+    write({type:"complete",stopReason:"end_turn"}); await call;
+    expect(seen.mock.calls.map(([r])=>r.state)).toEqual(["running","completed","failed"]);
+    expect(unsettledToolCalls).toHaveBeenCalledTimes(1);
+  } finally { stop(); }
+});
+
 it("does not report an unspecified SDK failure as a rejected request or replay completed work", async () => {
   const { open, read, write, stop } = wire();
   try {
@@ -44,6 +66,24 @@ it("does not report an unspecified SDK failure as a rejected request or replay c
     await expect(prompt).rejects.toMatchObject({ issue: { kind: "worker" } });
     await expect(native.prompt(content)).rejects.toMatchObject({ issue: { kind: "worker" } });
     expect(workspaceActivity.mock.calls.map(([row]) => row.state)).toEqual(["running", "completed"]);
+  } finally { stop(); }
+});
+
+it("forwards only the live SDK outcome, without completing the turn or replaying an action", async () => {
+  const {open, read, write, stop} = wire();
+  try {
+    const opening = open();
+    expect(await read()).toMatchObject({executionOutcomes:true});
+    write({type:"ready",sessionId});
+    const native = await opening;
+    const executionOutcome=vi.fn();
+    const answer=native.prompt([{type:"text",text:"Inspect the fixture"}],{executionOutcome});
+    await read();
+    write({type:"executionOutcome",sessionId:"ses_other",outcome:"failed"});
+    write({type:"executionOutcome",sessionId,outcome:"succeeded"});
+    write({type:"failed"});
+    await expect(answer).rejects.toMatchObject({issue:{kind:"worker"}});
+    expect(executionOutcome.mock.calls).toEqual([["succeeded"]]);
   } finally { stop(); }
 });
 
@@ -128,7 +168,7 @@ it("keeps model output streaming, never accepts injected headers and does not ex
   const { open, read, write, stop, relay } = wire();
   try {
     const opening = open();
-    expect(await read()).toEqual(settings);
+    expect(await read()).toEqual({...settings,executionOutcomes:true});
     write({ type: "ready", sessionId });
     const native = await opening;
     const call = native.prompt([{ type: "text", text: "One current question" }]);
@@ -389,7 +429,7 @@ it("returns only a typed parked stock question, then allows the clean checkpoint
   const { open, read, write, stop, relay } = wire();
   try {
     const opening = open({ questions: true, plan: true });
-    expect(await read()).toEqual({ ...settings, questions: true, plan: true });
+    expect(await read()).toEqual({ ...settings, questions: true, plan: true, executionOutcomes:true });
     write({ type: "ready", sessionId });
     const native = await opening;
     const prompt = native.prompt([{ type: "text", text: "Review the plan" }]);
@@ -760,4 +800,74 @@ it("does not exhaust the session by counting already delivered native model requ
     write({type:"complete",stopReason:"end_turn"});expect(await turn).toEqual({stopReason:"end_turn"});
     expect(calls).toBe(17);
   } finally{stop();}
+});
+
+it("negotiates only observation metadata; invalid or stale observations cannot grant or settle a tool",async()=>{
+  const enabled=vi.spyOn(debugTrace,"assistantTraceEnabled").mockReturnValue(true);
+  const seen=vi.spyOn(debugTrace,"traceAssistantEvent").mockImplementation(()=>{});
+  const {open,read,write,stop}=wire();
+  try {
+    const opening=open({direct:true});expect(await read()).toMatchObject({traceEvents:true});
+    write({type:"ready",sessionId});const native=await opening;
+    const update=vi.fn(), approve=vi.fn();
+    const prompt=native.prompt([{type:"text",text:"fixture"}],{update,approve});await read();
+    const trace={type:"traceObservation",stage:"native_result",reason:"native_success",sessionId,callId:"call-a",messageId:"msg-a",exitCode:0};
+    write({...trace,command:"secret-command"});write({...trace,reason:"secret-string"});
+    write({...trace,sessionId:"sibling"});write(trace);
+    write({type:"complete",stopReason:"end_turn"});expect(await prompt).toEqual({stopReason:"end_turn"});
+    expect(seen.mock.calls.filter(([key])=>key==="opencode.tool.native_result")).toEqual([
+      ["opencode.tool.native_result",{sessionId,callId:"call-a",messageId:"msg-a",exitCode:0,reason:"native_success"}],
+    ]);
+    expect(update).not.toHaveBeenCalled();expect(approve).not.toHaveBeenCalled();
+  } finally {stop();seen.mockRestore();enabled.mockRestore();}
+});
+
+it("reads only an admitted external skill and resolves its current contents after the exact decision",async()=>{
+  const { open,read,write,stop }=wire();
+  const entry="user-review-fixture"; let source="old instruction";
+  const load=vi.fn(async()=>source), grant=vi.fn(); let approve=true;
+  try{
+    const opening=open({direct:true,externalSkills:[{id:entry,description:"Fixture"}]}, { externalSkill:async(id)=>{expect(id).toBe(entry);return load();} });
+    expect(JSON.stringify(await read())).not.toContain(source);write({type:"ready",sessionId});
+    const session=await opening;
+    const answer=session.prompt([{type:"text",text:"review"}],{approve:async()=>approve?{activate:grant}:false});
+    await read();
+    let n=0;const requestSkill=async(id:string)=>{
+      const tag="req"+(++n);
+      write({type:"permission",id:tag,request:{...request,toolCall:{toolCallId:"call"+n,kind:"other",title:"skill",rawInput:{stock:"inspect",name:"skill",args:{id}}}}});
+      return read();
+    };
+    approve=false;
+    expect((await requestSkill(entry)).allow).toBe(false);expect(load).not.toHaveBeenCalled();
+    approve=true;
+    source="post-pull instruction";
+    expect(await requestSkill(entry)).toMatchObject({allow:true,skillContent:source});
+    source="next revision";
+    expect(await requestSkill(entry)).toMatchObject({allow:true,skillContent:source});
+    expect(await requestSkill("user-unregistered-fixture")).not.toHaveProperty("skillContent");
+    expect(load).toHaveBeenCalledTimes(2);
+    write({type:"complete",stopReason:"end_turn"});await answer;
+  }finally{stop()}
+});
+
+it("does not turn a large user skill into an oversized control frame, or a missing file into a worker failure",async()=>{
+  const { open,read,write,stop }=wire(), id="user-documentation-fixture";
+  const body=("Ω–😀".repeat(317)+"\n").repeat(768);
+  let present=false;
+  try{
+    const opening=open({direct:true,externalSkills:[{id,description:"Fixture"}]},{externalSkill:async()=>{
+      if(!present)throw Error("no such file"); return body;
+    }});
+    await read();write({type:"ready",sessionId});const session=await opening;
+    const answer=session.prompt([{type:"text",text:"test"}],{approve:async()=>({activate(){}})});void answer.catch(()=>{}); await read();
+    const ask=(tag:string)=>write({type:"permission",id:tag,request:{...request,toolCall:{
+      toolCallId:tag,kind:"other",title:"skill",rawInput:{stock:"inspect",name:"skill",args:{id}},
+    }}});
+    ask("missing");expect(await read()).toEqual({type:"decision",id:"missing",allow:false,reason:"unavailable"});
+    present=true;ask("long");
+    const parts:string[]=[];let frame=await read();
+    while(frame.type==="skillPart"){expect(frame.id).toBe("long");expect(frame.text.length).toBeLessThanOrEqual(32_768);parts.push(frame.text);frame=await read()}
+    expect(frame).toEqual({type:"decision",id:"long",allow:true,chunkedSkill:true});expect(parts.join("")).toBe(body);
+    write({type:"complete",stopReason:"end_turn"});await answer;
+  }finally{stop()}
 });

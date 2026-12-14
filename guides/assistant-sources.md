@@ -61,9 +61,7 @@ not need to repeat the edit.
 
 To create a pipeline directly, open **Assistant** in a project or topic and ask it to create a new pipeline. Before writing, Desktop normally asks whether to create the specific file. With **Auto** on, it can write one new file without a confirmation click, subject to the same working-copy, existing-file and unsaved-draft checks. **Plan** cannot write. Creating a file does not start the pipeline. If the creation tool rejects the request, expand **Tools** to see the reason Desktop reported. Desktop checks the YAML syntax before asking to write. A draft or an unreadable reply from the model is never a file write.
 
-For a pipeline draft, use **Pipeline catalog assistant** in the **Settings → Pipelines** toolbar. Its hints describe what you can ask; the sparkle in an open pipeline shows suggestions specific to that document instead. If a large file is not attached in full, select the lines you want the assistant to see. For a new workflow, use **Create a draft with the assistant** in **Settings → Workflows**. With **Plan** off, describe the intended file and review the suggested name and YAML. For a draft proposal, click **Create file** to save it in the originating project or topic. An old proposal in chat is a preview, not permission to write.
-
-New project **Profiles** use a different flow. Start a named draft through the sparkle by **Create**, review any proposed buffer changes, and use **Save** when ready.
+Open **Processes** in the originating project or topic. Use the sparkle in the toolbar to attach the pipeline, workflow and profile folders, or the sparkle on an open YAML document to attach just that file. Review the attachments and describe what you want before sending. To edit the documents yourself, see [Processes](processes.md).
 
 ## Ask about the map, files or documentation
 

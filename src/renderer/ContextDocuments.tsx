@@ -29,10 +29,7 @@ export function ContextDocuments({
       <SettingsTabs workspace current={tab} onChange={setTab} label={msg("project.topicFiles")}
         tabs={[
           ["config", msg("project.configuration")],
-          ["workflows", msg("project.workflows")],
-          ["pipelines", msg("project.pipelines")],
           ["image", msg("project.image")],
-          ["profiles", msg("project.profiles")],
           ["tools", msg("project.tools")],
         ]}
       />

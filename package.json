@@ -25,8 +25,12 @@
     "locales:check": "node scripts/locales.mjs --check",
     "assistant:stage": "node scripts/stage-assistant-runtimes.mjs",
     "assistant:stage:opencode-guest": "node scripts/opencode-guest-assets.mjs",
-    "prepackage": "npm run assistant:stage && npm run navigation:stage",
-    "prepackage:release": "npm run assistant:stage && npm run navigation:stage",
+    "processes:stage": "python3 scripts/processes/stage.py",
+    "processes:schema-ui": "node tests/process-schema-native.mjs",
+    "processes:smoke": "node scripts/processes/packaged.mjs",
+    "processes:qualify": "node scripts/processes/qualify.mjs",
+    "prepackage": "npm run processes:stage && npm run assistant:stage && npm run navigation:stage",
+    "prepackage:release": "npm run processes:stage && npm run assistant:stage && npm run navigation:stage",
     "navigation:stage": "node scripts/navigation/stage.mjs",
     "navigation:qualify": "node scripts/navigation/qualify.mjs"
   },
@@ -94,6 +98,7 @@
       "dist-electron/**",
       "package.json",
       "!dist-electron/native/**",
+      "!dist-electron/processes-runtime/**",
       "!dist-electron/assistant-runtimes/**",
       "!dist-electron/assistant-private-import/**",
       "!node_modules/node-pty/prebuilds/**",
@@ -140,6 +145,10 @@
       "node_modules/node-pty/**"
     ],
     "extraResources": [
+      {
+        "from": "dist-electron/processes-runtime",
+        "to": "processes-runtime"
+      },
       {
         "from": "node_modules/playwright-core",
         "to": "assistant-runtimes/playwright-core",

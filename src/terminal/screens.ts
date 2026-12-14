@@ -166,10 +166,10 @@ export class TerminalScreens {
     }
     this.fit();
   }
-  excerpt(grant: TerminalGrant): TerminalExcerpt {
+  excerpt(grant: TerminalGrant, folded = false): TerminalExcerpt {
     const entry = this.find(grant);
-    if (!entry || entry !== this.selected || entry.state === "lost" ||
-        entry.interactive === false)
+    if (!entry || (entry !== this.selected && !(folded && !this.selected)) ||
+        entry.state === "lost" || entry.interactive === false)
       return "";
     const live = entry.state === "live";
     // Shell markers delimit already parsed cells. Later, queued output must

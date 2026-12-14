@@ -101,6 +101,7 @@ export function MergeDraftReview({
                 <label>
                   {t("assistantPlaces.mergeEntry")}
                   <textarea
+                    data-editor-surface=""
                     maxLength={16000}
                     value={selected.text}
                     onChange={(e) =>

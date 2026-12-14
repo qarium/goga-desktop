@@ -66,7 +66,7 @@ it("opens project files and project settings from distinct labeled and illustrat
     within(tabs)
       .getAllByRole("button")
       .map((x) => x.textContent),
-  ).toEqual(["Проект", "Настройки", "Топики"]);
+  ).toEqual(["Проект", "Процессы", "Топики", "Настройки"]);
   expect(within(tabs).getByRole("button", { name: "Проект" }).querySelector("svg.lucide-folder-open")).toBeTruthy();
   expect(within(tabs).getByRole("button", { name: "Настройки проекта" }).querySelector("svg.lucide-settings")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Настройки" }).closest(".project-page")).toBeNull();

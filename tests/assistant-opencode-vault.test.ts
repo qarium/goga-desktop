@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { createCipheriv, randomBytes } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import {
   copyFile,
   mkdtemp,
@@ -15,7 +16,7 @@ import {
   openCodeStorageKey,
   maxNativeProfileBytes,
 } from "../src/host/assistant/opencode-vault";
-import type { OpenCodeSnapshotStore } from "../src/host/assistant/opencode-native-replies";
+import { createNativeOpenCodeReplies, type OpenCodeSnapshotStore } from "../src/host/assistant/opencode-native-replies";
 
 type Snapshot = Parameters<OpenCodeSnapshotStore["save"]>[1];
 const key = openCodeStorageKey("owner", "principal", "connection");
@@ -70,6 +71,163 @@ async function checkpoint(vault: ReturnType<typeof createOpenCodeVault>) {
   await vault.stageNativeProfile(key, sid, lease, profile);
   return lease;
 }
+
+it("seals and reopens a worker-sized session, including the exact tools and final answer, before the next turn", async () => home(async (root, file) => {
+  const vault=createOpenCodeVault(root,crypto);
+  const flight={sessionId:sid,generation:0,messageCount:1};
+  const toolActivity=[{id:1,name:"patch" as const,state:"completed" as const},{id:2,name:"shell" as const,state:"completed" as const}];
+  const ending={role:"assistant" as const,text:"Changes verified",toolActivity,
+    openCodeOutcome:{execution:"succeeded" as const,history:"saved" as const}};
+  const image=path.join(root,"worker.db");
+  const fixture=new DatabaseSync(image);
+  try {
+    fixture.exec("CREATE TABLE response(text TEXT, tool_results BLOB)");
+    fixture.prepare("INSERT INTO response VALUES (?,zeroblob(?))").run(ending.text,10*1024*1024);
+  } finally { fixture.close(); }
+  const bytes=await readFile(image);
+  await vault.save(key, first);
+  await vault.recordToolEvidence(key,flight,toolActivity);
+  await vault.recordExecutionEvidence(key,flight,{execution:"succeeded",text:ending.text});
+  await vault.stageNativeProfile(key,sid,await vault.nativeCheckpoint(key,sid),bytes);
+  const saved={...first,interrupted:false,messages:[...first.messages,ending]};
+  await vault.save(key,saved);
+  // The encrypted JSON envelope itself exceeds the ordinary settings-file limit.
+  expect((await stat(file)).size).toBeGreaterThan(16*1024*1024);
+  const cold=createOpenCodeVault(root,crypto);
+  expect(await cold.load(key)).toEqual(saved);
+  const restored=await cold.loadNativeProfile(key,sid);
+  expect(restored.equals(bytes)).toBe(true);
+  const resumed=path.join(root,"resumed.db");
+  await writeFile(resumed,restored);
+  const database=new DatabaseSync(resumed,{readOnly:true});
+  try {
+    expect(database.prepare("SELECT text FROM response").get()?.text).toBe(ending.text);
+  } finally { database.close(); }
+  await cold.save(key,{...saved,interrupted:true,messages:[...saved.messages,{role:"user",text:"Continue"}]});
+  await expect(cold.nativeCheckpoint(key,sid)).resolves.toEqual(expect.any(String));
+}));
+
+it.each(["succeeded","failed","interrupted"] as const)("recovers the exact SDK execution fact (%s) and visible text without promoting a staged checkpoint", async execution =>
+  home(async (root, file) => {
+    const vault=createOpenCodeVault(root,crypto);
+    await checkpoint(vault);
+    const flight={sessionId:sid,generation:0,messageCount:first.messages.length};
+    await vault.recordToolEvidence(key,flight,[{id:1,name:"shell",state:"completed"}]);
+    const report="final answer from this execution";
+    await vault.recordExecutionEvidence(key,flight,{execution,text:report});
+    await expect(vault.recordExecutionEvidence(key,{...flight,generation:1},{execution,text:report})).rejects.toThrow();
+    await expect(vault.recordExecutionEvidence(key,flight,{execution,text:"different text"})).rejects.toThrow();
+    expect(await readFile(file,"utf8")).not.toContain(report);
+    const cold=createOpenCodeVault(root,crypto);
+    const result=await cold.recoverInterrupted(key,flight,{role:"assistant",text:"interrupted",nativeInterruption:"interrupted"});
+    expect(result.messages.at(-1)).toMatchObject({text:report,openCodeOutcome:{execution,history:"notSaved"},
+      toolActivity:[{id:1,name:"shell",state:"completed"}]});
+    expect(result.sessionId).toBeUndefined();
+    await expect(cold.loadNativeProfile(key,sid)).rejects.toThrow();
+    expect(await createOpenCodeVault(root,crypto).load(key)).toEqual(result);
+  }),
+);
+
+it("commits the latest journal evidence, even when the visible projection still has an unknown result",()=>home(async root=>{
+  const vault=createOpenCodeVault(root,crypto), flight={sessionId:sid,generation:0,messageCount:1};
+  await checkpoint(vault);
+  const unknown={id:1,name:"shell",state:"unknown"} as const;
+  const terminal={...unknown,state:"failed",receipt:'{"operation":"shell","exitCode":7}'} as const;
+  const missing={id:2,name:"patch",state:"unknown"} as const;
+  await vault.recordToolEvidence(key,flight,[unknown,missing]);
+  await vault.recordToolEvidence(key,flight,[terminal]);
+  await vault.recordToolEvidence(key,flight,[terminal]); // duplicate terminal
+  await vault.recordToolEvidence(key,flight,[unknown]); // delayed, weaker observation
+  await expect(vault.save(key,done)).rejects.toThrow(); // No native outcome or parked question yet.
+  await vault.recordExecutionEvidence(key,flight,{execution:"succeeded",text:"done"});
+  const ending={role:"assistant" as const,text:"done",openCodeOutcome:{execution:"succeeded" as const,history:"saved" as const}};
+  await expect(vault.save(key,{...done,messages:[...first.messages,{...ending,toolActivity:[{...terminal,state:"completed"}]}]})).rejects.toThrow();
+  await vault.save(key,{...done,messages:[...first.messages,{...ending,toolActivity:[unknown]}]});
+  const cold=createOpenCodeVault(root,crypto);
+  const snapshot=await cold.load(key);
+  expect(snapshot?.messages.at(-1)).toEqual({...ending,toolActivity:[terminal,missing]});
+  expect(await cold.loadNativeProfile(key,sid)).toEqual(profile);
+  await cold.save(key,snapshot!);
+  expect(await createOpenCodeVault(root,crypto).load(key)).toEqual(snapshot);
+}));
+
+it("does not promote a checkpoint as succeeded in contradiction to the SDK receipt",async()=>home(async root=>{
+  const vault=createOpenCodeVault(root,crypto), flight={sessionId:sid,generation:0,messageCount:1};
+  await checkpoint(vault);
+  await vault.recordExecutionEvidence(key,flight,{execution:"failed",text:"reported"});
+  const last=done.messages.at(-1)!;
+  await expect(vault.save(key,{...done,messages:[...first.messages,{...last,
+    openCodeOutcome:{execution:"succeeded",history:"saved"}}]})).rejects.toThrow();
+}));
+
+it.each(["before-receipt","during-checkpoint","after-atomic-save"] as const)(
+  "preserves the measured result across Stop and reopen: %s",async at=>home(async root=>{
+    const vault=createOpenCodeVault(root,crypto);
+    let signalPaused!:()=>void, release!:()=>void, didCancel!:()=>void, calls=0;
+    const paused=new Promise<void>(resolve=>{signalPaused=resolve;});
+    const pause=new Promise<void>(resolve=>{release=resolve;});
+    const cancelled=new Promise<void>(resolve=>{didCancel=resolve;});
+    const waitForStop=async()=>{signalPaused();await pause;};
+    const app=createNativeOpenCodeReplies({
+      store:{...vault,async save(k,view){
+        await vault.save(k,view);
+        if(at==="after-atomic-save" && view.messages.at(-1)?.openCodeOutcome?.history==="saved") await waitForStop();
+      }},
+      authorize:async()=>({owner:"owner",principal:"principal",revalidate:async()=>{}}),
+      start:async()=>({ session:{sessionId:sid,cancel:async()=>{didCancel();},prompt:async(_prompt,cb)=>{
+        calls++; cb?.textSnapshot?.(sid,"visible text");
+        if(at==="before-receipt") await waitForStop();
+        cb?.executionOutcome?.("succeeded");
+        return {stopReason:"end_turn"};
+      }}, qualifyPermission:async()=>undefined,close:async()=>{},
+      async checkpoint(k,signal){
+        const phase=await vault.nativeCheckpoint(k,sid);
+        await vault.stageNativeProfile(k,sid,phase,profile);
+        if(at==="during-checkpoint") await waitForStop();
+        signal.throwIfAborted();
+      }}),
+      forget:async()=>{},
+    });
+    try {
+      const chat=await app.open("project","connection");
+      const sent=app.send(chat.handle,chat.generation,{question:"fixture",intent:"overview",attachments:[]},"ticket");
+      await paused;
+      const stop=app.cancel(chat.handle,chat.generation,"ticket");
+      await cancelled; release();
+      const [result]=await Promise.all([sent,stop]);
+      const reopened=createOpenCodeVault(root,crypto);
+      const cold=await reopened.load(key);
+      expect(cold?.messages).toEqual(result.messages);
+      if(at==="before-receipt"){
+        expect(cold?.messages.at(-1)?.nativeInterruption).toBe("stopped");
+        expect(cold?.messages.at(-1)?.openCodeOutcome).toBeUndefined();
+      }else{
+        expect(cold?.messages.at(-1)).toMatchObject({text:"visible text",openCodeOutcome:{
+          execution:"succeeded",history:at==="after-atomic-save"?"saved":"notSaved"}});
+        expect(cold?.messages.at(-1)?.nativeInterruption).not.toBe("stopped");
+      }
+      if(at==="after-atomic-save") expect(await reopened.loadNativeProfile(key,sid)).toEqual(profile);
+      else await expect(reopened.loadNativeProfile(key,sid)).rejects.toThrow();
+      expect(calls).toBe(1);
+    } finally {release();await app.dispose();}
+  }),
+);
+
+it.each([false,true])("preserves only measured transport facts on reconnect (new receipt: %s)", async hasDetails =>
+  home(async (root) => {
+    const vault = createOpenCodeVault(root, crypto);
+    await vault.save(key, first);
+    const old = {kind:"streamConnectionLost",round:1,status:200} as const;
+    const flight = {sessionId:sid,generation:0,messageCount:1};
+    const result = (issue: typeof old & {attempts?:number;streamForwarded?:boolean}) => ({
+      role:"assistant",text:"",nativeInterruption:"disconnected",nativeIssue:issue,
+    } as const);
+    await expect(vault.recoverInterrupted(key,flight,result({...old,attempts:2}))).rejects.toThrow();
+    const issue = hasDetails ? {...old,attempts:2,streamForwarded:false} : old;
+    await vault.recoverInterrupted(key,flight,result(issue));
+    expect((await createOpenCodeVault(root,crypto).load(key))?.messages.at(-1)?.nativeIssue).toEqual(issue);
+  }),
+);
 
 it("persists a skill load by ID and state but does not admit a result or arbitrary input", async () =>
   home(async (root) => {

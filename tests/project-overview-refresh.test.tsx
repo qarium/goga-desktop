@@ -2,7 +2,7 @@
 import React, { useSyncExternalStore } from "react";
 import { EditorState } from "@codemirror/state";
 import { history, undoDepth } from "@codemirror/commands";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createOverviewStore,
@@ -788,6 +788,66 @@ describe("overview read lifecycle", () => {
     revision: "00000000-0000-4000-8000-000000000001",
   };
 
+  it("collapses only a successfully empty schema; loading, an error and a populated schema stay visible", async () => {
+    const { api } = fixture();
+    const first = deferred<SchemaCell[]>();
+    api.readOverviewSchema.mockReturnValueOnce(first.promise);
+    render(<ProjectOverview scope="project" api={api as unknown as DesktopAPI} />);
+    const button = (name: string) => screen.getByRole("button", { name });
+    expect(screen.getByRole("heading", { name: "Загружаем схему…" })).toBeTruthy();
+    await act(async () => first.resolve([]));
+    expect(button("Показать схему")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Схема отсутствует" })).toBeNull();
+
+    const refresh = deferred<SchemaCell[]>();
+    api.readOverviewSchema.mockReturnValueOnce(refresh.promise);
+    fireEvent.click(button("Обновить обзор"));
+    // An in-flight refresh is not a new schema: do not jump open and shut on every refresh.
+    expect(button("Показать схему")).toBeTruthy();
+    await act(async () => refresh.reject(Error("Schema read failed")));
+    expect((await screen.findByRole("alert")).textContent).toContain("Schema read failed");
+    expect(button("Свернуть схему")).toBeTruthy();
+    api.readOverviewSchema.mockResolvedValueOnce([]);
+    fireEvent.click(button("Повторить"));
+    await screen.findByRole("button", { name: "Показать схему" });
+    fireEvent.click(button("Обновить обзор"));
+    await screen.findByRole("button", { name: "Свернуть схему" });
+    await waitFor(() => expect(button("Обновить обзор").hasAttribute("disabled")).toBe(false));
+    expect(button("Свернуть схему")).toBeTruthy();
+  });
+
+  it("does not reveal an empty map just because a folder was opened", async () => {
+    const { api } = fixture();
+    api.readOverviewSchema.mockResolvedValue([]);
+    api.searchOverviewFiles.mockResolvedValue({
+      path: "", entries: [{ name: "docs", path: "docs", kind: "directory" }], truncated: false,
+    });
+    render(<ProjectOverview scope="project" api={api as unknown as DesktopAPI} />);
+    await screen.findByRole("button", { name: "Показать схему" });
+    fireEvent.change(screen.getByRole("textbox", { name: "Поиск файлов" }), { target: { value: "docs" } });
+    fireEvent.doubleClick(await screen.findByRole("button", { name: /^docs/ }));
+    expect(api.listOverviewDirectory).toHaveBeenCalledWith("project", "docs");
+    expect(screen.getByRole("button", { name: "Показать схему" })).toBeTruthy();
+  });
+
+  it("keeps an explicit map choice across schema refreshes", async () => {
+    const { api } = fixture();
+    api.readOverviewSchema.mockResolvedValue([]);
+    render(<ProjectOverview scope="project" api={api as unknown as DesktopAPI} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Показать схему" }));
+    const refresh = async () => {
+      const button = screen.getByRole("button", { name: "Обновить обзор" });
+      fireEvent.click(button);
+      await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+    };
+    await refresh();
+    expect(screen.getByRole("heading", { name: "Схема отсутствует" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Свернуть схему" }));
+    api.readOverviewSchema.mockResolvedValueOnce(schema());
+    await refresh();
+    expect(screen.getByRole("button", { name: "Показать схему" })).toBeTruthy();
+  });
+
   it("automatically reloads a failed schema for a new active revision without Repeat", async () => {
     const { api } = fixture();
     const failure = "Команда «goga schema» завершилась с кодом 1.";
@@ -1007,4 +1067,74 @@ it("keeps per-request diagnostic refs for Overview file, contract and map failur
     transport.dispose();
     window.goga = previous;
   }
+});
+
+describe("external moves in the project tree", () => {
+  const folders = (path: string, ...names: string[]): OverviewDirectory => ({
+    path, truncated: false, entries: names.map(name => ({name, kind: "directory", path: path ? path + "/" + name : name})),
+  });
+
+  it.each(["success", "failure"])("prunes a moved expanded subtree despite late %s, without discarding drafts", async (late) => {
+    const {api, store, disk} = fixture();
+    const old = ".postmortem-agenda", child = old + "/nested";
+    let moved = false;
+    const pending = deferred<OverviewDirectory>();
+    api.listOverviewDirectory.mockImplementation(async (_scope, p) => {
+      if (!p) return folders("", moved ? ".postmortems" : old);
+      if (p === child && moved) return pending.promise;
+      return p === old ? folders(p, "nested") : folders(p);
+    });
+    for (const p of ["", old, child]) await store.loadDirectory(p);
+    const draftPath = child + "/notes.md";
+    disk.set(draftPath, document(draftPath, "disk"));
+    await store.open(draftPath);
+    store.edit(draftPath, "unsaved");
+    disk.delete(draftPath);
+    moved = true;
+    const lateList = store.loadDirectory(child);
+    await store.loadDirectory("");
+    if (late === "success") pending.resolve(folders(child, "obsolete"));
+    else pending.reject(Error("ENOENT: moved"));
+    await lateList;
+    const state = store.getSnapshot();
+    expect(Object.keys(state.directories)).toEqual([""]);
+    expect(Object.keys(state.directoryBusy)).toEqual([""]);
+    expect(state.directoryErrors).toEqual({});
+    expect(state.directoryFailures).toEqual({});
+    expect(state.files[draftPath].text).toBe("unsaved");
+    api.listOverviewDirectory.mockClear();
+    await store.refreshAll();
+    expect(store.getSnapshot().files[draftPath].text).toBe("unsaved");
+    expect(api.listOverviewDirectory.mock.calls.map(args => args[1])).toEqual([""]);
+  });
+
+  it("reconciles the parent on a failed child read even without a manual refresh", async () => {
+    const {api, store} = fixture();
+    const old = ".postmortem-agenda";
+    let moved = false;
+    api.listOverviewDirectory.mockImplementation(async (_owner, p) => {
+      if (!p) return folders("", moved ? ".postmortems" : old);
+      if (moved) return {...folders(p), missing: true};
+      return folders(p);
+    });
+    await store.loadDirectory("");
+    await store.loadDirectory(old);
+    moved = true;
+    await store.loadDirectory(old);
+    expect(store.getSnapshot().directoryErrors).toEqual({});
+    expect(store.getSnapshot().directories[""].entries[0]?.name).toBe(".postmortems");
+    expect(Object.hasOwn(store.getSnapshot().directoryBusy, old)).toBe(false);
+  });
+
+  it.each(["present", "truncated", "unreadable"])("retains real errors when a %s parent cannot establish removal", async (kind) => {
+    const {api, store} = fixture();
+    api.listOverviewDirectory.mockImplementation(async (_owner, p) => {
+      if (p) throw Error("access denied");
+      if (kind === "unreadable") throw Error("disk unavailable");
+      return kind === "present" ? folders("", "private") : {...folders(""), truncated: true};
+    });
+    await store.loadDirectory("private");
+    expect(store.getSnapshot().directoryErrors.private).toContain("access denied");
+    expect(store.getSnapshot().directoryFailures.private).toBeDefined();
+  });
 });

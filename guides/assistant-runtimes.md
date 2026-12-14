@@ -2,6 +2,18 @@
 
 An assistant connection is not a terminal command. Desktop starts the harness assigned to the connection, not a command from the user's PATH. Choosing an agent or opening an assistant entry point does not download or launch a runtime. The connection check in Settings checks runtime availability without sending a chat message.
 
+When the assistant needs a decision, Desktop shows the harness’s question directly, including in **With approval**. Selecting a choice, typing an answer or skipping the question is not permission to run a command or change a file. If the next action needs approval, it gets its own **Approve / Reject** card.
+
+## Local skill folders
+
+In **Settings → Assistant → Skills**, add a folder and give it a name. Choose a folder containing skill directories with a regular `SKILL.md`, or choose a single skill directory. Desktop stores the location; it does not install a Git client, clone a repository, or update the checkout. Register trusted folders only: the model can receive their instructions when it uses a skill.
+
+All registered folders are enabled by default for project and topic chats. Edit a connection to exclude a whole folder or individual skills. When a chat starts, Desktop remembers the available names, **not the instructions**. Adding a new skill or changing the checkboxes affects new chats. Reopening the same chat does not silently change its list. Each approved use (or use in Auto) reads the current `SKILL.md`. An ordinary `git pull` is enough: no restart, re-registration or new chat is needed to pick up edits to an existing skill. Already delivered tool results remain part of the chat history; Desktop never replays them.
+
+Type `/` at the start of a message to see the skills available in this chat. The arrow keys move through suggestions; a click, Tab or Enter inserts the command without sending. Escape closes the suggestions. You can also type `/skill-name` yourself. Add a task after the name (for example, `/goga-demonstration Show the diagram`), or send just the command. This works with bundled Desktop skills and the enabled skills from your folders. For local skills use the directory name; spaces in a name become hyphens. If two enabled skills have the same name, Desktop can distinguish them by folder, for example `/team:review`. An explicit request is not approval to read an external file or perform the task's actions. The original command remains in chat history.
+
+Removing a folder disconnects it from every connection and prevents further reads without deleting the source. A missing file fails that read rather than returning a stale copy. Application diagnostics stays separate and does not get file access. Importing instructions does not execute repository hooks or grant new tools or permissions.
+
 ## Supported configurations
 
 - **Qwen Code (Apple Silicon):** the Qwen connection uses the same bundled direct OpenCode SDK as linked ChatGPT, with an OpenAI-compatible Chat Completions backend. It does not launch Qwen CLI or expose its legacy Desktop tool catalog.
@@ -107,6 +119,25 @@ rejection, a ChatGPT rejection, a broken response stream, an empty reply,
 and failures in OpenCode or its saved checkpoint. The red in-chat message
 may include a validated HTTP status, request number, and request reference.
 It does not include provider messages, credentials, or raw requests.
+
+For each new OpenCode turn, Tools shows the outcome of each command. The
+reply records separately whether OpenCode confirmed completion and whether
+Desktop saved the session state needed to continue. A completed HTTP response
+is not evidence that the agent finished. If saving fails after OpenCode
+confirms success, the reply and its tool receipts remain in chat. For new
+sessions Desktop distinguishes waiting for OpenCode to settle, preparing the
+native snapshot, and writing it to storage. A continuation warning is not a
+request to repeat a completed command. OpenCode may start preparing a summary
+for a future turn in the background; that request does not invalidate a
+finished reply or prevent the native session from being saved.
+
+If a native tool's final event is missing, Desktop checks the same call in
+OpenCode's history. It never runs the command to find out what happened.
+If neither source confirms the result, **Tools** identifies the call by name
+and position in the list. An unknown tool result does not by itself prevent
+a completed, idle session from being saved and resumed. A pending question,
+an explicit Stop, and a declined approval keep their own statuses. Old conversations are not
+reclassified from their text.
 
 The visible conversation and the last successfully completed native session
 are saved independently of a running turn. Stop, a failed connection, or
@@ -318,6 +349,15 @@ This applies to `bash` running `goga pipeline <name> --info` (the configured Gog
 
 ### Interrupted Codex turns with ChatGPT
 
+On native Codex connections (ChatGPT, API, custom and local), the start of an empty
+assistant message is not a delivered answer. If the connection breaks while Desktop
+still holds only the small, undelivered opening frames, it can resend that **model
+request** once, within the turn's retry budget. This does not start another agent
+turn or replay tools. After any text or tool call is forwarded, or the user stops
+the turn, Desktop does not do this. For new connection-loss errors, the chat
+distinguishes the model request number from the number of upstream attempts and
+indicates whether any response data had already reached the local agent transport.
+
 Desktop may retry a temporary connection or service failure **before the model has produced output**. It resends only the affected model request, never the question to the agent or an already executed tool call. Other failures show a reason when the provider supplies a recognized one. ChatGPT plan usage errors can arrive inside an HTTP 200 stream after tool calls; the relay distinguishes temporary account/usage availability from plan limits and permission errors. For support, it shows a request reference and bounded protocol metadata, never raw provider text, prompts, files, or credentials. See [ChatGPT plan errors and recovery](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery).
 
 A temporary session renewal failure does not disconnect an otherwise valid ChatGPT account. Desktop may still use the same unexpired token; an expired token, revoked grant or unverifiable identity cannot be used. If preparation fails before the request is sent to the assistant, **Retry request** sends the same question and attachments in the same chat without duplicating its original message. It never carries forward an Auto grant. For older turns without proof that the request was not sent, **Use as draft** restores the last user message for review instead of sending it automatically.
@@ -377,3 +417,5 @@ characters in the changed lines are shown as visible escapes, such as
 Auto requires no human review. The editor can still veto an overwrite of
 unsaved work. A rejected call must not create the file. These rules apply
 to both native harnesses, irrespective of the selected model connection.
+
+For the optional packaged Claude skill regression, run `node scripts/smoke-claude-contract.mjs APP PUBLIC_RUNTIME --skills` on Apple Silicon. To select one connection, add `--route=claude-account`, `--route=claude-custom`, `--route=claude-api` or `--route=claude-local`. The check uses disposable profiles and a local model responder. It registers one Git checkout, performs three real local pulls in one turn, and verifies the exact results of two approved native Reads and a rejected read. It does not sign in to a real account.

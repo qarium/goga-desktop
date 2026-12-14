@@ -289,3 +289,33 @@ it.each(["pull", "switch-remote"] as const)(
     await expect(f.host.executeGitBranch(preview.token)).rejects.toThrow();
   }),
 );
+
+it(
+  "deletes the confirmed branch in the primary host, not any corresponding remote ref",
+  fixtureScope.run(async () => {
+    const { host, project, root, git } = await fixture();
+    await git(["update-ref", "refs/remotes/origin/feature", "HEAD"]);
+    await git(["config", "branch.feature.remote", "origin"]);
+    await git(["config", "branch.feature.merge", "refs/heads/feature"]);
+    await writeFile(path.join(root, "file.txt"), "my edits\n");
+    const p = await host.prepareGitBranch({
+      projectId: project.id,
+      revision: (await host.readGitBranches(project.id)).revision,
+      action: "delete-local",
+      ref: "refs/heads/feature",
+    });
+    expect(await git(["branch", "--list", "feature"])).toContain("feature");
+    expect(await host.executeGitBranch(p.token)).toMatchObject({
+      status: "success",
+      action: "delete-local",
+    });
+    expect(await git(["branch", "--list", "feature"])).toBe("");
+    expect(await git(["branch", "-r", "--list", "origin/feature"])).toContain(
+      "origin/feature",
+    );
+    expect(await readFile(path.join(root, "file.txt"), "utf8")).toBe(
+      "my edits\n",
+    );
+  }),
+  gitIntegrationBudget(20000),
+);

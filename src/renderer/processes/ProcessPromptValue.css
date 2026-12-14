@@ -1,0 +1,43 @@
+.ps-prompt-value {
+  min-width: 0;
+  max-width: 100%;
+}
+.ps-prompt-value .assistant-markdown {
+  line-height: inherit;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.ps-prompt-value .assistant-markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin: 0.45em 0 0.15em;
+  font: inherit;
+  font-weight: 650;
+  color: inherit;
+}
+.ps-prompt-value
+  .assistant-markdown
+  :is(p, .assistant-markdown-plain, .history-plain) {
+  white-space: pre-wrap;
+}
+.ps-prompt-value
+  .assistant-markdown
+  :is(p, ul, ol, pre, blockquote, hr, .history-table-scroll) {
+  margin: 0 0 0.3em;
+}
+.ps-prompt-value .assistant-markdown :is(ul, ol) {
+  padding-inline-start: 1.35em;
+}
+.ps-prompt-value .assistant-markdown > :first-child {
+  margin-top: 0;
+}
+.ps-prompt-value .assistant-markdown > :last-child,
+.ps-prompt-value .assistant-markdown :is(li, blockquote) > :last-child {
+  margin-bottom: 0;
+}
+.ps-prompt-value .assistant-markdown pre {
+  padding: 0.25em 0.45em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ps-prompt-value .assistant-markdown .history-plain {
+  padding: 0;
+}

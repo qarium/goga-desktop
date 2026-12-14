@@ -2,6 +2,7 @@ import { t as tr } from "./i18n";
 /** File IO is distinct from CLI snapshots (the host already allows 120s/command). */
 export const READ_BUDGETS = {
   listOverviewDirectory: 30000,
+  scanOverviewContracts: 30000,
   searchOverviewFiles: 30000,
   readOverviewFile: 30000,
   readOverviewPage: 30000,

@@ -84,6 +84,21 @@
   gap: 4px;
   word-break: break-word;
 }
+.git-branch-local-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.git-branch-local-row > button:first-child { min-width: 0; }
+.git-branch-local-row .git-branch-delete {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  color: var(--muted);
+}
 .git-branch-list button:not(:disabled):hover {
   background: #1c2b40;
 }

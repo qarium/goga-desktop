@@ -25,9 +25,7 @@ import { assertReadActive } from "./read-scope";
 const same = (a: unknown, b: unknown) =>
   JSON.stringify(a) === JSON.stringify(b);
 const stale = () =>
-  Error(
-    gitMessage("gitHost.recoveryStateChangedCheckItAgainBeforeConfirming"),
-  );
+  Error(gitMessage("gitHost.recoveryStateChangedCheckItAgainBeforeConfirming"));
 type Context = ConstructorParameters<typeof GitDiscardActions>[0]["context"];
 const git = (c: GitCommitContext, args: string[]) =>
   c.git([
@@ -41,6 +39,7 @@ export async function createDiscardGuard(
   c: GitCommitContext,
   names: string[],
   paths: string[],
+  recoverIndex = true,
 ) {
   const configuration = (await git(c, ["config", "--null", "--list"])).stdout
     .split("\0")
@@ -57,7 +56,7 @@ export async function createDiscardGuard(
     capability: c.native,
     paths,
     configuration,
-    recoverIndex: true,
+    recoverIndex,
     verify: () => c.verify(),
     admittedStatus: async () => {
       const current = await c.snapshot();
@@ -81,6 +80,7 @@ type RecordProof = NonNullable<
 >;
 interface Assessment {
   value: GitDiscardRecovery;
+  switchProof?: { fingerprint: string; current: NativeGitState };
   proof?: {
     record: RecordProof;
     current: NativeGitState;
@@ -90,6 +90,7 @@ interface Assessment {
   };
 }
 interface Ticket {
+  operation?: "switch";
   scope: ScopeRef;
   expires: number;
   revision: string;
@@ -242,10 +243,52 @@ export class GitDiscardRecoveryActions {
     const base = { scope: c.scope, revision: snapshot.revision, paths: [] };
     try {
       if (!c.native) throw stale();
-      const record = await c.native.journal.readDiscardRecovery(
+      const owner = await c.native.owner();
+      const switched = await c.native.journal.readSettledSwitchRecovery(
         c.root,
-        await c.native.owner(),
+        owner,
       );
+      if (switched) {
+        const operation = "switch" as const;
+        if (
+          snapshot.operation !== "none" ||
+          snapshot.files.some((f) => f.kind === "conflict")
+        )
+          return {
+            value: {
+              ...base,
+              operation,
+              state: "blocked",
+              message: gitMessage(
+                "gitHost.anotherGitOperationIsInProgressFinishItBefore",
+              ),
+            },
+          };
+        const value: GitDiscardRecovery = {
+          ...base,
+          operation,
+          state: "switch-review",
+          message: gitMessage("gitHost.switchNeedsReview"),
+        };
+        if (!preserve) return { value };
+        const paths = [
+          ...new Set([
+            ...switched.snapshot.files.map((f) => f.path),
+            ...snapshot.files.flatMap((f) =>
+              f.originalPath ? [f.path, f.originalPath] : [f.path],
+            ),
+          ]),
+        ].sort();
+        const guard = await createDiscardGuard(c, [], paths, false);
+        const current = await guard.capture();
+        await c.verify();
+        if ((await c.snapshot()).revision !== snapshot.revision) throw stale();
+        return {
+          value,
+          switchProof: { fingerprint: switched.fingerprint, current },
+        };
+      }
+      const record = await c.native.journal.readDiscardRecovery(c.root, owner);
       if (!record)
         return {
           value: {
@@ -262,8 +305,9 @@ export class GitDiscardRecoveryActions {
           value: {
             ...base,
             state: "blocked",
-            message:
-              gitMessage("gitHost.anotherGitOperationIsInProgressFinishItBefore"),
+            message: gitMessage(
+              "gitHost.anotherGitOperationIsInProgressFinishItBefore",
+            ),
           },
         };
       await assertNoNativeGitLocks(c.root);
@@ -296,8 +340,12 @@ export class GitDiscardRecoveryActions {
           paths,
           state: unchanged ? "unchanged" : "partial",
           message: unchanged
-            ? gitMessage("gitHost.theCurrentStateMatchesTheSnapshotTakenBeforeDiscard")
-            : gitMessage("gitHost.theCurrentStateDiffersFromThePreviousDiscardSnapshot"),
+            ? gitMessage(
+                "gitHost.theCurrentStateMatchesTheSnapshotTakenBeforeDiscard",
+              )
+            : gitMessage(
+                "gitHost.theCurrentStateDiffersFromThePreviousDiscardSnapshot",
+              ),
         },
         proof: {
           record,
@@ -313,8 +361,9 @@ export class GitDiscardRecoveryActions {
         value: {
           ...base,
           state: "blocked",
-          message:
-            gitMessage("gitHost.couldNotVerifyTheUnfinishedOperationSafelyNoFiles"),
+          message: gitMessage(
+            "gitHost.couldNotVerifyTheUnfinishedOperationSafelyNoFiles",
+          ),
         },
       };
     }
@@ -372,12 +421,40 @@ export class GitDiscardRecoveryActions {
       const a = await this.assess(c, true);
       if (
         request.revision !== a.value.revision ||
-        !a.proof ||
-        !["unchanged", "partial"].includes(a.value.state)
+        request.operation !== a.value.operation
       )
-        throw Error(a.value.message);
+        throw stale();
       const token = randomBytes(32).toString("hex"),
         expiresAt = this.now() + 300000;
+      if (request.operation === "switch") {
+        if (a.value.state !== "switch-review" || !a.switchProof)
+          throw Error(a.value.message);
+        const { fingerprint, current } = a.switchProof;
+        this.put(this.acknowledgements, token, {
+          operation: "switch",
+          scope: c.scope,
+          expires: expiresAt,
+          revision: a.value.revision,
+          fingerprint,
+          current,
+          names: [],
+          intentDetails: "",
+        });
+        return {
+          operation: "switch",
+          token,
+          scope: c.scope,
+          root: c.root,
+          revision: a.value.revision,
+          branch: current.headRef?.replace(/^refs\/heads\//, "") ?? null,
+          head: current.head,
+          paths: [],
+          expiresAt,
+          message: gitMessage("gitHost.keepSwitchedWorkspace"),
+        };
+      }
+      if (!a.proof || !["unchanged", "partial"].includes(a.value.state))
+        throw Error(a.value.message);
       this.put(this.acknowledgements, token, {
         scope: c.scope,
         expires: expiresAt,
@@ -394,8 +471,7 @@ export class GitDiscardRecoveryActions {
         revision: a.value.revision,
         paths: a.value.paths,
         expiresAt,
-        message:
-          gitMessage("gitHost.filesIndexBranchAndCommitsWillStayAsThey"),
+        message: gitMessage("gitHost.filesIndexBranchAndCommitsWillStayAsThey"),
       };
     });
   }
@@ -411,8 +487,29 @@ export class GitDiscardRecoveryActions {
         c,
         ticket.names,
         ticket.current.files.map((f) => f.path),
+        ticket.operation !== "switch",
       );
-      assertNativeGitState(ticket.current, await guard.capture());
+      const capture = async () => {
+        const current = await guard.capture();
+        if (ticket.expires <= this.now()) throw stale();
+        return current;
+      };
+      if (ticket.operation === "switch") {
+        await guard.journal.preserveSettledSwitchRecovery({
+          root: c.root,
+          owner: await c.native.owner(),
+          fingerprint: ticket.fingerprint,
+          expectedCurrent: ticket.current,
+          capture,
+        });
+        return {
+          scope: c.scope,
+          status: "recovered",
+          operation: "switch",
+          message: gitMessage("gitHost.switchReviewComplete"),
+        };
+      }
+      assertNativeGitState(ticket.current, await capture());
       await guard.journal.retireDiscardRecovery({
         root: c.root,
         owner: await c.native.owner(),
@@ -425,8 +522,7 @@ export class GitDiscardRecoveryActions {
       return {
         scope: c.scope,
         status: "recovered",
-        message:
-          gitMessage("gitHost.filesWereKeptAsTheyAreThePreviousDiscard"),
+        message: gitMessage("gitHost.filesWereKeptAsTheyAreThePreviousDiscard"),
       };
     });
   }

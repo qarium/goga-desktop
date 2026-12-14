@@ -2664,3 +2664,235 @@ it.each(["wrong-intent", "expired", "forged-proof"])(
     expect(f.run).not.toHaveBeenCalled();
   },
 );
+
+async function settledSwitchFixture() {
+  const f = await fixture();
+  const intentFingerprint = hash("switch-fixture");
+  const token = f.journal.prepare("switch", f.snapshot, intentFingerprint);
+  f.verify.mockRejectedValueOnce(new Error("result was not verified"));
+  await f.journal.execute({
+    token,
+    operation: "switch",
+    intentFingerprint,
+    run: f.run,
+    verify: f.verify,
+    capture: f.capture,
+  });
+  const filename = f.journal.recordPath(f.snapshot);
+  const recordRaw = await fs.readFile(filename, "utf8");
+  const pendingRaw = await fs.readFile(filename + ".pending", "utf8");
+  return { ...f, filename, recordRaw, pendingRaw };
+}
+
+it("archives an explicitly acknowledged settled switch without replay or changes to current files", async () => {
+  const f = await settledSwitchFixture();
+  await fs.writeFile(path.join(f.root, "a"), "later edits");
+  await fs.writeFile(path.join(f.root, ".git", "index"), "later index");
+  await fs.writeFile(path.join(f.root, ".git", "HEAD"), "later ref");
+  const evidence = await f.journal.readSettledSwitchRecovery(
+    f.root,
+    f.snapshot.owner,
+  );
+  expect(evidence).toMatchObject({ operation: "switch", snapshot: f.snapshot });
+  const options = {
+    root: f.root,
+    owner: f.snapshot.owner,
+    fingerprint: evidence!.fingerprint,
+    expectedCurrent: await f.capture(),
+    capture: f.capture,
+  };
+  await f.journal.preserveSettledSwitchRecovery(options);
+  await f.journal.assertAdmission(f.root, f.snapshot.owner);
+  await expect(
+    f.journal.preserveSettledSwitchRecovery(options),
+  ).rejects.toThrow();
+  const files = await fs.readdir(f.directory);
+  expect(files).toHaveLength(1);
+  expect(
+    JSON.parse(await fs.readFile(path.join(f.directory, files[0]), "utf8")),
+  ).toMatchObject({
+    kind: "switch-recovery-archive",
+    recordRaw: f.recordRaw,
+    pendingRaw: f.pendingRaw,
+  });
+  expect((await fs.stat(path.join(f.directory, files[0]))).mode & 0o777).toBe(
+    0o600,
+  );
+  expect(await fs.readFile(path.join(f.root, "a"), "utf8")).toBe("later edits");
+  expect(await fs.readFile(path.join(f.root, ".git", "index"), "utf8")).toBe(
+    "later index",
+  );
+  expect(await fs.readFile(path.join(f.root, ".git", "HEAD"), "utf8")).toBe(
+    "later ref",
+  );
+  expect(f.run).toHaveBeenCalledOnce();
+});
+
+it.each([
+  "unsettled",
+  "running",
+  "null-exit",
+  "wrong-stage",
+  "bad-after-head",
+  "foreign-path",
+  "different-attempt",
+  "signal",
+  "foreign",
+  "operation",
+  "stale",
+  "git-lock",
+  "git-control",
+  "journal-lock",
+  "lost-fence",
+  "replaced-fence",
+])("does not retire an unsafe or stale switch (%s)", async (kind) => {
+  const f = await settledSwitchFixture();
+  const evidence = (await f.journal.readSettledSwitchRecovery(
+    f.root,
+    f.snapshot.owner,
+  ))!;
+  const opts = {
+    root: f.root,
+    owner: f.snapshot.owner,
+    fingerprint: evidence.fingerprint,
+    expectedCurrent: await f.capture(),
+    capture: f.capture,
+  };
+  const record = JSON.parse(f.recordRaw);
+  if (kind === "unsettled") record.result.processSettled = false;
+  if (kind === "running") record.state = "running";
+  if (kind === "null-exit") record.result.exitCode = null;
+  if (kind === "wrong-stage") record.diagnostic.stage = "run";
+  if (kind === "bad-after-head") record.result.afterHead = "invalid";
+  if (kind === "foreign-path")
+    record.result.recoveryPath = path.join(f.base, "other");
+  if (kind === "different-attempt") record.attemptFingerprint = hash("other");
+  if (kind === "signal") record.result.signal = "SIGTERM";
+  if (kind === "operation") record.operation = "rebase";
+  if (
+    [
+      "unsettled",
+      "running",
+      "null-exit",
+      "wrong-stage",
+      "bad-after-head",
+      "foreign-path",
+      "different-attempt",
+      "signal",
+      "operation",
+    ].includes(kind)
+  ) {
+    await fs.writeFile(f.filename, JSON.stringify(record));
+    if (kind === "operation")
+      expect(
+        await f.journal.readSettledSwitchRecovery(f.root, f.snapshot.owner),
+      ).toBeNull();
+    else
+      await expect(
+        f.journal.readSettledSwitchRecovery(f.root, f.snapshot.owner),
+      ).rejects.toThrow();
+  }
+  if (kind === "foreign")
+    opts.owner = { ...opts.owner, registryRevision: "other" };
+  if (kind === "stale")
+    await fs.writeFile(path.join(f.root, "a"), "changed after preview");
+  if (kind === "git-lock")
+    await fs.writeFile(path.join(f.root, ".git/index.lock"), "");
+  if (kind === "git-control")
+    await fs.writeFile(path.join(f.root, ".git/MERGE_HEAD"), "");
+  if (kind === "journal-lock")
+    await fs.writeFile(f.filename + ".lock", "foreign evidence", {
+      mode: 0o600,
+    });
+  if (kind === "lost-fence") await fs.unlink(f.filename + ".pending");
+  if (kind === "replaced-fence") {
+    await fs.unlink(f.filename + ".pending");
+    await fs.writeFile(f.filename + ".pending", f.pendingRaw, { mode: 0o600 });
+  }
+  await expect(f.journal.preserveSettledSwitchRecovery(opts)).rejects.toThrow();
+  await expect(
+    f.journal.assertAdmission(f.root, f.snapshot.owner),
+  ).rejects.toThrow();
+  expect(await fs.readFile(f.filename, "utf8")).toBe(JSON.stringify(record));
+  expect(f.run).toHaveBeenCalledOnce();
+});
+
+it("can resume an interrupted settled-switch acknowledgement only from its intact original archive", async () => {
+  const f = await settledSwitchFixture();
+  const evidence = (await f.journal.readSettledSwitchRecovery(
+    f.root,
+    f.snapshot.owner,
+  ))!;
+  const opts = {
+    root: f.root,
+    owner: f.snapshot.owner,
+    fingerprint: evidence.fingerprint,
+    expectedCurrent: await f.capture(),
+    capture: f.capture,
+  };
+  const actual = await vi.importActual<typeof fs>("node:fs/promises");
+  vi.mocked(fs.unlink).mockImplementation(async (filename) => {
+    await actual.unlink(filename);
+    if (String(filename) === f.filename + ".pending")
+      throw Error("lost pending unlink acknowledgement");
+  });
+  await expect(f.journal.preserveSettledSwitchRecovery(opts)).rejects.toThrow();
+  await expect(
+    f.journal.assertAdmission(f.root, f.snapshot.owner),
+  ).rejects.toThrow();
+  vi.mocked(fs.unlink).mockRestore();
+  await fs.writeFile(path.join(f.root, "a"), "new draft after restart");
+  const restarted = new NativeGitJournal({ directory: f.directory });
+  const recovered = (await restarted.readSettledSwitchRecovery(
+    f.root,
+    f.snapshot.owner,
+  ))!;
+  expect(recovered.fingerprint).toBe(evidence.fingerprint);
+  await expect(restarted.preserveSettledSwitchRecovery(opts)).rejects.toThrow();
+  await restarted.preserveSettledSwitchRecovery({
+    ...opts,
+    expectedCurrent: await f.capture(),
+  });
+  expect(await fs.readFile(path.join(f.root, "a"), "utf8")).toBe(
+    "new draft after restart",
+  );
+  await restarted.assertAdmission(f.root, f.snapshot.owner);
+  for (const name of await fs.readdir(f.directory))
+    expect(
+      JSON.parse(await fs.readFile(path.join(f.directory, name), "utf8")),
+    ).toMatchObject({
+      kind: "switch-recovery-archive",
+      recordRaw: f.recordRaw,
+      pendingRaw: f.pendingRaw,
+    });
+});
+
+it("reinstates the switch blocker if the archive disappears during final cleanup", async () => {
+  const f = await settledSwitchFixture();
+  const evidence = (await f.journal.readSettledSwitchRecovery(
+    f.root,
+    f.snapshot.owner,
+  ))!;
+  const actual = await vi.importActual<typeof fs>("node:fs/promises");
+  vi.mocked(fs.unlink).mockImplementation(async (filename) => {
+    await actual.unlink(filename);
+    if (String(filename) === f.filename)
+      for (const name of await actual.readdir(f.directory))
+        if (name.includes(".switch-recovery-"))
+          await actual.unlink(path.join(f.directory, name));
+  });
+  await expect(
+    f.journal.preserveSettledSwitchRecovery({
+      root: f.root,
+      owner: f.snapshot.owner,
+      fingerprint: evidence.fingerprint,
+      expectedCurrent: await f.capture(),
+      capture: f.capture,
+    }),
+  ).rejects.toThrow();
+  await expect(
+    f.journal.assertAdmission(f.root, f.snapshot.owner),
+  ).rejects.toThrow();
+  expect(await fs.readFile(f.filename, "utf8")).toBe(f.recordRaw);
+  expect(await fs.readFile(f.filename + ".pending", "utf8")).toBe(f.pendingRaw);
+});

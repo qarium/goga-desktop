@@ -23,6 +23,8 @@ export type ClaudeNativeWorkspaceLaunch = Readonly<{
   background?:true;
   /** Native Bash can request user scope; only the host can authorize a call. */
   reviewedShell?: true;
+  /** Exact private Markdown slots only (never selected source directories). */
+  skillReadDirectory?: string;
 }>;
 
 export type ClaudeNativeShellHost = Readonly<{ executable: string; runner: string }>;
@@ -155,7 +157,8 @@ export async function prepareClaudeNativeWorkspace(
   desktopData?: string,
   protectedPorts: readonly number[] = [],
 ) {
-  const { workdir, plan, autonomous } = launch;
+  const { workdir, plan, autonomous, skillReadDirectory } = launch;
+  if (skillReadDirectory !== undefined && skillReadDirectory !== path.join(root,"readable-user-skills")) throw unavailable();
   if (![workdir.path, root, ...(host ? [host.executable, host.runner] : []), account.home, account.configDirectory, ...(desktopData ? [desktopData] : [])].every(safePath))
     throw unavailable();
   const info = await lstat(workdir.path, { bigint: true });
@@ -182,7 +185,7 @@ export async function prepareClaudeNativeWorkspace(
     // It does not silently expose account files, the model relay or Keychain
     // by removing the SDK sandbox for a command authorized by the current mode.
     const bundle = host.executable.match(/^(.+?\.app)\/Contents\/MacOS\/[^/]+$/u)?.[1];
-    const immutable = [...(taskOutputs?[taskOutputs]:[]),guard, prefix, host.runner, host.executable,
+    const immutable = [...(skillReadDirectory?[skillReadDirectory]:[]),...(taskOutputs?[taskOutputs]:[]),guard, prefix, host.runner, host.executable,
       ...(bundle ? [bundle] : [])];
     const policy = [
       "(version 1)", "(allow default)",
@@ -277,6 +280,8 @@ export async function prepareClaudeNativeWorkspace(
       ...nativeSkills.options,
       tools: claudeNativeWorkspaceToolNames({plan, autonomous}),
       settings: {
+        // Disable Claude Code's default commit trailer at its source, not with a Git hook.
+        attribution: {commit:""},
         disableAllHooks: !reviewed,
         ...(reviewed && host && {hooks:{PreToolUse:[{matcher:"Bash",hooks:[{
           type:"command", command:"ELECTRON_RUN_AS_NODE=1 "+shellQuote(host.executable)+" "+shellQuote(host.runner)+
@@ -284,8 +289,8 @@ export async function prepareClaudeNativeWorkspace(
         }]}]}}),
         permissions: {
           defaultMode: plan ? "plan" : "default",
-          ask: ["Bash", ...(plan ? [] : ["Read","Grep","Glob","Skill","Edit","Write"])],
-          deny: [...protectedRules, ...(taskOutputs?["Edit","Write"].flatMap(tool=>[`${tool}(/${taskOutputs})`,`${tool}(/${taskOutputs}/**)`]):[]), ...(plan ? ["Edit", "Write"] : [])],
+          ask: ["Bash", ...(plan && skillReadDirectory ? [`Read(/${skillReadDirectory}/**)`] : []), ...(plan ? [] : ["Read","Grep","Glob","Skill","Edit","Write"])],
+          deny: [...protectedRules, ...(skillReadDirectory ? ["Edit","Write"].flatMap(tool => [`${tool}(/${skillReadDirectory})`,`${tool}(/${skillReadDirectory}/**)`]) : []), ...(taskOutputs?["Edit","Write"].flatMap(tool=>[`${tool}(/${taskOutputs})`,`${tool}(/${taskOutputs}/**)`]):[]), ...(plan ? ["Edit", "Write"] : [])],
         },
         sandbox: {
           enabled: true,
@@ -298,7 +303,7 @@ export async function prepareClaudeNativeWorkspace(
             // Reviewed calls are normalized by the mandatory hook; proposals grant nothing.
             strictAllowlist:!reviewed, allowLocalBinding:false,
           },
-          filesystem:{denyWrite:[...(taskOutputs?[taskOutputs]:[]),prefix, nativeSkills.plugin, ...(reviewed ? [guard] : []), ...(bashEnvironment ? [bashEnvironment] : []), ...(plan ? [workdir.path, ...gitDenials] : [])]},
+          filesystem:{denyWrite:[...(skillReadDirectory?[skillReadDirectory]:[]),...(taskOutputs?[taskOutputs]:[]),prefix, nativeSkills.plugin, ...(reviewed ? [guard] : []), ...(bashEnvironment ? [bashEnvironment] : []), ...(plan ? [workdir.path, ...gitDenials] : [])]},
           credentials: {
             files: protectedPaths.map(path => ({ path, mode: "deny" as const })),
             envVars: [...authEnv, ...(host ? [] : ["ANTHROPIC_BASE_URL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"])]

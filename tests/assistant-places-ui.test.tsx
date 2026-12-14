@@ -712,6 +712,7 @@ it("offers non-overlapping changes as one draft; for the same line requires a de
   const field = screen.getByRole("textbox", {
     name: t("assistantPlaces.mergeEntry"),
   });
+  expect(field.hasAttribute("data-editor-surface")).toBe(true);
   fireEvent.change(field, { target: { value: "first: agreed\n" } });
   expect(f.store.edit).not.toHaveBeenCalled();
   vi.mocked(readRequest).mockResolvedValueOnce({

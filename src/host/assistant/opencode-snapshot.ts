@@ -1,9 +1,12 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 
+// A settled SQLite image, shared by native capture, restore and vault storage.
+// The bundled SDK worker enforces the same size before handing it to Main.
+export const openCodeCheckpointBytes = 32 * 1024 ** 2;
 export const openCodeSnapshotGuest = Object.freeze({
   resource: "opencode-snapshot.py",
   path: "/lab/opencode-snapshot.py",
-  maxBytes: 32 * 1024 ** 2,
+  maxBytes: openCodeCheckpointBytes,
 });
 
 const sqlite = Buffer.from("SQLite format 3\x00");

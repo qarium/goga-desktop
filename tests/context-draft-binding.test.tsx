@@ -276,25 +276,60 @@ it("keeps contextual document drafts and saves separate from primary and another
   expect(docs.projectRevision(a)).toBe(1);
   expect(docs.projectRevision(b)).toBe(0);
 });
-it("keeps contextual document catalog and suggestions in the same clone", async () => {
-  const { ContextDocuments } = await import("../src/renderer/ContextDocuments");
-  api.listProjectWorkflows = vi.fn(async () => []);
-  api.listWorkflowSuggestions = vi.fn(async () => []);
-  render(
-    <ContextDocuments
+it("offers workflow choices from the selected clone without reading or saving in the primary project", async () => {
+  const { ProcessesWorkspace } =
+    await import("../src/renderer/processes/ProcessesWorkspace");
+  api.listProcessSources = vi.fn(async (owner: typeof a) => ({
+    pipelines: [],
+    profiles: [],
+    workflows: [
+      {
+        kind: "workflow",
+        name: `review-${owner.topic}`,
+        origin: "project",
+        editable: true,
+        path: `.goga/workflows/review-${owner.topic}.yml`,
+      },
+    ],
+  }));
+  const store = createSettingsDocuments();
+  const workspace = (owner: typeof a) => (
+    <ProcessesWorkspace
+      key={owner.contextId}
       project={project}
-      owner={a}
-      store={createSettingsDocuments()}
-    />,
+      owner={owner}
+      store={store}
+    />
   );
-  fireEvent.click(screen.getByRole("button", { name: "Рабочие процессы" }));
-  await waitFor(() => expect(api.listProjectWorkflows).toHaveBeenCalledWith(a));
-  fireEvent.click(
-    screen.getByRole("button", { name: "Создать рабочий процесс" }),
-  );
-  await waitFor(() =>
-    expect(api.listWorkflowSuggestions).toHaveBeenCalledWith(a),
-  );
+  const view = render(workspace(a));
+  for (const owner of [a, b]) {
+    view.rerender(workspace(owner));
+    await waitFor(() =>
+      expect(api.listProcessSources).toHaveBeenCalledWith(owner),
+    );
+    fireEvent.click(screen.getByRole("combobox", { name: "Workflow" }));
+    const list = within(
+      await screen.findByRole("listbox", { name: "Workflow" }),
+    );
+    expect(
+      list.queryByRole("option", {
+        name: new RegExp(owner === a ? "review-b" : "review-a"),
+      }),
+    ).toBeNull();
+    fireEvent.click(
+      list.getByRole("option", { name: new RegExp(`review-${owner.topic}`) }),
+    );
+    await waitFor(() =>
+      expect(api.readProjectDocument).toHaveBeenCalledWith(owner, {
+        kind: "workflow",
+        name: `review-${owner.topic}`,
+      }),
+    );
+  }
+  expect(
+    api.listProcessSources.mock.calls.map(([owner]: [typeof a]) => owner),
+  ).toEqual([a, b]);
+  expect(api.saveProjectDocument).not.toHaveBeenCalled();
 });
 it("does not publish a late plan from A into B with the same relative filename", async () => {
   let resolveA: (doc: any) => void = () => {};

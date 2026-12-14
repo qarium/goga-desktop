@@ -9,7 +9,9 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import * as assistantControls from "../src/renderer/assistant/AssistantContext";
 import { RetainedViews } from "../src/renderer/RetainedViews";
+import { TerminalDock } from "../src/renderer/TerminalDock";
 import { TerminalWorkspace } from "../src/renderer/TerminalWorkspace";
 const surfaceProbe = vi.hoisted(() => ({ fail: (_message: string) => {} }));
 vi.mock("../src/renderer/TerminalSurface", () => ({
@@ -998,4 +1000,244 @@ it("defers opening the primary session during topic deletion without discarding 
       f.request.mock.calls.filter(([r]) => r.kind === "open"),
     ).toHaveLength(1),
   );
+});
+
+
+it("places a stateful pin between the assistant and restart in the full section, independently of docking", async () => {
+  const { api } = fixture();
+  const onPin = vi.fn(), onUnpin = vi.fn();
+  const assistant = vi.spyOn(assistantControls, "AssistantIcon").mockReturnValue(<button aria-label="Assistant"/>);
+  const full = (pinned: boolean) => <TerminalDock mode="section" pinned={pinned} collapsed={false}
+    onPin={onPin} onUnpin={onUnpin} onToggleCollapsed={() => {}}>
+    <TerminalWorkspace api={api} scope="p"/>
+  </TerminalDock>;
+  try {
+    const ui = render(full(false));
+    await screen.findByTestId("terminal-screen");
+    for (const enabled of [false,true]) {
+      if (enabled) ui.rerender(full(true));
+      const pin = screen.getByRole("button", { name: enabled ? "Открепить терминал" : "Закрепить терминал снизу" });
+      const restart = screen.getByRole("button", { name: "Обновить сессию" });
+      const tools = restart.closest(".terminal-tabtools")!;
+      expect(Array.from(tools.querySelectorAll("button"))).toEqual([screen.getByRole("button", { name:"Assistant" }), pin, restart]);
+      expect(pin.getAttribute("aria-pressed")).toBe(String(enabled));
+      expect(screen.queryByRole("region", { name: "Панель терминала" })).toBeNull();
+      fireEvent.click(pin);
+    }
+    expect(onPin).toHaveBeenCalledTimes(1);
+    expect(onUnpin).toHaveBeenCalledTimes(1);
+  } finally {
+    assistant.mockRestore();
+  }
+});
+
+it("keeps the session row in the folded dock; its controls can reveal the output", async () => {
+  const { api, request } = fixture();
+  function Shell() {
+    const [collapsed, fold] = React.useState(true);
+    return <TerminalDock mode="pinned" pinned collapsed={collapsed} onPin={()=>{}} onUnpin={()=>{}} onToggleCollapsed={()=>fold(v=>!v)}>
+      <TerminalWorkspace api={api} scope="p"/>
+    </TerminalDock>;
+  }
+  render(<Shell/>);
+  const tab = await screen.findByRole("tab",{name:/console/});
+  const expand = screen.getByRole("button",{name:"Развернуть панель терминала"});
+  expect(expand.closest(".terminal-workspace-toolbar")?.contains(tab)).toBe(true);
+  expect(expand.getAttribute("aria-expanded")).toBe("false");
+  expect(document.getElementById(expand.getAttribute("aria-controls")!)?.hidden).toBe(true);
+  expect(request.mock.calls.every(([r])=>r.kind==="read")).toBe(true);
+  fireEvent.click(tab);
+  await screen.findByTestId("terminal-screen");
+  expect(screen.getByRole("button",{name:"Свернуть панель терминала"})).toBeTruthy();
+  expect(request.mock.calls.filter(([r])=>r.kind==="open")).toHaveLength(1);
+});
+
+it("attaches an existing session's output from the folded dock without expanding or opening another shell", async () => {
+  const f = fixture();
+  const request = f.request.getMockImplementation()!;
+  const excerpt = { command: "printf status", output: "status", exitCode: 0 };
+  f.request.mockImplementation(r => r.kind === "excerpt" ? Promise.resolve(excerpt) : request(r));
+  const attached = vi.fn(), failed = vi.fn();
+  const assistant = vi.spyOn(assistantControls, "AssistantIcon").mockImplementation(({ disabled, prepare }) =>
+    <button disabled={disabled} aria-label="Attach terminal output" onClick={() =>
+      void Promise.resolve(prepare({ hasFragments: false })).then(attached, failed)} />);
+  const toggle = vi.fn();
+  const dock = (folded: boolean) => <TerminalDock mode="pinned" pinned collapsed={folded}
+    onPin={() => {}} onUnpin={() => {}} onToggleCollapsed={toggle}>
+    <TerminalWorkspace api={f.api} scope="p" />
+  </TerminalDock>;
+  try {
+    const ui = render(dock(false));
+    await screen.findByTestId("terminal-screen");
+    fireEvent.click(screen.getByRole("button", { name: "Attach terminal output" }));
+    await waitFor(() => expect(attached).toHaveBeenCalledTimes(1));
+    ui.rerender(dock(true));
+    const attach = screen.getByRole<HTMLButtonElement>("button", { name: "Attach terminal output" });
+    expect(attach.disabled).toBe(false);
+    fireEvent.click(attach);
+    await waitFor(() => expect(attached).toHaveBeenCalledTimes(2));
+    expect(attached).toHaveBeenLastCalledWith(expect.objectContaining({
+      terminalOutput: { kind: "terminal-output", title: "console", ...excerpt },
+    }));
+    expect(failed).not.toHaveBeenCalled();
+    expect(f.request.mock.calls.filter(([r]) => r.kind === "excerpt")).toEqual([
+      [{ kind: "excerpt", scope: "p", revision: "v", tabId: "t", ref: { sessionId: "s-t", generation: "g" } }],
+      [{ kind: "excerpt", scope: "p", revision: "v", tabId: "t", ref: { sessionId: "s-t", generation: "g" }, folded: true }],
+    ]);
+    expect(f.request.mock.calls.filter(([r]) => r.kind === "open")).toHaveLength(1);
+    expect(toggle).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("terminal-screen")).toBeNull();
+  } finally {
+    assistant.mockRestore();
+  }
+});
+
+it("keeps unpin icon-only but named in expanded and folded dock toolbars", async () => {
+  const f = fixture();
+  const unpin = vi.fn();
+  const dock = (folded: boolean) => <TerminalDock mode="pinned" pinned collapsed={folded}
+    onPin={() => {}} onUnpin={unpin} onToggleCollapsed={() => {}}>
+    <TerminalWorkspace api={f.api} scope="p" />
+  </TerminalDock>;
+  const ui = render(dock(false));
+  await screen.findByTestId("terminal-screen");
+  for (const folded of [false, true]) {
+    ui.rerender(dock(folded));
+    const button = screen.getByRole("button", { name: "Открепить терминал" });
+    expect(button.textContent).toBe("");
+    expect(button.querySelector("svg")).not.toBeNull();
+    fireEvent.click(button);
+  }
+  expect(unpin).toHaveBeenCalledTimes(2);
+});
+
+it("does not seed an empty owner until its folded output is expanded", async () => {
+  const f=fixture(); f.empty();
+  const pane=(folded:boolean)=><TerminalDock mode="pinned" pinned collapsed={folded} onPin={()=>{}} onUnpin={()=>{}} onToggleCollapsed={()=>{}}>
+    <TerminalWorkspace api={f.api} scope="p"/>
+  </TerminalDock>;
+  const ui=render(pane(true));
+  await act(async()=>{});
+  expect(screen.getByRole("button",{name:"Развернуть панель терминала"})).toBeTruthy();
+  expect(f.request.mock.calls.map(([r])=>r.kind)).toEqual(["read"]);
+  ui.rerender(pane(false));await screen.findByTestId("terminal-screen");
+  expect(f.request.mock.calls.filter(([r])=>r.kind==="initialize")).toHaveLength(1);
+});
+
+it("repositions the same selected terminal without opening a new session or revoking its running job", async () => {
+  const { api, request } = fixture();
+  function Shell() {
+    const [pinned, pin] = React.useState(false);
+    const [collapsed, collapse] = React.useState(false);
+    return <TerminalDock mode={pinned ? "pinned" : "section"} pinned={pinned} collapsed={collapsed}
+      onPin={() => pin(true)} onUnpin={() => pin(false)} onToggleCollapsed={() => collapse(!collapsed)}>
+      <RetainedViews activeKey="demo-fix">
+        <TerminalWorkspace api={api} scope="p" />
+      </RetainedViews>
+    </TerminalDock>;
+  }
+  render(<Shell/>);
+  const original = await screen.findByTestId("terminal-screen");
+  fireEvent.click(screen.getByRole("button", { name: "Закрепить терминал снизу" }));
+  const dock = screen.getByRole("region", { name: "Панель терминала" });
+  expect(dock.querySelector(".terminal-workspace-toolbar")?.firstElementChild).toBe(screen.getByRole("tablist", {name:"Вкладки терминала"}).closest(".terminal-tabs-row"));
+  expect(screen.getByTestId("terminal-screen")).toBe(original);
+  expect(screen.getAllByRole("tablist", {name:"Вкладки терминала"})).toHaveLength(1);
+  const splitter = screen.getByRole("separator", { name: "Высота панели терминала" });
+  const previousHeight = Number(splitter.getAttribute("aria-valuenow"));
+  fireEvent.keyDown(splitter, {key:"ArrowUp"});
+  expect(Number(splitter.getAttribute("aria-valuenow"))).toBeGreaterThan(previousHeight);
+  fireEvent.click(screen.getByRole("button", { name: "Свернуть панель терминала" }));
+  expect(screen.queryByTestId("terminal-screen")).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole("button", {name:"Развернуть панель терминала"}));
+  expect(screen.getByRole("tab", {name:/console/}).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByRole("button", {name:"Открепить терминал"})).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Развернуть панель терминала" }));
+  expect(document.activeElement).toBe(screen.getByRole("button", {name:"Свернуть панель терминала"}));
+  expect(await screen.findByTestId("terminal-screen")).toBe(original);
+  fireEvent.click(screen.getByRole("button", { name: "Открепить терминал" }));
+  expect(screen.queryByRole("region", { name: "Панель терминала" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Закрепить терминал снизу" })).toBeTruthy();
+  expect(screen.getByTestId("terminal-screen")).toBe(original);
+  expect(request.mock.calls.filter(([r]) => r.kind === "open")).toHaveLength(1);
+  expect(request.mock.calls.filter(([r]) => ["prepare-close", "prepare-refresh", "confirm"].includes(r.kind))).toHaveLength(0);
+});
+
+it("still lets the user unpin an unavailable working copy", () => {
+  const {api,request}=fixture();
+  const unpin=vi.fn();
+  render(<TerminalDock mode="pinned" pinned collapsed={false} onPin={()=>{}} onUnpin={unpin} onToggleCollapsed={()=>{}}>
+    <TerminalWorkspace api={api} scope="p" blocked="Копия недоступна"/>
+  </TerminalDock>);
+  expect(screen.getByRole("alert").textContent).toContain("Копия недоступна");
+  fireEvent.click(screen.getByRole("button",{name:"Открепить терминал"}));
+  expect(unpin).toHaveBeenCalledTimes(1);
+  expect(request).not.toHaveBeenCalled();
+});
+
+it("reports only a visible terminal confirmation to the shell and releases that hold when the panel is hidden", async () => {
+  const { api } = fixture();
+  const changed = vi.fn();
+  const content = (active: boolean) => <RetainedViews activeKey={active ? "p" : null}>
+    <TerminalWorkspace api={api} scope="p" onConfirmationChange={changed}/>
+  </RetainedViews>;
+  const ui = render(content(true));
+  await screen.findByTestId("terminal-screen");
+  fireEvent.click(screen.getByRole("button", { name: "Закрыть терминал console" }));
+  await screen.findByRole("dialog");
+  expect(changed.mock.calls).toEqual([[true]]);
+  ui.rerender(content(false));
+  expect(changed.mock.calls).toEqual([[true],[false]]);
+  ui.rerender(content(true));
+  await screen.findByRole("dialog");
+  fireEvent.click(screen.getByRole("button",{name:"Отмена"}));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(changed.mock.calls).toEqual([[true],[false],[true],[false]]);
+});
+
+it.each(["confirm", "error"])("reveals a late %s from a toolbar action after folding, without executing the operation", async (result) => {
+  const f = fixture();
+  const request = f.request.getMockImplementation()!;
+  let settle!: () => void;
+  f.request.mockImplementation((r: any) => r.kind === "prepare-refresh"
+    ? new Promise((resolve, reject) => {
+      settle = () => result === "confirm" ? resolve(request(r)) : reject(new Error("Refresh unavailable"));
+    }) : request(r));
+  function Shell() {
+    const [collapsed, fold] = React.useState(false);
+    return <TerminalDock mode="pinned" pinned collapsed={collapsed} onPin={()=>{}} onUnpin={()=>{}} onToggleCollapsed={()=>fold(v=>!v)}>
+      <TerminalWorkspace api={f.api} scope="p"/>
+    </TerminalDock>;
+  }
+  render(<Shell/>);
+  await screen.findByTestId("terminal-screen");
+  fireEvent.click(screen.getByRole("button", {name:"Обновить сессию"}));
+  await waitFor(() => expect(settle).toBeDefined());
+  fireEvent.click(screen.getByRole("button", {name:"Свернуть панель терминала"}));
+  await act(async()=>settle());
+  await screen.findByRole(result==="confirm"?"dialog":"alert");
+  expect(screen.getByRole("button",{name:"Свернуть панель терминала"})).toBeTruthy();
+  expect(f.request.mock.calls.some(([r])=>r.kind==="confirm")).toBe(false);
+});
+
+it("reads the new folded owner's names without opening it or replaying the previous owner's pending open", async () => {
+  const p=fixture(), q=fixture();
+  const pRequest=p.request.getMockImplementation()!, qRequest=q.request.getMockImplementation()!;
+  let finish!:()=>void;
+  p.request.mockImplementation((r:any)=>r.kind==="open" ? new Promise(resolve=>{finish=()=>resolve(pRequest(r))}) : pRequest(r));
+  q.request.mockImplementation(async(r:any)=>{const value=await qRequest(r);return r.kind==="read"?{...value,tabs:value.tabs.map((t:any)=>({...t,name:"scope-q"}))}:value});
+  const pane=(owner:"p"|"q",folded:boolean)=><TerminalDock mode="pinned" pinned collapsed={folded} onPin={()=>{}} onUnpin={()=>{}} onToggleCollapsed={()=>{}}>
+    <RetainedViews activeKey={owner}><TerminalWorkspace api={owner==="p"?p.api:q.api} scope={owner}/></RetainedViews>
+  </TerminalDock>;
+  const ui=render(pane("p",false));
+  await waitFor(()=>expect(finish).toBeDefined());
+  ui.rerender(pane("q",true));
+  await screen.findByRole("tab",{name:/scope-q/});
+  expect(screen.queryByRole("tab",{name:/console/})).toBeNull();
+  await act(async()=>finish());
+  expect(screen.queryByTestId("terminal-screen")).toBeNull();
+  expect(q.request.mock.calls.map(([r])=>r.kind)).toEqual(["read"]);
+  ui.rerender(pane("p",false));
+  await screen.findByTestId("terminal-screen");
+  expect(p.request.mock.calls.filter(([r])=>r.kind==="open")).toHaveLength(1);
 });

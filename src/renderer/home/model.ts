@@ -34,6 +34,7 @@ export const targetLabel = (t: HomeTarget) =>
   t.kind === "section"
     ? {
         overview: msg("shell.overview"),
+        processes: msg("shell.processes"),
         "project-settings": msg("shell.project2"),
         terminal: msg("shell.terminal"),
         topics: msg("shell.topics"),

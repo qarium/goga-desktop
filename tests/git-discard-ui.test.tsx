@@ -399,6 +399,57 @@ function recoveryApi(value = recovery("partial")) {
     message: "Текущее состояние сохранено",
   }));
 }
+it.each(["confirmed", "different-preview", "different-root", "different-head", "different-result"] as const)("requires operation-bound consent for an unconfirmed branch switch: %s", async (scenario) => {
+  recoveryApi();
+  const switchState = {
+    scope: "p", revision, state: "switch-review", operation: "switch", paths: [],
+    message: "Проверьте результат переключения ветки",
+  };
+  api.inspectGitDiscardRecovery.mockResolvedValue(switchState);
+  api.prepareGitDiscardRecovery.mockResolvedValue({
+    ...recoveryPreview(), paths: [], message: "Сохранить состояние этой рабочей копии",
+    operation: scenario === "different-preview" ? undefined : "switch", branch: "main",
+    root: scenario === "different-root" ? "/fixture/elsewhere" : "/fixture/p",
+    head: scenario === "different-head" ? "c".repeat(40) : "b".repeat(40),
+  });
+  api.executeGitDiscardRecovery.mockResolvedValue({
+    scope: "p", status: "recovered", operation: scenario === "different-result" ? undefined : "switch",
+    message: "Состояние подтверждено",
+  });
+  render(<View />);
+  const review = await screen.findByRole("button", { name: "Проверить переключение ветки…" });
+  expect(state.uncertain).toBe(true);
+  expect(screen.getByRole("button", { name: "Отменить изменения…" })).toHaveProperty("disabled", true);
+  expect(screen.queryByRole("button", { name: "Повторить проверку отмены" })).toBeNull();
+  fireEvent.click(review);
+  expect(api.prepareGitDiscardRecovery).toHaveBeenCalledExactlyOnceWith({ scope: "p", revision, operation: "switch" });
+  if (scenario !== "confirmed" && scenario !== "different-result") {
+    await screen.findByRole("dialog");
+    expect(screen.queryByRole("button", { name: "Оставить текущую ветку и продолжить" })).toBeNull();
+    expect(state.recoveryPreview).toBeNull();
+    expect(api.executeGitDiscardRecovery).not.toHaveBeenCalled();
+    return;
+  }
+  await screen.findByRole("dialog", { name: "Подтвердить текущее состояние ветки" });
+  expect(screen.getByText("main")).toBeTruthy();
+  expect(screen.getByText("b".repeat(40))).toBeTruthy();
+  expect(screen.getByText(/Переключение не будет повторено/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Закрыть подтверждение текущего состояния" }));
+  expect(api.executeGitDiscardRecovery).not.toHaveBeenCalled();
+  fireEvent.click(review);
+  if (scenario === "confirmed") api.inspectGitDiscardRecovery.mockResolvedValueOnce(recovery("clear"));
+  fireEvent.click(await screen.findByRole("button", { name: "Оставить текущую ветку и продолжить" }));
+  if (scenario === "different-result") {
+    await screen.findByText("Сохранение текущего состояния не подтверждено для этого контекста.");
+    expect(state.uncertain).toBe(true);
+    expect(screen.queryByText("Состояние подтверждено")).toBeNull();
+  } else {
+    await waitFor(() => expect(state.uncertain).toBe(false));
+  }
+  expect(api.executeGitDiscardRecovery).toHaveBeenCalledExactlyOnceWith("2".repeat(64));
+  expect(api.executeGitDiscard).not.toHaveBeenCalled();
+  expect(changed).toHaveBeenCalledExactlyOnceWith([]);
+});
 it("automatically inspects visible Changes and permits unchanged previous discard without refresh or extra write", async () => {
   recoveryApi(recovery("unchanged"));
   render(<View />);

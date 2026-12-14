@@ -6,6 +6,7 @@ it("classifies and validates overview access for the exact shell and relative fi
   const service = {
     readOverviewFile: vi.fn(async () => ({})),
     saveOverviewFile: vi.fn(async () => ({})),
+    scanOverviewContracts: vi.fn(async () => ({ entries: [], directories: [], partial: false })),
     listOverviewDirectory: vi.fn(async () => ({})),
   };
   registerIPC(
@@ -20,6 +21,13 @@ it("classifies and validates overview access for the exact shell and relative fi
     sender: { id: 1 },
     senderFrame: { url: "file:///app/index.html", parent: null },
   };
+  const scan = handlers.get("goga:scan-overview-contracts")!;
+  expect(IPC_SCOPES["scan-overview-contracts"]).toBe("topic-or-primary-admin");
+  for (const paths of [[], Array(33).fill("src"), ["/outside"], [".git"], ["src/../x"]])
+    expect(() => scan(event, "p", paths)).toThrow();
+  expect(service.scanOverviewContracts).not.toHaveBeenCalled();
+  await scan(event, "p", ["", "src"]);
+  expect(service.scanOverviewContracts).toHaveBeenCalledWith("p", ["", "src"]);
   const read = handlers.get("goga:read-overview-file");
   expect(read).toBeTypeOf("function");
   for (const path of ["../x", "/etc/passwd", ".git/config", "src/../x", ""])

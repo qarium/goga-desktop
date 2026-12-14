@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { type ReactNode, useId } from "react";
 import { isAssistantApiCredentialName } from "../../shared/assistant-environment";
 import { Eye, EyeOff, X } from "lucide-react";
 import {
@@ -35,6 +35,7 @@ export function ConnectionFields({
   busy,
   browser,
   nativeClaude,
+  accountAction,
   refreshClaudeAccount,
   claudeAccounts,
   claudeAccountsReady,
@@ -59,6 +60,7 @@ export function ConnectionFields({
   busy: boolean;
   browser: boolean;
   nativeClaude: boolean;
+  accountAction?: ReactNode;
   refreshClaudeAccount: () => void;
   claudeAccounts?: readonly AssistantClaudeNativeAccount[];
   claudeAccountsReady: boolean;
@@ -78,6 +80,7 @@ export function ConnectionFields({
   addVariable: (name?: string, value?: string) => void;
   removeVariable: (id: number) => void;
 }) {
+  const promptHint = useId();
   const endpointHint = useId();
   const modelHint = useId();
   const reasoningHint = useId();
@@ -103,38 +106,41 @@ export function ConnectionFields({
   const credential = vars.find((x) => x.name === key);
   return (
     <fieldset disabled={busy} className="assistant-connection-fields">
-      <label>
-        {t("assistant.agent")}
-        <select
-          value={form.agent}
-          onChange={(e) => {
-            const agent = e.target.value as AssistantAgent;
-            chooseMode(
-              agent,
-              agentModes(agent, browser, nativeClaude)[0] ?? "api",
-            );
-          }}
-        >
-          {ASSISTANT_AGENTS.map((agent) => (
-            <option key={agent} value={agent}>
-              {names[agent]}
-            </option>
-          ))}
-        </select>
-      </label>
-      {form.agent === "cursor" ? (
-        <section className="assistant-connection-callout">
-          <strong>{t("assistant.cursorUnavailable")}</strong>
-          <p>{t("assistant.cursorUnavailableDescription")}</p>
-        </section>
-      ) : (
-        <>
-          {form.agent === "claude" && !nativeAccount && (
-            <section className="assistant-connection-callout">
-              <strong>{t("assistant.claudeComponent")}</strong>
-              <RuntimeImport onInstalled={refreshClaudeAccount} />
-            </section>
-          )}
+      {form.agent !== "cursor" && (
+        <label>
+          {t("assistant.profileName")}
+          <input
+            required={form.mode !== "chatgpt"}
+            placeholder={
+              form.mode === "chatgpt" ? names[form.agent] : undefined
+            }
+            maxLength={96}
+            value={form.name}
+            onChange={(e) => setForm({ ...form, name: e.target.value })}
+          />
+        </label>
+      )}
+      <div className="assistant-editor-choice">
+        <label>
+          {t("assistant.agent")}
+          <select
+            value={form.agent}
+            onChange={(e) => {
+              const agent = e.target.value as AssistantAgent;
+              chooseMode(
+                agent,
+                agentModes(agent, browser, nativeClaude)[0] ?? "api",
+              );
+            }}
+          >
+            {ASSISTANT_AGENTS.map((agent) => (
+              <option key={agent} value={agent}>
+                {names[agent]}
+              </option>
+            ))}
+          </select>
+        </label>
+        {form.agent !== "cursor" && (
           <label>
             {t("assistant.providerMode")}
             <select
@@ -158,18 +164,24 @@ export function ConnectionFields({
               ))}
             </select>
           </label>
-          <label>
-            {t("assistant.profileName")}
-            <input
-              required={form.mode !== "chatgpt"}
-              placeholder={
-                form.mode === "chatgpt" ? names[form.agent] : undefined
-              }
-              maxLength={96}
-              value={form.name}
-              onChange={(e) => setForm({ ...form, name: e.target.value })}
-            />
-          </label>
+        )}
+      </div>
+      {form.agent === "cursor" ? (
+        <section className="assistant-connection-callout">
+          <strong>{t("assistant.cursorUnavailable")}</strong>
+          <p>{t("assistant.cursorUnavailableDescription")}</p>
+        </section>
+      ) : (
+        <>
+          <h4 className="assistant-editor-section-title">
+            {t("assistant.connectionModelAccess")}
+          </h4>
+          {form.agent === "claude" && !nativeAccount && (
+            <section className="assistant-connection-callout">
+              <strong>{t("assistant.claudeComponent")}</strong>
+              <RuntimeImport onInstalled={refreshClaudeAccount} />
+            </section>
+          )}
           {(form.mode === "local" || custom) && (
             <label>
               {t("assistant.endpoint")}
@@ -238,6 +250,7 @@ export function ConnectionFields({
                   ))}
                 </select>
               </label>
+              {accountAction}
               <label>
                 {t("assistant.model")}
                 <select
@@ -409,6 +422,7 @@ export function ConnectionFields({
                   </select>
                 </label>
               )}
+              {accountAction}
               <label>
                 {t("assistant.model")}
                 <select
@@ -549,6 +563,17 @@ export function ConnectionFields({
               )}
             </>
           )}
+          <label>
+            {t("assistant.connectionInstructions")}
+            <textarea
+              aria-label={t("assistant.connectionInstructions")}
+              aria-describedby={promptHint}
+              rows={3}
+              value={form.systemPrompt}
+              onChange={(e) => setForm({ ...form, systemPrompt: e.target.value })}
+            />
+            <small id={promptHint}>{t("assistant.connectionInstructionsHint")}</small>
+          </label>
           {!nativeAccount && (
             <details
               className="assistant-connection-advanced"
@@ -560,74 +585,90 @@ export function ConnectionFields({
                 {vars
                   .filter((x) => !hasDedicatedKey || x.name !== key)
                   .map((v) => {
-                    const credentialField = isAssistantApiCredentialName(v.name);
+                    const credentialField = isAssistantApiCredentialName(
+                      v.name,
+                    );
                     const secret = credentialField || v.secret;
                     return (
-                    <div className="assistant-env-row" key={v.id}>
-                      <label>
-                        {t("assistant.envName")}
-                        <input
-                          autoComplete="off"
-                          spellCheck={false}
-                          readOnly={v.stored}
-                          value={v.name}
-                          onChange={(e) =>
-                            updateVar(v.id, { name: e.target.value })
-                          }
-                        />
-                      </label>
-                      <label>
-                        {t("assistant.envValue", { name: v.name || "—" })}
-                        <input
-                          type={secret && !v.visible ? "password" : "text"}
-                          autoComplete={secret ? "new-password" : "off"}
-                          spellCheck={false}
-                          placeholder={
-                            v.stored ? t("assistant.envStored") : undefined
-                          }
-                          value={v.value}
-                          onChange={(e) =>
-                            updateVar(v.id, { value: e.target.value })
-                          }
-                        />
-                      </label>
-                      <div className="assistant-env-actions">
-                        <label className="assistant-env-secret">
+                      <div className="assistant-env-row" key={v.id}>
+                        <label>
+                          {t("assistant.envName")}
                           <input
-                            type="checkbox"
-                            checked={secret}
-                            disabled={credentialField}
-                            aria-label={t("assistant.envSecretFor", { name: v.name || "—" })}
-                            onChange={(e) => updateVar(v.id, { secret: e.target.checked, visible: false })}
+                            autoComplete="off"
+                            spellCheck={false}
+                            readOnly={v.stored}
+                            value={v.name}
+                            onChange={(e) =>
+                              updateVar(v.id, { name: e.target.value })
+                            }
                           />
-                          {t("assistant.envSecret")}
                         </label>
-                        {secret && <button
-                          type="button"
-                          aria-pressed={v.visible}
-                          aria-label={t(
-                            v.visible
-                              ? "assistant.envHide"
-                              : "assistant.envShow",
+                        <label>
+                          {t("assistant.envValue", { name: v.name || "—" })}
+                          <input
+                            type={secret && !v.visible ? "password" : "text"}
+                            autoComplete={secret ? "new-password" : "off"}
+                            spellCheck={false}
+                            placeholder={
+                              v.stored ? t("assistant.envStored") : undefined
+                            }
+                            value={v.value}
+                            onChange={(e) =>
+                              updateVar(v.id, { value: e.target.value })
+                            }
+                          />
+                        </label>
+                        <div className="assistant-env-actions">
+                          <label className="assistant-env-secret">
+                            <input
+                              type="checkbox"
+                              checked={secret}
+                              disabled={credentialField}
+                              aria-label={t("assistant.envSecretFor", {
+                                name: v.name || "—",
+                              })}
+                              onChange={(e) =>
+                                updateVar(v.id, {
+                                  secret: e.target.checked,
+                                  visible: false,
+                                })
+                              }
+                            />
+                            {t("assistant.envSecret")}
+                          </label>
+                          {secret && (
+                            <button
+                              type="button"
+                              aria-pressed={v.visible}
+                              aria-label={t(
+                                v.visible
+                                  ? "assistant.envHide"
+                                  : "assistant.envShow",
+                              )}
+                              onClick={() =>
+                                updateVar(v.id, { visible: !v.visible })
+                              }
+                            >
+                              {v.visible ? (
+                                <EyeOff size={14} />
+                              ) : (
+                                <Eye size={14} />
+                              )}
+                            </button>
                           )}
-                          onClick={() =>
-                            updateVar(v.id, { visible: !v.visible })
-                          }
-                        >
-                          {v.visible ? <EyeOff size={14} /> : <Eye size={14} />}
-                        </button>}
-                        <button
-                          type="button"
-                          aria-label={t("assistant.envRemove", {
-                            name: v.name || "—",
-                          })}
-                          onClick={() => removeVariable(v.id)}
-                        >
-                          <X size={14} />
-                        </button>
+                          <button
+                            type="button"
+                            aria-label={t("assistant.envRemove", {
+                              name: v.name || "—",
+                            })}
+                            onClick={() => removeVariable(v.id)}
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ); })}
+                    );
+                  })}
                 <button
                   type="button"
                   disabled={vars.length >= 32}

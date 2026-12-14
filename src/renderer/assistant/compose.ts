@@ -1,3 +1,4 @@
+import { processCatalogs } from "../../shared/assistant-process-catalogs";
 import { assistantGitContextSchema, isAssistantGitContext, type AssistantGitContextItem } from "../../shared/assistant-git-context";
 import { assistantHomePath } from "../../shared/assistant-evidence-redaction";
 import type { ScopeRef } from "../../shared/context";
@@ -7,10 +8,11 @@ export type Evidence = { title: string; text: string; kind?: string };
 type NativeLocator = Extract<AssistantNativeContextItem, { kind: "pipeline-catalog" | "pipeline-file" | "workspace-file" }>;
 export const PIPELINE_PATH_KIND = "pipeline.path";
 /** Renderer-only guidance; never part of the prompt or saved evidence. */
-export type PipelineHint = "catalog" | { filename: string };
+export type PipelineHint = "catalog" | "processes" | { filename: string };
 export interface AssistantSource extends Evidence {
   draftRef?: import("../../shared/assistant").AssistantDraftRef;
   nativeSource?: NativeLocator;
+  processCatalogs?: true;
   gitContext?: AssistantGitContextItem;
   validateGitContext?: () => Promise<void>;
   terminalOutput?: AssistantTerminalOutput;
@@ -103,12 +105,33 @@ export function nativeContextItemKey(item: AssistantNativeContextItem): string {
   if (isAssistantGitContext(item)) return "git-changes";
   if (item.kind === "terminal-output") return item.kind;
   if (item.kind === "fragment") return JSON.stringify(["fragment", item.title, item.text]);
-  if (item.kind === "pipeline-catalog") return "pipeline-catalog";
+  if (!("path" in item)) return item.kind;
   return JSON.stringify(["file", item.path.normalize("NFC")]);
+}
+
+/** Retain other attachments and upgrade a legacy catalog in place. Send
+ * folder paths only; the host resolves related skills from its own registry. */
+export function withProcessCatalogs(previous: readonly Evidence[]) {
+  const rows: Evidence[] = [];
+  const found = new Set<string>();
+  for (const item of previous) {
+    const catalog = processCatalogs.find(row => row.kind === item.kind ||
+      (row.path === item.title && row.path === item.text && row.kind === item.kind + "-catalog"));
+    if (!catalog) rows.push(item);
+    else if (!found.has(catalog.kind)) {
+      found.add(catalog.kind);
+      rows.push({kind: catalog.kind, title: catalog.path, text: catalog.path});
+    }
+  }
+  for (const {kind, path} of processCatalogs) {
+    if (!found.has(kind)) rows.push({kind, title: path, text: path});
+  }
+  return rows;
 }
 
 export function explicitNativeContext(source: AssistantSource): AssistantNativeContextItem[] {
   const items: AssistantNativeContextItem[] = source.nativeSource ? [{ ...source.nativeSource }] : [];
+  if (source.processCatalogs) items.push(...processCatalogs.map(({ kind }) => ({kind})));
   if (source.terminalOutput) items.push({ ...source.terminalOutput });
   if (source.gitContext) items.push(assistantGitContextSchema.parse(source.gitContext));
   if (source.shareFragments) {

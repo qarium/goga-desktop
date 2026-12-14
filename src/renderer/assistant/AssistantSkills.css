@@ -1,0 +1,182 @@
+.assistant-skill-section,
+.assistant-skills-error {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+.assistant-skill-section {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.assistant-skill-section h4,
+.assistant-skill-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+dialog.assistant-skill-add-dialog {
+  width: min(460px, calc(100% - 24px));
+}
+.assistant-settings .assistant-skill-add-dialog > header {
+  flex-wrap: nowrap;
+  align-items: center;
+}
+.assistant-skill-add-dialog > header h2 {
+  min-width: 0;
+}
+.assistant-skill-dialog-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+.assistant-skill-dialog-form .assistant-skill-form-field {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  min-width: 0;
+}
+.assistant-skill-form-field > input {
+  margin: 0;
+}
+.assistant-skill-field-label {
+  font-size: 12px;
+  line-height: 1.5;
+}
+.assistant-skill-field-label,
+.assistant-skill-form-field small {
+  color: var(--muted);
+}
+.assistant-skill-dialog-form .assistant-skill-folder-picker {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 8px 12px;
+  text-align: start;
+  background: var(--bg);
+  color: var(--text);
+}
+.assistant-skill-dialog-form .assistant-skill-folder-picker:hover:enabled {
+  background: var(--surface);
+}
+.assistant-skill-folder-picker svg,
+.assistant-skill-picker-action {
+  color: var(--muted);
+}
+.assistant-skill-picker-action {
+  font-size: 12px;
+}
+.assistant-skill-picked-location {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.assistant-skill-picked-name,
+.assistant-skill-folder-path {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.assistant-skill-folder-path {
+  /* Keep the actual folder, not only the beginning of a long absolute path, visible. */
+  direction: rtl;
+  text-align: left;
+  color: var(--muted);
+  font-size: 12px;
+}
+.assistant-skill-dialog-form .assistant-skill-add-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.assistant-skill-add-actions button {
+  flex: 0 0 auto;
+  width: auto;
+}
+.assistant-skill-dialog-form .error {
+  margin: 0;
+}
+.assistant-skill-summary small {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.assistant-skill-list,
+.assistant-skill-entries {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+.assistant-skill-list {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+.assistant-skill-row + .assistant-skill-row {
+  border-top: 1px solid var(--line);
+}
+.assistant-skill-toolbar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 5px 9px;
+  min-width: 0;
+}
+.assistant-settings .assistant-skill-summary,
+.assistant-settings .assistant-skill-remove {
+  background: transparent;
+  border: 0;
+  display: flex;
+  align-items: center;
+}
+.assistant-settings .assistant-skill-summary {
+  flex: 1;
+  gap: 9px;
+  text-align: left;
+  min-width: 0;
+  padding: 5px;
+}
+.assistant-skill-summary > span {
+  display: grid;
+  overflow-wrap: anywhere;
+}
+.assistant-skill-toolbar svg,
+.assistant-skill-entries svg {
+  flex: none;
+  color: var(--muted);
+}
+.assistant-skill-count {
+  font-size: 0.85em;
+  color: var(--muted);
+}
+.assistant-skill-entries {
+  padding: 0 12px 8px 30px;
+}
+.assistant-skill-entries li,
+.assistant-connection-form .assistant-skill-entries label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.assistant-skill-entries li {
+  padding: 4px 0;
+}
+.assistant-connection-form .assistant-skill-list input[type="checkbox"] {
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.assistant-skill-foot {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.assistant-skill-list [hidden] {
+  display: none;
+}

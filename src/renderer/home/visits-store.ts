@@ -26,6 +26,7 @@ const persisted = z
                   section: z.enum([
                     "overview",
                     "project-settings",
+                    "processes",
                     "terminal",
                     "topics",
                     "commits",

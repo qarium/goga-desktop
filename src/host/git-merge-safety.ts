@@ -150,6 +150,8 @@ export const oid = (value: string) => {
     throw Error(gitMessage("gitHost.invalidGitObjectId"));
   return value;
 };
+export const belongsToBranchConfig = (key: string, branch: string) =>
+  key.slice(0, key.lastIndexOf(".")) === `branch.${branch}`;
 const rows = (raw: string): Row[] =>
   raw
     .split("\0")
@@ -324,6 +326,7 @@ export class GitMergeSafety {
     paths: string[],
     source?: string,
     configAdditions: Row[] = [],
+    deletedBranch?: string,
   ) {
     let observed = state.snapshot;
     return nativeGitGuard({
@@ -362,6 +365,23 @@ export class GitMergeSafety {
                   ([key, value]) => row === `${key}\n${value}`,
                 ),
             )
+            .join("\0");
+        }
+        if (deletedBranch !== undefined) {
+          // git branch -D removes its branch.<name>.* config section in this
+          // repository. Inherited entries can remain. Admit only omissions from
+          // the approved section; every other config entry stays sealed.
+          const owns = (key: string) => belongsToBranchConfig(key, deletedBranch);
+          const admitted = state.config.filter(([key]) => owns(key));
+          let i = 0;
+          for (const [key, value] of rows(raw).filter(([key]) => owns(key))) {
+            while (i < admitted.length &&
+              (admitted[i][0] !== key || admitted[i][1] !== value)) i++;
+            if (i >= admitted.length) throw stale();
+            i++;
+          }
+          raw = raw.split("\0")
+            .filter((row) => !owns(row.split("\n", 1)[0]))
             .join("\0");
         }
         return nativeIntent([

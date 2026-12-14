@@ -1,5 +1,8 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { isAssistantApiCredentialName, isAssistantConnectionVariable } from "../../shared/assistant-environment";
+import {
+  isAssistantApiCredentialName,
+  isAssistantConnectionVariable,
+} from "../../shared/assistant-environment";
 import {
   LEGACY_CLAUDE_ACCOUNT_ID,
   type AssistantAgent,
@@ -7,8 +10,19 @@ import {
   type AssistantConnection,
   type AssistantConnectionInput,
 } from "../../shared/assistant";
+import { ArrowLeft, Plus } from "lucide-react";
+import { LoadingState } from "../LoadingBoundary";
+import { TopicModal } from "../TopicsCommon";
+import { ConnectionListRow } from "./ConnectionListRow";
+import { AssistantAccountsSection } from "./AssistantAccountsSection";
+import {
+  AssistantSettingsNav,
+  type SettingsPage,
+} from "./AssistantSettingsPages";
+import { RuntimeImport } from "./RuntimeImport";
 import { t } from "../../shared/i18n";
 import { cleanEvidence } from "./compose";
+import { ConnectionSkills, SkillLibrary } from "./AssistantSkills";
 import { AssistantArchives } from "./Archives";
 
 import {
@@ -34,6 +48,7 @@ import { ConnectionFields } from "./AssistantConnectionFields";
 import { ChatGPTAccounts } from "./ChatGPTAccounts";
 import {
   ClaudeNativeAccountCard,
+  claudeAccountConnectAction,
   claudeNativeStatusText,
   useClaudeNativeAccount,
 } from "./ClaudeNativeAccount";
@@ -55,6 +70,8 @@ export function AssistantSettings() {
     api.signInChatGPTAccount &&
     api.listChatGPTModels,
   );
+  const [rowsLoaded, setRowsLoaded] = useState(false);
+  const [rowsError, setRowsError] = useState("");
   const [rows, setRows] = useState<AssistantConnection[]>([]);
   const [savedLocked, setSavedLocked] = useState<boolean | undefined>(() =>
     api?.savedConnectionsLocked && api.unlockSavedConnections
@@ -86,6 +103,15 @@ export function AssistantSettings() {
   }>();
   const [claudeModelCatalogAttempt, setClaudeModelCatalogAttempt] = useState(0);
   const [form, setForm] = useState<Form>();
+  const [page, setPage] = useState<SettingsPage>("connections");
+  const [leaveFor, setLeaveFor] = useState<SettingsPage>();
+  const [dirty, setDirty] = useState(false);
+  const draftGeneration = useRef(0);
+  const [claudeBinding, setClaudeBinding] = useState<{
+    owner: number;
+    before: Set<string>;
+    id?: string;
+  }>();
   const [source, setSource] = useState<AssistantConnection>();
   const [vars, setVars] = useState<Variable[]>([]);
   const [del, setDel] = useState<string>();
@@ -174,10 +200,17 @@ export function AssistantSettings() {
     live.current = true;
     void api?.listConnections().then(
       (x) => {
-        if (live.current) setRows(x);
+        if (live.current) {
+          setRows(x);
+          setRowsLoaded(true);
+          setRowsError("");
+        }
       },
       (e) => {
-        if (live.current) setInfo(cleanMessage(e));
+        if (live.current) {
+          setRowsError(cleanMessage(e));
+          setRowsLoaded(true);
+        }
       },
     );
     if (api?.savedConnectionsLocked && api.unlockSavedConnections)
@@ -284,9 +317,36 @@ export function AssistantSettings() {
       current = false;
     };
   }, [api, claudeModelAccountId, claudeModelCatalogAttempt]);
+  useEffect(() => {
+    if (!claudeBinding || !claudeAccountsReady) return;
+    if (claudeBinding.owner === draftGeneration.current) {
+      const matches = claudeAccount.accounts.filter(
+        (a) =>
+          a.state === "connected" &&
+          (claudeBinding.id
+            ? a.id === claudeBinding.id
+            : !claudeBinding.before.has(a.id)),
+      );
+      // Older bridges return only a status. Never infer identity by row order or email.
+      if (matches.length === 1) {
+        const accountId = matches[0].id;
+        setForm((current) =>
+          current?.mode === "claude-account" &&
+          current.claudeNativeAccountId !== accountId
+            ? { ...current, claudeNativeAccountId: accountId, model: "" }
+            : current,
+        );
+        setDirty(true);
+      }
+    }
+    setClaudeBinding(undefined);
+  }, [claudeBinding, claudeAccountsReady, claudeAccount.accounts]);
+
   if (!api) return null;
   function chooseMode(next: AssistantAgent, mode: Mode) {
     if (!form) return;
+    ++draftGeneration.current;
+    setClaudeBinding(undefined);
     const base =
       source?.agent === next && existingMode(source) === mode
         ? source
@@ -349,14 +409,23 @@ export function AssistantSettings() {
     setForm({ ...form, endpoint });
   }
   function begin(c?: AssistantConnection) {
+    ++draftGeneration.current;
+    setDirty(false);
+    setPage("connections");
     const agent = c?.agent ?? "codex";
     const mode = c
       ? existingMode(c)
       : (agentModes(agent, browser, nativeClaude)[0] ?? "api");
     setSource(c);
-    setVars((c?.envKeys ?? []).map((key) => row(key, true, c?.secretEnvKeys?.includes(key) ?? true)));
+    setVars(
+      (c?.envKeys ?? []).map((key) =>
+        row(key, true, c?.secretEnvKeys?.includes(key) ?? true),
+      ),
+    );
     setForm({
       name: c?.name ?? "",
+      systemPrompt: c?.systemPrompt ?? "",
+      skillExclusions: c?.skillExclusions,
       agent,
       mode,
       endpoint: c?.endpoint ?? (mode === "api" ? apiEndpoint(agent) : ""),
@@ -392,12 +461,27 @@ export function AssistantSettings() {
     }
   }
   function clearForm() {
+    ++draftGeneration.current;
+    setClaudeBinding(undefined);
+    setLeaveFor(undefined);
+    setDirty(false);
     setForm(undefined);
     setSource(undefined);
     setFormError("");
     setVars([]);
   }
-  function changed(saved?: AssistantConnection, removed?: string) {
+  function jump(destination: SettingsPage) {
+    clearForm();
+    setConfirmSignOut(undefined);
+    setDel(undefined);
+    setInfo("");
+    setPage(destination);
+  }
+  function navigate(destination: SettingsPage) {
+    if (form && dirty) setLeaveFor(destination);
+    else jump(destination);
+  }
+  function changed(saved?: AssistantConnection, removed?: string, refreshOpenChat = true) {
     if (live.current)
       setRows((old) =>
         removed
@@ -408,7 +492,7 @@ export function AssistantSettings() {
               : [...old, saved]
             : old,
       );
-    window.dispatchEvent(new Event("goga-assistant-connections"));
+    if (refreshOpenChat) window.dispatchEvent(new Event("goga-assistant-connections"));
   }
   function unlockSaved() {
     if (!api?.unlockSavedConnections) return;
@@ -417,6 +501,8 @@ export function AssistantSettings() {
       const unlocked = await api.unlockSavedConnections!();
       if (!live.current) return;
       setRows(unlocked);
+      setRowsError("");
+      setRowsLoaded(true);
       setSavedLocked(false);
       changed();
     }, setUnlockError);
@@ -447,7 +533,8 @@ export function AssistantSettings() {
     window.dispatchEvent(new Event("goga-assistant-connections"));
   }
 
-  function signInAccount(accountId?: string) {
+  function signInAccount(accountId?: string, bindDraft = false) {
+    const owner = draftGeneration.current;
     if (!api?.signInChatGPTAccount || savedLocked !== false || accountsLoading)
       return;
     setAccountActionError("");
@@ -462,6 +549,20 @@ export function AssistantSettings() {
           : await api.signInChatGPTAccount!();
         if (!live.current) return;
         updateAccount(account);
+        if (bindDraft && account.linked && draftGeneration.current === owner) {
+          setForm((current) =>
+            current?.mode === "chatgpt" &&
+            current.chatGPTAccountId !== account.id
+              ? {
+                  ...current,
+                  chatGPTAccountId: account.id,
+                  model: "",
+                  reasoningEffort: undefined,
+                }
+              : current,
+          );
+          setDirty(true);
+        }
         if (!account.linked)
           setAccountActionError(t("assistant.chatGPTNotLinked"));
         else if (modelAccountId === account.id) setCatalogAttempt((n) => n + 1);
@@ -510,9 +611,14 @@ export function AssistantSettings() {
   }
 
   function input(f: Form): AssistantConnectionInput {
+    const common = {
+      ...(id ? { id } : {}),
+      ...(JSON.stringify(f.skillExclusions ?? {}) !== JSON.stringify(source?.skillExclusions ?? {}) ? { skillExclusions: f.skillExclusions ?? {} } : {}),
+      ...(f.systemPrompt !== (source?.systemPrompt ?? "") ? { systemPrompt: f.systemPrompt } : {}),
+    };
     if (f.mode === "claude-account") {
       return {
-        ...(id ? { id } : {}),
+        ...common,
         agent: "claude",
         auth: "claude-account",
         name: f.name.trim(),
@@ -534,17 +640,20 @@ export function AssistantSettings() {
         throw Error(t("assistant.envInvalid"));
       seen.add(item.name);
       if (item.value || !item.stored) patch[item.name] = item.value;
-      if (item.secret && !isAssistantApiCredentialName(item.name)) marked.push(item.name);
+      if (item.secret && !isAssistantApiCredentialName(item.name))
+        marked.push(item.name);
     }
     for (const old of source?.envKeys ?? [])
       if (!seen.has(old)) patch[old] = null;
     const previous = (source?.secretEnvKeys ?? source?.envKeys ?? [])
-      .filter((key) => !isAssistantApiCredentialName(key)).sort();
+      .filter((key) => !isAssistantApiCredentialName(key))
+      .sort();
     marked.sort();
-    const changeMarks = JSON.stringify(previous) !== JSON.stringify(marked) ||
+    const changeMarks =
+      JSON.stringify(previous) !== JSON.stringify(marked) ||
       Object.keys(patch).some((key) => !isAssistantApiCredentialName(key));
     return {
-      ...(id ? { id } : {}),
+      ...common,
       agent: f.agent,
       name: f.name.trim() || (f.mode === "chatgpt" ? names[f.agent] : ""),
       endpoint: f.mode === "chatgpt" ? "" : f.endpoint.trim(),
@@ -583,10 +692,8 @@ export function AssistantSettings() {
     void perform(async () => {
       const request = input(form);
       const saved = await api.saveConnection(request);
-      if (
-        id &&
-        source &&
-        (request.agent !== source.agent ||
+      const providerChanged = source && (
+          request.agent !== source.agent ||
           request.auth !== source.auth ||
           request.claudeCustomAuth !== source.claudeCustomAuth ||
           request.claudeNativeAccountId !== source.claudeNativeAccountId ||
@@ -594,8 +701,8 @@ export function AssistantSettings() {
           request.chatGPTAccountId !== source.chatGPTAccountId ||
           request.model !== source.model ||
           request.reasoningEffort !== source.reasoningEffort ||
-          request.envPatch)
-      ) {
+          !!request.envPatch);
+      if (id && providerChanged) {
         setStatuses((old) => {
           if (!old[id]) return old;
           const next = { ...old };
@@ -604,29 +711,85 @@ export function AssistantSettings() {
         });
       }
       if (live.current) {
-        // Production always returns the updated row. Refresh for older preload test doubles.
-        if (saved) changed(saved);
+        // Editing only the instructions does not invalidate an in-flight reply,
+        // question or approval. The host reads the saved preference next turn.
+        const preferenceOnly = source && (request.systemPrompt !== undefined || request.skillExclusions !== undefined) &&
+          !providerChanged && !request.secretEnvKeys && request.name === source.name;
+        if (saved) changed(saved, undefined, !preferenceOnly);
         else {
+          // Production returns the updated row; refresh for older preload test doubles.
           setRows(await api.listConnections());
-          changed();
+          changed(undefined, undefined, !preferenceOnly);
         }
       }
       if (live.current) clearForm();
     }, setFormError);
   }
 
+  const chatGPTConnect = browser
+    ? {
+        disabled: busy || signingIn || savedLocked !== false || accountsLoading,
+        describedBy: savedLocked ? lockNoticeId : undefined,
+        onConnect: () => signInAccount(),
+      }
+    : undefined;
+  const claudeConnect = claudeAccountConnectAction(claudeAccount, api, busy);
+  const connectClaudeFromDraft = () => {
+    const owner = draftGeneration.current;
+    const before = new Set(linkedClaudeAccounts.map(({ id }) => id));
+    claudeAccountConnectAction(claudeAccount, api, busy, (result) => {
+      if (
+        live.current &&
+        owner === draftGeneration.current &&
+        claudeAccount.multiple
+      ) {
+        setClaudeBinding({
+          owner,
+          before,
+          id:
+            "id" in result && typeof result.id === "string"
+              ? result.id
+              : undefined,
+        });
+      }
+    })?.onConnect();
+  };
+  const editorConnect =
+    form?.mode === "chatgpt" ? chatGPTConnect : claudeConnect;
+  const editorHasAccount =
+    form?.mode === "chatgpt"
+      ? !!modelAccountId
+      : linkedClaudeAccounts.some((a) => a.id === selectedClaudeAccountId);
+  const retryAccounts = () => {
+    setAccountActionError("");
+    setAccountsAttempt((n) => n + 1);
+  };
+
   return (
     <section className="assistant-settings">
-      <header>
-        <div>
-          <h3>{t("assistant.connections")}</h3>
-        </div>
-        {!form && (
-          <button type="button" onClick={() => begin()} disabled={busy}>
+      <AssistantSettingsNav
+        page={page}
+        hasArchive={!!api.listSavedArchives}
+        hasSkills={!!api.assistantSkillFolders}
+        onNavigate={navigate}
+      />
+      {page === "connections" && !form && (
+        <header className="assistant-page-header">
+          <div>
+            <h3>{t("assistant.settingsConnections")}</h3>
+            <p>{t("assistant.settingsConnectionsHint")}</p>
+          </div>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => begin()}
+            disabled={busy}
+          >
+            <Plus size={16} aria-hidden="true" />
             {t("assistant.add")}
           </button>
-        )}
-      </header>
+        </header>
+      )}
       {savedLocked && (
         <section className="assistant-connection-callout">
           <p id={lockNoticeId}>{t("assistant.savedConnectionsLockedNotice")}</p>
@@ -636,103 +799,120 @@ export function AssistantSettings() {
           {unlockError && <p role="alert">{unlockError}</p>}
         </section>
       )}
-      {browser && (
-        <ChatGPTAccounts
-          accounts={accounts}
-          locked={savedLocked !== false}
-          lockNotice={savedLocked ? lockNoticeId : undefined}
-          loading={
-            savedLocked === undefined || (!savedLocked && accountsLoading)
-          }
-          busy={busy}
-          signingIn={signingIn}
-          cancelling={cancelling}
-          confirmSignOut={confirmSignOut}
-          error={accountActionError || accountLookupError}
-          retryable={!!accountLookupError}
-          info={accountInfo}
-          canCancel={!!api.cancelChatGPTAccountSignIn}
-          canSignOut={!!api.signOutChatGPTAccount}
-          onSignIn={signInAccount}
-          onCancelSignIn={cancelAccountSignIn}
-          onConfirmSignOut={setConfirmSignOut}
-          onSignOut={signOutAccount}
-          onRetry={() => {
-            setAccountActionError("");
-            setAccountsAttempt((n) => n + 1);
-          }}
-        />
+      {page === "accounts" && (
+        <AssistantAccountsSection
+          chatGPT={chatGPTConnect}
+          claude={claudeConnect}
+        >
+          {browser && (
+            <ChatGPTAccounts
+              connections={rows}
+              accounts={accounts}
+              locked={savedLocked !== false}
+              lockNotice={savedLocked ? lockNoticeId : undefined}
+              loading={
+                savedLocked === undefined || (!savedLocked && accountsLoading)
+              }
+              busy={busy}
+              signingIn={signingIn}
+              cancelling={cancelling}
+              confirmSignOut={confirmSignOut}
+              error={accountActionError || accountLookupError}
+              retryable={!!accountLookupError}
+              info={accountInfo}
+              canCancel={!!api.cancelChatGPTAccountSignIn}
+              canSignOut={!!api.signOutChatGPTAccount}
+              onSignIn={signInAccount}
+              onCancelSignIn={cancelAccountSignIn}
+              onConfirmSignOut={setConfirmSignOut}
+              onSignOut={signOutAccount}
+              onRetry={retryAccounts}
+            />
+          )}
+          {claudeAccount.available &&
+            claudeAccount.status?.state !== "unsupported" && (
+              <ClaudeNativeAccountCard
+                account={claudeAccount}
+                api={api}
+                busy={busy}
+                connections={rows}
+                showInstaller
+              />
+            )}
+        </AssistantAccountsSection>
       )}
-      {claudeAccount.available &&
-        claudeAccount.status?.state !== "unsupported" && (
-          <ClaudeNativeAccountCard
-            account={claudeAccount}
-            api={api}
-            busy={busy}
-            showInstaller={
-              form?.agent !== "claude" || form.mode === "claude-account"
-            }
-          />
-        )}
-      <div className="assistant-connection-list">
-        {rows.map((r) => {
-          const mode = existingMode(r);
-          const status = statuses[r.id];
-          const linked = accounts.find(
-            (account) => account.id === r.chatGPTAccountId,
-          );
-          const linkedClaudeIndex =
-            mode === "claude-account" && claudeAccount.multiple
-              ? claudeAccount.accounts.findIndex(
-                  ({ id }) =>
-                    id ===
-                    (r.claudeNativeAccountId ?? LEGACY_CLAUDE_ACCOUNT_ID),
+      {page === "connections" && !form && (
+        <div className="assistant-connection-list">
+          {rows.map((r) => {
+            const mode = existingMode(r);
+            const status = statuses[r.id];
+            const linked = accounts.find(
+              (account) => account.id === r.chatGPTAccountId,
+            );
+            const linkedClaudeIndex =
+              mode === "claude-account" && claudeAccount.multiple
+                ? claudeAccount.accounts.findIndex(
+                    ({ id }) =>
+                      id ===
+                      (r.claudeNativeAccountId ?? LEGACY_CLAUDE_ACCOUNT_ID),
+                  )
+                : -1;
+            const linkedClaude = claudeAccount.accounts[linkedClaudeIndex];
+            const claudeStatus = !claudeAccount.multiple
+              ? claudeNativeStatusText(
+                  claudeAccount.status ??
+                    (claudeAccount.available
+                      ? undefined
+                      : { state: "unsupported" }),
                 )
-              : -1;
-          const linkedClaude = claudeAccount.accounts[linkedClaudeIndex];
-          const claudeStatus = !claudeAccount.multiple
-            ? claudeNativeStatusText(
-                claudeAccount.status ??
-                  (claudeAccount.available
-                    ? undefined
-                    : { state: "unsupported" }),
-              )
-            : claudeAccount.status?.state === "unsupported" ||
-                claudeAccount.status?.state === "runtime-required"
-              ? claudeNativeStatusText(claudeAccount.status)
-              : claudeAccount.listError
-                ? t("assistant.claudeNativeAccountsFailed")
-                : linkedClaude
-                  ? t("assistant.claudeNativeBoundStatus", {
-                      name: claudeNativeAccountDisplayName(
-                        linkedClaude,
-                        linkedClaudeIndex,
-                      ),
-                      status: claudeNativeStatusText(linkedClaude),
-                    })
-                  : claudeAccount.loading
-                    ? claudeNativeStatusText(undefined)
-                    : t("assistant.claudeNativeAccountUnavailable");
-          return (
-            <article
-              className="assistant-connection-card"
-              key={r.id}
-              aria-label={r.name}
-            >
-              <div className="assistant-settings-row">
-                <div className="assistant-connection-label">
-                  <strong>{r.name}</strong>
-                  <small>
-                    {names[r.agent]} · {modeLabel(r.agent, mode)}
-                    {r.model ? " · " + r.model : ""}
-                  </small>
-                </div>
-                <div className="assistant-connection-actions">
-                  {r.agent !== "cursor" && mode !== "claude-account" && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() =>
+              : claudeAccount.status?.state === "unsupported" ||
+                  claudeAccount.status?.state === "runtime-required"
+                ? claudeNativeStatusText(claudeAccount.status)
+                : claudeAccount.listError
+                  ? t("assistant.claudeNativeAccountsFailed")
+                  : linkedClaude
+                    ? t("assistant.claudeNativeBoundStatus", {
+                        name: claudeNativeAccountDisplayName(
+                          linkedClaude,
+                          linkedClaudeIndex,
+                        ),
+                        status: claudeNativeStatusText(linkedClaude),
+                      })
+                    : claudeAccount.loading
+                      ? claudeNativeStatusText(undefined)
+                      : t("assistant.claudeNativeAccountUnavailable");
+            const sourceStatus =
+              mode === "claude-account"
+                ? claudeStatus
+                : r.agent === "cursor"
+                  ? t("assistant.cursorUnavailable")
+                  : mode !== "chatgpt"
+                    ? status
+                      ? ""
+                      : t("assistant.adapterUnchecked")
+                    : (linked?.linked ?? r.chatGPTLinked)
+                      ? linked?.label
+                        ? t("assistant.chatGPTLinked", {
+                            account: cleanEvidence(linked.label),
+                          })
+                        : t("assistant.accountConnected")
+                      : r.chatGPTLinked === false || linked?.linked === false
+                        ? t("assistant.chatGPTNotLinked")
+                        : t("assistant.chatGPTNeedsCheck");
+            return (
+              <ConnectionListRow
+                key={r.id}
+                row={r}
+                mode={mode}
+                modeName={modeLabel(r.agent, mode)}
+                sourceStatus={sourceStatus}
+                result={status}
+                busy={busy}
+                confirming={del === r.id}
+                onEdit={() => begin(r)}
+                onCheck={
+                  r.agent !== "cursor" && mode !== "claude-account"
+                    ? () =>
                         void perform(
                           async () => {
                             const v = await api.checkConnection(r.id);
@@ -751,98 +931,91 @@ export function AssistantSettings() {
                               [r.id]: { kind: "attention", message },
                             })),
                         )
+                    : undefined
+                }
+                onRequestRemove={() => setDel(r.id)}
+                onCancelRemove={() => setDel(undefined)}
+                onRemove={(reportError) =>
+                  void perform(
+                    async () => {
+                      await api.removeConnection(r.id);
+                      changed(undefined, r.id);
+                      if (live.current) {
+                        setDel(undefined);
+                        if (id === r.id) clearForm();
                       }
-                    >
-                      {t("assistant.checkAdapter")}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => begin(r)}
-                  >
-                    {t("assistant.edit")}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setDel(r.id)}
-                  >
-                    {t("assistant.removeConnection")}
-                  </button>
-                </div>
-              </div>
-              <p
-                className="assistant-connection-status"
-                data-kind={status?.kind}
-                role={status ? "status" : undefined}
-              >
-                {mode === "claude-account"
-                  ? claudeStatus
-                  : (status?.message ??
-                    (r.agent === "cursor"
-                      ? t("assistant.cursorUnavailable")
-                      : mode === "chatgpt"
-                        ? (linked?.linked ?? r.chatGPTLinked)
-                          ? linked?.label
-                            ? t("assistant.chatGPTLinked", {
-                                account: cleanEvidence(linked.label),
-                              })
-                            : t("assistant.chatGPTAccountReady")
-                          : r.chatGPTLinked === false ||
-                              linked?.linked === false
-                            ? t("assistant.chatGPTNotLinked")
-                            : t("assistant.chatGPTNeedsCheck")
-                        : t("assistant.adapterUnchecked")))}
-              </p>
-              {del === r.id && (
-                <div className="assistant-connection-delete">
-                  <p>{t("assistant.removeConfirm")}</p>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => setDel(undefined)}
-                  >
-                    {t("assistant.cancel")}
-                  </button>{" "}
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() =>
-                      void perform(
-                        async () => {
-                          await api.removeConnection(r.id);
-                          changed(undefined, r.id);
-                          if (live.current) {
-                            setDel(undefined);
-                            if (id === r.id) clearForm();
-                          }
-                        },
-                        (message) =>
-                          setStatuses((old) => ({
-                            ...old,
-                            [r.id]: { kind: "attention", message },
-                          })),
-                      )
-                    }
-                  >
-                    {t("assistant.removeConnection")}
-                  </button>
-                </div>
-              )}
-            </article>
-          );
-        })}
-      </div>
-      {form && (
-        <form className="assistant-connection-form" onSubmit={submit}>
-          <h4>{id ? t("assistant.editConnection") : t("assistant.add")}</h4>
+                    },
+                    (message) => {
+                      reportError(message);
+                      setStatuses((old) => ({
+                        ...old,
+                        [r.id]: { kind: "attention", message },
+                      }));
+                    },
+                  )
+                }
+              />
+            );
+          })}
+          {!rowsLoaded && (
+            <LoadingState label={t("assistant.settingsConnections")} />
+          )}
+          {rowsError && (
+            <p className="error" role="alert">
+              {rowsError}
+            </p>
+          )}
+          {rowsLoaded &&
+            !rowsError &&
+            !rows.length &&
+            savedLocked === false && (
+              <p className="hint">{t("assistant.emptyConnections")}</p>
+            )}
+        </div>
+      )}
+      {page === "connections" && form && (
+        <form
+          className="assistant-connection-form"
+          onChange={() => setDirty(true)}
+          onSubmit={submit}
+        >
+          <button
+            type="button"
+            className="assistant-editor-back"
+            disabled={busy}
+            onClick={() => navigate("connections")}
+          >
+            <ArrowLeft size={16} aria-hidden="true" />
+            {t("assistant.backToConnections")}
+          </button>
+          <h3>{id ? t("assistant.editConnection") : t("assistant.add")}</h3>
           <ConnectionFields
             form={form}
             vars={vars}
             busy={busy}
             browser={browser}
             nativeClaude={nativeClaude}
+            accountAction={
+              editorConnect && (
+                <button
+                  type="button"
+                  className="assistant-editor-account-link"
+                  disabled={editorConnect.disabled}
+                  aria-describedby={editorConnect.describedBy}
+                  onClick={() =>
+                    form.mode === "chatgpt"
+                      ? signInAccount(undefined, true)
+                      : connectClaudeFromDraft()
+                  }
+                >
+                  {t(
+                    editorHasAccount
+                      ? "assistant.connectAnotherAccount"
+                      : "assistant.connectAccount",
+                  )}
+                </button>
+              )
+            }
             refreshClaudeAccount={() => claudeAccount.refresh()}
             claudeAccounts={
               claudeAccount.multiple ? claudeAccount.accounts : undefined
@@ -862,19 +1035,95 @@ export function AssistantSettings() {
             changeEndpoint={changeEndpoint}
             updateVar={updateVar}
             addVariable={(name, value = "") => {
+              setDirty(true);
               const added = { ...row(name), value };
               setVars((xs) => [...xs, added]);
             }}
-            removeVariable={(id) =>
-              setVars((xs) => xs.filter((x) => x.id !== id))
-            }
+            removeVariable={(id) => {
+              setDirty(true);
+              setVars((xs) => xs.filter((x) => x.id !== id));
+            }}
           />
+          {form.mode === "chatgpt" && (
+            <div className="assistant-editor-notice">
+              {signingIn && (
+                <span role="status">{t("assistant.chatGPTWaiting")}</span>
+              )}
+              {signingIn && api.cancelChatGPTAccountSignIn && (
+                <button
+                  type="button"
+                  disabled={cancelling}
+                  onClick={cancelAccountSignIn}
+                >
+                  {t("assistant.chatGPTCancel")}
+                </button>
+              )}
+              {(accountActionError || accountLookupError) && (
+                <p className="error" role="alert">
+                  {accountActionError || accountLookupError}
+                </p>
+              )}
+              {accountLookupError && !signingIn && savedLocked === false && (
+                <button
+                  type="button"
+                  disabled={busy || accountsLoading}
+                  onClick={retryAccounts}
+                >
+                  {t("assistant.chatGPTRefreshAccounts")}
+                </button>
+              )}
+            </div>
+          )}
+          {form.mode === "claude-account" && (
+            <div className="assistant-editor-notice">
+              {claudeAccount.status?.state === "runtime-required" && (
+                <RuntimeImport
+                  onInstalled={() => claudeAccount.refresh()}
+                  offerReinstall
+                />
+              )}
+              {claudeAccount.signingIn && (
+                <span role="status">{t("assistant.claudeNativeWaiting")}</span>
+              )}
+              {claudeAccount.signingIn &&
+                api.cancelClaudeNativeAccountSignIn && (
+                  <button
+                    type="button"
+                    disabled={claudeAccount.action === "cancel"}
+                    onClick={() => claudeAccount.run("cancel")}
+                  >
+                    {t("assistant.claudeNativeCancel")}
+                  </button>
+                )}
+              {(claudeAccount.error ||
+                claudeAccount.status?.state === "failed") && (
+                <p role="alert">{t("assistant.claudeNativeFailed")}</p>
+              )}
+              {claudeAccount.listError && (
+                <>
+                  <p role="alert">
+                    {t("assistant.claudeNativeAccountsFailed")}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={claudeAccount.loading}
+                    onClick={() => claudeAccount.refresh()}
+                  >
+                    {t("assistant.chatGPTRefreshAccounts")}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+          {api.assistantSkillFolders && form.agent !== "cursor" && <ConnectionSkills api={api}
+            value={form.skillExclusions ?? {}} busy={busy}
+            set={skillExclusions=>{setDirty(true);setForm({...form,skillExclusions});}}/>}
           {formError && (
             <p className="error" role="alert">
               {formError}
             </p>
           )}
-          <div className="assistant-connection-actions">
+          <div className="assistant-connection-actions assistant-editor-foot">
             <button type="button" disabled={busy} onClick={clearForm}>
               {t("assistant.cancel")}
             </button>
@@ -894,7 +1143,46 @@ export function AssistantSettings() {
           </div>
         </form>
       )}
-      {savedLocked === false && <AssistantArchives api={api} />}
+      {page === "skills" && api.assistantSkillFolders && (
+        <SkillLibrary api={api} onConnections={()=>navigate("connections")} onDetached={folderId=>{
+          if (!live.current) return;
+          setRows(items=>items.map(row=>{
+            if (!row.skillExclusions || !Object.hasOwn(row.skillExclusions,folderId)) return row;
+            const skillExclusions={...row.skillExclusions};delete skillExclusions[folderId];return {...row,skillExclusions};
+          }));
+        }}/>
+      )}
+      {page === "archive" && (
+        <>
+          <header className="assistant-page-header">
+            <div>
+              <h3>{t("assistant.settingsArchive")}</h3>
+              <p>{t("assistant.savedArchives")}</p>
+            </div>
+          </header>
+          {savedLocked === false && <AssistantArchives api={api} standalone />}
+        </>
+      )}
+      {leaveFor && (
+        <TopicModal
+          title={t("assistant.discardConnectionTitle")}
+          onClose={() => setLeaveFor(undefined)}
+        >
+          <p>{t("assistant.discardConnectionHint")}</p>
+          <footer>
+            <button type="button" onClick={() => setLeaveFor(undefined)}>
+              {t("assistant.cancel")}
+            </button>
+            <button
+              type="button"
+              className="danger"
+              onClick={() => jump(leaveFor)}
+            >
+              {t("assistant.discardConnection")}
+            </button>
+          </footer>
+        </TopicModal>
+      )}
       {info && <p role="status">{info}</p>}
     </section>
   );

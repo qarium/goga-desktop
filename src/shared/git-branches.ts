@@ -11,6 +11,7 @@ const name = z
     (v) => !v.startsWith("-") && !/[\x00-\x20\x7f]/.test(v),
     { error: () => gitMessage("gitHost.invalidBranchName") },
   );
+const localRef = name.refine((v) => v.startsWith("refs/heads/") && v.length > 11);
 const base = { projectId: gitBranchProjectSchema, revision: gitRevisionSchema };
 export const gitBranchRequestSchema = z.discriminatedUnion("action", [
   z
@@ -20,7 +21,7 @@ export const gitBranchRequestSchema = z.discriminatedUnion("action", [
     .object({
       ...base,
       action: z.literal("switch-local"),
-      ref: name.refine((v) => v.startsWith("refs/heads/") && v.length > 11),
+      ref: localRef,
     })
     .strict(),
   z
@@ -40,6 +41,7 @@ export const gitBranchRequestSchema = z.discriminatedUnion("action", [
     })
     .strict(),
   z.object({ ...base, action: z.literal("abort-merge") }).strict(),
+  z.object({ ...base, action: z.literal("delete-local"), ref: localRef }).strict(),
   z.object({ ...base, action: z.literal("fetch") }).strict(),
   z.object({ ...base, action: z.literal("pull") }).strict(),
 ]);

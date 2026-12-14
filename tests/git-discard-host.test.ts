@@ -454,3 +454,178 @@ it(
   }),
   gitIntegrationBudget(20000),
 );
+
+it(
+  "preserves today's edits after an unverified settled switch, then makes exactly one ordinary selected-file commit",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    const scope = f.project.id;
+    // Use distinct trees, just like an ordinary branch switch. Change a file
+    // only after the native switch exited: its exit and the journal are real.
+    await f.git(["config", "user.name", "Fixture"]);
+    await f.git(["config", "user.email", "fixture@example.invalid"]);
+    await f.git(["switch", "feature"]);
+    await fs.writeFile(path.join(f.root, "file.txt"), "feature version\n");
+    await f.git(["add", "file.txt"]);
+    await f.git(["commit", "-m", "feature baseline"]);
+    const featureTip = (await f.git(["rev-parse", "HEAD"])).trim();
+    await f.git(["switch", "main"]);
+    const inventory = await f.host.readGitBranches(scope);
+    const switchPreview = await f.host.prepareGitBranch({
+      projectId: scope,
+      revision: inventory.revision,
+      action: "switch-local",
+      ref: "refs/heads/feature",
+    });
+    const command = f.runner.commandBytes.bind(f.runner);
+    let switches = 0,
+      commits = 0;
+    vi.spyOn(f.runner, "commandBytes").mockImplementation(async (request) => {
+      const output = await command(request);
+      if (
+        request.args.includes("switch") &&
+        request.args.includes("--no-guess")
+      ) {
+        switches++;
+        expect(output).toMatchObject({
+          exitCode: 0,
+          signal: null,
+          processSettled: true,
+        });
+        await fs.writeFile(
+          path.join(f.root, "file.txt"),
+          "edit before verifying switch\n",
+        );
+      }
+      if (request.args.includes("commit") && request.args.includes("--message"))
+        commits++;
+      return output;
+    });
+    const branchResult = await f.host.executeGitBranch(switchPreview.token);
+    expect(branchResult).toMatchObject({
+      status: "uncertain",
+      native: {
+        outcome: "uncertain",
+        exitCode: 0,
+        signal: null,
+        processSettled: true,
+        recovery: "retained",
+        verifiedUnrelatedData: false,
+      },
+    });
+    expect(switches).toBe(1);
+    const directory = path.join(f.home, ".goga/desktop/git-operations");
+    const canonical = (await fs.readdir(directory)).find((name) =>
+      /^[a-f0-9]{64}\.json$/.test(name),
+    )!;
+    const record = await fs.readFile(path.join(directory, canonical), "utf8");
+    const fence = await fs.readFile(
+      path.join(directory, canonical + ".pending"),
+      "utf8",
+    );
+    expect(JSON.parse(record)).toMatchObject({
+      operation: "switch",
+      state: "uncertain",
+      diagnostic: { stage: "verify" },
+    });
+
+    await fs.writeFile(path.join(f.root, "file.txt"), "my next commit\n");
+    await fs.writeFile(
+      path.join(f.root, "other.txt"),
+      "unrelated staged edit\n",
+    );
+    await f.git(["add", "other.txt"]);
+    const index = await fs.readFile(path.join(f.root, ".git/index"));
+    const old = await f.host.inspectGitDiscardRecovery(scope);
+    expect(old).toMatchObject({
+      scope,
+      operation: "switch",
+      state: "switch-review",
+    });
+    const makeCommit = async () =>
+      f.host.prepareGitCommit({
+        scope,
+        revision: (await f.host.readGitWorkspace(scope)).revision,
+        paths: ["file.txt"],
+        message: "preserved draft",
+      });
+    await expect(makeCommit()).rejects.toThrow();
+    await expect(
+      f.host.prepareGitDiscardRecovery({ scope, revision: old.revision }),
+    ).rejects.toThrow();
+    const oldPreview = await f.host.prepareGitDiscardRecovery({
+      scope,
+      revision: old.revision,
+      operation: "switch",
+    });
+    expect(oldPreview).toMatchObject({
+      scope,
+      operation: "switch",
+      branch: "feature",
+      head: featureTip,
+    });
+    await fs.writeFile(
+      path.join(f.root, "file.txt"),
+      "final preserved draft\n",
+    );
+    await expect(
+      f.host.executeGitDiscardRecovery(oldPreview.token),
+    ).rejects.toThrow();
+    await expect(makeCommit()).rejects.toThrow();
+    const current = await f.host.inspectGitDiscardRecovery(scope);
+    const preview = await f.host.prepareGitDiscardRecovery({
+      scope,
+      revision: current.revision,
+      operation: "switch",
+    });
+    expect(await fs.readFile(path.join(directory, canonical), "utf8")).toBe(
+      record,
+    );
+    expect(
+      await fs.readFile(path.join(directory, canonical + ".pending"), "utf8"),
+    ).toBe(fence);
+    expect(await f.host.executeGitDiscardRecovery(preview.token)).toMatchObject(
+      { scope, status: "recovered", operation: "switch" },
+    );
+    await expect(
+      f.host.executeGitDiscardRecovery(preview.token),
+    ).rejects.toThrow();
+    const archiveNames = await fs.readdir(directory);
+    expect(archiveNames).toHaveLength(1);
+    const archive = path.join(directory, archiveNames[0]);
+    expect(JSON.parse(await fs.readFile(archive, "utf8"))).toMatchObject({
+      kind: "switch-recovery-archive",
+      recordRaw: record,
+      pendingRaw: fence,
+    });
+    expect((await f.git(["rev-parse", "HEAD"])).trim()).toBe(featureTip);
+    expect((await f.git(["branch", "--show-current"])).trim()).toBe("feature");
+    expect(await fs.readFile(path.join(f.root, ".git/index"))).toEqual(index);
+    expect(await fs.readFile(path.join(f.root, "file.txt"), "utf8")).toBe(
+      "final preserved draft\n",
+    );
+    expect((await f.host.inspectGitDiscardRecovery(scope)).state).toBe("clear");
+    expect(commits).toBe(0);
+
+    const commitPreview = await makeCommit();
+    const result = await f.host.executeGitCommit(commitPreview.token);
+    expect(result).toMatchObject({
+      scope,
+      status: "committed",
+      indexPublished: true,
+    });
+    expect(await f.git(["show", "HEAD:file.txt"])).toBe(
+      "final preserved draft\n",
+    );
+    expect(await f.git(["show", "HEAD:other.txt"])).toBe("other\n");
+    expect(await f.git(["show", ":other.txt"])).toBe("unrelated staged edit\n");
+    expect((await f.git(["rev-parse", "HEAD^"])).trim()).toBe(featureTip);
+    expect(switches).toBe(1);
+    expect(commits).toBe(1);
+    expect(f.trashed).toEqual([]);
+    expect(JSON.parse(await fs.readFile(archive, "utf8")).recordRaw).toBe(
+      record,
+    );
+  }),
+  gitIntegrationBudget(30000),
+);

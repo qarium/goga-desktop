@@ -3,7 +3,8 @@ import { codexToolNamespace, flatAssistantToolName } from "./tool-names";
 import type { AssistantAgent } from "../../shared/assistant";
 import type { ToolInvocation } from "./tool-server";
 
-const base = [rules.role, rules.task, rules.tools].map(section => section.join("\n")).join("\n\n");
+export const commitAuthorshipInstructions = "Do not add the assistant or model as a co-author of Git commits. Keep Git's configured author and any human co-authors explicitly supplied by the user.";
+const base = [rules.role, rules.task, rules.tools, [commitAuthorshipInstructions]].map(section => section.join("\n")).join("\n\n");
 
 /** Build from host-owned tool definitions only, never from attachments or model text.
  * The same filtered definitions (including schema variants) go to the actual tool server. */

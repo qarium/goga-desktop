@@ -259,6 +259,7 @@ export function claudeNativeWorkspaceReview(
   onFailure?: (reason: "bashReviewTooLarge" | "bashReviewUnsafeText" | ClaudeFileActivityReason) => void,
   reviewedShell = false,
   canOwnBackground = false,
+  exactExternalRead = false,
 ): Review | undefined {
   if (!expectedSession || request.sessionId !== expectedSession) return;
   const call = request.toolCall;
@@ -267,7 +268,7 @@ export function claudeNativeWorkspaceReview(
   if (once.length !== 1 || !identifier(once[0].optionId)) return;
   const reviewed = { toolCallId: call.toolCallId, optionId: once[0].optionId };
   const name = call._meta?.[claudeAcpToolNameKey];
-  if (!plan && typeof name === "string" && ["Read","Grep","Glob","Skill"].includes(name) && object(call.rawInput)) {
+  if ((!plan || exactExternalRead && name === "Read") && typeof name === "string" && ["Read","Grep","Glob","Skill"].includes(name) && object(call.rawInput)) {
     // The input comes from the pinned ACP frame. Display the entire invocation,
     // including ranges, file filters, and skill arguments; never trust a title.
     const detail = JSON.stringify(call.rawInput, null, 2);
@@ -477,23 +478,27 @@ export function claudeNativeElicitation(
       throw invalid();
     const fields = ids.map(id => {
       const field = props[id], custom = props[id + "_custom"];
-      if (!object(field) || !visible(field.title,600) || !["string","array"].includes(String(field.type)) ||
+      if (!object(field) || !["string","array"].includes(String(field.type)) ||
           (custom !== undefined && (!object(custom) || custom.type !== "string")))
         throw invalid();
       const multiple = field.type === "array";
       const carrier = multiple ? field.items : field;
       if (!object(carrier)) throw invalid();
-      const choices = carrier.enum !== undefined ? carrier.enum : Array.isArray(carrier.oneOf)
-        ? carrier.oneOf.map(item => object(item) && item.const === item.title ? item.const : undefined)
+      // Claude ACP uses message for a single prompt and field.description
+      // for grouped prompts. The field title is normally only a short header.
+      const prompt = (ids.length === 1 ? raw.message : undefined) ?? field.description ?? field.title;
+      const options = multiple ? carrier.anyOf ?? carrier.oneOf : carrier.oneOf;
+      const choices = carrier.enum !== undefined ? carrier.enum : Array.isArray(options)
+        ? options.map(item => object(item) && item.const === item.title ? item.const : undefined)
         : [];
       if (!Array.isArray(choices) || choices.some(value => !visible(value,120)) ||
           new Set(choices).size !== choices.length) throw invalid();
       const spec = parseAssistantQuestion({
-        prompt: field.title,
+        prompt,
         mode: multiple ? "multiple" : choices.length ? "single" : "text",
         allowCustom: custom !== undefined || !choices.length,
         options: choices.map((label,index) => {
-          const option = Array.isArray(carrier.oneOf) ? carrier.oneOf[index] : undefined;
+          const option = Array.isArray(options) ? options[index] : undefined;
           const description = object(option) && visible(option.description,240) ? option.description : undefined;
           return {id:"option-" + (index + 1),label,...(description && {description})};
         }),

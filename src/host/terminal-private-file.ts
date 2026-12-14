@@ -1,13 +1,15 @@
 import { constants } from "node:fs";
 import { mkdir, open, link, rename, unlink } from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { noSymlinks } from "./settings";
 import { acquireOwnedLock } from "./owned-lock";
 
 /** Errors must contain fixed user-facing text, never file contents or native error details. */
 export class PrivateFileError extends Error {}
 const MAX_BYTES = 16 * 1024 * 1024;
+const fingerprint = (raw: string | undefined) =>
+  raw === undefined ? undefined : createHash("sha256").update(raw, "utf8").digest("hex");
 const tails = new Map<string, Promise<void>>();
 /** Private, symlink-resistant local state. All reads and mutations use the same owned lock.
  * Actions are synchronous so no code can keep writing to a draft after publication. */
@@ -16,22 +18,25 @@ export class TerminalPrivateFile {
   private readonly file: string;
   private readonly lock: string;
   private known = false;
-  private knownRaw: string | undefined;
+  // Keep change detection across calls without retaining every opened chat's
+  // full encrypted session in Desktop memory.
+  private knownFingerprint: string | undefined;
   private readonly directories = new Map<
     string,
     { dev: number; ino: number }
   >();
   constructor(
     private readonly home: string,
-    basename: "terminals" | "terminal-presets" | "assistant-connections" | "assistant-chatgpt" | "assistant-host-id" | "assistant-index" | `assistant-chat-${string}` | `assistant-opencode-vault-${string}`,
+    basename: "assistant-skill-folders" | `assistant-skill-chat-${string}` | "terminals" | "terminal-presets" | "assistant-connections" | "assistant-chatgpt" | "assistant-host-id" | "assistant-index" | `assistant-chat-${string}` | `assistant-opencode-vault-${string}`,
     private readonly messages: {
       invalid: string;
       conflict: string;
       unavailable: string;
     },
+    private readonly maxBytes: number = MAX_BYTES,
   ) {
     if (
-      !/^(terminals|terminal-presets|assistant-connections|assistant-chatgpt|assistant-host-id|assistant-index|assistant-chat-[a-f0-9]{64}|assistant-opencode-vault-[a-f0-9]{64})$/.test(basename) ||
+      !/^(terminals|terminal-presets|assistant-connections|assistant-chatgpt|assistant-host-id|assistant-index|assistant-skill-folders|assistant-skill-chat-[a-f0-9]{64}|assistant-chat-[a-f0-9]{64}|assistant-opencode-vault-[a-f0-9]{64})$/.test(basename) ||
       !path.isAbsolute(home) ||
       path.resolve(home) !== home ||
       /[\x00-\x1f\x7f]/.test(home)
@@ -119,7 +124,7 @@ export class TerminalPrivateFile {
       );
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-      if (this.known && this.knownRaw !== undefined) throw this.invalid();
+      if (this.known && this.knownFingerprint !== undefined) throw this.invalid();
       return undefined;
     }
     try {
@@ -127,13 +132,13 @@ export class TerminalPrivateFile {
       if (
         !info.isFile() ||
         info.nlink !== 1 ||
-        info.size > MAX_BYTES ||
+        info.size > this.maxBytes ||
         (info.mode & 0o077) !== 0 ||
         (process.getuid && info.uid !== process.getuid())
       )
         throw this.invalid();
       const raw = await handle.readFile("utf8");
-      if (Buffer.byteLength(raw) > MAX_BYTES) throw this.invalid();
+      if (Buffer.byteLength(raw) > this.maxBytes) throw this.invalid();
       return raw;
     } finally {
       await handle.close();
@@ -141,7 +146,7 @@ export class TerminalPrivateFile {
   }
   private async install(value: unknown, expected: string | undefined) {
     const raw = JSON.stringify(value, null, 2) + "\n";
-    if (Buffer.byteLength(raw) > MAX_BYTES) throw this.invalid();
+    if (Buffer.byteLength(raw) > this.maxBytes) throw this.invalid();
     const temp = `${this.file}.${randomUUID()}.tmp`;
     try {
       const handle = await open(
@@ -184,7 +189,7 @@ export class TerminalPrivateFile {
         await directory.close();
       }
       this.known = true;
-      this.knownRaw = raw;
+      this.knownFingerprint = fingerprint(raw);
     } finally {
       await unlink(temp).catch(() => {});
     }
@@ -197,11 +202,12 @@ export class TerminalPrivateFile {
   ): Promise<T> {
     return this.locked(async () => {
       const raw = await this.readText();
-      const out = act(raw, this.known && this.knownRaw !== raw);
+      const readFingerprint = fingerprint(raw);
+      const out = act(raw, this.known && this.knownFingerprint !== readFingerprint);
       if (out.next !== undefined) await this.install(out.next, raw);
       else {
         this.known = true;
-        this.knownRaw = raw;
+        this.knownFingerprint = readFingerprint;
       }
       return out.value;
     });

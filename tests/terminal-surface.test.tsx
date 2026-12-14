@@ -554,3 +554,38 @@ it("does not fall back to showing a console after a modal invalidates its activa
   await act(async () => resolveActivation(false));
   expect(request).toHaveBeenLastCalledWith({ kind: "hide" });
 });
+
+it("asks for interactive presentation without focus on both dock activation paths", async () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+    x: 10, y: 20, width: 400, height: 190,
+  } as DOMRect);
+  const request = vi.fn(async () => false);
+  render(<TerminalSurface api={{request} as any} scope="p" revision="rev" tabId="t"
+    session={ref} preserveFocus onError={() => {}} />);
+  await waitFor(() => expect(request).toHaveBeenCalledWith(
+    expect.objectContaining({kind:"show", preserveFocus:true}),
+  ));
+  expect(request).toHaveBeenCalledWith(expect.objectContaining({kind:"activate", preserveFocus:true}));
+});
+
+it.each([true, false])("focuses only once on explicit intent; passive resize never refocuses (dock=%s)", async (preserveFocus) => {
+  let height = 140;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => ({ x: 0, y: 20, width: 430, height } as DOMRect));
+  const request = vi.fn(async (r: {kind:string; takeFocus?:boolean}) => r.kind === "activate");
+  const props = {api: {request} as any, scope:"p", revision:"v", tabId:"t", session:ref, preserveFocus, onError(){}};
+  const view = render(<TerminalSurface {...props}/>);
+  const focuses = () => request.mock.calls.filter(([r]) => r.takeFocus);
+  await waitFor(() => expect(request).toHaveBeenCalled());
+  expect(focuses()).toHaveLength(0);
+  const ticket = {pending:true};
+  view.rerender(<TerminalSurface {...props} focusRequest={ticket}/>);
+  await waitFor(() => expect(focuses()).toHaveLength(1));
+  expect(focuses()[0][0]).toMatchObject({kind:"activate", ref, tabId:"t", scope:"p"});
+  height += 10;
+  fireEvent(window, new Event("resize"));
+  view.rerender(<TerminalSurface {...props} visible={false} focusRequest={ticket}/>);
+  view.rerender(<TerminalSurface {...props} visible focusRequest={ticket}/>);
+  await waitFor(() => expect(request).toHaveBeenLastCalledWith(expect.objectContaining({kind:"activate", ...(preserveFocus ? {preserveFocus: true} : {})})));
+  expect(focuses()).toHaveLength(1);
+  expect(request.mock.calls.some(([r]) => r.kind === "open")).toBe(false);
+});

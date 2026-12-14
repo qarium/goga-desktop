@@ -431,7 +431,7 @@ export function ProjectSpecifications({
                   </button>
                 </div>
               </div>
-              <div className="spec-search">
+              <div className="spec-search text-field-shell">
                 <Search size={15} />
                 <input
                   aria-label={msg("project.findAUsage")}

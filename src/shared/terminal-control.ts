@@ -29,11 +29,12 @@ export const terminalSurfaceBoundsSchema = z
 export const terminalControlRequestSchema = z.discriminatedUnion("kind", [
   ...terminalCatalogChangeSchema.options,
   z.object({ kind: z.literal("read"), scope: scopeRefSchema }).strict(),
-  target.extend({kind:z.literal("excerpt"),ref:terminalSessionRefSchema}).strict(),
+  target.extend({ kind: z.literal("excerpt"), ref: terminalSessionRefSchema, folded: z.literal(true).optional() }).strict(),
   target.extend({ kind: z.literal("open") }).strict(),
   target
     .extend({
       kind: z.literal("show"),
+      preserveFocus: z.literal(true).optional(),
       ref: terminalSessionRefSchema,
       bounds: terminalSurfaceBoundsSchema,
     })
@@ -48,6 +49,8 @@ export const terminalControlRequestSchema = z.discriminatedUnion("kind", [
   target
     .extend({
       kind: z.literal("activate"),
+      takeFocus: z.literal(true).optional(),
+      preserveFocus: z.literal(true).optional(),
       ref: terminalSessionRefSchema,
       bounds: terminalSurfaceBoundsSchema,
     })

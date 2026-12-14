@@ -204,16 +204,19 @@ export function GitCommitFooter({
   commit,
   snapshot,
   disabled,
+  recoveryBlocked = false,
   visible,
 }: {
   commit: CommitState;
   snapshot: GitWorkspaceSnapshot | null;
   disabled: boolean;
+  recoveryBlocked?: boolean;
   visible: boolean;
 }) {
   useLocale();
   const blocked =
     disabled ||
+    recoveryBlocked ||
     !!commit.pending ||
     !!commit.preview ||
     commit.uncertain ||
@@ -301,7 +304,7 @@ export function GitCommitFooter({
             <button
               type="button"
               className="primary"
-              disabled={disabled || !!commit.pending}
+              disabled={disabled || recoveryBlocked || !!commit.pending}
               onClick={() => void commit.execute()}
             >{msg("git.createLocalCommit")}</button>
           </div>

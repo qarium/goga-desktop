@@ -31,6 +31,14 @@ async function fixture() {
   return { account, host, workspace, runtime };
 }
 
+it("disables native Claude commit attribution without changing PR attribution or Git authorship", async () => {
+  const {account,host,workspace,runtime} = await fixture();
+  const {options,env} = await prepareClaudeNativeWorkspace(workspace,account,runtime,host);
+  expect(options.settings).toHaveProperty("attribution", {commit:""});
+  expect(env).not.toHaveProperty("GIT_AUTHOR_NAME");
+  expect(env).not.toHaveProperty("GIT_AUTHOR_EMAIL");
+});
+
 it("registers native file, Bash and question tools without supplying tool credentials", async () => {
   const {account,host,workspace,runtime} = await fixture();
   const prepared = await prepareClaudeNativeWorkspace(workspace, account, runtime, host);
@@ -302,6 +310,8 @@ it("stages the verified registry as a skills-only native Claude plugin, with no 
   expect(options.skills).toEqual(expect.arrayContaining([
     "goga-desktop:goga-pipeline-create",
     "goga-desktop:goga-pipeline-yaml",
+    "goga-desktop:goga-workflow-yaml",
+    "goga-desktop:goga-profile-yaml",
     "goga-desktop:goga-git-conflict-resolution",
   ]));
   expect(JSON.parse(await readFile(path.join(plugin.path,".claude-plugin","plugin.json"),"utf8"))).toMatchObject({name:"goga-desktop"});
@@ -412,4 +422,16 @@ it("leaves Claude's own sibling cwd marker writable but protects the private tas
  expect(ran.stdout).toContain("success");
  expect(await readFile(marker,"utf8")).toBe("ok");
  await expect(readFile(protectedFile)).rejects.toMatchObject({code:"ENOENT"});
+});
+
+it("a selected user skill adds no plugin, executable tool or access to the source directory; Plan asks for the exact Read",async()=>{
+  const {account,workspace,runtime,host}=await fixture();
+  const directory=path.join(runtime,"readable-user-skills");
+  const {options}=await prepareClaudeNativeWorkspace({...workspace,plan:true,skillReadDirectory:directory},account,runtime,host);
+  expect(options.tools).toEqual(["Read","Glob","Grep","Bash","AskUserQuestion","Skill"]);
+  expect(options.plugins).toHaveLength(1);
+  expect(options.settings.permissions.ask).toContain(`Read(/${directory}/**)`);
+  expect(options.settings.permissions.deny).toContain(`Write(/${directory}/**)`);
+  expect(options.settings.sandbox.filesystem.denyWrite).toContain(directory);
+  await expect(prepareClaudeNativeWorkspace({...workspace,skillReadDirectory:workspace.workdir.path},account,runtime,host)).rejects.toThrow();
 });

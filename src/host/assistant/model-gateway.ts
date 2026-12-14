@@ -233,6 +233,10 @@ export async function chatgptModelGateway(
   );
 }
 
+// Docker ACP has no SDK context hook. Its extra block belongs only to this
+// ephemeral model request; keep it out of the guest and its saved transcript.
+type OpenCodeRequestPolicy = NativeOpenCodeResponses | Readonly<{guestConnectionInstructions:string}>;
+
 /** OpenCode only receives a revocable loopback capability; SIWC stays in Main. */
 export async function openCodeChatGPTModelGateway(
   model: string,
@@ -241,7 +245,7 @@ export async function openCodeChatGPTModelGateway(
   upstream: typeof fetch = modelInferenceFetch,
   beforeOpenCodeInference?: (signal: AbortSignal) => Promise<void>,
   onOpenCodeInferenceFailure?: (issue: NativeAssistantIssue) => void,
-  openCodeResponses?: NativeOpenCodeResponses,
+  openCodePolicy?: OpenCodeRequestPolicy,
 ) {
   if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]{0,180}$/.test(model))
     throw Error(t("assistantHost.agentFailed"));
@@ -256,7 +260,7 @@ export async function openCodeChatGPTModelGateway(
     undefined,
     beforeOpenCodeInference,
     onOpenCodeInferenceFailure,
-    openCodeResponses,
+    openCodePolicy,
   );
 }
 
@@ -497,7 +501,7 @@ class RelayReadError extends Error {}
 class RelayResponseLimitError extends Error {}
 const eventFrameLimit = 2 * 1024 * 1024;
 const retryPreludeLimit = 32 * 1024;
-const chatGPTRetryLimit = 2;
+const inferenceRetryBudget = 2;
 
 // Only these vetted protocol identifiers can affect retry or reach a user.
 // Never classify free-form messages, which can echo project data or secrets.
@@ -728,6 +732,7 @@ const responseLifecycle = new Set([
 const providerFailure = new Set(["response.failed", "response.incomplete"]);
 
 function echoesCredential(value: unknown, secret: string): boolean {
+  if (!secret) return false; // Keyless endpoints have no upstream credential to match.
   const matches = (value: string) =>
     value === secret || (secret.length >= 12 && value.includes(secret));
   const pending = [value];
@@ -959,14 +964,43 @@ function isCodexOutputItem(item: Record<string, unknown>) {
   }
 }
 
-/** Only these already-admitted frames can extend the native retry prelude.
- * They carry no answer text or executable tool call to the SDK session. */
-function isNativeReasoningPrelude(value: Record<string, unknown>) {
+/** An admitted event isn't necessarily output yet: Responses opens an empty
+ * assistant message and text part before emitting its first word. Hold these
+ * envelopes with the existing bounded prelude, never a tool or visible text.
+ * Unknown shapes still pass straight through, committing the attempt. */
+function isNativeRetryPrelude(value: Record<string, unknown>) {
   if ("response" in value) return false;
+  const only = (obj: Record<string, unknown>, keys: readonly string[]) =>
+    Object.keys(obj).every(key => keys.includes(key));
+  const emptyList = (v: unknown) => Array.isArray(v) && v.length === 0;
+  const emptyOrMissing = (v: unknown) => v === undefined || emptyList(v);
+  const validIndex = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  const located = () => validIndex(value.output_index) &&
+    (value.sequence_number === undefined || validIndex(value.sequence_number));
   switch (value.type) {
     case "response.output_item.added":
+      if (isObject(value.item) && value.item.type === "message") {
+        const item = value.item;
+        return located() && only(value, ["type","sequence_number","output_index","item_id","item"]) &&
+          only(item, ["type","id","role","status","content","phase"]) &&
+          protocolId(item.id) && (value.item_id === undefined || value.item_id === item.id) &&
+          item.role === "assistant" && emptyList(item.content) &&
+          (item.status === undefined || item.status === "in_progress") &&
+          (item.phase == null || item.phase === "commentary" || item.phase === "final_answer");
+      }
+      return isObject(value.item) && value.item.type === "reasoning" && isCodexOutputItem(value.item);
     case "response.output_item.done":
       return isObject(value.item) && value.item.type === "reasoning" && isCodexOutputItem(value.item);
+    case "response.content_part.added":
+      return located() && validIndex(value.content_index) &&
+        only(value, ["type","sequence_number","output_index","item_id","content_index","part"]) &&
+        protocolId(value.item_id) && isObject(value.part) &&
+        only(value.part, ["type","text","annotations","logprobs"]) && value.part.type === "output_text" &&
+        value.part.text === "" && emptyOrMissing(value.part.annotations) && emptyOrMissing(value.part.logprobs);
+    case "response.output_text.delta":
+      return value.delta === "" && located() && validIndex(value.content_index) &&
+        protocolId(value.item_id) && emptyOrMissing(value.logprobs) &&
+        only(value, ["type","sequence_number","output_index","item_id","content_index","delta","logprobs"]);
     case "response.reasoning_summary_part.added":
     case "response.reasoning_summary_part.done":
       return protocolId(value.item_id) &&
@@ -1037,7 +1071,7 @@ function verifyHeaderlessResponses(
     const failedFrame = type === "error" || providerFailure.has(type);
     if (!(failedFrame ? emptyFailedOutput(value) : isRetryPrelude(value))) {
       preludeOnly = false;
-      if (openCode?.retryReasoning && !isNativeReasoningPrelude(value)) nativeRetryPreludeOnly = false;
+      if (openCode?.retryReasoning && nativeRetryPreludeOnly && !isNativeRetryPrelude(value)) nativeRetryPreludeOnly = false;
     }
     // Never pass unvalidated storage from the wire, including overwritten
     // JSON members that are absent from the checked semantic event.
@@ -1244,12 +1278,15 @@ async function bindRelay(
   customBase?: string,
   beforeOpenCodeInference?: (signal: AbortSignal) => Promise<void>,
   onOpenCodeInferenceFailure?: (issue: NativeAssistantIssue) => void,
-  openCodeResponses?: NativeOpenCodeResponses,
+  openCodePolicy?: OpenCodeRequestPolicy,
   diagnosticCatalogue?: ClaudeDiagnosticCatalogue,
   nativeWebSearch?: Pick<ClaudeNativeWebSearchLease, "consume">,
   nativeWebFetch?: Pick<ClaudeNativeWebFetchMessagesLease, "consume">,
   readImages?:ReturnType<typeof claudeReadImageTurn>["parts"],
 ) {
+  const openCodeResponses = openCodePolicy && "native" in openCodePolicy ? openCodePolicy : undefined;
+  const guestInstructions = openCodePolicy && "guestConnectionInstructions" in openCodePolicy
+    ? openCodePolicy.guestConnectionInstructions : undefined;
   if (
     ((mode === "chatgpt" || mode === "api") && !secret) ||
     /[\x00-\x1f\x7f]/.test(secret) ||
@@ -1267,7 +1304,7 @@ async function bindRelay(
     live = new Set<AbortController>(),
     limit = 2 * 1024 * 1024;
   let remaining = assistantModelRoundLimit,
-    retries = chatGPTRetryLimit,
+    retries = inferenceRetryBudget,
     port = 0,
     inferenceSequence = 0;
   let planFailure: PlanFailure | undefined;
@@ -1327,6 +1364,8 @@ async function bindRelay(
       const sequence = ++inferenceSequence;
       const startedAt = performance.now();
       let responseSettled = false;
+      let modelAttempts = 0;
+      let streamForwarded = false;
       let openCodeForeground = false;
       let attemptDetails: Pick<FailureDetails, "status" | "requestId" | "clientRequestId"> | undefined;
       const markOpenCode = (modelPhase: NativeAssistantIssue["modelPhase"]) => {
@@ -1347,6 +1386,7 @@ async function bindRelay(
         try {
           onOpenCodeInferenceFailure({
             kind, round: sequence,
+            ...(kind === "streamConnectionLost" && modelAttempts > 0 && { attempts: modelAttempts, streamForwarded }),
             ...(status !== undefined && { status }),
             ...(requestId && { requestId }),
           });
@@ -1516,6 +1556,16 @@ async function bindRelay(
         if (!payload) return rejectOpenCode();
         let openCodeDeclared: ReadonlySet<string> | undefined;
         if (openCode) {
+          if (guestInstructions) {
+            // planPayload has admitted this Responses input. Its stock system
+            // context may be top-level instructions, leading developer messages, or both.
+            if (!Array.isArray(payload.input) || (secret && echoesCredential(guestInstructions,secret)) ||
+                echoesCredential(guestInstructions,token)) return rejectOpenCode();
+            const firstOther = payload.input.findIndex(item => !isObject(item) || item.role !== "developer");
+            const index = firstOther < 0 ? payload.input.length : firstOther;
+            payload.input = [...payload.input.slice(0,index), {type:"message",role:"developer",content:guestInstructions},
+              ...payload.input.slice(index)];
+          }
           if ((secret && echoesCredential(body, secret)) || echoesCredential(body, token)) return rejectOpenCode();
           openCodeDeclared = projectOpenCodeResponses(payload, openCodeResponses, mode === "chatgpt" ? "siwc" : "standard",images);
           if (!openCodeDeclared) return rejectOpenCode();
@@ -1565,10 +1615,18 @@ async function bindRelay(
               ? "https://api.openai.com"
               : "https://api.anthropic.com") + route;
         const outgoingBody = JSON.stringify(payload);
+        if (guestInstructions && Buffer.byteLength(outgoingBody) > limit) return no(413);
+        // Standard Responses transports have different auth/HTTP retry contracts.
+        // Share only the verified, undelivered foreground stream recovery with SIWC.
+        const directResponsesRecovery = openCode && openCodeForeground &&
+          openCodeResponses?.native === true && openCodeResponses.direct === true &&
+          onOpenCodeInferenceFailure !== undefined;
         // Only the inference is eligible: no ACP restart, no new tool
         // dispatch, no reserialization, no replay of a visible prefix.
-        const retryInference = async (attempt: number, wait: number | undefined, limit = 1) => {
-          if (mode !== "chatgpt" || attempt >= limit || wait === undefined || retries <= 0 ||
+        const retryInference = async (attempt: number, wait: number | undefined, limit = 1,
+          scope: "provider" | "unpublishedStream" = "provider") => {
+          if ((mode !== "chatgpt" && !(scope === "unpublishedStream" && directResponsesRecovery)) ||
+              attempt >= limit || wait === undefined || retries <= 0 ||
               res.headersSent || res.destroyed || responseSettled || ownFailure ||
               ac.signal.aborted || signal.aborted) return false;
           retries--;
@@ -1583,7 +1641,7 @@ async function bindRelay(
           const fallback = overloaded ? 1000 * (attempt + 1)
             : reason === "rateLimit" || planAvailability(reason) ? 1000 : 150;
           return retryInference(attempt, retryWait(response.headers.get("retry-after"), fallback),
-            overloaded ? chatGPTRetryLimit : 1);
+            overloaded ? inferenceRetryBudget : 1);
         };
         // An auxiliary web request is a tool result, not the foreground model
         // response. Its failure must not invalidate a working account or turn.
@@ -1607,6 +1665,7 @@ async function bindRelay(
           attemptDetails = clientRequestId ? { clientRequestId } : undefined;
           try {
             markOpenCode("forwarded");
+            modelAttempts++;
             r = await upstream(dest, {
               method: "POST",
               headers: clientRequestId ? { ...headers, "x-client-request-id": clientRequestId } : headers,
@@ -1769,7 +1828,9 @@ async function bindRelay(
           const observed =
             reportFailure && stream && !verified && !providerStream ? observePlanStream() : undefined;
           const write = async (part: Uint8Array | string) => {
-            if (!res.write(part)) await once(res, "drain", { signal: ac.signal });
+            const ready = res.write(part);
+            if (part.length) streamForwarded = true;
+            if (!ready) await once(res, "drain", { signal: ac.signal });
           };
           let count = 0;
           let streamFailure: ObservedFailure | undefined;
@@ -1777,7 +1838,7 @@ async function bindRelay(
           const send = async (parts: readonly (Uint8Array | string)[], preludeOnly = false) => {
             if (!parts.length) return;
             if (
-              mode === "chatgpt" && !res.headersSent && preludeOnly &&
+              (mode === "chatgpt" || directResponsesRecovery) && !res.headersSent && preludeOnly &&
               count <= retryPreludeLimit
             ) {
               for (const part of parts) prelude.push(part);
@@ -1836,7 +1897,7 @@ async function bindRelay(
             if (error instanceof RelayReadError && count <= retryPreludeLimit &&
                 !verified?.receivedTerminalFrame &&
                 (!retryReasoning || verified?.recoveryPreludeOnly) &&
-                await retryInference(attempt, 150)) continue;
+                await retryInference(attempt, 150, 1, "unpublishedStream")) continue;
             throw error;
           }
           const observedEnd = !streamFailure && !responseSettled ? observed?.finish() : undefined;
@@ -1857,7 +1918,7 @@ async function bindRelay(
               openCodeForeground && onOpenCodeInferenceFailure &&
               end.failure?.kind === "incomplete" && verified.recoveryPreludeOnly &&
               !verified.receivedTerminalFrame && count <= retryPreludeLimit &&
-              await retryInference(attempt, 150)
+              await retryInference(attempt, 150, 1, "unpublishedStream")
             ) continue;
             report(
               ownFailure ?? end.failure ??

@@ -16,7 +16,7 @@ import { scopeRefSchema, type ScopeRef } from "../../shared/context";
 import { t } from "../../shared/i18n";
 import { parseAssistantQuestion } from "./question-input";
 import { hasKnownAssistantCredential } from "./redaction";
-import { nativeOpenCodeIssue } from "./opencode-issue";
+import { nativeOpenCodeIssue, openCodeOutcomeSchema } from "./opencode-issue";
 import { openCodeNativeContextSchema,openCodeFollowUpsSchema } from "./opencode-vault";
 import { nativePatchReviewBytes, nativeDirectExecReviewBytes } from "./opencode-patch-limits";
 import { isAssistantWorkspacePath, safeWorkspaceToolArgument } from "./workspace-reader";
@@ -313,6 +313,7 @@ function replyMessage({
   nativeInterruption,
   nativeFailure,
   nativeIssue,
+  openCodeOutcome,
   questionExchanges,
   followUps,
 }: AssistantMessage, binding: Binding): AssistantMessage {
@@ -321,6 +322,7 @@ function replyMessage({
     : [];
   const issue = role === "assistant" && nativeInterruption === "disconnected"
     ? nativeOpenCodeIssue(nativeIssue) : undefined;
+  const outcome = role === "assistant" && !nativeFailure && openCodeOutcome && openCodeOutcomeSchema.safeParse(openCodeOutcome);
   const questions = binding.nativeModes && role === "assistant" ? nativeQuestionHistory(questionExchanges) : undefined;
   const badges = role === "user" && binding.stockExecution && sentContext !== undefined
     ? openCodeNativeContextSchema.safeParse(sentContext) : undefined;
@@ -330,6 +332,7 @@ function replyMessage({
     text,
     ...(steered && steered.success && {followUps:steered.data}),
     ...(issue && { nativeIssue: issue }),
+    ...(outcome && outcome.success && {openCodeOutcome: outcome.data}),
     ...(attachments === undefined ? {} : { attachments }),
     ...(badges?.success && { sentContext: badges.data }),
     ...(tools.length > 0 && { toolActivity: tools }),
@@ -379,6 +382,8 @@ function expose(chat: AssistantChat, binding: Binding): AssistantChat {
   return {
     handle: binding.public,
     backend: "opencode-native-exa",
+    ...(binding.stockExecution && chat.skillCommands && {skillCommands: chat.skillCommands.map(({command,label,folder}) =>
+      ({command,label,...(folder && {folder})}))}),
     ...((binding.projectedEdits || binding.stockExecution) && { nativeSelectedFile: true as const }),
     ...(binding.workspaceTools && { nativeWorkspaceTools: true as const }),
     ...(binding.nativeModes && { nativeModes: true as const }),

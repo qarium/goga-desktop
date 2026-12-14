@@ -1,3 +1,4 @@
+import type {ProcessChange,ProcessTarget} from "../shared/process-group";
 import { t as msg } from "../shared/i18n";
 import {
   DocumentRenameNotReady,
@@ -117,6 +118,8 @@ export interface DocumentDraft {
   /** Semantic notice type: presentation copy never controls the save lifecycle. */
   noticeKind?: "saved" | "warning";
   memoryOnly?: boolean;
+  /** Include a switched-away Processes edit in that working copy’s next Save all. */
+  processDraft?: boolean;
   preparing?: boolean;
   deleting?: boolean;
   renaming?: boolean;
@@ -307,6 +310,7 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
     trackSource(source);
     removed.delete(documentKey(source));
     entries.set(documentKey(source), value);
+    clearCleanProcessGroup(linkedGroups.get(documentKey(source)));
     if (
       source.scope === "project" &&
       (source.target.kind === "workflow" ||
@@ -469,6 +473,222 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
       name: "",
     });
   }
+  // A graph edit may span the pipeline and its workflow. All entry points
+  // (including the Settings/Home leave guard) commit that change set as one.
+  const linkedGroups = new Map<string, Set<string>>();
+  type LocalSource = Extract<DocumentSource, { scope: "project" }>;
+  function processSource(scope: ScopeRef, target: ProcessTarget): LocalSource {
+    return {
+      scope: "project",
+      projectId: typeof scope === "string" ? scope : scope.projectId,
+      ...(typeof scope === "string" ? {} : { context: scope }),
+      target,
+    };
+  }
+  function clearCleanProcessGroup(keys?: Set<string>) {
+    if (
+      !keys ||
+      ![...keys].every((key) => {
+        const d = entries.get(key);
+        return d?.document && !d.memoryOnly && d.text === d.document.text;
+      })
+    )
+      return;
+    for (const key of keys) linkedGroups.delete(key);
+  }
+  function linkProcessGroup(scope: ScopeRef, targets: ProcessTarget[]) {
+    const keys = new Set<string>();
+    for (const target of targets) {
+      const key = documentKey(processSource(scope, target));
+      keys.add(key);
+      for (const existing of linkedGroups.get(key) ?? []) keys.add(existing);
+    }
+    if (keys.size > 1) {
+      for (const key of keys) linkedGroups.set(key, keys);
+      clearCleanProcessGroup(keys);
+    }
+  }
+  function currentGroup(source: DocumentSource): ProcessChange[] {
+    return [...(linkedGroups.get(documentKey(source)) ?? [])].map((key) => {
+      const s = sources.get(key),
+        d = entries.get(key);
+      if (
+        !s ||
+        s.scope !== "project" ||
+        !["pipeline", "workflow", "profile"].includes(s.target.kind) ||
+        !d?.document
+      )
+        throw Error(
+          msg("workspace.theDraftChangedReviewYourEditsBeforeSaving"),
+        );
+      return {
+        target: s.target as ProcessTarget,
+        text: d.text,
+        version: d.document.version,
+      };
+    });
+  }
+  // Subscribe to dirty buffers owned by this Processes view (plus its visible
+  // shared editors), not every Settings/Home draft of the same document type.
+  function processSaveReader(scope: ScopeRef, visible: DocumentSource[]) {
+    const owner = documentScopeId(scope);
+    const selected = new Set(visible.map(documentKey));
+    type Item = {
+      target: ProcessTarget;
+      entry: DocumentDraft;
+      locked: boolean;
+    };
+    let previous: Item[] = [];
+    return () => {
+      const keys = new Set<string>();
+      for (const [key, source] of sources) {
+        if (
+          source.scope !== "project" ||
+          documentScopeId(source.context ?? source.projectId) !== owner ||
+          !(
+            source.target.kind === "pipeline" ||
+            source.target.kind === "workflow" ||
+            source.target.kind === "profile"
+          )
+        )
+          continue;
+        const entry = entries.get(key);
+        if (
+          !entry?.document ||
+          (!entry.processDraft && !selected.has(key)) ||
+          (!entry.memoryOnly && entry.text === entry.document.text)
+        )
+          continue;
+        keys.add(key);
+        for (const member of linkedGroups.get(key) ?? []) keys.add(member);
+      }
+      const next = [...keys].flatMap((key) => {
+        const source = sources.get(key),
+          entry = entries.get(key);
+        if (
+          source?.scope !== "project" ||
+          !entry ||
+          !(
+            source.target.kind === "pipeline" ||
+            source.target.kind === "workflow" ||
+            source.target.kind === "profile"
+          )
+        )
+          return [];
+        return [
+          { target: source.target, entry, locked: isPublicationLocked(source) },
+        ];
+      });
+      if (
+        previous.length !== next.length ||
+        next.some(
+          (row, i) =>
+            row.entry !== previous[i].entry ||
+            row.target !== previous[i].target ||
+            row.locked !== previous[i].locked,
+        )
+      )
+        previous = next;
+      return previous;
+    };
+  }
+  async function saveProcessGroup(scope: ScopeRef, changes: ProcessChange[]) {
+    if (!changes.length) return false;
+    // Taking one snapshot doesn't create a structural relationship: a failed
+    // Save all must not permanently link independent documents or their actions.
+    const united = new Map(
+      changes.map((c) => [documentKey(processSource(scope, c.target)), c]),
+    );
+    for (const c of changes) {
+      for (const member of currentGroup(processSource(scope, c.target))) {
+        const key = documentKey(processSource(scope, member.target));
+        if (!united.has(key)) united.set(key, member);
+      }
+    }
+    const batch = [...united.values()].map((change) => {
+      const source = processSource(scope, change.target);
+      return { source, change, before: get(source) };
+    });
+    if (
+      batch.some(
+        ({ before, change, source }) =>
+          !before.document ||
+          before.busy ||
+          before.deletion ||
+          isPublicationLocked(source) ||
+          before.document.version !== change.version ||
+          before.text !== change.text,
+      )
+    )
+      return false;
+    const unlock = beginMutation(
+      batch[0].source,
+      batch.map((b) => editorPath(b.source.target, b.before.document)),
+    );
+    if (!unlock) return false;
+    const pending = batch.map(({ before }) => ({
+      ...before,
+      busy: true,
+      saving: true,
+      error: "",
+      notice: "",
+    }));
+    try {
+      batch.forEach((b, i) => put(b.source, pending[i]));
+      const docs = await window.goga.saveProcessGroup(
+        scope,
+        batch.map((b) => b.change),
+      );
+      if (docs.length !== batch.length)
+        throw Error(msg("workspace.couldNotSaveTheFileYourEditsRemainInThe"));
+      advanceRevision(documentScopeId(scope), "save");
+      batch.forEach((b, i) => {
+        linkedGroups.delete(documentKey(b.source));
+        if (get(b.source) !== pending[i]) return;
+        const document = docs[i];
+        put(b.source, {
+          ...empty,
+          document,
+          text: document.text,
+          savedAt: Date.now(),
+          noticeKind: "saved",
+          notice: msg("workspace.saved"),
+        });
+      });
+      return true;
+    } catch (error) {
+      batch.forEach((b, i) => {
+        if (get(b.source) === pending[i])
+          put(b.source, {
+            ...b.before,
+            error: documentSaveErrorMessage(error),
+            notice: "",
+          });
+      });
+      return false;
+    } finally {
+      unlock();
+    }
+  }
+  function edit(source: DocumentSource, text: string, fromProcesses = false) {
+    if (isPublicationLocked(source)) return;
+    const entry = get(source);
+    if (!entry.busy || entry.reloading)
+      put(source, {
+        ...entry,
+        busy: false,
+        reloading: false,
+        reloadError: undefined,
+        processDraft:
+          (fromProcesses || entry.processDraft) &&
+          (entry.memoryOnly || text !== entry.document?.text),
+        text,
+        deletion: undefined,
+        notice: "",
+        savedAt: undefined,
+        error: "",
+      });
+  }
   return {
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -477,6 +697,18 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
       };
     },
     get,
+    linkProcessGroup, saveProcessGroup, processSaveReader,
+    processGroupTargets(source:DocumentSource):ProcessTarget[]{
+      return [...(linkedGroups.get(documentKey(source))??[])].flatMap(k=>{
+        const s=sources.get(k);return s?.scope==="project" && (s.target.kind==="pipeline"||s.target.kind==="workflow"||s.target.kind==="profile")?[s.target]:[];
+      });
+    },
+    reconcileProcessDocument(source:LocalSource, expected:DocumentDraft,disk:ProjectDocument,keepDraft:boolean){
+      if(get(source)!==expected||expected.busy||expected.deletion||isPublicationLocked(source)||!expected.document||
+         !disk.exists||disk.relativePath!==editorPath(source.target,expected.document))return false;
+      put(source,{...empty,document:disk,text:keepDraft?expected.text:disk.text,processDraft:keepDraft && expected.text!==disk.text});
+      return true;
+    },
     isPublicationLocked,
     // An editor belongs to its buffer, not the filename. Retain undo, cursor and
     // expanded state when a rename transfers the same buffer to another key.
@@ -978,22 +1210,8 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
           },
         });
     },
-    edit(source: DocumentSource, text: string) {
-      if (isPublicationLocked(source)) return;
-      const entry = get(source);
-      if (!entry.busy || entry.reloading)
-        put(source, {
-          ...entry,
-          busy: false,
-          reloading: false,
-          reloadError: undefined,
-          text,
-          deletion: undefined,
-          notice: "",
-          savedAt: undefined,
-          error: "",
-        });
-    },
+    edit,
+    editProcess: (source: LocalSource, text: string) => edit(source, text, true),
     reset(source: DocumentSource) {
       if (isPublicationLocked(source)) return;
       const entry = get(source);
@@ -1001,6 +1219,7 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
       put(source, {
         ...entry,
         text: entry.document.text,
+        processDraft: false,
         reloadError: undefined,
         deletion: undefined,
         error: "",
@@ -1123,6 +1342,7 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
         put(dest, {
           ...empty,
           document,
+          processDraft: before.processDraft,
           text:
             before.text === before.document.text ? document.text : before.text,
         });
@@ -1151,6 +1371,9 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
       await readIntoEditor(source, before);
     },
     async save(source: DocumentSource) {
+      if(source.scope==="project" && linkedGroups.has(documentKey(source))) {
+        try{return await saveProcessGroup(source.context??source.projectId,currentGroup(source));}catch(err){put(source,{...get(source),error:documentSaveErrorMessage(err)});return false;}
+      }
       const before = get(source);
       if (before.busy || !before.document) return false;
       const release = beginMutation(source, [source.scope === "project"

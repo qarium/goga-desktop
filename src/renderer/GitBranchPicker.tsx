@@ -10,7 +10,7 @@ import {
 } from "./git-operation-diagnostics";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { RefreshCw } from "lucide-react";
+import { RefreshCw, Trash2 } from "lucide-react";
 import { GitMergeConfirmation, GitMergeSource } from "./GitMergeDialogs";
 import type {
   GitBranchInventory,
@@ -28,6 +28,7 @@ import { remoteBranchTarget } from "./git-branch-targets";
 const labels = {
   create: "git.createBranch",
   "switch-local": "git.switchBranch",
+  "delete-local": "git.deleteLocalBranch",
   "switch-remote": "git.createTrackingBranch",
   fetch: "git.fetchBranchesFromRemote",
   pull: "git.pullCurrentBranch",
@@ -244,7 +245,8 @@ function BranchOwner({
     } finally {
       flight.current = false;
       // Also refresh after refusal: fetch or a native operation may be partially applied.
-      done.current(projectId);
+      if (submitted.action === "delete-local") done.current(projectId, "references-only");
+      else done.current(projectId);
       if (alive.current) {
         setPending(null);
         setInventory(null);
@@ -469,7 +471,7 @@ function BranchOwner({
                   const collision =
                     target?.kind === "collision" ? target.name : null;
                   return (
-                    <div key={row.ref} className="git-branch-row">
+                    <div key={row.ref} className={group === "local" ? "git-branch-row git-branch-local-row" : "git-branch-row"}>
                       {choices.length > 1 && <p>{row.name}</p>}
                       {choices.map((choice) => {
                         const local =
@@ -523,6 +525,20 @@ function BranchOwner({
                           </button>
                         );
                       })}
+                      {group === "local" && !row.checkedOut && row.name !== inventory?.branch && (
+                        <button
+                          type="button"
+                          className="git-branch-delete"
+                          aria-label={msg("git.deleteNamedLocalBranch", {name: row.name})}
+                          title={msg("git.deleteNamedLocalBranch", {name: row.name})}
+                          disabled={!ready}
+                          onClick={() => basicRequest && void prepare({
+                            ...basicRequest, action: "delete-local", ref: row.ref,
+                          })}
+                        >
+                          <Trash2 size={15} aria-hidden="true" />
+                        </button>
+                      )}
                       {collision && (
                         <button
                           type="button"
@@ -691,11 +707,15 @@ function BranchOwner({
             <div className="git-branch-form">
               <p className="context-path">{preview.root}</p>
               <dl className="git-branch-summary">
-                <dt>{msg("git.currentBranch")}</dt>
-                <dd>
-                  {short(preview.fromRef)} ·{" "}
-                  {preview.fromOid?.slice(0, 8) ?? "—"}
-                </dd>
+                {preview.action !== "delete-local" && (
+                  <>
+                    <dt>{msg("git.currentBranch")}</dt>
+                    <dd>
+                      {short(preview.fromRef)} ·{" "}
+                      {preview.fromOid?.slice(0, 8) ?? "—"}
+                    </dd>
+                  </>
+                )}
                 {preview.action === "pull" ? (
                   <>
                     <dt>{msg("git.source")}</dt>
@@ -722,7 +742,7 @@ function BranchOwner({
                 )}
               </dl>
               <p>
-                {preview.action === "fetch"
+                {preview.action === "delete-local" ? msg("git.deleteLocalBranchWarning") : preview.action === "fetch"
                   ? msg("git.theOriginBranchListWillBeRefreshedWorkingFilesWill")
                   : preview.action === "pull"
                     ? msg("git.fetchUpstreamAndFastForwardOnlyIfTheBranchesHave")
@@ -730,14 +750,14 @@ function BranchOwner({
                       ? msg("git.switchingChangesFilesInTheOriginalProjectFolderUncommittedChanges")
                       : msg("git.theBranchWillBeCreatedWithoutChangingWorkingFiles")}
               </p>
-              <p className="hint">{msg("git.noForceStashOrResetGitHooksAreDisabled")}</p>
+              {preview.action !== "delete-local" && <p className="hint">{msg("git.noForceStashOrResetGitHooksAreDisabled")}</p>}
               <div className="git-branch-dialog-actions">
                 <button type="button" onClick={() => setPreview(null)}>{msg("git.cancel")}</button>
                 <button
                   type="button"
-                  className="primary"
+                  className={preview.action === "delete-local" ? "danger" : "primary"}
                   onClick={() => void execute()}
-                >{msg("git.confirm")}</button>
+                >{preview.action === "delete-local" ? msg("git.deleteBranch") : msg("git.confirm")}</button>
               </div>
             </div>
           </TopicModal>

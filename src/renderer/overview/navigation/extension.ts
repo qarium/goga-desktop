@@ -36,6 +36,7 @@ import {
 } from "./state";
 import { resolveLocal } from "./resolver";
 import { candidateSpace, createCandidateTooltip } from "./candidates";
+import { characterAtPoint, hoverRange, type HoverRange } from "./hover";
 import { navigationTheme } from "./theme";
 
 export interface NavigationOptions extends NavigationConfiguration {
@@ -91,6 +92,7 @@ export function createNavigation(
     popup: Popup | null = null;
     revision = 0;
     timer: ReturnType<typeof setTimeout> | null = null;
+    hover: HoverRange | null = null;
     lastPoint: { x: number; y: number } | null = null;
     message = "";
     lookup = 0;
@@ -106,6 +108,7 @@ export function createNavigation(
       view.contentDOM.addEventListener("mousedown", this.mouseDown, true);
       view.contentDOM.addEventListener("mousemove", this.mouseMove);
       view.contentDOM.addEventListener("mouseleave", this.leave);
+      view.contentDOM.addEventListener("blur", this.leave);
       doc.addEventListener("keyup", this.keyUp);
       doc.addEventListener("keydown", this.keyDown);
       doc.addEventListener("mousedown", this.outside, true);
@@ -167,8 +170,11 @@ export function createNavigation(
       }
     }
     update(update: ViewUpdate) {
-      if (update.docChanged || update.selectionSet)
+      if (update.docChanged || update.selectionSet) {
         options.project?.()?.cancel();
+        this.cancelHover();
+        this.decorations = Decoration.none;
+      }
       if (update.docChanged) {
         if (options.path)
           options.project?.()?.map(options.path, update.changes);
@@ -186,6 +192,7 @@ export function createNavigation(
       }
     }
     cancelHover() {
+      this.hover = null;
       if (this.timer !== null) {
         clearTimeout(this.timer);
         this.timer = null;
@@ -241,29 +248,55 @@ export function createNavigation(
     keyDown = (event: KeyboardEvent) => {
       if (this.ready && this.lastPoint && this.isModified(event))
         this.queueHover(this.lastPoint);
+      else this.clearHover();
     };
     queueHover(point: { x: number; y: number }) {
-      this.cancelHover();
-      const state = this.view.state;
-      this.timer = setTimeout(() => {
+      if (this.popup) return;
+      const doc = this.view.state.doc;
+      const position = characterAtPoint(this.view, point);
+      const range =
+        position === null ? null : hoverRange(this.view.state, position);
+      if (
+        this.hover &&
+        range &&
+        range.from === this.hover.from &&
+        range.to === this.hover.to
+      )
+        return;
+      this.clearHover();
+      if (range === null || position === null) return;
+      this.hover = range;
+      const current = () =>
+        this.ready && this.hover === range && this.view.state.doc === doc;
+      this.timer = setTimeout(async () => {
         this.timer = null;
-        if (!this.ready || this.view.state !== state) return;
-        const position = this.view.posAtCoords(point);
-        const result = position === null ? null : this.resolve(position);
-        const token = result?.kind !== "unavailable" ? result?.token : null;
-        this.decorations =
+        if (!current()) return;
+        const project = options.project?.();
+        const match = project
+          ? await project
+              .probe(this.view, position, current)
+              .catch(() => "missing")
+          : "local";
+        if (!current()) return;
+        const local = match === "local" ? this.resolve(position) : null;
+        const token =
+          match === "found"
+            ? range
+            : local && local.kind !== "unavailable" && local.targets.length
+              ? local.token
+              : null;
+        if (
           token &&
           token.from >= 0 &&
-          token.to <= state.doc.length &&
-          token.to > token.from
-            ? Decoration.set([
-                Decoration.mark({ class: "nav-symbol" }).range(
-                  token.from,
-                  token.to,
-                ),
-              ])
-            : Decoration.none;
-        this.invalidate();
+          token.from <= position &&
+          position < token.to &&
+          token.to <= doc.length
+        ) {
+          this.decorations = Decoration.set([
+            Decoration.mark({ class: "nav-symbol" }).range(token.from, token.to),
+          ]);
+          this.invalidate();
+        }
       }, 70);
     }
     outside = (event: MouseEvent) => {
@@ -290,10 +323,8 @@ export function createNavigation(
         return;
       }
       if (!this.ready || !this.isModified(event)) return;
-      const position = this.view.posAtCoords({
-        x: event.clientX,
-        y: event.clientY,
-      });
+      const point = { x: event.clientX, y: event.clientY };
+      const position = characterAtPoint(this.view, point) ?? this.view.posAtCoords(point);
       if (position === null) return;
       event.preventDefault();
       event.stopPropagation();
@@ -480,6 +511,7 @@ export function createNavigation(
       );
       this.view.contentDOM.removeEventListener("mousemove", this.mouseMove);
       this.view.contentDOM.removeEventListener("mouseleave", this.leave);
+      this.view.contentDOM.removeEventListener("blur", this.leave);
       doc.removeEventListener("keyup", this.keyUp);
       doc.removeEventListener("keydown", this.keyDown);
       doc.removeEventListener("mousedown", this.outside, true);

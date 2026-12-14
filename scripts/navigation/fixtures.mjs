@@ -1,7 +1,12 @@
 // All fixtures are materialized under a disposable temp root. Nothing is written to a user project.
 const goMain =
-  'package main\nimport "example.test/app/lib"\nfunc main(){ lib.Deliver() }\n';
-const goLib = "package lib\n\nfunc Deliver() {}\n";
+  'package main\nimport "example.test/app/lib"\nfunc main(){ lib.Deliver(); _ = lib.Parcel{} }\n';
+const goLib = "package lib\n\nfunc Deliver() {}\n\ntype Parcel struct { ID string }\n";
+const goQueries = [
+  [1, "example.test/app/lib", "lib/exports.go", 0, "package lib"],
+  [2, "Parcel", "lib/exports.go", 4, "Parcel"],
+  [2, "Deliver", "lib/exports.go", 2, "Deliver"],
+];
 const ktLib =
   "package shared\nfun deliver(value: String) = value\nfun deliver(value: Int) = value + 1\n";
 const swiftPackage =
@@ -71,7 +76,7 @@ export const fixtures = [
       "main.go": goMain,
       "lib/exports.go": goLib,
     },
-    queries: [[2, "Deliver", "lib/exports.go", 2, "Deliver"]],
+    queries: goQueries,
   },
   {
     name: "go-work",
@@ -84,7 +89,7 @@ export const fixtures = [
       "lib/go.mod": "module example.test/app/lib\ngo 1.23\n",
       "lib/exports.go": goLib,
     },
-    queries: [[2, "Deliver", "lib/exports.go", 2, "Deliver"]],
+    queries: goQueries,
   },
   {
     name: "gradle-overloaded-alias",

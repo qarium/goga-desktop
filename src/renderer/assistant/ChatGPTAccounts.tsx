@@ -1,13 +1,21 @@
-import type { AssistantChatGPTAccount } from "../../shared/assistant";
+import type {
+  AssistantChatGPTAccount,
+  AssistantConnection,
+} from "../../shared/assistant";
 import { t } from "../../shared/i18n";
 import {
   AssistantAccountRow,
   AssistantAccountSection,
 } from "./AssistantAccountSection";
+import {
+  AccountSignOutDialog,
+  useAccountPicker,
+} from "./AssistantAccountsSection";
 import { chatGPTAccountLabel } from "./connection-form-model";
 
 export function ChatGPTAccounts({
   accounts,
+  connections = [],
   locked,
   lockNotice,
   loading,
@@ -27,6 +35,7 @@ export function ChatGPTAccounts({
   onRetry,
 }: {
   accounts: readonly AssistantChatGPTAccount[];
+  connections?: readonly AssistantConnection[];
   locked: boolean;
   lockNotice?: string;
   loading: boolean;
@@ -45,8 +54,21 @@ export function ChatGPTAccounts({
   onSignOut(id: string): void;
   onRetry(): void;
 }) {
+  const managed = useAccountPicker();
+  if (
+    managed &&
+    !locked &&
+    !loading &&
+    !signingIn &&
+    !error &&
+    !info &&
+    !retryable &&
+    !accounts.length
+  )
+    return null;
   return (
     <AssistantAccountSection
+      provider="chatgpt"
       title={t("assistant.chatGPTAccounts")}
       actions={
         signingIn ? (
@@ -63,14 +85,16 @@ export function ChatGPTAccounts({
             )}
           </>
         ) : (
-          <button
-            type="button"
-            disabled={busy || locked || loading}
-            aria-describedby={lockNotice}
-            onClick={() => onSignIn()}
-          >
-            {t("assistant.chatGPTConnect")}
-          </button>
+          !managed && (
+            <button
+              type="button"
+              disabled={busy || locked || loading}
+              aria-describedby={lockNotice}
+              onClick={() => onSignIn()}
+            >
+              {t("assistant.chatGPTConnect")}
+            </button>
+          )
         )
       }
     >
@@ -93,61 +117,62 @@ export function ChatGPTAccounts({
       )}
       {accounts.length > 0 && !locked && (
         <ul className="assistant-account-list">
-          {accounts.map((account, index) => (
-            <AssistantAccountRow
-              key={account.id}
-              label={chatGPTAccountLabel(account, index)}
-              status={t(
-                account.linked
-                  ? "assistant.chatGPTAccountReady"
-                  : "assistant.chatGPTSignedOut",
-              )}
-              actions={
-                account.linked ? (
-                  canSignOut && (
+          {accounts.map((account, index) => {
+            const links = connections
+              .filter(
+                (c) =>
+                  c.auth === "chatgpt" && c.chatGPTAccountId === account.id,
+              )
+              .map((c) => c.name);
+            const label = chatGPTAccountLabel(account, index);
+            return (
+              <AssistantAccountRow
+                key={account.id}
+                label={label}
+                connected={account.linked}
+                connections={links}
+                status={t(
+                  account.linked
+                    ? "assistant.accountConnected"
+                    : "assistant.chatGPTSignedOut",
+                )}
+                actions={
+                  account.linked ? (
+                    canSignOut && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={busy}
+                        onClick={() => onConfirmSignOut(account.id)}
+                      >
+                        {t("assistant.chatGPTSignOutOpen")}
+                      </button>
+                    )
+                  ) : (
                     <button
                       type="button"
-                      className="quiet"
                       disabled={busy}
-                      onClick={() => onConfirmSignOut(account.id)}
+                      onClick={() => onSignIn(account.id)}
                     >
-                      {t("assistant.chatGPTSignOutOpen")}
+                      {t("assistant.chatGPTReauthorize")}
                     </button>
                   )
-                ) : (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => onSignIn(account.id)}
-                  >
-                    {t("assistant.chatGPTReauthorize")}
-                  </button>
-                )
-              }
-            >
-              {confirmSignOut === account.id && (
-                <div className="assistant-connection-delete">
-                  <p>{t("assistant.chatGPTSignOutConfirm")}</p>
-                  <div className="assistant-connection-actions">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => onConfirmSignOut()}
-                    >
-                      {t("assistant.cancel")}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => onSignOut(account.id)}
-                    >
-                      {t("assistant.chatGPTSignOut")}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </AssistantAccountRow>
-          ))}
+                }
+              >
+                {confirmSignOut === account.id && (
+                  <AccountSignOutDialog
+                    label={label}
+                    scope={t("assistant.chatGPTSignOutConfirm")}
+                    links={links}
+                    confirm={t("assistant.chatGPTSignOut")}
+                    busy={busy}
+                    onClose={() => onConfirmSignOut()}
+                    onConfirm={() => onSignOut(account.id)}
+                  />
+                )}
+              </AssistantAccountRow>
+            );
+          })}
         </ul>
       )}
     </AssistantAccountSection>

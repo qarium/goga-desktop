@@ -1,8 +1,12 @@
+import {assistantTraceObservationSchema} from "../shared/assistant-trace-observation";
+import {validShellSender} from "./security";
+import {configureAssistantDebugTrace,isAssistantTraceRequested,traceAssistantEvent,flushAssistantDebugTrace,assistantTraceEnabled} from "../host/assistant/assistant-debug-trace";
 import {createTerminalPresetCrypto} from "./terminal-preset-crypto";
 import {ChatGPTSignIn} from "../host/assistant/siwc";
 import {TerminalPrivateFile,PrivateFileError} from "../host/terminal-private-file";
 import {lstat,realpath} from "node:fs/promises";
 import {randomUUID} from "node:crypto";
+import {AssistantSkillLibrary} from "../host/assistant/skill-library";
 import { createDesktopAssistant } from "./assistant-composition";
 import {createPrivateClaudeInstaller,importPrivateClaude} from "../host/assistant/private-claude";
 import {createClaudeNativeAccounts} from "../host/assistant/claude-native-accounts";
@@ -87,6 +91,8 @@ if (!app.requestSingleInstanceLock()) {
   void app
     .whenReady()
     .then(async () => {
+      configureAssistantDebugTrace(app.getPath("userData"),isAssistantTraceRequested(process.resourcesPath,process.env.GOGA_ASSISTANT_DEBUG_TRACE));
+      traceAssistantEvent("app.start");
       const languagePreference = new DesktopLanguagePreference(app.getPath("userData"));
       setLocale(languagePreference.read());
       nativeTheme.themeSource = "dark";
@@ -116,6 +122,7 @@ if (!app.requestSingleInstanceLock()) {
         webPreferences: {
           preload: path.join(__dirname, "preload.cjs"),
           additionalArguments: ["--goga-interface-language=" + getLocale(),
+            ...(assistantTraceEnabled()?["--goga-assistant-debug-ui"]:[]),
             ...(diagnosticsSupported ? [desktopDiagnosticsArgument] : []),
             ...(openCodeRuntime && !(openCodeRuntime.type === "sdk" && openCodeRuntime.direct)
               ? [openCodePublicationArgument] : [])],
@@ -250,6 +257,15 @@ if (!app.requestSingleInstanceLock()) {
       );
       panels=new WindowDashboards(service,views,rows=>send("attached-dashboards",rows));
       const shellURL = pathToFileURL(html).href;
+      if(assistantTraceEnabled()){
+        const record=(e:Electron.IpcMainEvent,input:unknown)=>{
+          if(!validShellSender(e.sender.id,win.webContents.id,e.senderFrame?.url??"",shellURL,e.senderFrame?.parent===null))return;
+          const row=assistantTraceObservationSchema.safeParse(input);
+          if(row.success)traceAssistantEvent("ui.tool.state",{source:"renderer",...row.data});
+        };
+        ipcMain.on("goga:assistant-trace-ui",record);
+        win.once("closed",()=>ipcMain.removeListener("goga:assistant-trace-ui",record));
+      }
       const notificationNavigation = new NotificationNavigation({
         center: notifications,
         runs: () => service.runCatalog(),
@@ -360,7 +376,9 @@ if (!app.requestSingleInstanceLock()) {
           }),
         },
       }):undefined;
+      const skillLibrary=new AssistantSkillLibrary(assistantHome);
       const assistant = await createDesktopAssistant({
+        skillLibrary,
         home: assistantHome, userData: app.getPath("userData"),
         appPath: app.getAppPath(), resourcesPath: process.resourcesPath,
         packaged: app.isPackaged, executable: process.execPath,
@@ -369,7 +387,7 @@ if (!app.requestSingleInstanceLock()) {
         diagnostics, demoAccess: resolveDemo,
       });
       const nativeOpenCode = openCodeRuntime ? mountDesktopOpenCode({
-        ipc: ipcMain, window: win, shellURL, legacy: assistant, home: assistantHome,
+        ipc: ipcMain, window: win, shellURL, legacy: assistant, home: assistantHome, skillLibrary,
         crypto: assistantCrypto, service, runtime: openCodeRuntime, account: chatGPT, diagnostics,
         demoAccess, providerCredential: (profile,signal) => assistant.openCodeEndpointCredential(profile,signal),
         ...(diagnostics && {diagnosticsWorkspace:path.join(await realpath(app.getPath("userData")),"diagnostics-workspace")}),
@@ -382,7 +400,11 @@ if (!app.requestSingleInstanceLock()) {
         chatGPT?.close();
       });
       registerIPC(ipcMain, {
-        assistant: nativeOpenCode?.assistant ?? assistant,
+        assistant: nativeOpenCode?.assistant ?? assistant, skillLibrary,
+        async pickSkillDirectory(){
+          const choice=await dialog.showOpenDialog(win,{title:t("assistant.skillChooseFolder"),properties:["openDirectory","dontAddToRecent"]});
+          return choice.canceled ? null : choice.filePaths[0] ?? null;
+        },
         privateClaudeRuntime,
         nativeClaudeAccount: nativeClaude,
         ...(diagnostics && {
@@ -543,6 +565,10 @@ if (!app.requestSingleInstanceLock()) {
           // runtime/projection is gone. The closed handler is a fallback only.
           if (openCodeRuntime?.type === "sdk") await nativeOpenCode?.dispose();
           await service.finalizeShutdown();
+          if(assistantTraceEnabled()){
+            traceAssistantEvent("app.shutdown");
+            await Promise.race([flushAssistantDebugTrace(),new Promise<void>(resolve=>setTimeout(resolve,250).unref())]);
+          }
           // Diagnostics never controls shutdown, even if encrypted storage is unavailable.
           await Promise.race([diagnostics?.flush().catch(()=>{}), new Promise<void>(resolve => setTimeout(resolve,250).unref())]);
           await demonstrations.close();

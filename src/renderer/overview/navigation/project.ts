@@ -76,6 +76,8 @@ function fallbackNotice(reason: string) {
       return msg("overview.navigationGradleHomeFallback");
     case "kotlin-model-unavailable":
       return msg("overview.navigationGradleFallback");
+    case "go-workspace-unavailable":
+      return msg("overview.navigationGoWorkspaceFallback");
     case "toolchain-unavailable":
       return msg("overview.navigationToolchainFallback");
     case "index-unavailable":
@@ -133,9 +135,8 @@ export function createProjectNavigation(
         },
       ];
   }
-  function request(view: EditorView) {
+  function request(view: EditorView, id = ++serial) {
     const s = session,
-      id = ++serial,
       snapshot = store.getSnapshot();
     const path = snapshot.active!,
       memory = snapshot.files[path]?.memory;
@@ -176,6 +177,46 @@ export function createProjectNavigation(
         (d, i) => d.path === now[i].path && d.version === now[i].version,
       )
     );
+  }
+  // A speculative hover may be superseded by a command, never the reverse:
+  // the host cancels its previous definition request on the same lease.
+  let foreground: number | undefined;
+  async function lookup(
+    view: EditorView,
+    offset: number,
+    hovering?: () => boolean,
+  ) {
+    if (hovering && foreground === serial) return;
+    const id = hovering ? serial : ++serial;
+    const attempt = request(view, id);
+    const { s, path } = attempt;
+    const valid = () => attempt.valid() && (!hovering || hovering());
+    if (!s || !valid()) return;
+    if (!hovering) foreground = id;
+    try {
+      const startup = await start(s);
+      if (!valid() || startup.kind === "stale") return;
+      if (startup.kind !== "ready") return { result: startup, path, valid };
+      const docs = documents();
+      if (!docs.some((d) => d.path === path)) return;
+      const line = view.state.doc.lineAt(offset);
+      let result: NavResult;
+      try {
+        result = await api.overviewDefinition(s.scope, s.lease, docs, path, {
+          line: line.number - 1,
+          character: offset - line.from,
+        });
+      } catch {
+        result = { kind: "unavailable", reason: "server-unavailable" };
+      }
+      const validResult = () => valid() && unchanged(docs);
+      if (!validResult() || result.kind === "stale") return;
+      if (result.kind === "unavailable" && result.reason !== "file-refused")
+        s.starting = undefined;
+      return { result, path, valid: validResult };
+    } finally {
+      if (!hovering && id === foreground) foreground = undefined;
+    }
   }
   function stop(s: Session) {
     if (s.launched) {
@@ -274,41 +315,38 @@ export function createProjectNavigation(
       );
       if (!ok && valid()) message(msg("overview.navigationCannotOpen"));
     },
+    async probe(view: EditorView, offset: number, hovering: () => boolean) {
+      const match = await lookup(view, offset, hovering);
+      if (!match?.valid()) return "missing";
+      const { result } = match;
+      if (result.kind === "unavailable" && result.reason !== "file-refused")
+        return "local";
+      return result.kind === "found" && result.targets.length
+        ? "found"
+        : "missing";
+    },
     async go(
       view: EditorView,
       offset: number,
       origin: NavigationOrigin,
       callbacks: Callbacks,
     ) {
-      const { s, path, valid } = request(view);
-      if (!s || !valid()) return;
-      const startup = await start(s);
-      if (!valid() || startup.kind === "stale") return;
-      if (startup.kind === "unavailable")
-        return callbacks.fallback(fallbackNotice(startup.reason));
-      if (startup.kind !== "ready") return;
-      const docs = documents();
-      if (!docs.some((d) => d.path === path)) return;
-      const line = view.state.doc.lineAt(offset);
-      let result: NavResult;
-      try {
-        result = await api.overviewDefinition(s.scope, s.lease, docs, path, {
-          line: line.number - 1,
-          character: offset - line.from,
-        });
-      } catch {
-        result = { kind: "unavailable", reason: "server-unavailable" };
-      }
-      const validResult = () => valid() && unchanged(docs);
-      if (!validResult() || result.kind === "stale") return;
+      const match = await lookup(view, offset);
+      if (!match || !match.valid()) return;
+      const { result, path, valid: validResult } = match;
       if (result.kind === "unavailable") {
         if (result.reason === "file-refused")
           return callbacks.message(msg("overview.navigationCannotOpen"));
-        s.starting = undefined;
         return callbacks.fallback(fallbackNotice(result.reason));
       }
       if (result.kind !== "found" || !result.targets.length)
-        return callbacks.message(msg("overview.navigationMissing"));
+        return callbacks.message(
+          msg(
+            result.kind === "missing" && result.reason === "outside-workspace"
+              ? "overview.navigationOutsideWorkspace"
+              : "overview.navigationMissing",
+          ),
+        );
       const follow = async (target: NavLocation) => {
         const ok = await store.revealNavigationFile(
           target.path,

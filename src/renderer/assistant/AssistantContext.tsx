@@ -1,3 +1,6 @@
+import { SkillCommandInput } from "./SkillCommandInput";
+import { isProcessCatalogKind } from "../../shared/assistant-process-catalogs";
+import { claudeFailureMessages } from "../../shared/claude-turn-failure";
 import { assistantGitContextSchema, isAssistantGitContext, type AssistantGitContextItem } from "../../shared/assistant-git-context";
 import {
   ConversationHistory,
@@ -68,6 +71,7 @@ import {
   explicitNativeContext,
   mergeNativeContext,
   nativeContextItemKey,
+  withProcessCatalogs,
   PIPELINE_PATH_KIND,
   scopeKey,
   type Evidence,
@@ -97,7 +101,7 @@ function helpAt(rows: HelpRows | undefined, count: number) {
   return hint && <PipelineAssistantHint hint={hint} />;
 }
 const retainedEvidence = (a: Evidence) =>
-  a.kind === "fragment" || a.kind === QUOTE_KIND;
+  a.kind === "fragment" || a.kind === QUOTE_KIND || isProcessCatalogKind(a.kind ?? "");
 const screenNames: Record<string, string> = {
   home: "Home",
   overview: "Project",
@@ -115,7 +119,7 @@ const screenNames: Record<string, string> = {
   commits: "Commits",
 };
 const screenLabel = (screen: string) =>
-  t(
+  screen === "processes" ? t("shell.processes") : t(
     screenNames[screen]
       ? (("assistant.route." + screen) as Parameters<typeof t>[0])
       : "assistant.screen",
@@ -136,12 +140,12 @@ type Panel = {
   publishOpenCodeFile?: PublishOpenCodeFile;
 };
 const Context = createContext<Panel | null>(null);
-// Only pipeline icons subscribe. Typing, countdown ticks and reply updates
+// Only contextual Help icons subscribe. Typing, countdown ticks and reply updates
 // cannot change this primitive key or rerender the project editors.
 const ActivePipelineHint = createContext<string | null>(null);
 const PipelineCatalogAttached = createContext(false);
 const pipelineHintKey = (owner: ScopeRef | null, hint: PipelineHint) =>
-  JSON.stringify([keyOf(owner), hint === "catalog" ? null : hint.filename]);
+  JSON.stringify([keyOf(owner), hint]);
 const detached: Panel = {
   isOpen: false,
   close: () => {},
@@ -458,9 +462,24 @@ function failure(err: unknown) {
 const nativeRequestReference = /^(?:req_[a-f0-9]{16,64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
 const verifiedFileSave = (tools?: AssistantMessage["toolActivity"]) =>
   tools?.some(tool => tool.name === "patch" && tool.state === "completed") === true;
-function NativeInterruptionNotice({ message, chatGPTAccount }: { message: AssistantMessage; chatGPTAccount: boolean }) {
+function NativeTurnOutcomeNotice({ message, agent, chatGPTAccount }: {
+  message: AssistantMessage; agent: "Claude Code" | "OpenCode"; chatGPTAccount: boolean;
+}) {
   const state = message.nativeInterruption;
-  if (!state) return null;
+  const outcome = message.assistantTurnOutcome ?? message.openCodeOutcome;
+  if (!state && !outcome) return null;
+  if (outcome?.execution === "succeeded") {
+    // A confirmed terminal reply is not a model or tool failure. Only the
+    // continuation state is in doubt; the answer and its receipts are final.
+    const stage = message.nativeIssue?.continuationStage;
+    return <p className="assistant-native-interruption" role="status">
+      {outcome.history === "saved" ? t("assistant.turnOutcome.saved")
+        : stage ? <>{t("assistant.turnOutcome.finished", {agent})} {t(`assistant.continuationStage.${stage}`)}</>
+        : t("assistant.turnOutcome.succeeded", {agent})}
+      {outcome.history === "notSaved" && message.nativeIssue?.kind === "toolUnconfirmed" &&
+        <span className="assistant-native-error-meta">{t("assistant.nativeIssue.toolUnconfirmed")}</span>}
+    </p>;
+  }
   const stopped = state === "stopped";
   const issue = message.nativeIssue;
   const specific = !stopped && issue && NATIVE_ASSISTANT_ISSUE_KINDS.includes(issue.kind) ? issue : undefined;
@@ -471,16 +490,32 @@ function NativeInterruptionNotice({ message, chatGPTAccount }: { message: Assist
       specific.status <= 599 && t("assistant.nativeIssue.http", { status: specific.status }),
     typeof specific.round === "number" && Number.isSafeInteger(specific.round) && specific.round > 0 &&
       t("assistant.nativeIssue.round", { round: specific.round }),
+    specific.kind === "streamConnectionLost" && typeof specific.attempts === "number" &&
+      Number.isSafeInteger(specific.attempts) && specific.attempts > 0 &&
+      t("assistant.nativeIssue.attempts", { count: specific.attempts }),
+    specific.kind === "streamConnectionLost" && typeof specific.streamForwarded === "boolean" &&
+      t(specific.streamForwarded ? "assistant.nativeIssue.responseForwarded" : "assistant.nativeIssue.responseNotForwarded"),
     typeof specific.requestId === "string" && nativeRequestReference.test(specific.requestId) &&
       t("assistant.nativeIssue.reference", { id: specific.requestId }),
   ].filter(Boolean).join(" · ") : "";
+  const claudeReason = message.assistantTurnOutcome && message.claudeFailure
+    ? t(claudeFailureMessages[message.claudeFailure]) : undefined;
+  const reason = specific && !(outcome && specific.kind === "worker")
+    ? t(specific.kind === "authorization" && chatGPTAccount
+      ? "assistant.nativeIssue.chatGPTAuthorization" : `assistant.nativeIssue.${specific.kind}`)
+    : undefined;
   return (
     <p className={stopped ? "assistant-native-interruption" : "assistant-native-interruption assistant-native-error"}
       role={stopped ? "status" : "alert"}>
-      {specific
-        ? <>{t(specific.kind === "authorization" && chatGPTAccount
-            ? "assistant.nativeIssue.chatGPTAuthorization" : `assistant.nativeIssue.${specific.kind}`)}{" "}{t("assistant.nativeIssue.noReplay")}</>
-        : t(`assistant.nativeInterruption.${state}`)}
+      {!stopped && outcome ? <>
+        {t(`assistant.turnOutcome.${outcome.execution}`, {agent})}{" "}
+        {claudeReason ?? <>{reason && <>{reason}{" "}</>}{t("assistant.nativeIssue.noReplay")}</>}
+      </> : reason
+        ? <>{reason}{" "}{t("assistant.nativeIssue.noReplay")}</>
+        : state && t(`assistant.nativeInterruption.${state}`)}
+      {!stopped && outcome?.history === "notSaved" &&
+        specific?.kind !== "checkpoint" &&
+        <span className="assistant-native-error-meta">{t("assistant.turnOutcome.notSaved")}</span>}
       {details && <span className="assistant-native-error-meta">{details}</span>}
       {verifiedFileSave(message.toolActivity) &&
         <span className="assistant-native-error-meta">{t("assistant.fileSavedBeforeInterruption")}</span>}
@@ -549,9 +584,10 @@ export function AssistantProvider({
   const transcript = useRef<HTMLElement>(null);
   const followTranscript = useRef(true);
   const [open, setOpen] = useState(false),
-    [connections, setConnections] = useState<AssistantConnection[]>([]),
+    [connectionList, setConnections] = useState<AssistantConnection[] | null>(null),
     [connection, setConnection] = useState(""),
     [savedAccessBlocked, setSavedAccessBlocked] = useState(false);
+  const connections = connectionList ?? [];
   const [chat, setChat] = useState<AssistantChat | null>(null),
     [composer, paintComposer] = useState<Composer>(empty),
     [bound, setBound] = useState<BoundSource | null>(null);
@@ -570,8 +606,8 @@ export function AssistantProvider({
   function offerHelp(hint: PipelineHint) {
     setHelpView(previous => {
       const current = previous.tail;
-      if (current === hint || (current && current !== "catalog" &&
-          hint !== "catalog" && current.filename === hint.filename)) return previous;
+      if (current === hint || (typeof current === "object" && typeof hint === "object" &&
+          current.filename === hint.filename)) return previous;
       return { ...previous, tail: hint };
     });
   }
@@ -713,8 +749,13 @@ export function AssistantProvider({
       try {
         // A click just after Send can beat host registration. A false response
         // is retried by the ordinary permission poll, with the same turn token.
-        if (currentFlight(key, flight) && flight.liveAutoRequest === request)
+        if (currentFlight(key, flight) && flight.liveAutoRequest === request) {
           request.applied = await api.setLiveAuto!(view.handle, view.generation, token, request.enabled);
+          // A queued clarification may have been waiting for this exact
+          // acknowledgement. The native turn need not emit another event.
+          if (request.applied && mounted.current && currentFlight(key, flight) && flight.liveAutoRequest === request)
+            refreshQueue(version => version + 1);
+        }
       } catch {
         if (currentFlight(key, flight) && flight.liveAutoRequest === request)
           setError(t("assistant.modeLiveAutoUnavailable"));
@@ -1067,12 +1108,20 @@ export function AssistantProvider({
           if (pre) {
             pending.current = null;
             try {
-              const add = pre.data.attachments,
-                merged = old
+              const add = pre.data.attachments;
+              // A folder removed before the first connection must not be
+              // reintroduced by an older draft or by its native locator.
+              const keepFolder = ({kind}: {kind?: string}) => !pre.source?.source.processCatalogs ||
+                !isProcessCatalogKind(kind ?? "") || add.some(item => item.kind === kind);
+              const merged = old
                   ? {
                       ...pre.data,
                       question: pre.data.question || old.question,
-                      attachments: [
+                      attachments: pre.source?.source.processCatalogs ? withProcessCatalogs([
+                        ...old.attachments,
+                        ...add.filter(item => !old.attachments.some(previous => previous.kind === item.kind &&
+                          previous.title === item.title && previous.text === item.text)),
+                      ]).filter(keepFolder) : [
                         ...old.attachments.filter(
                           (x) =>
                             x.kind === QUOTE_KIND &&
@@ -1098,7 +1147,7 @@ export function AssistantProvider({
                   throw Error(t("assistantErrors.unavailable"));
                 const available = stock ? pre.contextItems : pre.contextItems.filter(isAssistantGitContext);
                 updateContextItems(mergeNativeContext((saved?.contextItems ?? []).filter(item => stock || isAssistantGitContext(item)),
-                  checkNativeContextLocators(available)));
+                  checkNativeContextLocators(available)).filter(keepFolder));
               }
               bind(pre.source);
               if (pre.source?.pipelineHint) offerHelp(pre.source.pipelineHint);
@@ -1199,6 +1248,8 @@ export function AssistantProvider({
       let attachments: Evidence[];
       if (stock) {
         attachments = [];
+      } else if (source.processCatalogs) {
+        attachments = withProcessCatalogs(old.attachments);
       } else if (source.gitContext) {
         attachments = old.attachments.filter(item => item.kind !== "retrieved");
       } else if (isBatch) {
@@ -1417,7 +1468,12 @@ export function AssistantProvider({
   }, []);
   // During a turn, only the latest requested hint waits here, not in the
   // send queue. A deliberately paused queue does not block Help forever.
-  const pipelineHint = !turnPending ? helpView.tail : undefined;
+  // Without a connection there is no host conversation to open. The selected
+  // source still belongs to this local composer and can explain itself.
+  const localHint = connectionList?.length === 0 && !chat ? bound?.pipelineHint : undefined;
+  const pipelineHint = !turnPending ? helpView.tail ?? localHint : undefined;
+  const visibleAttachments = chat ? composer.attachments : localHint === "processes"
+    ? composer.attachments.filter(a => isProcessCatalogKind(a.kind ?? "")) : [];
   const canResetConversation = !!chat && !resolvingInteraction &&
     (!chat.interaction || (!!api?.resolveInteraction && chat.interaction.status !== "executing")) &&
     (chat.messages.length > 0 || !!candidate || !!chat.interaction);
@@ -1804,6 +1860,7 @@ export function AssistantProvider({
   const canTalk = canCompose && !sending && !interaction;
   const isNativeOutcome = (message?: AssistantMessage) =>
     nativeOpenCode && message?.role === "assistant" &&
+    (message.assistantTurnOutcome ?? message.openCodeOutcome)?.execution !== "succeeded" &&
     !!(message.nativeFailure || message.nativeInterruption);
   const nativeDraftFor = (assistantIndex: number) => {
     if (!canTalk || !chat || chat.recovery || chat.interaction || composer.question ||
@@ -2504,18 +2561,19 @@ export function AssistantProvider({
         !currentFlight(queueKey, flight) || (visibleQuestion && "question" in visibleQuestion))
       return;
     const outbound = outboundPrompt(next.payload, chat, route, queueKey, modes);
-    // A typed proposal belongs to its own editor callback and future plan.
-    // Likewise a changed mode is for the next turn, not a hidden live grant.
-    const { operationMode, autonomous, ...prompt } = outbound;
+    // Steering adds the user's text and captured evidence to the running
+    // turn. An editor that supplied a badge may also support applying a
+    // future draft: that callback/binding belongs only to an independent
+    // send, not to the message delivered through the native inbox.
+    const { operationMode, autonomous, draftRef, ...prompt } = outbound;
     const liveMode = flight.liveAutoRequest?.applied
       ? flight.liveAutoRequest.enabled ? "auto" : undefined
       : flight.modes.operationMode;
-    const boundProposal = next.payload.source?.source.applyDraft &&
-      (outbound.draftRef || assistantCatalogDocumentKind(outbound.intent));
-    if (outbound.draftRef?.mode === "profile-add" || boundProposal ||
-        operationMode !== liveMode || Boolean(autonomous) !== Boolean(flight.modes.autonomous))
+    if (operationMode !== liveMode || Boolean(autonomous) !== Boolean(flight.modes.autonomous))
       return;
-    void steerActive(next, chat, flight, prompt);
+    // On OpenCode's selected-file route this is an existing saved-file
+    // locator; its host validates it and sends only the path to the model.
+    void steerActive(next, chat, flight, nativeExa(chat) && draftRef ? { ...prompt, draftRef } : prompt);
   }, [api, open, chat, sending, working, confirmClear, queueKey, queue, queueRevision, route, modes, sendQueue,
     visibleQuestion]);
   function stop() {
@@ -2968,7 +3026,12 @@ export function AssistantProvider({
                   unassigned.current.delete(ownerId);
                   setRestoreLocal(false);
                   bind(draft.source);
-                  update(draft.data);
+                  if (chat.nativeStockExecution && draft.source?.source.processCatalogs) {
+                    const folders = draft.data.attachments.flatMap(({kind}) =>
+                      kind && isProcessCatalogKind(kind) ? [{kind}] : []);
+                    updateContextItems(mergeNativeContext(contextRef.current, folders));
+                    update({...draft.data, attachments: draft.data.attachments.filter(a => !isProcessCatalogKind(a.kind ?? ""))});
+                  } else update(draft.data);
                 }}
               >
                 {t("assistant.restore")}
@@ -3096,7 +3159,7 @@ export function AssistantProvider({
                         )}
                         {turnStatusLabel && !m.proposal && !m.profilePatch && <TurnStatus label={turnStatusLabel} />}
                       </>
-                    ) : m.role === "assistant" && m.claudeFailure ? (
+                    ) : m.role === "assistant" && m.claudeFailure && !m.assistantTurnOutcome ? (
                       <p className="assistant-native-error" role="alert">{m.text}</p>
                     ) : !(nativeOpenCode && m.nativeFailure) && <AssistantMarkdown text={continuationError && readyInteraction?.kind === "question" &&
                       readyInteraction.messageIndex === i && m.role === "assistant"
@@ -3108,10 +3171,10 @@ export function AssistantProvider({
                         {m.text || t(`assistant.nativeFailure.${m.nativeFailure}`)}
                       </p>
                     )}
-                    {nativeOpenCode && m.role === "assistant" && m.nativeInterruption && (
-                      <NativeInterruptionNotice message={m} chatGPTAccount={selectedConnection?.auth === "chatgpt"} />
+                    {m.role === "assistant" && (m.assistantTurnOutcome || m.nativeInterruption || m.openCodeOutcome) && (
+                      <NativeTurnOutcomeNotice message={m} agent={selectedConnection?.agent === "claude" ? "Claude Code" : "OpenCode"} chatGPTAccount={selectedConnection?.auth === "chatgpt"} />
                     )}
-                    <ToolActivity activity={m.toolActivity} receipts={m.receipts} backgroundTasks={backgroundTasks} onStopBackground={stopBackground} />
+                    <ToolActivity debug={window.goga?.reportAssistantTraceObservation ? {chatId:chat.handle,generation:chat.generation,messageIndex:i,report:window.goga.reportAssistantTraceObservation} : undefined} activity={m.toolActivity} receipts={m.receipts} backgroundTasks={backgroundTasks} onStopBackground={stopBackground} />
                     {nativeDraftFor(i) && (
                       <div className="assistant-recovery">
                         <button type="button"
@@ -3505,10 +3568,10 @@ export function AssistantProvider({
                   })}
                 </div>
               )}
-              {chat && !nativeOpenCode && composer.attachments.length > 0 && (
+              {!nativeOpenCode && visibleAttachments.length > 0 && (
                 <div className="assistant-attachments">
                   <div className="assistant-context-badges">
-                    {composer.attachments.map((a, i) => (
+                    {visibleAttachments.map(a => (
                       <AssistantContextBadge key={JSON.stringify([a.kind, a.title, a.text])}
                         item={{ kind: "composer-attachment", attachment: a }}
                         onRemove={() => {
@@ -3516,14 +3579,16 @@ export function AssistantProvider({
                             bind(null);
                             setResult(null);
                           }
-                          update({
-                            ...composer,
-                            attachments: composer.attachments.filter((_, j) => i !== j),
-                          });
+                          const next = {...composer, attachments: composer.attachments.filter(item => item !== a)};
+                          if (!chat && pending.current?.key === ownerId) {
+                            pending.current.data = next;
+                            pending.current.contextItems = pending.current.contextItems?.filter(item => item.kind !== a.kind);
+                          }
+                          update(next);
                         }} />
                     ))}
                   </div>
-                  {composer.attachments.some((a) => a.kind === "fragment") && (
+                  {visibleAttachments.some(a => a.kind === "fragment") && (
                     <button
                       onClick={() =>
                         update({
@@ -3558,11 +3623,11 @@ export function AssistantProvider({
               )}
             </div>
             <div className="assistant-writing">
-              <textarea
-                ref={input}
-                rows={3}
+              <SkillCommandInput
+                inputRef={input}
+                commands={chat?.skillCommands}
+                chatKey={chat ? localViewKey(chat) : undefined}
                 disabled={working && !resetting.current.has(queueKey)}
-                aria-label={t("assistant.question")}
                 value={composer.question}
                 placeholder={
                   nativeOpenCode ? t("assistant.nativeExaQuestion") :
@@ -3570,7 +3635,7 @@ export function AssistantProvider({
                   bound?.source.suggestion ??
                   t("assistant.hint", { screen: place })
                 }
-                onChange={(e) => editQuestion(e.target.value)}
+                onEdit={editQuestion}
                 onKeyDown={(e) => {
                   const action = assistantComposerKey(e);
                   if (action === "suggest" && !nativeOpenCode && !composer.question && bound?.source.suggestion) {

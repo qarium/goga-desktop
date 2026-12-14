@@ -158,6 +158,7 @@ export function createOverviewStore(
   let mutations = 0;
   let refresh: Promise<void> | null = null;
   const listeners = new Set<() => void>();
+  const treeRemovalListeners = new Set<(roots: ReadonlySet<string>) => void>();
   const files = new Map<string, FileRuntime>();
   const directories = new Map<string, Promise<boolean>>();
   const inScope = (requestEpoch: number) => !disposed && epoch === requestEpoch;
@@ -262,41 +263,67 @@ export function createOverviewStore(
       updateFile(path, runtime, { busy: runtime.pending > 0 });
     });
   }
+  // The file tree tracks paths, not stable filesystem IDs. A complete parent
+  // listing is authoritative for its immediate children, never for open drafts.
+  function forgetDirectoryBranches(roots: Set<string>) {
+    const affected = (p: string) => {
+      for (let current = p; current; current = parentPath(current))
+        if (roots.has(current)) return true;
+      return false;
+    };
+    const keep = <T>(entries: Record<string, T>): Record<string, T> =>
+      Object.fromEntries(Object.entries(entries).filter(([p]) => !affected(p)));
+    for (const p of directories.keys()) if (affected(p)) directories.delete(p);
+    for (const listener of treeRemovalListeners) listener(roots);
+    return {
+      directories: keep(state.directories), directoryBusy: keep(state.directoryBusy),
+      directoryErrors: keep(state.directoryErrors), directoryFailures: keep(state.directoryFailures),
+    };
+  }
   function loadDirectory(path: string): Promise<boolean> {
     if (disposed) return Promise.resolve(false);
     const existing = directories.get(path);
     if (existing) return existing;
     const requestEpoch = epoch;
     const requestReadEpoch = readEpoch, issuedOwner = owner;
+    let request: Promise<boolean>;
+    const stillCurrent = () => inReadScope(requestEpoch, requestReadEpoch) && directories.get(path) === request;
     publish({ directoryBusy: { ...state.directoryBusy, [path]: true } });
-    const request = (async () => {
+    request = (async () => {
       try {
-        const directory = await api.listOverviewDirectory(issuedOwner, path);
-        if (!inReadScope(requestEpoch, requestReadEpoch)) return false;
-        const errors = { ...state.directoryErrors };
-        const failures = { ...state.directoryFailures };
+        const directory = await (async () => api.listOverviewDirectory(issuedOwner, path))();
+        if (!stillCurrent()) return inReadScope(requestEpoch, requestReadEpoch);
+        if (directory.missing && path) {
+          publish(forgetDirectoryBranches(new Set([path])));
+          // A parent listing already in flight may predate the move.
+          const parent = parentPath(path);
+          const pending = directories.get(parent);
+          if (pending) await pending;
+          return inReadScope(requestEpoch, requestReadEpoch) && loadDirectory(parent);
+        }
+        const old = state.directories[path];
+        const nextKinds = new Map(directory.entries.map(e => [e.path, e.kind]));
+        const removed = new Set(old?.entries.filter(e => e.kind === "directory" &&
+          (nextKinds.has(e.path) ? nextKinds.get(e.path) !== "directory" : !directory.truncated)).map(e => e.path));
+        const tree = removed.size ? forgetDirectoryBranches(removed) : state;
+        const errors = { ...tree.directoryErrors };
+        const failures = { ...tree.directoryFailures };
         delete errors[path];
         delete failures[path];
         publish({
-          directories: sameRead(state.directories[path], directory)
-            ? state.directories
-            : { ...state.directories, [path]: directory },
-          directoryErrors: errors,
-          directoryFailures: failures,
+          directories: sameRead(old, directory) ? tree.directories : { ...tree.directories, [path]: directory },
+          directoryBusy: tree.directoryBusy, directoryErrors: errors, directoryFailures: failures,
         });
         return true;
       } catch (error) {
-        if (inReadScope(requestEpoch, requestReadEpoch))
-          publish({
-            directoryErrors: {
-              ...state.directoryErrors,
-              [path]: preparationErrorMessage(error),
-            },
-            directoryFailures: { ...state.directoryFailures, [path]: fileFailure(issuedOwner, "file.read", path || ".", error) },
-          });
+        if (!stillCurrent()) return inReadScope(requestEpoch, requestReadEpoch);
+        publish({
+          directoryErrors: { ...state.directoryErrors, [path]: preparationErrorMessage(error) },
+          directoryFailures: { ...state.directoryFailures, [path]: fileFailure(issuedOwner, "file.read", path || ".", error) },
+        });
         return false;
       } finally {
-        if (inReadScope(requestEpoch, requestReadEpoch)) {
+        if (stillCurrent()) {
           directories.delete(path);
           publish({ directoryBusy: { ...state.directoryBusy, [path]: false } });
         }
@@ -426,7 +453,7 @@ export function createOverviewStore(
     // Keep bulk refresh below the shared transport's physical-read ceiling.
     // A large expanded tree must not turn healthy folders into failed reads.
     const io = [
-      ...paths.map((path) => () => loadDirectory(path)),
+      ...paths.map((path) => () => Object.hasOwn(state.directoryBusy, path) ? loadDirectory(path) : Promise.resolve(true)),
       ...opened.map(
         (path) => () =>
           readFile(path, false, true).then((result) => result === "refreshed"),
@@ -567,6 +594,10 @@ export function createOverviewStore(
       return () => {
         listeners.delete(listener);
       };
+    },
+    onDirectoriesRemoved(listener: (roots: ReadonlySet<string>) => void) {
+      if (!disposed) treeRemovalListeners.add(listener);
+      return () => { treeRemovalListeners.delete(listener); };
     },
     loadDirectory,
     /** Complete replacement set for this owner at query time, including hidden drafts. */
@@ -1014,6 +1045,7 @@ export function createOverviewStore(
       disposed = true;
       contractRequest++;
       listeners.clear();
+      treeRemovalListeners.clear();
       files.clear();
     },
   };

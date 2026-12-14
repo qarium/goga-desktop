@@ -33,6 +33,9 @@ export type OpenCodeProjectShell = Readonly<{
 
 export interface OpenCodeRuntimeInput {
   model: string;
+  /** Host-owned connection preference, snapshotted per turn, never a permission or session ID. */
+  systemPrompt?: string;
+  externalSkills?: readonly import("./skill-library").ExternalChatSkill[];
   /** Omitted for ChatGPT/Responses. Endpoint and auth remain exclusively in Main. */
   provider?: Readonly<{kind:"qwen"|"opencode"|"codex";endpoint:string;custom?:boolean}>;
   /** Effective provider catalogue window, qualified in Main for this exact

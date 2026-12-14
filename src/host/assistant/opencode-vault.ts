@@ -21,7 +21,7 @@ import {
   TerminalPrivateFile,
 } from "../terminal-private-file";
 import type { TerminalPresetCrypto } from "../terminal-preset-store";
-import { nativeOpenCodeIssueSchema } from "./opencode-issue";
+import { nativeOpenCodeIssueSchema, openCodeOutcomeSchema } from "./opencode-issue";
 import type {
   OpenCodeFlight,
   OpenCodeInterruptedMessage,
@@ -30,6 +30,7 @@ import type {
 import { isAssistantWorkspacePath, safeWorkspaceToolArgument } from "./workspace-reader";
 import { hasKnownAssistantCredential, scrub } from "./redaction";
 import { openCodeWaitingQuestionSchema, recordStockAnswer } from "./opencode-stock-question";
+import { openCodeCheckpointBytes } from "./opencode-snapshot";
 
 const chatBytes = 1024 * 1024;
 const maxTextBytes = 120_000;
@@ -40,16 +41,20 @@ const evidenceBytes = 192 * 1024;
 // A durable user intent must leave room for bounded execution evidence plus
 // an interruption marker. Do not start a tool turn that cannot be settled.
 const userIntentBytes = chatBytes - evidenceBytes - 4096;
-export const maxNativeProfileBytes = 6 * 1024 * 1024;
+export const maxNativeProfileBytes = openCodeCheckpointBytes;
 const base64Size = (bytes: number) => Math.ceil(bytes / 3) * 4;
 const payloadBytes =
-  chatBytes + resetExtraBytes + evidenceBytes +
+  chatBytes + resetExtraBytes + evidenceBytes + 6 * maxTextBytes +
   2 * base64Size(maxNativeProfileBytes) + 4096;
+// Match outer's ciphertext bound and JSON overhead (including escaping the
+// protected key). Do not apply the smaller settings-file limit to checkpoints.
+const sealedRecordBytes = base64Size(payloadBytes) + 6 * 16_384 + 1024;
 const storageKeyPattern = /^[0-9a-f]{64}$/;
 const identifier = z.string().regex(/^[A-Za-z0-9_.:-]{1,256}$/);
 const phaseKey = z.string().uuid();
 const diagnosticRef = z.uuidv4();
 const text = z.string().refine((value) => Buffer.byteLength(value) <= maxTextBytes);
+const executionReceipt=z.strictObject({execution:z.enum(["succeeded","failed","interrupted"]),text});
 const desktopError = z.strictObject({
   kind: z.literal("desktop-error"),
   title: z.string().min(1).max(512),
@@ -142,6 +147,7 @@ const terminalOutput = z.union([
   }),
 ]);
 export const openCodeNativeContextSchema = z.array(z.union([
+  z.strictObject({ kind: z.literal("workflow-catalog") }), z.strictObject({ kind: z.literal("profile-catalog") }),
   openCodeNativeSourceSchema, workspaceFile, fragment, terminalOutput, protectedAssistantGitContext,
 ])).min(1).max(16).refine(items => {
   const seen = new Set<string>();
@@ -149,7 +155,7 @@ export const openCodeNativeContextSchema = z.array(z.union([
   for (const item of items) {
     const id = item.kind === "fragment" ? JSON.stringify([item.kind, item.title, item.text])
       : isAssistantGitContext(item) ? "git-changes"
-      : item.kind === "pipeline-catalog" || item.kind === "terminal-output"
+      : !("path" in item)
         ? item.kind : JSON.stringify(["file", item.path.normalize("NFC")]);
     if (seen.has(id)) return false;
     seen.add(id);
@@ -179,6 +185,7 @@ const assistantText = z
       .enum(["refresh", "account", "startup", "notSent"])
       .optional(),
     nativeIssue: nativeOpenCodeIssueSchema.optional(),
+    openCodeOutcome: openCodeOutcomeSchema.optional(),
     toolActivity: toolEvidence.optional(),
     questionExchanges: z.array(z.strictObject({
       context:z.string().max(16_384),prompt:z.string().min(1).max(600),answer:z.string().max(1500).optional(),
@@ -187,6 +194,9 @@ const assistantText = z
   .refine(
     (message) =>
       ((!message.nativeInterruption && !message.nativeFailure) || message.role === "assistant") &&
+      (!message.openCodeOutcome || (message.role==="assistant" && !message.nativeFailure &&
+        !message.questionExchanges && (message.openCodeOutcome.history==="saved" ? !message.nativeInterruption :
+          message.nativeInterruption==="disconnected" || message.nativeInterruption==="interrupted"))) &&
       (!message.nativeIssue || (message.role === "assistant" &&
         message.nativeInterruption === "disconnected" && !message.nativeFailure)) &&
       ((!message.attachments && !message.sentContext && !message.followUps) || message.role === "user") &&
@@ -285,6 +295,7 @@ const record = z
     chat: view.optional(),
     phase: phaseKey.optional(),
     evidence: toolEvidence.optional(),
+    execution: executionReceipt.optional(),
     profile: nativeProfile.optional(),
     diagnosticProfile: nativeProfile.optional(),
     forgotten: identifier.optional(),
@@ -616,12 +627,18 @@ function advance(
     }
   }
   if (prior.interrupted && !next.interrupted) {
+    const ending=next.messages.at(-1);
     if (
       !state.phase ||
       next.prepared ||
       !appends(prior, next, "assistant") ||
       next.messages.at(-1)?.nativeInterruption ||
-      next.messages.at(-1)?.nativeFailure
+      next.messages.at(-1)?.nativeFailure ||
+      // A committed DB and the SDK's execution receipt are independent
+      // facts. Neither can turn a failed execution into a completed reply.
+      (state.execution || ending?.openCodeOutcome) &&
+        (state.execution?.execution!=="succeeded" || ending?.openCodeOutcome?.history!=="saved" ||
+          ending.text!==state.execution.text || !!next.waitingQuestion)
     )
       throw changed();
     const parked = next.waitingQuestion;
@@ -630,7 +647,16 @@ function advance(
         prior.waitingQuestion?.effects.some(effect=>!parked.effects.includes(effect)) ||
         (prior.waitingQuestion?.plan && !parked.plan))) throw changed();
     if (state.phase !== staged?.phase || staged.sessionId !== next.sessionId) throw changed();
-    return { chat: next, profile: committed(staged) };
+    // Tool receipts may catch up while the native image is being captured.
+    // Keep the strongest observation per call, including absent/unknown
+    // projections. Conflicting terminal receipts still fail closed.
+    const tools = mergeEvidence(state.evidence, ending?.toolActivity);
+    if (!parked && tools.some(row => row.state === "unknown") && state.execution?.execution !== "succeeded")
+      throw changed();
+    const chat = same(tools, ending?.toolActivity ?? []) ? next : parseView({
+      ...next, messages: [...next.messages.slice(0,-1), {...ending, toolActivity:tools}],
+    });
+    return { chat, profile: committed(staged) };
   }
   if (!same(prior.waitingQuestion,next.waitingQuestion)) {
     const q = prior.waitingQuestion;
@@ -749,6 +775,7 @@ export function createOpenCodeVault(
         home,
         `assistant-opencode-vault-${key}`,
         messages,
+        sealedRecordBytes,
       );
       files.set(key, file);
     }
@@ -812,11 +839,13 @@ export function createOpenCodeVault(
       if (next.diagnosticLane || next.prepared?.diagnosticRef || next.waitingQuestion?.diagnosticRef)
         throw invalid();
       let used: Staged | undefined;
-      await use(key, (state) => {
+      const merged = await use(key, (state) => {
         used = !next.interrupted ? stagedProfiles.get(key) : undefined;
-        return { value: undefined, next: advance(state, next, used) };
+        const advanced = advance(state, next, used);
+        return { value: advanced.chat !== next ? advanced.chat : undefined, next: advanced };
       });
       forgetStage(key, used);
+      return merged;
     },
     async resetHistory(key, generation, undo) {
       let used: Staged | undefined;
@@ -855,6 +884,14 @@ export function createOpenCodeVault(
         };
       });
     },
+    async recordExecutionEvidence(key,flight,receipt) {
+      const measured=executionReceipt.parse(receipt);
+      await use(key,state=>{
+        assertFlight(state,flight);
+        if(state.forgotten || !state.phase || (state.execution && !same(state.execution,measured))) throw changed();
+        return {value:undefined,...(!state.execution && {next:{...state,execution:measured}})};
+      });
+    },
     async recoverInterrupted(key, flight, message: OpenCodeInterruptedMessage) {
       const marker = assistantText.parse(message);
       if (!marker.nativeInterruption || marker.role !== "assistant")
@@ -879,15 +916,27 @@ export function createOpenCodeVault(
           (!prior.waitingQuestion?.claimed && prior.messages.at(-1)?.role !== "user")
         )
           throw changed();
-        const { toolActivity, ...plain } = marker;
+        const { toolActivity, openCodeOutcome:liveOutcome, ...plain } = marker;
         const tools = mergeEvidence(state.evidence, toolActivity);
         const committed =
           state.profile?.state === "committed" ? state.profile : undefined;
         if (committed && committed.sessionId !== flight.sessionId)
           throw changed();
         const { sessionId: _, waitingQuestion: _question, ...old } = prior;
+        const receipt=state.execution;
+        if(liveOutcome?.history==="saved" ||
+            (receipt && liveOutcome?.execution && liveOutcome.execution!=="unconfirmed" &&
+              liveOutcome.execution!==receipt.execution)) throw changed();
+        const declined=plain.nativeIssue?.kind==="approvalDeclined" || plain.nativeIssue?.kind==="refused" ||
+          plain.nativeIssue?.kind==="agentCancelled";
+        const stoppedBeforeReceipt=plain.nativeInterruption==="stopped" && !receipt;
+        const openCodeOutcome=stoppedBeforeReceipt || declined ? undefined :
+          receipt ? {execution:receipt.execution,history:"notSaved" as const} : liveOutcome;
         const ending = {
           ...plain,
+          ...(plain.nativeInterruption==="stopped" && receipt && {nativeInterruption:"interrupted" as const}),
+          ...(openCodeOutcome && {openCodeOutcome}),
+          ...(receipt && {text:receipt.text}),
           ...(tools.length && { toolActivity: tools }),
         };
         const candidate = {

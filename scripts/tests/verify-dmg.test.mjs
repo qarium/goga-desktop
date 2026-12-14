@@ -5,6 +5,7 @@ import {
   validateMetadata,
   verifyInstalledOpenCodeSkills,
   verifyPackagedNavigation,
+  verifyMountedProcesses,
   withMountedDmg,
 } from "../verify-dmg.mjs";
 import { createHash } from "node:crypto";
@@ -359,12 +360,31 @@ test("mounted verification reserves time for all serial route contracts without 
       return {};
     }
   });
-  assert.equal(dmgWorkBudgetMs({ui:true,directOpenCode:false}), 400_000);
+  assert.equal(dmgWorkBudgetMs({ui:true,directOpenCode:false}), 580_000);
   await verifyMountedOpenCodeProviders("/fixture/Goga Desktop.app","/fixture",{},budget.run);
   assert.deepEqual(invocations,openCodeRoutes.map(id => [id,180_000]));
-  assert.ok(budget.check() >= 400_000, "separate allowance for signature, SDK, UI and navigation");
+  assert.ok(budget.check() >= 580_000, "separate allowance for signature, SDK, UI, Processes and navigation");
   await budget.run("next",["ui"]);
   assert.equal(invocations.at(-1)[1],90_000, "ordinary commands retain their limit");
   now = dmgWorkBudgetMs({ui:true,directOpenCode:true});
   await assert.rejects(budget.run("overdue",["navigation"]), /deadline/i);
+});
+
+test("mounted Processes qualification uses the shipped runtime and signed UI, never a staged build or real profile", async () => {
+  const app = "/private/tmp/mounted DMG/Goga Desktop.app", root = "/private/tmp/disposable-profile";
+  const calls = [];
+  const receipt = {ok:true, sourcesRewrittenBySwitch:0, yamlEditors:3};
+  assert.deepEqual(await verifyMountedProcesses(app, root, async (node,args,options) => {
+    assert.equal(node, process.execPath);
+    assert.equal(options.cwd, root);
+    assert.equal(options.env.HOME, join(root,"home"));
+    assert.equal(options.env.TMPDIR, root);
+    calls.push(args);
+    return {stdout:JSON.stringify(receipt)};
+  }), receipt);
+  assert.match(calls[0][0], /processes\/qualify\.mjs$/);
+  assert.equal(calls[0][1], join(app, "Contents/Resources/processes-runtime"));
+  assert.match(calls[1][0], /processes\/packaged\.mjs$/);
+  assert.equal(calls[1][1], app);
+  await assert.rejects(verifyMountedProcesses(app,root,async () => ({stdout:'{"ok":false}'})),/real UI transaction/);
 });

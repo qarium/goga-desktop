@@ -125,7 +125,9 @@ export function CommitHelp(
     <AssistantIcon
       owner={props.owner}
       intent="changes.commit-message"
-      label={t("assistantErrors.commit")}
+      label={t(!props.blocked && props.snapshot?.files.length && !props.commit.paths.length
+        ? "assistantErrors.checkFilesForCommitHelp"
+        : "assistantErrors.commit")}
       disabled={disabled}
       prepare={async () => {
         const { snapshot, owner, commit } = props;

@@ -1,0 +1,104 @@
+.terminal-dock-frame {
+  --terminal-dock-inset: 12px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.terminal-dock-frame[hidden], .terminal-dock-body[hidden] { display: none; }
+.terminal-dock-frame[data-mode="section"] { flex: 1 1 0; }
+.terminal-dock-frame[data-mode="pinned"] {
+  flex: 0 1 var(--terminal-dock-size);
+  container: terminal-dock / inline-size;
+  background: #0b101b;
+  overflow: hidden;
+}
+.terminal-dock-frame[data-collapsed="true"] { flex: 0 0 auto; border-top: 1px solid var(--line); }
+.terminal-dock-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+
+.terminal-dock-actions, .terminal-workspace-toolbar {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.terminal-dock-actions { flex: none; gap: 1px; }
+.terminal-workspace-toolbar { flex: none; gap: 6px; }
+.terminal-workspace-toolbar > .terminal-dock-actions { margin-inline-start: auto; }
+.terminal-workspace-toolbar > .terminal-tabs-row { flex: 1 1 0; }
+.terminal-section-pin[aria-pressed="true"] {
+  color: var(--teal);
+  background: color-mix(in srgb, var(--teal) 12%, transparent);
+}
+
+/* Only the dock uses a compact session strip. The full Terminal page uses the
+   regular workspace tabs even when a dock is pinned in another section. */
+.terminal-dock-frame[data-mode="pinned"] .terminal-workspace.project-content {
+  max-width: none;
+  padding: 0 var(--terminal-dock-inset) 4px;
+  gap: 3px;
+}
+.terminal-dock-frame[data-mode="pinned"] .terminal-workspace-toolbar {
+  position: relative;
+  min-height: 37px;
+  gap: 4px;
+  margin-inline: calc(0px - var(--terminal-dock-inset));
+  padding-inline: var(--terminal-dock-inset);
+}
+.terminal-dock-frame[data-mode="pinned"] .terminal-workspace-toolbar::after {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset: auto var(--terminal-dock-inset) 0;
+  height: 1px;
+  background: #232d3b;
+}
+.terminal-dock-frame[data-mode="pinned"] .terminal-tabs-row { border: 0; }
+.terminal-dock-frame[data-mode="pinned"] .terminal-tab {
+  border: none;
+  color: #99a7ba;
+}
+.terminal-dock-frame[data-mode="pinned"] .terminal-tab[data-selected="true"] {
+  color: #f0f3f7;
+}
+.terminal-dock-frame[data-mode="pinned"] .terminal-tab-label {
+  --tab-inset: 12px;
+  position: relative;
+  min-height: 35px;
+  padding: 0 var(--tab-inset);
+  font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.terminal-dock-frame[data-mode="pinned"] .terminal-tab-label[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto var(--tab-inset) 0;
+  height: 2px;
+  border-radius: 2px;
+  background: #c1cdd6;
+}
+.terminal-dock-frame[data-mode="pinned"] :is(.terminal-tab-label svg, .workspace-tab-close, .terminal-footer:not(.terminal-footer--attention)) {
+  display: none;
+}
+.terminal-dock-frame[data-mode="pinned"] .terminal-footer--attention { padding: 2px 0; }
+.terminal-dock-frame[data-mode="pinned"] .terminal-tabtools { gap: 1px; padding: 0; }
+.terminal-dock-frame[data-mode="pinned"] :is(.terminal-icon-button, .workspace-tab-create, .terminal-type-button) {
+  min-height: 28px; height: 28px; width: 28px;
+}
+.terminal-dock-frame[data-mode="pinned"] .terminal-type-button { border: 0; }
+.terminal-dock-frame[data-collapsed="true"] .terminal-workspace.project-content { padding-bottom: 0; }
+.terminal-dock-frame[data-mode="pinned"] :is(.terminal-surface, .terminal-session-loading) { min-height: 0; }
+
+@container terminal-dock (max-width: 570px) {
+  .terminal-dock-frame[data-mode="pinned"] .terminal-tab-label { --tab-inset: 6px; }
+}
+@media (forced-colors: active) {
+  .terminal-dock-frame[data-mode="pinned"] .terminal-tab-label[aria-selected="true"]::after {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
+}

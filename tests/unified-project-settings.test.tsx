@@ -18,6 +18,7 @@ import {
   documentScopeId,
   type DocumentSource,
 } from "../src/renderer/settings-documents";
+import { ProcessesWorkspace } from "../src/renderer/processes/ProcessesWorkspace";
 import type { ScopeRef } from "../src/shared/context";
 import type { TopicContextRef } from "../src/shared/worktrees";
 import type { ProjectDocumentTarget } from "../src/shared/project-documents";
@@ -98,15 +99,29 @@ beforeEach(() => {
       ...settings(scope, "registry-v2"),
       value,
     })),
-    listProjectWorkflows: vi.fn(async () => [
-      { name: "same", path: ".goga/workflows/same.yml", editable: true },
-    ]),
-    listProjectPipelines: vi.fn(async () => [
-      { name: "same", path: ".goga/pipelines/same.yml", editable: true },
-    ]),
-    listProjectProfiles: vi.fn(async () => [
-      { name: "same", path: ".goga/profiles/same.yml", editable: true },
-    ]),
+    listProcessSources: vi.fn(async () => {
+      const named = (kind: "pipeline" | "workflow" | "profile") => ({
+        name: "same",
+        path: `.goga/${kind}s/same.yml`,
+        kind,
+        origin: "project",
+        editable: true,
+      });
+      return {
+        pipelines: [named("pipeline")],
+        workflows: [named("workflow")],
+        profiles: [named("profile")],
+      };
+    }),
+    previewProcess: vi.fn(async () => ({
+      status: "ready",
+      stages: [],
+      profileName: null,
+      profileSource: null,
+      appliedWorkflow: null,
+      renderedWorkflow: null,
+      completeness: "static-no-hooks",
+    })),
     listProjectTools: vi.fn(async () => [
       {
         name: "same",
@@ -198,13 +213,9 @@ it("restores separate unsaved registry drafts across A/B/primary remounts and re
 
 const cases: [string, ProjectDocumentTarget, string | null][] = [
   ["Конфигурация", { kind: "config" }, null],
-  [
-    "Рабочие процессы",
-    { kind: "workflow", name: "same" },
-    "listProjectWorkflows",
-  ],
-  ["Конвейеры", { kind: "pipeline", name: "same" }, "listProjectPipelines"],
-  ["Профили", { kind: "profile", name: "same" }, "listProjectProfiles"],
+  ["Workflow", { kind: "workflow", name: "same" }, "listProcessSources"],
+  ["Пайплайн", { kind: "pipeline", name: "same" }, "listProcessSources"],
+  ["Профиль", { kind: "profile", name: "same" }, "listProcessSources"],
   [
     "Инструменты",
     { kind: "tool", tool: "same", path: "same.yml" },
@@ -214,22 +225,40 @@ const cases: [string, ProjectDocumentTarget, string | null][] = [
 it.each(cases)(
   "routes %s catalog/read/save to A/B/primary and retains independent document drafts",
   async (tab, target, method) => {
-    const view = render(panel(a));
+    const processFile = method === "listProcessSources";
+    const workspace = (owner?: TopicContextRef) =>
+      processFile ? (
+        <ProcessesWorkspace
+          key={documentScopeId(owner ?? project.id)}
+          project={project}
+          owner={owner}
+          store={store}
+        />
+      ) : (
+        panel(owner)
+      );
+    const view = render(workspace(a));
     for (const owner of [a, b, undefined]) {
-      view.rerender(panel(owner));
-      await ready();
-      fireEvent.click(screen.getByRole("button", { name: tab }));
-      if (method) {
+      view.rerender(workspace(owner));
+      if (processFile) {
         await waitFor(() =>
-          expect(api[method]).toHaveBeenCalledWith(owner ?? project.id),
+          expect(api.listProcessSources).toHaveBeenCalledWith(
+            owner ?? project.id,
+          ),
         );
-        const path =
-          target.kind === "tool"
-            ? "same.yml"
-            : `.goga/${target.kind}s/same.yml`;
-        fireEvent.click(
-          await screen.findByRole("button", { name: `Файл ${path}` }),
-        );
+        fireEvent.click(screen.getByRole("combobox", { name: tab }));
+        fireEvent.click(await screen.findByRole("option", { name: /same/ }));
+      } else {
+        await ready();
+        fireEvent.click(screen.getByRole("button", { name: tab }));
+        if (method && target.kind === "tool") {
+          await waitFor(() =>
+            expect(api[method]).toHaveBeenCalledWith(owner ?? project.id),
+          );
+          fireEvent.click(
+            await screen.findByRole("button", { name: "Файл same.yml" }),
+          );
+        }
       }
       expect(api.saveProjectDocument).not.toHaveBeenCalled();
       await waitFor(() =>
@@ -523,16 +552,12 @@ it("keeps personal profiles explicitly global and clone workflow suggestions sco
     exists: true,
     version: "home-v2",
   }));
-  api.listWorkflowSuggestions = vi.fn(async () => []);
-  render(panel(a));
-  await ready();
-  fireEvent.click(screen.getByRole("button", { name: "Рабочие процессы" }));
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Создать рабочий процесс" }),
-  );
-  await waitFor(() =>
-    expect(api.listWorkflowSuggestions).toHaveBeenCalledWith(a),
-  );
+  render(<ProcessesWorkspace project={project} owner={a} store={store} />);
+  await waitFor(() => expect(api.listProcessSources).toHaveBeenCalledWith(a));
+  fireEvent.click(screen.getByRole("combobox", { name: "Workflow" }));
+  expect(
+    await screen.findByRole("option", { name: /same.*workflows/ }),
+  ).toBeTruthy();
   const personal: DocumentSource = {
     scope: "home",
     kind: "profile",

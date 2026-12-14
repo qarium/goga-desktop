@@ -112,6 +112,13 @@ describe("private terminal tab registry", () => {
     ).rejects.toThrow();
     expect(await fs.readFile(f.file, "utf8")).toBe(raw);
   });
+  it("does not use the larger native-chat budget for ordinary settings", async () => {
+    const f = await fixture();
+    await f.store.save(await populated(f.store));
+    // Whitespace still makes a valid JSON document, so only the file budget rejects it.
+    await fs.appendFile(f.file, " ".repeat(16 * 1024 ** 2));
+    await expect(new TerminalStore(f.home).load()).rejects.toThrow();
+  });
   it("rejects secrets and runtime fields without touching the saved document", async () => {
     const f = await fixture();
     const saved = await f.store.save(await populated(f.store));

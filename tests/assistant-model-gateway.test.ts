@@ -547,9 +547,9 @@ const planCreated = planEvent("response.created", { response: planResponse });
 const planComplete = planEvent("response.completed", {
   response: { ...planResponse, status: "completed" },
 });
-const planDelta = (delta: string) =>
+const planDelta = (delta: string, itemId = "msg_fixture") =>
   planEvent("response.output_text.delta", {
-    item_id: "msg_fixture",
+    item_id: itemId,
     output_index: 0,
     content_index: 0,
     delta,
@@ -2671,6 +2671,25 @@ async function openCodeFixture(upstream: typeof fetch, secret = testPlanSecret, 
   return { relay, controller };
 }
 
+it("adds guest connection instructions after stock system context, not to history or tool declarations", async () => {
+  const extra = "Additional instructions for this connection:\nKeep examples short.";
+  const stock = {type:"message",role:"developer",content:"stock workspace rules"};
+  const upstream = vi.fn(async (_url:RequestInfo|URL,_init?:RequestInit) => new Response(planCreated + planComplete, {headers:{"content-type":"text/event-stream"}}));
+  const relay = await openCodeChatGPTModelGateway(openCodeModel,testPlanSecret,new AbortController().signal,
+    upstream,undefined,undefined,{guestConnectionInstructions:extra});
+  closes.push(relay.close);
+  for (const prelude of [[stock], []]) {
+    const body = { ...openCodeBody, instructions:"stock provider guidance", input:[...prelude,openCodeQuestion], tools:[openCodeTool("read")] };
+    const response=await openCodePost(relay,body);
+    expect(response.status).toBe(200);
+    await response.text();
+    const packet = JSON.parse(String(upstream.mock.calls.at(-1)?.[1]?.body));
+    expect(packet.instructions).toBe(body.instructions);
+    expect(packet.input).toEqual([expect.objectContaining({type:"additional_tools"}),...prelude,
+      {type:"message",role:"developer",content:extra},openCodeQuestion]);
+  }
+});
+
 it("qualifies the OpenCode ChatGPT Responses route with the stock repair, Exa and page-read wire shape", async () => {
   const names = ["shell", "read", "patch", "websearch", "webfetch"];
   const nativeTools = names.map(openCodeTool);
@@ -2999,6 +3018,40 @@ const openCodeReasoning = (delta: string) =>
     item_id: "rs_fixture", output_index: 0, summary_index: 0, delta,
   });
 
+const assistantMessageStart = (id: string, extra: Record<string, unknown> = {}) =>
+  planEvent("response.output_item.added", {
+    sequence_number: 1, output_index: 0, item_id: id,
+    item: { type: "message", id, role: "assistant", status: "in_progress", content: [], ...extra },
+  });
+const assistantTextStart = (id: string, extra: Record<string, unknown> = {}) =>
+  planEvent("response.content_part.added", {
+    sequence_number: 2, item_id: id, output_index: 0, content_index: 0,
+    part: { type: "output_text", text: "", annotations: [], logprobs: [], ...extra },
+  });
+
+it.each(["eof", "reset"] as const)("recovers a first Codex response cut by %s after empty message frames but before its first word", async cut => {
+  const first = planCreated + assistantMessageStart("msg_discarded") + assistantTextStart("msg_discarded") + planDelta("", "msg_discarded");
+  const completed = planCreated + assistantMessageStart("msg_fixture") + assistantTextStart("msg_fixture") + planDelta("ready") + planComplete;
+  let sent = false;
+  const interrupted = new ReadableStream<Uint8Array>({pull(controller) {
+    if (!sent) { sent = true; controller.enqueue(encoder.encode(first)); }
+    else if (cut === "eof") controller.close();
+    else controller.error(new Error("Synthetic disconnect"));
+  }}, {highWaterMark: 0});
+  const reply = (body: BodyInit) => new Response(body,{headers:{"content-type":"text/event-stream"}});
+  const upstream = vi.fn<typeof fetch>().mockResolvedValueOnce(reply(interrupted)).mockResolvedValueOnce(reply(completed));
+  const failed = vi.fn();
+  const relay = await openCodeChatGPTModelGateway(openCodeModel,testPlanSecret,new AbortController().signal,
+    upstream,undefined,failed,{native:true,direct:true});
+  closes.push(relay.close);
+  const result = await openCodePost(relay,{...openCodeBody,tools:[openCodeTool("shell")]});
+  expect(await result.text()).toBe(completed);
+  expect(result.status).toBe(200);
+  expect(failed).not.toHaveBeenCalled();
+  expect(upstream).toHaveBeenCalledTimes(2);
+  expect(upstream.mock.calls[1][1]?.body).toBe(upstream.mock.calls[0][1]?.body);
+});
+
 it.each(["eof", "reset"] as const)("retries only native inference after a reasoning-only %s with prior tool receipts", async (cut) => {
   const completed = [
     openCodeCall("shell", 1, { command: "fixture-one" }), openCodeResult(1, "exit 127"),
@@ -3037,6 +3090,10 @@ it.each(["eof", "reset"] as const)("retries only native inference after a reason
 
 it.each([
   ["published answer text", planDelta("published answer"), "published answer"],
+  ["a populated message", assistantMessageStart("msg_fixture",{content:[{type:"output_text",text:"existing answer"}]}), "existing answer"],
+  ["a populated part", assistantTextStart("msg_fixture",{text:"existing part"}), "existing part"],
+  ["an annotated part", assistantTextStart("msg_fixture",{annotations:[{type:"url_citation",url:"https://example.org/"}]}), "url_citation"],
+  ["unrecognized message fields", assistantMessageStart("msg_fixture",{future_content:"opaque"}), "future_content"],
   ["an unknown event", planEvent("response.future_fixture"), "response.future_fixture"],
   ["the existing prelude cap", openCodeReasoning("x".repeat(32 * 1024)), "response.reasoning_summary_text.delta"],
 ] as const)("does not retry a native reasoning prefix after %s", async (_case, boundary, marker) => {
@@ -3062,7 +3119,7 @@ it.each([
       while (!(await reader.read()).done) { /* Drain to the transport failure. */ }
     })()).rejects.toThrow();
     await vi.waitFor(() => expect(failed).toHaveBeenCalledExactlyOnceWith({
-      kind: "streamConnectionLost", status: 200, round: 1,
+      kind: "streamConnectionLost", status: 200, round: 1, attempts: 1, streamForwarded: true,
     }));
     expect(upstream).toHaveBeenCalledTimes(1);
   } finally { await reader.cancel().catch(() => {}); }
@@ -3099,9 +3156,26 @@ it.each([
     else if (end === "malformed") source.push("data: invalid synthetic fixture\n\n");
     else source.push(new Uint8Array(12 * 1024 * 1024 + 1));
     await expect(reader.read()).rejects.toThrow();
-    await vi.waitFor(() => expect(failed).toHaveBeenCalledExactlyOnceWith({ kind, status: 200, round: 1, requestId }));
+    await vi.waitFor(() => expect(failed).toHaveBeenCalledExactlyOnceWith({ kind, status: 200, round: 1, requestId,
+      ...(kind === "streamConnectionLost" && { attempts: 1, streamForwarded: true }) }));
     expect(upstream).toHaveBeenCalledTimes(1);
   } finally { await reader.cancel().catch(() => {}); }
+});
+
+it("reports actual upstream attempts separately from the model round after repeated read failures before forwarding", async () => {
+  const failed = vi.fn();
+  const upstream = vi.fn<typeof fetch>(async () => new Response(new ReadableStream<Uint8Array>({
+    start(c) { c.error(Error("private upstream failure")); },
+  }), {headers: {"content-type": "text/event-stream"}}));
+  const relay = await openCodeChatGPTModelGateway(openCodeModel, testPlanSecret,
+    new AbortController().signal, upstream, undefined, failed, {native: true});
+  closes.push(relay.close);
+  const result = await openCodePost(relay, {...openCodeBody, tools:[openCodeTool("shell")]});
+  expect(result.status).toBe(502);
+  expect(upstream).toHaveBeenCalledTimes(2);
+  expect(failed).toHaveBeenCalledExactlyOnceWith({
+    kind: "streamConnectionLost", status: 200, round: 1, attempts: 2, streamForwarded: false,
+  });
 });
 
 it("retries one clean EOF only for safe foreground prelude; optional stock prelude failure never retires a turn", async () => {
@@ -3540,3 +3614,84 @@ it.each([
     expect(captured[0].headers.get("x-api-key")).toBe(key || null);expect(captured[0].body.tools).toEqual(tools);
   } finally{relay.close();controller.abort();}
 });
+
+const directCodexFixtures = [
+  {name:"Custom", endpoint:"https://models.example.org/team/v1", custom:true, key:"fixture-custom-key"},
+  {name:"keyless Custom", endpoint:"https://models.example.org/team/v1", custom:true, key:""},
+  {name:"API", endpoint:"https://api.openai.com/v1", custom:false, key:"fixture-api-key"},
+  {name:"Local", endpoint:"http://127.0.0.1:51203/v1", custom:false, key:""},
+] as const;
+
+it.each(directCodexFixtures.flatMap(target => (["reset","eof"] as const).map(cut=>({...target,cut}))))(
+  "recovers an unpublished direct Codex $name stream after $cut at the same endpoint", async ({endpoint,custom,key,cut}) => {
+    const {openCodeEndpointGateway}=await import("../src/host/assistant/model-gateway");
+    const prefix=planCreated+openCodeReasoning("undelivered attempt")+
+      assistantMessageStart("msg_unpublished")+assistantTextStart("msg_unpublished");
+    let sent=false;
+    const first=new ReadableStream<Uint8Array>({pull(c) {
+      if(!sent){sent=true;c.enqueue(encoder.encode(prefix));}
+      else if(cut==="reset")c.error(Error("Synthetic body reset"));
+      else c.close();
+    }},{highWaterMark:0});
+    const sse=(body:BodyInit)=>new Response(body,{headers:{"content-type":"text/event-stream"}});
+    const success=planCreated+planDelta("Only the recovered answer")+planComplete;
+    const upstream=vi.fn<typeof fetch>().mockResolvedValueOnce(sse(first)).mockResolvedValueOnce(sse(success));
+    const before=vi.fn(async()=>{}),failure=vi.fn();
+    const relay=await openCodeEndpointGateway(openCodeModel,{kind:"codex",endpoint,custom},key,
+      new AbortController().signal,upstream,before,failure,{native:true,direct:true});
+    closes.push(relay.close);
+    const input=[openCodeQuestion,openCodeCall("shell",1,{command:"fixture-only"}),openCodeResult(1,"one receipt")];
+    const response=await openCodePost(relay,{...openCodeBody,input,tools:[openCodeTool("shell")],stream:true});
+    expect(response.status).toBe(200);
+    await expect(response.text()).resolves.toBe(success);
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(before).toHaveBeenCalledTimes(2);
+    for(const [url,init] of upstream.mock.calls){
+      expect(url).toBe(endpoint+"/responses");
+      expect(new Headers(init?.headers).get("authorization")).toBe(key?"Bearer "+key:null);
+      expect(init?.body).toBe(upstream.mock.calls[0][1]?.body);
+      expect(JSON.parse(String(init?.body))).toMatchObject({input,store:false});
+    }
+    expect(failure).not.toHaveBeenCalled();
+  });
+
+it.each(["visible text","tool call","unknown frame","HTTP failure","early fetch failure","title"] as const)(
+  "does not broaden direct Codex recovery for %s",async boundary=>{
+    const {openCodeEndpointGateway}=await import("../src/host/assistant/model-gateway");
+    const {endpoint,custom,key}=directCodexFixtures[0];
+    const frame=boundary==="visible text"?planDelta("visible answer"):boundary==="tool call"
+      ?planEvent("response.output_item.added",{item:openCodeCall("shell",1),output_index:0})
+      :boundary==="unknown frame"?planEvent("response.future_fixture"):"";
+    const upstream=vi.fn<typeof fetch>(async()=>{
+      if(boundary==="HTTP failure")return new Response(null,{status:503});
+      if(boundary==="early fetch failure")throw Object.assign(Error("synthetic"),{code:"ECONNRESET"});
+      return new Response(planCreated+frame,{headers:{"content-type":"text/event-stream"}});
+    });
+    const relay=await openCodeEndpointGateway(openCodeModel,{kind:"codex",endpoint,custom},key,
+      new AbortController().signal,upstream,async()=>{},()=>{},{native:true,direct:true});
+    closes.push(relay.close);
+    // A partially delivered response may close either before or after the client's headers arrive.
+    await openCodePost(relay,{...openCodeBody,stream:true,tools:boundary==="title"?[]:[openCodeTool("shell")]})
+      .then(response=>response.text()).catch(()=>{});
+    expect(upstream).toHaveBeenCalledTimes(1);
+  });
+
+it.each(["cancelled","owner changed","double EOF"] as const)(
+  "bounds unpublished direct Codex recovery when %s", async stop=>{
+    const {openCodeEndpointGateway}=await import("../src/host/assistant/model-gateway");
+    const {endpoint,custom,key}=directCodexFixtures[0];
+    const controller=new AbortController();
+    const before=vi.fn(async()=>{});
+    if(stop==="owner changed")before.mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error("Changed owner"));
+    const upstream=vi.fn<typeof fetch>(async()=>new Response(new ReadableStream<Uint8Array>({
+      start(c){c.enqueue(encoder.encode(planCreated));},
+      pull(c){if(stop==="cancelled")controller.abort(); c.close();},
+    },{highWaterMark:0}),{headers:{"content-type":"text/event-stream"}}));
+    const relay=await openCodeEndpointGateway(openCodeModel,{kind:"codex",endpoint,custom},key,
+      controller.signal,upstream,before,()=>{},{native:true,direct:true});
+    closes.push(relay.close);
+    await openCodePost(relay,{...openCodeBody,tools:[openCodeTool("shell")],stream:true})
+      .then(response=>response.text()).catch(()=>{});
+    expect(upstream).toHaveBeenCalledTimes(stop==="double EOF"?2:1);
+    expect(before).toHaveBeenCalledTimes(stop==="cancelled"?1:2);
+  });

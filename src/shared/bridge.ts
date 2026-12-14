@@ -7,6 +7,7 @@ import type { TopicRemovalRequest, TopicRemovalPreview, TopicRemovalResult, Topi
 import type { AttachedDashboard } from "./attached-dashboard";
 import type { DashboardViewport } from "./dashboard-viewport";
 import type {
+  OverviewContractBatch,
   OverviewDirectory,
   OverviewFile, OverviewPage, OverviewSearchResult, OverviewPageAnchor, OverviewSearchDirection,
   OverviewFileActionRequest,
@@ -170,6 +171,7 @@ export type DiagnosticFailureResult = {
 };
 
 export interface DesktopAPI {
+  reportAssistantTraceObservation?(value:import("./assistant-trace-observation").AssistantTraceObservation):void;
   openCodeEditorPublication?: import("./opencode-editor-publication").OpenCodeEditorPublicationAPI;
   assistant?: import("./assistant").AssistantAPI;
   readonly initialInterfaceLanguage?: string;
@@ -199,6 +201,7 @@ export interface DesktopAPI {
     scope: ScopeRef,
     path: string,
   ): Promise<OverviewDirectory>;
+  scanOverviewContracts(scope: ScopeRef, directories: string[]): Promise<OverviewContractBatch>;
   searchOverviewFiles(
     scope: ScopeRef,
     path: string,
@@ -429,6 +432,10 @@ export interface DesktopAPI {
   listProjectProfiles(projectId: ScopeRef): Promise<ProjectProfile[]>;
   listProjectTools(projectId: ScopeRef): Promise<ProjectTool[]>;
   listProjectWorkflows(projectId: ScopeRef): Promise<ProjectWorkflow[]>;
+  listProcessSources(scope:ScopeRef):Promise<import("./processes").ProcessCatalog>;
+  readProcessSource(scope:ScopeRef, source:import("./processes").ProcessSourceRequest):Promise<ProjectDocument>;
+  previewProcess(scope:ScopeRef, request:import("./processes").ProcessPreviewRequest):Promise<import("./processes").ProcessPreviewResult>;
+  saveProcessGroup(scope:ScopeRef, changes:import("./process-group").ProcessChange[]):Promise<ProjectDocument[]>;
   listWorkflowSuggestions(projectId: ScopeRef): Promise<Pipeline[]>;
   resolveProjectDockerfile(projectId: ScopeRef): Promise<ProjectDockerfile>;
   listProjectPipelines(projectId: ScopeRef): Promise<ProjectPipeline[]>;

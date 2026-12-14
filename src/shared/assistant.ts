@@ -24,6 +24,11 @@ export type AssistantCodexReasoningEffort =
   (typeof ASSISTANT_CODEX_REASONING_EFFORTS)[number];
 export type AssistantConnectionAuth = "chatgpt" | "codex-custom" | "claude-custom" | "claude-account";
 export const LEGACY_CLAUDE_ACCOUNT_ID = "00000000-0000-4000-8000-000000000001";
+export type AssistantSkillExclusions = Record<string, false | string[]>;
+export interface AssistantSkillFolder {
+  id: string; name: string; path: string;
+  skills: {name: string}[]; unavailable?: boolean;
+}
 export interface AssistantConnection {
   /** Opaque model endpoint configuration identity, not a credential or credential hash. */
   providerRevision?: string;
@@ -40,6 +45,9 @@ export interface AssistantConnection {
   agent: AssistantAgent;
   endpoint: string;
   model: string;
+  /** Supplemental model instructions saved for this connection, not part of its identity. */
+  systemPrompt?: string;
+  skillExclusions?: AssistantSkillExclusions;
   envKeys: string[];
   /** Stored names marked Secret. Legacy connections without metadata protect every entry. */
   secretEnvKeys?: string[];
@@ -56,6 +64,9 @@ export interface AssistantConnectionInput {
   agent: AssistantAgent;
   endpoint: string;
   model: string;
+  /** Omit to preserve. Empty or whitespace-only clears; otherwise preserve the exact text. */
+  systemPrompt?: string;
+  skillExclusions?: AssistantSkillExclusions;
   /** Omitting preserves existing entries. Supplying an object replaces them. */
   env?: Record<string, string>;
   /** Edit individual saved values without reading any of them into the UI. */
@@ -107,6 +118,7 @@ export type AssistantTerminalOutput = {
   | { command?: never; exitCode?: never; running?: never }
 );
 export type AssistantNativeContextItem = AssistantNativeSource
+  | { kind: "workflow-catalog" } | { kind: "profile-catalog" }
   | { kind: "workspace-file"; path: string }
   | { kind: "fragment"; title: string; text: string }
   | AssistantTerminalOutput
@@ -162,7 +174,7 @@ export const CLAUDE_FILE_ACTIVITY_REASONS = [
 ] as const;
 export type ClaudeFileActivityReason = typeof CLAUDE_FILE_ACTIVITY_REASONS[number];
 export const ASSISTANT_WORKSPACE_TOOL_NAMES = ["read", "glob", "grep"] as const;
-export const NATIVE_INSPECTION_TOOLS = [...ASSISTANT_WORKSPACE_TOOL_NAMES, "skill", "question"] as const;
+export const NATIVE_INSPECTION_TOOLS = [...ASSISTANT_WORKSPACE_TOOL_NAMES, "skill"] as const;
 export type NativeInspectionTool = (typeof NATIVE_INSPECTION_TOOLS)[number];
 export function isNativeInspectionTool(value: unknown): value is NativeInspectionTool {
   return (NATIVE_INSPECTION_TOOLS as readonly unknown[]).includes(value);
@@ -190,10 +202,29 @@ export const NATIVE_ASSISTANT_ISSUE_KINDS = [
   "journal", "relay", "acpTransport", "acpProtocol", "acpRequest",
 ] as const;
 export const NATIVE_ASSISTANT_MODEL_PHASES = ["notSeen", "gateway", "forwarded", "completed"] as const;
+/** Outcome of the agent turn, independent of network responses and tool receipts. */
+export const ASSISTANT_EXECUTION_OUTCOMES = ["succeeded", "failed", "interrupted", "unconfirmed"] as const;
+export type AssistantExecutionOutcome = typeof ASSISTANT_EXECUTION_OUTCOMES[number];
+export interface AssistantTurnOutcome {
+  execution: AssistantExecutionOutcome;
+  /** Whether the native state for continuing THIS turn was saved (not the visible transcript). */
+  history: "saved" | "notSaved";
+}
+// Compatibility with existing OpenCode session records.
+export const OPEN_CODE_EXECUTION_OUTCOMES = ASSISTANT_EXECUTION_OUTCOMES;
+export type OpenCodeExecutionOutcome = AssistantExecutionOutcome;
+export type OpenCodeOutcome = AssistantTurnOutcome;
+export const NATIVE_CONTINUATION_STAGES = ["settle", "capture", "store"] as const;
 export interface NativeAssistantIssue {
+  /** Last observed continuation step, independent of the model's HTTP status. */
+  continuationStage?: (typeof NATIVE_CONTINUATION_STAGES)[number];
   kind: (typeof NATIVE_ASSISTANT_ISSUE_KINDS)[number];
   status?: number;
   round?: number;
+  /** Transport attempts within this model request, not agent/tool replays. */
+  attempts?: number;
+  /** Response bytes were written toward the local agent, not necessarily shown or acted on. */
+  streamForwarded?: boolean;
   requestId?: string;
   modelPhase?: (typeof NATIVE_ASSISTANT_MODEL_PHASES)[number];
 }
@@ -256,6 +287,10 @@ export interface AssistantMessage {
   nativeInterruption?: NativeAssistantInterruption;
   /** Main-classified failure only. Never provider text, request payloads, or a retry grant. */
   nativeIssue?: NativeAssistantIssue;
+  /** Absent in older chats and on ordinary parked questions. Not authority to rerun anything. */
+  openCodeOutcome?: OpenCodeOutcome;
+  /** Recorded execution and continuation state; absent for legacy rows and pending interactions. */
+  assistantTurnOutcome?: AssistantTurnOutcome;
   /** Fixed Main-owned reason for a failure before any prompt was sent. */
   nativeFailure?: NativeAssistantFailure;
   profilePatch?: import("./assistant-profile-patch").AssistantProfilePatch;
@@ -282,6 +317,8 @@ export interface AssistantMessage {
   questionExchanges?: { context: string; prompt: string; answer?: string }[];
 }
 export interface AssistantChat {
+  /** Display-only suggestions for this generation; never trusted back from the renderer. */
+  skillCommands?: import("./assistant-skill-command").SkillSlashOption[];
   /** Host-selected experimental backend. Not a renderer preference or an authorization. */
   backend?: "opencode-native-exa";
   /** The current saved file may be included as a path hint, not an authorization. */
@@ -399,6 +436,10 @@ export type ClaudeNativeSignInRequest =
   | { accountId: string; add?: never }
   | { add: true; accountId?: never };
 export interface AssistantAPI {
+  assistantSkillFolders?(): Promise<AssistantSkillFolder[]>;
+  assistantPickSkillFolder?(): Promise<AssistantSkillFolder|null>;
+  assistantAddSkillFolder?(id:string, name:string): Promise<void>;
+  assistantRemoveSkillFolder?(id:string): Promise<void>;
   verifyDiagnosticFailure?(value: {scope:ScopeRef|null; ref:string}): Promise<boolean>;
   savedConnectionsLocked?(): Promise<boolean>;
   unlockSavedConnections?(): Promise<AssistantConnection[]>;

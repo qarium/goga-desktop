@@ -9,6 +9,7 @@ import { hasKnownAssistantCredential } from "./redaction";
 import { createNativeOpenCodeReplies, desktopErrorBlockPrefix, type NativeOpenCodeContext } from "./opencode-native-replies";
 import { createAssistantReplyRouter, openCodePrincipal, savedOpenCodeProvider, type SavedOpenCodeProvider, type SavedChatGPT, type SavedEndpointProvider } from "./opencode-reply-routing";
 import { createOpenCodeVault, openCodeStorageKey } from "./opencode-vault";
+import { continuationError } from "./opencode-issue";
 import type { AssistantDemoAccess } from "./demo-access";
 
 type TopicOwner = { owner: string; checkOwner(): Promise<void> };
@@ -28,6 +29,7 @@ type RuntimeToolOptions = Pick<OpenCodeRuntimeInput,
   "directWorkspace" | "projectShell" | "workspace" | "projectedFile" | "shellForProjection" | "pipelineInfo">;
 
 interface OpenCodeComposition {
+  skillLibrary?:import("./skill-library").AssistantSkillLibrary;
   home: string;
   crypto: TerminalPresetCrypto;
   owner(scope: TopicContextRef): Promise<TopicOwner>;
@@ -138,6 +140,13 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
     store,
     nativeModes: input.nativeModes === true,
     stockExecution: !!direct,
+    ...(input.skillLibrary && {async chatSkills(ctx:NativeOpenCodeContext,generation:number){
+      const {provider,key,workspace}=binding(ctx);
+      if(workspace.kind==="direct" && workspace.scope===null)return [];
+      const p=await profile(provider.id);
+      if(openCodePrincipal(p)!==ctx.principal)throw changed();
+      return input.skillLibrary!.forChat(key,generation,p.skillExclusions);
+    }}),
     async loadDiagnostic(context, ref, signal): Promise<AssistantAttachment | undefined> {
       const workspace = binding(context).workspace;
       if (workspace.kind !== "direct" || !direct?.loadDiagnostic) return;
@@ -168,6 +177,8 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
       }
       const context = Object.freeze({
         owner: scopeOwner.owner,
+        traceProvider:connection.auth==="chatgpt" ? "codex-account" as const :
+          connection.agent==="qwen" ? "qwen" as const : connection.agent==="codex" ? "codex-custom" as const : "opencode" as const,
         principal,
         ...(workspace.kind === "direct" && direct?.loadDiagnostic && { nativeDiagnostics: true as const }),
         ...(workspace.kind === "direct" && workspace.scope === null && { applicationDiagnostics:true as const }),
@@ -207,6 +218,11 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
       let nativeState: OpenCodeRuntimeInput["nativeState"];
       try {
         await owner();
+        // The open binding fixes the provider identity, not its editable preferences.
+        // Snapshot instructions once for this worker (including a resumed conversation).
+        const current = await profile(provider.id);
+        if (openCodePrincipal(current) !== context.principal) throw changed();
+        const systemPrompt = current.systemPrompt;
         nativeState = sessionId === undefined ? undefined : {
           sessionId, bytes: await store.loadNativeProfile(chosen.key, sessionId),
         };
@@ -247,9 +263,11 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
         }
         const worker = await start({
           ...tools,
+          ...(turnOptions?.externalSkills?.length && {externalSkills:turnOptions.externalSkills}),
           ...(demoAccess && { demoAccess }),
           owner,
           model: provider.model,
+          ...(systemPrompt && {systemPrompt}),
           ...(provider.auth !== "chatgpt" && {provider:{kind:provider.agent, endpoint:provider.endpoint, ...(provider.auth === "codex-custom" && {custom:true as const})}}),
           ...(contextWindowTokens !== undefined && { contextWindowTokens }),
           token,
@@ -287,12 +305,12 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
             phaseSignal.throwIfAborted();
             await owner();
             const id = worker.session.sessionId;
-            const phase = await store.nativeCheckpoint(key, id);
-            const bytes = await worker.captureNativeState(phaseSignal);
+            const phase = await store.nativeCheckpoint(key, id).catch(error=>{throw continuationError(error,"store");});
+            const bytes = await worker.captureNativeState(phaseSignal).catch(error=>{throw continuationError(error,"capture");});
             try {
               await owner();
               phaseSignal.throwIfAborted();
-              await store.stageNativeProfile(key, id, phase, bytes);
+              await store.stageNativeProfile(key, id, phase, bytes).catch(error=>{throw continuationError(error,"store");});
             } finally {
               bytes.fill(0);
             }

@@ -104,6 +104,7 @@ it("separates local/remote and filters substring without remote IO on open", asy
   fireEvent.click(screen.getByRole("tab", { name: "Удалённые" }));
   expect(screen.queryByRole("button", { name: "feature" })).toBeNull();
   expect(screen.getByRole("button", { name: /origin\/feature/ })).toBeTruthy();
+  expect(screen.queryByRole("button", {name: /Удалить локальную ветку/})).toBeNull();
   fireEvent.change(screen.getByRole("searchbox"), {
     target: { value: "feature" },
   });
@@ -557,4 +558,45 @@ it("portals branch loading and cleans it up on outside dismissal and retained ow
   await act(async () => pending.resolve(inventory));
   expect(screen.queryByRole("dialog", { name: "Выбор ветки" })).toBeNull();
   expect(document.querySelector(".topic-context-dom-root")).toBeNull();
+});
+
+it("offers deletion only on unused local branches, independently of dirty state, and waits for confirmation", async () => {
+  inventory.dirty = true;
+  inventory.local.push({ ...branch("busy"), checkedOut: true });
+  const onChanged = vi.fn();
+  api.executeGitBranch.mockResolvedValue({
+    projectId: "p",
+    action: "delete-local",
+    status: "success",
+    changed: true,
+    log: "",
+    message: "Готово",
+  });
+  render(view({ onChanged }));
+  await open();
+  const remove = () =>
+    screen.getByRole("button", { name: "Удалить локальную ветку feature" });
+  expect(
+    screen.queryByRole("button", {
+      name: /Удалить локальную ветку (main|busy)/,
+    }),
+  ).toBeNull();
+  fireEvent.click(remove());
+  const confirm = () => screen.findByRole("button", { name: "Удалить ветку" });
+  await confirm();
+  expect(api.prepareGitBranch).toHaveBeenCalledWith(
+    expect.objectContaining({
+      action: "delete-local",
+      ref: "refs/heads/feature",
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+  expect(api.executeGitBranch).not.toHaveBeenCalled();
+  await open();
+  fireEvent.click(remove());
+  fireEvent.click(await confirm());
+  await waitFor(() =>
+    expect(onChanged).toHaveBeenCalledWith("p", "references-only"),
+  );
+  expect(api.executeGitBranch).toHaveBeenCalledTimes(1);
 });

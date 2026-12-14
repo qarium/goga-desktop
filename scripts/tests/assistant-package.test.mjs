@@ -171,7 +171,7 @@ test("staging permits an explicitly empty registry", () =>
 test("seals screen associations and binds them as immutable registry metadata", () =>
   skillFixture(async ({stage,staged,skills}) => {
     const file = path.join(skills,"registry.json");
-    const sources = ["pipeline-catalog","pipeline-file","git-conflict"];
+    const sources = ["pipeline-catalog","pipeline-file","workflow-catalog","profile-catalog","git-conflict"];
     const data = registry([{...skill,relatedSources:sources}]);
     await writeFile(file,data);
     await stage();

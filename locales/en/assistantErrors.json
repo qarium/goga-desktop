@@ -1,4 +1,6 @@
 {
+  "skillSlashAmbiguous": "Multiple skills match this command. Specify one: {commands}.",
+  "skillSlashNotLoaded": "The requested skill {command} was not loaded.",
   "ask": "Ask the assistant about this error",
   "diagnose": "Diagnose this error",
   "diagnosisAttachment": "Desktop error",
@@ -12,6 +14,7 @@
   "question": "What failed, what already completed, and what should I check next?",
   "operation": "Operation: {action}",
   "commit": "Suggest a commit message",
+  "checkFilesForCommitHelp": "Select files to share their changes with the assistant",
   "conflict": "Help with this conflict",
   "chooseBlock": "Choose a conflict block",
   "block": "Conflict block {number}",

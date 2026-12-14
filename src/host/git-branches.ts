@@ -8,6 +8,10 @@ import { NativeGitMergeOperations } from "./git-native-merge";
 import { nativeIntent } from "./git-native-context";
 import { randomBytes } from "node:crypto";
 import path from "node:path";
+import * as fs from "node:fs/promises";
+import os from "node:os";
+import { regular } from "./git-conflict-state";
+import { gitFilePathSchema } from "../shared/git-workspace";
 import {
   gitBranchProjectSchema,
   gitBranchRequestSchema,
@@ -26,6 +30,7 @@ import {
   stat,
   auditMetadata,
   mixedOperations,
+  belongsToBranchConfig,
 } from "./git-merge-safety";
 import { sanitizeRepositoryLog } from "./repository-actions";
 import { noSymlinks } from "./settings";
@@ -188,6 +193,7 @@ export class GitBranchActions extends GitMergeSafety {
       request.action === "merge" || request.action === "abort-merge";
     if (
       request.action !== "abort-merge" &&
+      request.action !== "delete-local" &&
       (s.operation !== "none" || s.files.some((f) => f.kind === "conflict"))
     )
       throw Error(
@@ -287,11 +293,16 @@ export class GitBranchActions extends GitMergeSafety {
         throw Error(
           gitMessage("gitHost.theLocalBranchOrItsConfigurationAlreadyExistsUse"),
         );
-    } else if (request.action === "switch-local") {
+    } else if (request.action === "switch-local" || request.action === "delete-local") {
       const target = state.inventory.local.find((r) => r.ref === request.ref);
       if (!target) throw stale();
       toRef = target.ref;
       toOid = target.oid;
+      if (
+        request.action === "delete-local" &&
+        (target.checkedOut || target.name === s.branch)
+      )
+        throw Error(gitMessage("gitHost.cannotDeleteCheckedOutBranch"));
       if (target.checkedOut && s.branch !== target.name)
         throw Error(gitMessage("gitHost.theBranchIsAlreadyCheckedOutInAnotherWorking"));
     } else if (request.action === "switch-remote") {
@@ -479,6 +490,7 @@ export class GitBranchActions extends GitMergeSafety {
       let native: Plan["native"];
       if (
         request.action === "create" ||
+        request.action === "delete-local" ||
         request.action === "switch-local" ||
         request.action === "merge" ||
         request.action === "fetch" ||
@@ -493,6 +505,8 @@ export class GitBranchActions extends GitMergeSafety {
             ]),
           ),
         ];
+        if (plan.preview.switchesBranch && plan.preview.fromOid && plan.preview.toOid)
+          paths.push(...await this.newlyVisibleOnSwitch(ctx, plan.preview.fromOid, plan.preview.toOid));
         const guard = await this.nativeGuard(
           ctx,
           state,
@@ -501,6 +515,7 @@ export class GitBranchActions extends GitMergeSafety {
           request.action === "switch-remote"
             ? this.trackingConfig(plan.preview, plan.remote!)
             : [],
+          request.action === "delete-local" ? request.ref.slice(11) : undefined,
         );
         const snapshot = await guard.capture();
         const record = await guard.journal.inspect(snapshot, true);
@@ -538,6 +553,117 @@ export class GitBranchActions extends GitMergeSafety {
       });
       return plan.preview;
     });
+  }
+  /** A clean source can contain ignored drafts that the target makes visible.
+   * Ask Git about the target's ignore rules before checkout; keep only the
+   * exposed regular files in the ordinary byte/mode-verified recovery set. */
+  private async newlyVisibleOnSwitch(ctx: GitBranchContext, before: string, after: string) {
+    if (before === after) return [];
+    const changes = (await this.git(ctx, [
+      "diff-tree", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", "-r", before, after,
+    ])).stdout.split("\0").filter(n => path.posix.basename(n) === ".gitignore");
+    if (!changes.length) return [];
+    const changed = new Set(changes.map(n => gitFilePathSchema.parse(n)));
+    const parents = new Set([...changed].map(n => path.posix.dirname(n)));
+    const frontier = (await this.git(ctx, [
+      "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z",
+      ...(parents.has(".") ? [] : ["--", ...parents]),
+    ])).stdout.split("\0").filter(Boolean);
+    if (!frontier.length) return [];
+    // This private tree holds only ignore rules, never a copy of the worktree.
+    // Use the existing repository's standard global/info exclusions. No Git
+    // command writes to its index or installs an ignore file in the checkout.
+    const base = await fs.realpath(os.tmpdir());
+    if (base === ctx.root || base.startsWith(ctx.root + path.sep))
+      throw Error(gitMessage("gitHost.unsafeTemporaryGitDirectoryItIsInsideTheWorking"));
+    const tmp = await fs.mkdtemp(path.join(base, "goga-switch-ignore-"));
+    const owned = await fs.lstat(tmp);
+    const verifyTmp = async () => {
+      await noSymlinks(tmp);
+      const now = await fs.lstat(tmp);
+      if (!now.isDirectory() || now.ino !== owned.ino || now.dev !== owned.dev) throw stale();
+    };
+    try {
+      const initialized = new Set<string>();
+      const seed = async (dir: string): Promise<void> => {
+        if (initialized.has(dir)) return;
+        if (dir !== ".") await seed(path.posix.dirname(dir));
+        if (initialized.size >= 4096) throw stale();
+        initialized.add(dir);
+        await fs.mkdir(path.join(tmp, dir), { recursive: true });
+        const name = path.posix.join(dir, ".gitignore");
+        let bytes: Buffer | undefined;
+        if (changed.has(name)) {
+          const row = (await this.git(ctx, ["ls-tree", "-z", after, "--", name])).stdout;
+          const match = /^(?:100644|100755) blob ([a-f0-9]{40,64})\t/.exec(row);
+          if (match) {
+            const size = Number((await this.git(ctx, ["cat-file", "-s", match[1]])).stdout.trim());
+            if (!Number.isSafeInteger(size) || size > 1024 * 1024) throw stale();
+            const text = (await this.git(ctx, ["cat-file", "blob", match[1]])).stdout;
+            bytes = Buffer.from(text);
+            if (bytes.length !== size || text.includes("\uFFFD")) throw stale();
+          }
+        } else {
+          const real = path.join(ctx.root, name);
+          await noSymlinks(path.dirname(real));
+          // Git does not follow a worktree .gitignore symlink.
+          if (!(await stat(real))?.isSymbolicLink()) bytes = regular(real, 1024 * 1024)?.bytes;
+        }
+        if (bytes) await fs.writeFile(path.join(tmp, name), bytes, { mode: 0o600 });
+      };
+      let layer = frontier, visits = 0;
+      const protectedNames = new Set<string>();
+      while (layer.length) {
+        await verifyTmp();
+        if ((visits += layer.length) > 16384) throw stale();
+        for (const raw of layer) {
+          const name = gitFilePathSchema.parse(raw.replace(/\/$/, ""));
+          await seed(path.posix.dirname(name));
+        }
+        // check-ignore rejects --literal-pathspecs; ./ keeps a leading colon
+        // from being treated as magic. NUL framing preserves arbitrary names.
+        const ignored = new Set<string>();
+        try {
+          const result = await ctx.git([
+            ...this.args(ctx, []).filter(a => a !== "--literal-pathspecs"),
+            `--work-tree=${tmp}`, "check-ignore", "--no-index", "--stdin", "-z",
+          ], layer.map(n => "./" + n).join("\0") + "\0");
+          for (const row of result.stdout.split("\0").filter(Boolean)) {
+            if (!row.startsWith("./")) throw stale();
+            ignored.add(row.slice(2));
+          }
+        } catch (error) {
+          if (!(error instanceof CommandExitError && error.exitCode === 1)) throw error;
+        }
+        const next: string[] = [];
+        for (const raw of layer) {
+          if (ignored.has(raw)) continue; // Do not enter caches that stay ignored.
+          const name = raw.replace(/\/$/, ""), real = path.join(ctx.root, name);
+          await noSymlinks(real);
+          if (raw.endsWith("/")) {
+            if (!(await stat(real))?.isDirectory() || await stat(path.join(real, ".git"))) throw stale();
+            for await (const item of await fs.opendir(real)) {
+              next.push(name + "/" + item.name + (item.isDirectory() ? "/" : ""));
+              if (visits + next.length > 16384) throw stale();
+            }
+          } else {
+            if (!(await stat(real))?.isFile() || protectedNames.size >= 4096) throw stale();
+            protectedNames.add(name);
+          }
+        }
+        layer = next;
+      }
+      const candidates = [...protectedNames].sort();
+      // An existing ignored file at a tracked destination is a collision,
+      // not an unrelated draft. Never adopt its bytes as checkout evidence.
+      for (let i = 0; i < candidates.length; i += 64)
+        if ((await this.git(ctx, ["ls-tree", "-z", after, "--", ...candidates.slice(i, i + 64)])).stdout)
+          throw Error(gitMessage("gitHost.anUntrackedOrIgnoredFileOccupiesAnOperationPath"));
+      return candidates;
+    } finally {
+      await verifyTmp();
+      await fs.rm(tmp, { recursive: true });
+    }
   }
   private matchesTrackingConfig(
     actual: [string, string][],
@@ -676,6 +802,7 @@ export class GitBranchActions extends GitMergeSafety {
           ticket.native.paths,
           undefined,
           additions,
+          request.action === "delete-local" ? request.ref.slice(11) : undefined,
         );
         const result = await guard.journal.execute({
           deferRecoveryCleanup: deferNativeGitRecovery,
@@ -683,8 +810,25 @@ export class GitBranchActions extends GitMergeSafety {
           intentFingerprint: ticket.native.intent,
           operation: preview.switchesBranch ? "switch" : "branch",
           capture: guard.capture,
-          run: () =>
-            request.action === "switch-remote"
+          run: async () => {
+            if (request.action === "delete-local") {
+              // Git itself checks all worktrees and takes ref/config locks. Never
+              // switch, reset, inspect merge ancestry or contact a remote here.
+              const latest = await this.capture(ctx, request.projectId);
+              if (latest.fingerprint !== before.fingerprint) throw stale();
+              attempted = true;
+              const output = await guard.client.run({
+                policy: "local-write",
+                command: "branch",
+                args: ["-D", "--", request.ref.slice(11)],
+              });
+              lines.push(
+                output.stdout.toString("utf8"),
+                output.stderr.toString("utf8"),
+              );
+              return output;
+            }
+            return request.action === "switch-remote"
               ? this.switchRemote(
                   ctx,
                   ticket,
@@ -736,9 +880,43 @@ export class GitBranchActions extends GitMergeSafety {
                     output.stderr.toString("utf8"),
                   );
                   return output;
-                }),
-          verify: async (baseline, after) => {
+                });
+          },
+          verify: async (baseline, after, command) => {
             const actual = await this.capture(ctx, request.projectId);
+            if (request.action === "delete-local") {
+              if (command.exitCode !== 0 && actual.fingerprint === before.fingerprint) {
+                return {
+                  outcome: "rejected",
+                  afterHead: after.head,
+                  conflicts: [],
+                  verifiedUnrelatedData: true,
+                };
+              }
+              // Git can exit zero after deleting the ref even if updating its
+              // config was blocked. Check the actual local config (not inherited
+              // options, nor subsections of similarly named dotted branches).
+              const keys = await this.git(ctx, [
+                "config", "--local", "--no-includes", "--name-only", "--null", "--list",
+              ]);
+              if (keys.stdout.split("\0").some((key) => belongsToBranchConfig(key, request.ref.slice(11))))
+                throw stale();
+              const expectedLocal = before.inventory.local.filter(
+                (r) => r.ref !== request.ref,
+              );
+              if (
+                actual.workspace !== before.workspace ||
+                baseline.index !== after.index ||
+                JSON.stringify(actual.inventory.local) !== JSON.stringify(expectedLocal) ||
+                JSON.stringify(actual.inventory.remote) !== JSON.stringify(before.inventory.remote)
+              ) throw stale();
+              return {
+                outcome: "completed",
+                afterHead: after.head,
+                conflicts: [],
+                verifiedUnrelatedData: true,
+              };
+            }
             if (
               actual.snapshot.operation !== "none" ||
               actual.snapshot.head !== preview.toOid ||
@@ -768,9 +946,12 @@ export class GitBranchActions extends GitMergeSafety {
               throw stale();
             if (JSON.stringify(baseline.files) !== JSON.stringify(after.files))
               throw stale();
+            const exposed = new Map(baseline.files.filter(f => f.data !== null).map(f => [f.path, f.checksum]));
             if (
               preview.switchesBranch
-                ? actual.inventory.dirty
+                ? actual.snapshot.files.length !== exposed.size ||
+                  actual.snapshot.files.some(f => f.kind !== "untracked" || !exposed.has(f.path)) ||
+                  actual.content.some(([name, sum]) => exposed.get(name) !== sum)
                 : baseline.index !== after.index ||
                   baseline.status !== after.status
             )
@@ -787,13 +968,16 @@ export class GitBranchActions extends GitMergeSafety {
           projectId: request.projectId,
           action: request.action,
           native: result,
-          status: result.outcome === "completed" ? "success" : "uncertain",
-          changed: attempted,
+          status: result.outcome === "completed" ? "success"
+            : result.outcome === "rejected" ? "error" : "uncertain",
+          changed: attempted && result.outcome !== "rejected",
           ...(result.recoveryPath ? { recoveryPath: result.recoveryPath } : {}),
           message:
             result.outcome === "completed"
               ? gitMessage("gitHost.gitOperationCompletedAndVerified")
-              : gitMessage("gitHost.theGitResultCouldNotBeVerifiedRecoveryData"),
+              : result.outcome === "rejected"
+                ? gitMessage("gitHost.gitRejectedTheUpdateTheExistingStateWasPreserved")
+                : gitMessage("gitHost.theGitResultCouldNotBeVerifiedRecoveryData"),
           log: (ctx.sanitizeDiagnostics ?? sanitizeRepositoryLog)(
             lines.join("\n"),
           ),
@@ -1335,6 +1519,7 @@ export class GitBranchActions extends GitMergeSafety {
     const { request, preview } = ticket;
     if (
       request.action === "create" ||
+      request.action === "delete-local" ||
       request.action === "switch-local" ||
       request.action === "switch-remote"
     )

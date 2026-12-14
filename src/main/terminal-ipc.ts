@@ -43,8 +43,8 @@ interface Dependencies {
     | "confirmClose"
   >;
   surface: {
-    show(ref: TerminalSessionRef, bounds: TerminalSurfaceBounds): void;
-    excerpt?(ref:TerminalSessionRef):Promise<TerminalExcerpt>;
+    show(ref: TerminalSessionRef, bounds: TerminalSurfaceBounds, focus?: boolean | "explicit"): void;
+    excerpt?(ref: TerminalSessionRef, folded?: boolean): Promise<TerminalExcerpt>;
     preview?(ref: TerminalSessionRef, bounds: TerminalSurfaceBounds): void;
     hide(): void;
   };
@@ -86,6 +86,7 @@ export function registerTerminalIPC(
       request.ref,
     ]);
   let presentation = 0;
+  let explicitlyHidden = false;
   let epoch = 0,
     disposed = false;
   let documentId: string | undefined;
@@ -146,6 +147,7 @@ export function registerTerminalIPC(
     clicks.clear();
     epoch++;
     presented.clear();
+    explicitlyHidden = false;
     documentId = undefined;
     for (const ticket of tickets.values()) cancel(ticket);
     tickets.clear();
@@ -259,13 +261,10 @@ export function registerTerminalIPC(
         if (epoch === captured) notify();
       }
     }
-    const showOrder =
-      request.kind === "show" ||
-      request.kind === "preview" ||
-      request.kind === "activate" ||
-      request.kind === "hide"
-        ? ++presentation
-        : presentation;
+    const changesPresentation = request.kind === "show" || request.kind === "preview" ||
+      request.kind === "activate" || request.kind === "hide";
+    const showOrder = changesPresentation ? ++presentation : presentation;
+    if (changesPresentation) explicitlyHidden = request.kind === "hide";
     if (
       ["initialize", "create", "rename", "select", "move", "reorder"].includes(
         request.kind,
@@ -303,16 +302,31 @@ export function registerTerminalIPC(
         );
       return { ...state, sessions };
     }
-    if(request.kind==="excerpt"){
-      const validate=()=>{
-        guard();const session=ownedSession(request);
-        if(showOrder!==presentation||!presented.has(presentationKey(request))||session.screen==="lost"||!["running","exited"].includes(session.state)) throw denied();
+    if (request.kind === "excerpt") {
+      const validate = () => {
+        guard();
+        const session = ownedSession(request);
+        if (
+          showOrder !== presentation || (request.folded && !explicitlyHidden) ||
+          !presented.has(presentationKey(request)) || session.screen === "lost" ||
+          !["running", "exited"].includes(session.state)
+        ) throw denied();
       };
-      validate();
-      const catalog=await d.catalog.read(request.scope,guard);
-      validate();
-      if(catalog.selectedId!==request.tabId||catalog.revision!==request.revision||!d.surface.excerpt)throw denied();
-      const text=await d.surface.excerpt(request.ref);
+      const checkSelection = async () => {
+        validate();
+        const catalog = await d.catalog.read(request.scope, guard);
+        validate();
+        if (catalog.selectedId !== request.tabId || catalog.revision !== request.revision) throw denied();
+      };
+      await checkSelection();
+      if (!d.surface.excerpt) throw denied();
+      // Folding detaches the native presentation but does not change the selected
+      // terminal. Bind the explicit read to its previously granted generation;
+      // the owner may change selection while the screen supplies the bytes.
+      const text = request.folded
+        ? await d.surface.excerpt(request.ref, true)
+        : await d.surface.excerpt(request.ref);
+      if (request.folded) await checkSelection();
       validate();
       return text;
     }
@@ -336,7 +350,7 @@ export function registerTerminalIPC(
       ownedSession(request);
       d.sessions.assertPresentation(request.ref);
       guard();
-      d.surface.show(request.ref, request.bounds);
+      d.surface.show(request.ref, request.bounds, request.takeFocus ? "explicit" : !request.preserveFocus);
       return true;
     }
     if (request.kind === "hide") {
@@ -414,7 +428,7 @@ export function registerTerminalIPC(
         if (showOrder !== presentation) return null;
         ownedSession(request);
         guard();
-        d.surface.show(request.ref, request.bounds);
+        d.surface.show(request.ref, request.bounds, !request.preserveFocus);
         presented.set(presentationKey(request), showOrder);
         return null;
       }

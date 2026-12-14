@@ -1,7 +1,9 @@
+import { assistantReplyLanguageRule } from "../src/host/assistant/connection-instructions";
 import { lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { runInNewContext } from "node:vm";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import ts from "typescript";
@@ -75,7 +77,7 @@ async function fixture() {
         writeFileSync(process.argv[1] + '.decision', JSON.stringify(m), {mode:0o600});
         write({type:'complete',stopReason:'end_turn'});
       } else if (m.type === 'checkpoint') {
-        writeFileSync(process.argv[1],Buffer.from(process.argv[2],'base64'),{mode:0o600});
+        if (!existsSync(process.argv[1])) writeFileSync(process.argv[1],Buffer.from(process.argv[2],'base64'),{mode:0o600});
         write({type:'checkpointed'});
         process.exit(Number(process.argv[3]));
       }
@@ -109,33 +111,44 @@ async function directFixture() {
 }
 
 type TextEvent = readonly [kind: "delta" | "ended", ordinal: number, text: string];
-async function workerAnswer(events: readonly TextEvent[], limit = 120_000) {
+type WorkerOutcomeCase = {
+  outcome: "succeeded" | "failed" | "interrupted";
+  cleanup?: "wait" | "quiet";
+  beforeDelivery?: boolean;
+  frames: unknown[];
+};
+async function workerAnswer(events: readonly TextEvent[], limit = 120_000, probe?: WorkerOutcomeCase) {
   // Exercise the shipped collector and prompt boundary; no model, native SDK or profile is needed.
   const worker = await readFile(new URL("../src/native/opencode-sdk-worker.mjs", import.meta.url), "utf8");
   const source = ts.createSourceFile("worker.mjs", worker, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
-  const names = ["prompt", "collect", "closeSteers", "notice", "recordAnswerText"];
+  const names = ["prompt", "collect", "closeSteers", "notice", "recordAnswerText", "requiredSkill", "applySteeredSkill", "validSkillSelection"];
   const declarations = source.statements.filter(statement =>
     ts.isFunctionDeclaration(statement) && names.includes(statement.name?.text ?? ""));
-  const frames: unknown[] = [];
+  const frames: unknown[] = probe?.frames ?? [];
   let deliver!: (id: string) => void;
   const dispatched = new Promise<string>(resolve => { deliver = resolve; });
   const session = {id:"ses_fixture"};
   await runInNewContext(declarations.map(statement => statement.getText(source)).join("\n") +
     '\nprompt({type:"prompt", content:[{type:"text",text:"q"}]})', {
-    ready:true, closing:false, turn:undefined, config:{direct:true}, session,
+    ready:true, closing:false, turn:undefined, config:{direct:true, ...(probe && {executionOutcomes:true})}, session,
     hasKeys:() => true, strictId:() => true, join:(...key:unknown[]) => JSON.stringify(key),
     bytes:(text:string, budget:number) => Buffer.byteLength(text) <= budget, textLimit:limit, Buffer,
     invalid:() => Error("invalid worker event"), AbortController, randomUUID:() => "test",
-    options:() => ({}), pendingFetch:new Map(), quiet:async () => {}, emit:(frame:unknown) => frames.push(frame),
+    options:() => ({}), pendingFetch:new Map(), quiet:async () => {if(probe?.cleanup === "quiet") throw Error("post-execution quiet");}, emit:(frame:unknown) => frames.push(frame),
     sdk:{sessions:{prompt:async (args:{id:string;sessionID:string}) => { deliver(args.id); return args; }},
-      experimental:{session:{wait:async () => {}}},
+      experimental:{session:{wait:async () => {if(probe?.cleanup === "wait") throw Error("post-execution wait");}}},
       events:{async *subscribe() {
         yield {type:"server.connected"};
+        if(probe?.beforeDelivery) {
+          yield {type:"session.inbox.delivered",data:{sessionID:session.id,inboxID:"other_input"}};
+          yield {type:"session.execution.failed",data:{sessionID:session.id}};
+        }
         yield {type:"session.inbox.delivered",data:{sessionID:session.id,inboxID:await dispatched}};
+        if(probe?.beforeDelivery) yield {type:"session.execution.failed",data:{sessionID:"ses_other"}};
         for (const [kind, ordinal, text] of events) yield {type:"session.text." + kind, data:{
           sessionID:session.id, assistantMessageID:"msg_one", ordinal, [kind === "delta" ? "delta" : "text"]:text,
         }};
-        yield {type:"session.execution.succeeded",data:{sessionID:session.id}};
+        yield {type:"session.execution."+(probe?.outcome ?? "succeeded"),data:{sessionID:session.id}};
       }}},
   });
   return frames;
@@ -145,6 +158,19 @@ const chunk = (text:string) => ({type:"update",notice:{sessionId:"ses_fixture",u
 }}});
 const snapshot = (text:string) => ({type:"textSnapshot",sessionId:"ses_fixture",text});
 const complete = {type:"complete",stopReason:"end_turn"};
+
+it.each(["wait","quiet"] as const)("reports confirmed foreground success before a late %s failure", async cleanup => {
+  const frames: unknown[] = [];
+  await expect(workerAnswer([["ended",0,"Done."]],120_000,{outcome:"succeeded",cleanup,beforeDelivery:true,frames}))
+    .rejects.toThrow("post-execution "+cleanup);
+  expect(frames).toEqual([chunk("Done."),{type:"executionOutcome",sessionId:"ses_fixture",outcome:"succeeded"}]);
+});
+
+it.each(["failed","interrupted"] as const)("preserves SDK %s after text, never as successful completion", async outcome => {
+  const frames: unknown[] = [];
+  await expect(workerAnswer([["ended",0,"Done."]],120_000,{outcome,frames})).rejects.toThrow("invalid worker event");
+  expect(frames).toEqual([chunk("Done."),{type:"executionOutcome",sessionId:"ses_fixture",outcome}]);
+});
 
 it("streams normal SDK deltas, appending only a missing suffix at the authoritative end", async () => {
   expect(await workerAnswer([["delta",0,"a"],["delta",0,"b"],["ended",0,"abc"],["ended",1,"d"]]))
@@ -175,13 +201,13 @@ it("retains only the file name of an external Read in OpenCode's Plan activity",
     expect(project("read",{path:target})).toBeUndefined();
 });
 
-async function emittedDirectInstructions(flags: { questions?: boolean; plan?: boolean;
+async function emittedDirectInstructions(flags: { direct?: boolean; connectionInstructions?: string; questions?: boolean; plan?: boolean;
   planShell?: boolean; auto?: boolean; applicationDiagnostics?: boolean }) {
   // Run the real worker context hook in Node without loading Bun/OpenCode or a
   // model. Extract whole declarations, not prompt substrings or line ranges.
   const worker = await readFile(new URL("../src/native/opencode-sdk-worker.mjs", import.meta.url), "utf8");
   const source = ts.createSourceFile("opencode-sdk-worker.mjs", worker, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
-  const names = ["directInteractionInstructions", "omitRetiredInstructions", "interactionPolicy"];
+  const names = ["directInteractionInstructions", "omitRetiredInstructions", "interactionPolicy", "requiredSkill", "applySteeredSkill"];
   const declarations = source.statements.filter(statement => ts.isFunctionDeclaration(statement) &&
     names.includes(statement.name?.text ?? ""));
   expect(declarations).toHaveLength(names.length);
@@ -195,17 +221,26 @@ async function emittedDirectInstructions(flags: { questions?: boolean; plan?: bo
         },
       }});
       dispose();
-      return request.system[0]?.text;
+      return request.system.map(part => part.text).join('\\n\\n');
     })()`, {
-    options: { direct: true, ...flags },
+    turn:undefined, options: { direct: true, ...flags },
     provider: "goga", SystemPart: { make: (text: string) => ({text}) },
   }) as string;
 }
+
+it.each([true,false])("appends connection preferences after the original SDK system policy (direct=%s)", async direct => {
+  const base = await emittedDirectInstructions({direct,questions:true,plan:true});
+  const extra = "Additional instructions for this connection:\nKeep examples short.\nPreserve this line.";
+  expect(base).toContain("Plan");
+  expect(await emittedDirectInstructions({direct,questions:true,plan:true,connectionInstructions:extra}))
+    .toBe(base + "\n\n" + extra);
+});
 
 it.each([
   ["With approval", {}], ["Auto", {auto:true}], ["Plan", {plan:true,planShell:true}],
 ] as const)("keeps the common question instructions and no failure-specific policy (%s)", async (_mode, flags) => {
   const policy = await emittedDirectInstructions({ ...flags, questions:true });
+  expect(policy).toContain("Do not add the assistant or model as a co-author");
   expect(policy).toMatch(/question/i);
   expect(policy).not.toContain("Desktop.RepairPlan");
   expect(policy).not.toContain("read_desktop_diagnostics");
@@ -224,7 +259,7 @@ it.each([false, true])("sends project shell values only on the private stock-wor
   const projectShell = {env:{GD_GOGA_BIN:path.join(lease.workspace,"bin","goga"), TEST_SECRET:"synthetic-secret"},
     secrets:["synthetic-secret"]};
   try {
-    worker=await startDirectOpenCodeSDKChat({...input,...(plan && {plan:true as const}),projectShell},new AbortController().signal);
+    worker=await startDirectOpenCodeSDKChat({...input,systemPrompt:"prefer concise replies",...(plan && {plan:true as const}),projectShell},new AbortController().signal);
     if (plan) expect(input.prepare).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal),input.directWorkspace,true);
     else expect(input.prepare).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal),input.directWorkspace);
     expect(lease.launch).toHaveBeenCalledExactlyOnceWith(undefined);
@@ -232,6 +267,7 @@ it.each([false, true])("sends project shell values only on the private stock-wor
     expect(start.shell).toBe(true);
     expect(start.planShell).toBe(plan ? true : undefined);
     expect(start.projectShell).toEqual(projectShell);
+    expect(start.connectionInstructions).toBe("Additional instructions for this connection:\nprefer concise replies");
   } finally { await worker?.close(); await lease.close(); }
 });
 
@@ -279,7 +315,7 @@ it("starts the stock worker in the authorized directory without a projection or 
     expect(input.prepare).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal),input.directWorkspace);
     expect(lease.launch).toHaveBeenCalledExactlyOnceWith(undefined);
     expect(JSON.parse(await readFile(lease.database + ".start","utf8"))).toEqual({
-      type:"start",model:"fixture",shell:true,exa:false,web:false,direct:true,
+      type:"start",model:"fixture",executionOutcomes:true,shell:true,exa:false,web:false,direct:true,
     });
     await expect(readFile(alreadySaved,"utf8")).resolves.toBe("untouched");
   } finally { await worker?.close(); await lease.close(); }
@@ -451,6 +487,8 @@ it("projects only the chosen file, restores the same id and waits for clean chec
     },new AbortController().signal);
     expect(await readFile(path.join(lease.workspace,".goga/pipelines/example.yml"),"utf8")).toBe("selected-only");
     expect(worker.session.sessionId).toBe("ses_example_fixture");
+    const frame = JSON.parse(await readFile(lease.database + ".start","utf8"));
+    expect(frame.connectionInstructions).toBe("Reply in the user's language unless they ask for another language.");
     const update=vi.fn();
     await expect(worker.session.prompt([{type:"text",text:"new request"}],{update})).resolves.toMatchObject({stopReason:"end_turn"});
     expect(update).toHaveBeenCalledTimes(1);
@@ -467,6 +505,22 @@ it("discards a child checkpoint when the process exits unsuccessfully", async ()
     worker=await startOpenCodeSDKChat({...input,prepare:async()=>lease},new AbortController().signal);
     await worker.session.prompt([{type:"text",text:"ask"}]);
     await expect(worker.captureNativeState(new AbortController().signal)).rejects.toMatchObject({issue:{kind:"checkpoint"}});
+  } finally { await worker?.close(); await lease.close(); }
+});
+
+it("restores and recaptures a native SQLite image larger than the former host-only budget", async () => {
+  const {lease,input}=await directFixture();
+  let worker: Awaited<ReturnType<typeof startDirectOpenCodeSDKChat>> | undefined;
+  try {
+    const prepared=path.join(path.dirname(lease.database),"saved.db");
+    const db=new DatabaseSync(prepared);
+    try { db.exec("CREATE TABLE part(data BLOB); INSERT INTO part VALUES(zeroblob(7340032))"); }
+    finally { db.close(); }
+    const bytes=await readFile(prepared);
+    worker=await startDirectOpenCodeSDKChat({...input,nativeState:{sessionId:"ses_example_fixture",bytes}},new AbortController().signal);
+    expect((await readFile(lease.database)).equals(bytes)).toBe(true);
+    await expect(worker.session.prompt([{type:"text",text:"continue"}])).resolves.toMatchObject({stopReason:"end_turn"});
+    expect((await worker.captureNativeState(new AbortController().signal)).equals(bytes)).toBe(true);
   } finally { await worker?.close(); await lease.close(); }
 });
 
@@ -490,7 +544,8 @@ it("passes only enabled Plan and question capabilities to the native SDK start",
       plan:true,questions:true,pipelineInfo:pipeline,
     },new AbortController().signal);
     expect(JSON.parse(await readFile(lease.database + ".start","utf8"))).toEqual({
-      type:"start",model:"fixture",shell:false,exa:false,web:false,plan:true,questions:true,
+      type:"start",model:"fixture",executionOutcomes:true,shell:false,exa:false,web:false,plan:true,questions:true,
+      connectionInstructions:assistantReplyLanguageRule,
     });
     await worker.session.prompt([{type:"text",text:"plan"}]);
     expect(pipeline.qualify).not.toHaveBeenCalled();
@@ -516,7 +571,7 @@ it.each([
     }, new AbortController().signal);
     const start = JSON.parse(await readFile(lease.database + ".start", "utf8"));
     expect(start).toEqual({
-      type: "start", model: "fixture", direct: true,
+      type: "start", model: "fixture", direct: true, executionOutcomes: true,
       shell: true, exa: true, web: true,
       ...expected,
     });
@@ -542,7 +597,7 @@ it("uses a normal attachment-only application chat without a journal tool or wor
       ...input, applicationDiagnostics:true, plan:true,
     }, new AbortController().signal);
     expect(JSON.parse(await readFile(lease.database + ".start","utf8"))).toEqual({
-      type:"start",model:"fixture",direct:true,applicationDiagnostics:true,
+      type:"start",model:"fixture",executionOutcomes:true,direct:true,applicationDiagnostics:true,
       shell:false,exa:false,web:false,plan:true,
     });
     await expect(worker.session.prompt([
@@ -576,7 +631,8 @@ it("passes the selected model's bounded context window in the private SDK start 
       ...input, prepare: async () => lease, contextWindowTokens: 128_000,
     }, new AbortController().signal);
     expect(JSON.parse(await readFile(lease.database + ".start", "utf8"))).toEqual({
-      type: "start", model: "fixture", shell: false, exa: false, web: false, contextWindowTokens: 128_000,
+      type: "start", model: "fixture", executionOutcomes:true, shell: false, exa: false, web: false, contextWindowTokens: 128_000,
+      connectionInstructions:assistantReplyLanguageRule,
     });
   } finally { await worker?.close(); await lease.close(); }
 });

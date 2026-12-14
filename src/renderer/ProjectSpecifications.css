@@ -64,9 +64,6 @@
   margin-bottom: 12px;
   flex: none;
 }
-.specifications-view .spec-search:focus-within {
-  border-color: #55aa9f;
-}
 .specifications-view .spec-search input {
   min-width: 0;
   width: 100%;
@@ -76,9 +73,6 @@
   padding: 8px 0;
   outline: 0;
   border-radius: 0;
-}
-.specifications-view .spec-search input:focus-visible {
-  outline: 0;
 }
 .specifications-view .spec-search .spec-icon {
   padding: 3px;
@@ -205,14 +199,6 @@
   justify-content: center;
   padding: 8px;
   flex: none;
-}
-.specifications-view .spec-search input:focus {
-  outline: 0;
-  box-shadow: none;
-}
-.specifications-view .spec-search input:focus-visible {
-  outline: 0;
-  box-shadow: none;
 }
 .specifications-view .spec-state h3,
 .specifications-view .spec-state p {

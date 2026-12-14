@@ -56,8 +56,9 @@ export interface TerminalTransportView {
     ref: TerminalSessionRef,
     bounds: TerminalSurfaceBounds,
     interactive?: boolean,
+    focus?: boolean | "explicit",
   ): void;
-  excerpt?(ref:TerminalSessionRef):Promise<TerminalExcerpt>;
+  excerpt?(ref:TerminalSessionRef, folded?:boolean):Promise<TerminalExcerpt>;
   hide(): void;
   dispose(): void;
 }
@@ -277,11 +278,11 @@ export class TerminalTransport {
       if (this.current === entry.view) this.current = undefined;
     }
   }
-  async excerpt(ref:TerminalSessionRef):Promise<TerminalExcerpt>{
+  async excerpt(ref:TerminalSessionRef, folded = false):Promise<TerminalExcerpt>{
     const entry=this.entries.get(this.key(ref));
     if(!entry||!entry.bound||!entry.view.excerpt)throw Error(t("hostTerminal.screenMissing"));
     this.assertReady(entry);
-    const text=await entry.view.excerpt(ref);
+    const text=await entry.view.excerpt(ref, folded);
     if(this.entries.get(this.key(ref))!==entry||entry.failed||entry.disposed)throw Error(t("hostTerminal.screenMissing"));
     return text;
   }
@@ -289,19 +290,20 @@ export class TerminalTransport {
     for (const view of this.views) view.hide();
   }
   preview(ref: TerminalSessionRef, bounds: TerminalSurfaceBounds): void {
-    this.show(ref, bounds, false);
+    this.present(ref, bounds, false, false);
   }
-  show(
-    ref: TerminalSessionRef,
-    bounds: TerminalSurfaceBounds,
-    interactive = true,
+  show(ref: TerminalSessionRef, bounds: TerminalSurfaceBounds, focus: boolean | "explicit" = true): void {
+    this.present(ref, bounds, true, focus);
+  }
+  private present(
+    ref: TerminalSessionRef, bounds: TerminalSurfaceBounds, interactive: boolean, focus: boolean | "explicit",
   ): void {
     try {
       const entry = this.entries.get(this.key(ref));
       if (!entry || !entry.bound) throw Error(t("hostTerminal.screenMissing"));
       this.assertReady(entry);
       for (const view of this.views) if (view !== entry.view) view.hide();
-      entry.view.show(ref, bounds, interactive);
+      entry.view.show(ref, bounds, interactive, focus);
     } catch (error) {
       this.hide();
       throw error;

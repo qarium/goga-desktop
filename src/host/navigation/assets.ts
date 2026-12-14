@@ -1,6 +1,8 @@
-import { access, stat } from "node:fs/promises";
+import { access, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { constants } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { documentUri } from "./paths";
 import type { NavLanguage } from "../../shared/overview-navigation";
 import { swiftToolchain } from "./swift-toolchain";
 import { NavigationSetupError } from "./bindings";
@@ -127,8 +129,38 @@ export async function bundledNavigationLaunch(
       }
     }
     if (language === "golang") {
-      if (!(await onPath("go")))
+      if (env.GOROOT) {
+        // gopls launches "go" by name, even when GOROOT is set. Keep the
+        // executable and standard library from the same selected SDK.
+        const bin = path.join(env.GOROOT, "bin");
+        if (
+          !path.isAbsolute(env.GOROOT) ||
+          !(await executable(path.join(bin, "go")))
+        )
+          throw new NavigationSetupError("toolchain-unavailable");
+        env.PATH = [
+          bin,
+          ...(env.PATH ?? "")
+            .split(path.delimiter)
+            .filter((p) => p && p !== bin),
+        ].join(path.delimiter);
+      } else if (!(await onPath("go")))
         throw new NavigationSetupError("toolchain-unavailable");
+      // Honor the project's workspace selection, not one inherited from the
+      // app launcher (which may name an entirely different checkout).
+      const work = projectEnv.GOWORK;
+      if (work === "auto" || work === "off") env.GOWORK = work;
+      else if (work) {
+        try {
+          if (!path.isAbsolute(work)) throw Error("relative-workspace");
+          const physical = await realpath(root);
+          const relative = path.relative(root, work);
+          const uri = await documentUri(physical, relative);
+          env.GOWORK = fileURLToPath(uri);
+        } catch {
+          throw new NavigationSetupError("go-workspace-unavailable");
+        }
+      }
       Object.assign(env, {
         GOTOOLCHAIN: "local",
         GOPROXY: "off",

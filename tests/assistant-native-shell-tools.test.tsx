@@ -546,3 +546,44 @@ test.each([
   expect(card.getByRole("heading",{name:"Approve this action?"})).toBeTruthy();
   expect(container.querySelector("pre")?.textContent).toBe(detail);
 });
+
+test("Tools names the exact unresolved call, including when the same tool was used twice", () => {
+  setLocale("en");
+  const toolRows = [
+    { id: 1, name: "shell", state: "completed" as const, argument: "pwd" },
+    { id: 2, name: "shell", state: "unknown" as const, argument: "make check" },
+    { id: 3, name: "read", state: "unknown" as const, argument: "Makefile" },
+  ];
+  const { container, rerender } = render(<ToolActivity activity={toolRows}/>);
+  const tools = container.querySelector<HTMLDetailsElement>(".assistant-tools")!;
+  expect(tools.open).toBe(false);
+  expect(tools.querySelector("summary")!.textContent).toContain("Unconfirmed: Bash (#2), Read (#3)");
+  expect(tools.querySelector("summary")!.textContent).not.toMatch(/make check|Makefile/);
+  tools.open = true;
+  fireEvent(tools, new Event("toggle"));
+  const calls = within(tools).getAllByRole("listitem");
+  expect(calls[1].querySelector("summary")!.textContent).toContain("Bash (#2)");
+  expect(calls[2].querySelector("summary")!.textContent).toContain("Read (#3)");
+  const unresolved = calls[1].querySelector("details")!;
+  unresolved.open = true;
+  fireEvent(unresolved, new Event("toggle"));
+  expect(within(unresolved).getByText("make check")).toBeTruthy();
+  expect(within(unresolved).queryByText("Exit code")).toBeNull();
+  rerender(<ToolActivity activity={toolRows.map(it => ({ ...it, state: "completed" }))}/>);
+  expect(tools.querySelector("summary")!.textContent).toBe("Tools · 3");
+});
+
+test("local diagnostic sees a missing live background row and its recovery, without arguments or output",()=>{
+  const observations:unknown[]=[];
+  const report=(value:unknown)=>{observations.push(value);};
+  const bg={id:"1510bdbd-592c-43cb-b1f7-fc596aae37e0",state:"running" as const};
+  const activity=[{id:27,name:"shell",state:"running" as const,background:bg,argument:"CANARY_DO_NOT_TRACE"}];
+  const ctx={chatId:"f00669d0-306c-45ee-90df-9549b47fe302",generation:1,messageIndex:5,report};
+  const view=render(<ToolActivity activity={activity} debug={ctx}/>);
+  view.rerender(<ToolActivity activity={activity} debug={ctx}/>);
+  view.rerender(<ToolActivity activity={activity} debug={ctx} backgroundTasks={[{...bg,state:"completed",exitCode:0,output:"CANARY_DO_NOT_TRACE"}]}/>);
+  expect(observations).toHaveLength(2);
+  expect(observations[0]).toMatchObject({reason:"missing_task",state:"unknown",ordinal:1,activityId:27,jobId:bg.id});
+  expect(observations[1]).toMatchObject({reason:"visible_again",state:"completed",ordinal:1,jobId:bg.id});
+  expect(JSON.stringify(observations)).not.toContain("CANARY_DO_NOT_TRACE");
+});

@@ -151,7 +151,7 @@ function PagedSession({ api, scope, path, size, version, commands }: Props) {
         <IconButton label={t("overview.pagedNext")} disabled={!page || page.end >= size} onClick={() => page && void go(page.end, "start")}><ChevronRight size={16}/></IconButton>
         <IconButton label={t("overview.pagedEnd")} onClick={() => void go(size, "end", "bottom")}><ChevronsRight size={16}/></IconButton>
       </div>
-      <div className="ov-paged-find" role="search">
+      <div className="ov-paged-find text-field-shell" role="search">
         <Search size={14} aria-hidden="true"/>
         <input ref={input} type="search" value={query} maxLength={1024}
           aria-label={t("overview.pagedFind")} placeholder={t("overview.pagedFind")} title={t("overview.pagedFindHint")}
@@ -167,7 +167,7 @@ function PagedSession({ api, scope, path, size, version, commands }: Props) {
     {(pending || notice) && <div className="ov-paged-notice" role="status">{pending === "search" ? t("overview.pagedSearching")
       : pending === "page" ? t("overview.loading") : notice === "missing" ? t("overview.pagedNoMatch") : t("overview.pagedWrapped")}</div>}
     {error && <div className="ov-paged-error" role="alert">{error}</div>}
-    <pre className="ov-paged-source" ref={source} tabIndex={0} aria-label={path} onKeyDown={e => {
+    <pre className="ov-paged-source" data-editor-surface="" ref={source} tabIndex={0} aria-label={path} onKeyDown={e => {
       if (e.key === "End" || (e.metaKey && e.key === "ArrowDown")) { e.preventDefault(); void go(size, "end", "bottom"); }
       if (e.key === "Home" || (e.metaKey && e.key === "ArrowUp")) { e.preventDefault(); void go(0, "start"); }
     }}>{content}</pre>

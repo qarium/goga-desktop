@@ -19,7 +19,7 @@ const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const entryFields = ["id","when","dependencies"];
 const relatedEntryFields = [...entryFields,"relatedSources"];
 // An association is a screen hint, not an activation condition or tool grant.
-const screenSources = new Set(["pipeline-catalog","pipeline-file","git-conflict"]);
+const screenSources = new Set(["pipeline-catalog","pipeline-file","workflow-catalog","profile-catalog","git-conflict"]);
 
 export function isOpenCodeSkillAsset(relative) {
   if (relative === openCodeSkillRegistryAsset) return true;

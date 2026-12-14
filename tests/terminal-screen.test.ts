@@ -261,3 +261,27 @@ it("stops a chunked paste if its owning screen exits during delivery; never send
   f.surfaces[0].data("x".repeat(140000));
   expect(f.input).toHaveBeenCalledTimes(1);
 });
+
+it("samples only the requested folded parser without input, fit, preview or stale grants", () => {
+  const f = fixture();
+  f.screens.grant(other);
+  const snapshot = {command:"watch", output:"still running", running:true} as const;
+  f.surfaces[0].commandExcerpt = vi.fn(() => snapshot);
+  f.screens.select(grant);
+  f.screens.select(null);
+  vi.clearAllMocks();
+  expect(f.screens.excerpt(grant, true)).toEqual(snapshot);
+  expect(f.screens.excerpt({...grant, capability:other.capability}, true)).toBe("");
+  expect(f.surfaces[0].visible).not.toHaveBeenCalled();
+  expect(f.surfaces[0].fit).not.toHaveBeenCalled();
+  expect(f.surfaces[0].inputEnabled).not.toHaveBeenCalled();
+  f.screens.select(other);
+  expect(f.screens.excerpt(grant, true)).toBe("");
+  f.screens.select(grant, false, false);
+  f.screens.select(null);
+  expect(f.screens.excerpt(grant, true)).toBe("");
+  f.screens.select(grant);
+  f.screens.select(null);
+  f.screens.screenLost(grant);
+  expect(f.screens.excerpt(grant, true)).toBe("");
+});

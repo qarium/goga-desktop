@@ -24,9 +24,10 @@ export async function definitionTargets(
   root: string,
   response: unknown,
   signal: AbortSignal,
-): Promise<NavLocation[]> {
+): Promise<{ targets: NavLocation[]; outsideWorkspace: boolean }> {
   const targets: NavLocation[] = [],
     seen = new Set<string>();
+  let outsideWorkspace = false;
   const list = Array.isArray(response) ? response : [response];
   for (const item of list) {
     signal.throwIfAborted();
@@ -49,6 +50,11 @@ export async function definitionTargets(
       if (url.protocol !== "file:" || url.host || url.search || url.hash)
         continue;
       file = path.relative(root, fileURLToPath(url));
+      // Report the boundary, never the external path. Do not stat or resolve it.
+      if (file === ".." || file.startsWith(".." + path.sep) || path.isAbsolute(file)) {
+        outsideWorkspace = true;
+        continue;
+      }
       if (!isOverviewPath(file)) continue;
       await documentUri(root, file);
     } catch {
@@ -61,5 +67,5 @@ export async function definitionTargets(
       targets.push(target);
     }
   }
-  return targets;
+  return { targets, outsideWorkspace };
 }

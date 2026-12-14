@@ -1,3 +1,7 @@
+import {runProcessPreview,listProcessSources,readProcessSource} from "./processes-preview";
+import type {ProcessPreviewRequest,ProcessSourceRequest} from "../shared/processes";
+import type {ProcessChange} from "../shared/process-group";
+import {applyProcessTransaction,recoverProcessTransaction} from "./process-transaction";
 import { KotlinVisits } from "./navigation/kotlin-visits";
 import { resolveKotlinSource } from "./navigation/kotlin/model";
 import { NavigationBindings } from "./navigation/bindings";
@@ -1367,6 +1371,41 @@ export class HostService extends EventEmitter {
       listProjectWorkflows(this.root(await this.project(id))),
     );
   }
+  private processPreviews = new Map<string,AbortController>();
+  async listProcessSources(scope:ScopeRef) {
+    this.check();return this.snapshot(scope,async()=>{
+      const project=await this.project(scope),root=this.root(project);
+      await recoverProcessTransaction(root,this.dataDir,()=>this.validateBinding(project));
+      const catalog=await listProcessSources({root,home:this.home});
+      await this.validateBinding(project);return catalog;
+    });
+  }
+  async readProcessSource(scope:ScopeRef,source:ProcessSourceRequest) {
+    this.check();return this.snapshot(scope,async()=>{
+      const project=await this.project(scope),root=this.root(project);
+      await recoverProcessTransaction(root,this.dataDir,()=>this.validateBinding(project));
+      const document=await readProcessSource({root,home:this.home},source);
+      await this.validateBinding(project);return document;
+    });
+  }
+  async previewProcess(scope:ScopeRef,request:ProcessPreviewRequest) {
+    this.check();const key=JSON.stringify(this.parseScope(scope)),controller=new AbortController();
+    this.processPreviews.get(key)?.abort();this.processPreviews.set(key,controller);
+    try{return await this.snapshot(scope,async()=>{
+      const project=await this.project(scope),root=this.root(project),call=await this.invocation(project);
+      await recoverProcessTransaction(root,this.dataDir,()=>this.validateBinding(project));
+      const binary=await this.resolveAssistantGogaBinary(call.executable,call.env.PATH??process.env.PATH??"/usr/bin:/bin",root,controller.signal);
+      const result=await runProcessPreview({root,home:this.home,gogaBin:binary??call.executable,envProfile:call.env.GOGA_PROFILE,searchPath:call.env.PATH,signal:controller.signal},request);
+      controller.signal.throwIfAborted();await this.validateBinding(project);return result;
+    })}finally{if(this.processPreviews.get(key)===controller)this.processPreviews.delete(key)}
+  }
+  async saveProcessGroup(scope:ScopeRef,changes:ProcessChange[]) {
+    this.check();return this.exclusive(scopeProjectId(scope),()=>this.snapshot(scope,async()=>{
+      const project=await this.project(scope);
+      const result=await applyProcessTransaction(this.root(project),this.dataDir,changes,()=>this.validateBinding(project));
+      const id=scopeProjectId(scope);this.documentSaveRevisions.set(id,(this.documentSaveRevisions.get(id)??0)+1);return result;
+    }));
+  }
   async listWorkflowSuggestions(id: ScopeRef): Promise<Pipeline[]> {
     this.check();
     const revision = this.documentSaveRevisions.get(scopeProjectId(id)) ?? 0;
@@ -1511,8 +1550,11 @@ export class HostService extends EventEmitter {
   }
   listOverviewDirectory(scope: ScopeRef, p: string) {
     return this.overviewRead(scope, (project) =>
-      overviewFiles.listOverviewDirectory(this.root(project), p),
+      overviewFiles.listOverviewTreeDirectory(this.root(project), p),
     );
+  }
+  scanOverviewContracts(scope: ScopeRef, directories: string[]) {
+    return this.overviewRead(scope, project => overviewFiles.scanOverviewContracts(this.root(project), directories));
   }
   searchOverviewFiles(scope: ScopeRef, p: string, query: string) {
     return this.overviewRead(scope, (project) =>
@@ -2157,8 +2199,12 @@ export class HostService extends EventEmitter {
   }
   async readProjectDocument(id: ScopeRef, target: ProjectDocumentTarget) {
     this.check();
-    if (target.kind !== "dockerfile")
-      return readProjectDocument(this.root(await this.project(id)), target);
+    if (target.kind !== "dockerfile") {
+      const project=await this.project(id),root=this.root(project);
+      if(target.kind==="pipeline"||target.kind==="workflow"||target.kind==="profile")
+        await recoverProcessTransaction(root,this.dataDir,()=>this.validateBinding(project));
+      return readProjectDocument(root,target);
+    }
     return this.snapshot(id, async () => {
       const project = await this.project(id),
         metadata = await this.dockerfile(project);
@@ -2185,6 +2231,8 @@ export class HostService extends EventEmitter {
     this.check();
     return this.exclusive(scopeProjectId(id), async () => {
       const project = await this.project(id);
+      if(target.kind==="pipeline"||target.kind==="workflow"||target.kind==="profile")
+        await recoverProcessTransaction(this.root(project),this.dataDir,()=>this.validateBinding(project));
       const document =
         target.kind === "dockerfile"
           ? await this.snapshot(id, async () => {

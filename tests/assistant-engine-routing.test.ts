@@ -830,6 +830,7 @@ it("reserves stock permissions for direct routing and consumes a reviewed ballot
     { id: "live", label: "stock_exec", detail: "printf hello", mutates: true },
     { id: "edit", label: "stock_edit", detail: "Edit two files", mutates: true },
     { id: "invalid", label: "stock_exec", detail: "Execution", mutates: false },
+    { id: "unexpected-form-permission", label: "question", detail: 'question\n{"questions":[]}', mutates: false },
     { id: "invalid-path", label: "stock_edit", path: "project.yml", detail: "Edit", mutates: true },
   ];
   const existing = fixture(true);
@@ -867,4 +868,16 @@ it.each([
   const legacy = await direct.route.open(topic, other.id);
   await direct.route.send(legacy.handle, 0, payload);
   expect(direct.legacy.send).toHaveBeenCalledExactlyOnceWith(rawHandle, 0, textPrompt, undefined);
+});
+
+it("only projects verified OpenCode outcomes of assistant messages to the reopened chat", async () => {
+  const {route,native} = fixture(true);
+  const outcome = {execution:"succeeded" as const,history:"notSaved" as const};
+  native.open.mockResolvedValueOnce({...makeChat(),messages:[
+    {role:"user",text:"request",openCodeOutcome:outcome},
+    {role:"assistant",text:"done",nativeInterruption:"disconnected",openCodeOutcome:outcome},
+    {role:"assistant",text:"bad",openCodeOutcome:{execution:"succeeded",history:"saved",private:"not for UI"} as any},
+  ]});
+  const chat=await route.open(topic,auth.id);
+  expect(chat.messages.map(m=>m.openCodeOutcome)).toEqual([undefined,outcome,undefined]);
 });

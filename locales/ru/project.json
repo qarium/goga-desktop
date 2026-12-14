@@ -183,7 +183,7 @@
   "personal": "личный",
   "refreshProfiles": "Обновить профили",
   "theSavedProfileWasNotFoundChooseAnAvailableProfile": "Сохранённый профиль не найден. Выберите доступный профиль или автоматический режим.",
-  "thisIsTheDefaultProfileYouCanOverrideItIn": "Профиль применяется по умолчанию; в форме запуска его можно переопределить. Личные профили редактируются в общих настройках. Проектные — во вкладке «Профили»; они имеют приоритет перед одноимёнными личными.",
+  "thisIsTheDefaultProfileYouCanOverrideItIn": "При запуске можно выбрать другой профиль. Проектные профили редактируются в «Процессах», личные — в общих настройках приложения. При совпадении имён используется проектный профиль.",
   "startupTimeout": "Ожидание запуска",
   "timeLimitForOpeningTheDashboardNotForTheEntire": "Лимит ожидания Dashboard, не всего конвейера.",
   "pipelineStartupTimeout": "Тайм-аут запуска конвейера",

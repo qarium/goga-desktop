@@ -3,6 +3,7 @@ import {
   LEGACY_CLAUDE_ACCOUNT_ID,
   type AssistantAPI,
   type AssistantClaudeNativeAccount,
+  type AssistantConnection,
   type ClaudeNativeAccountStatus,
   type ClaudeNativeSignInRequest,
 } from "../../shared/assistant";
@@ -12,6 +13,11 @@ import {
   AssistantAccountSection,
 } from "./AssistantAccountSection";
 import { claudeNativeAccountDisplayName } from "./connection-form-model";
+import {
+  type AccountConnectAction,
+  AccountSignOutDialog,
+  useAccountPicker,
+} from "./AssistantAccountsSection";
 import { RuntimeImport } from "./RuntimeImport";
 
 const statusKeys = {
@@ -19,7 +25,7 @@ const statusKeys = {
   "runtime-required": "assistant.claudeNativeRuntimeRequired",
   "signed-out": "assistant.claudeNativeSignedOut",
   "signing-in": "assistant.claudeNativeWaiting",
-  connected: "assistant.claudeNativeConnected",
+  connected: "assistant.accountConnected",
   failed: "assistant.claudeNativeFailed",
 } as const;
 type Action = "signIn" | "cancel" | "signOut";
@@ -103,10 +109,18 @@ export function useClaudeNativeAccount(api: AssistantAPI | undefined) {
     return () => clearTimeout(timer);
   }, [accounts, status, action, signingIn, refresh]);
 
-  function run(next: "signIn", request?: Request): void;
+  function run(
+    next: "signIn",
+    request?: Request,
+    onConnected?: (status: ClaudeNativeAccountStatus) => void,
+  ): void;
   function run(next: "signOut", accountId?: string): void;
   function run(next: "cancel"): void;
-  function run(next: Action, value?: Request | string) {
+  function run(
+    next: Action,
+    value?: Request | string,
+    onConnected?: (status: ClaudeNativeAccountStatus) => void,
+  ) {
     if (!api) return;
     if (next === "cancel") {
       if (
@@ -172,6 +186,8 @@ export function useClaudeNativeAccount(api: AssistantAPI | undefined) {
             setError("signIn");
           else if (next === "signOut" && result.state !== "signed-out")
             setError("action");
+          if (next === "signIn" && result.state === "connected")
+            onConnected?.(result);
           if (result.state === "connected" || result.state === "signed-out")
             window.dispatchEvent(new Event("goga-assistant-connections"));
         },
@@ -205,17 +221,58 @@ export function useClaudeNativeAccount(api: AssistantAPI | undefined) {
   };
 }
 
+export function claudeAccountConnectAction(
+  account: ReturnType<typeof useClaudeNativeAccount>,
+  api: AssistantAPI,
+  busy: boolean,
+  onConnected?: (status: ClaudeNativeAccountStatus) => void,
+): AccountConnectAction | undefined {
+  const state = account.status?.state;
+  if (
+    !account.available ||
+    !api.signInClaudeNativeAccount ||
+    state === "unsupported" ||
+    state === "runtime-required" ||
+    account.signingIn ||
+    (!account.multiple && state !== "signed-out" && state !== "failed")
+  )
+    return;
+  return {
+    label: t(
+      account.multiple
+        ? "assistant.claudeNativeAddAccount"
+        : "assistant.claudeNativeSignIn",
+    ),
+    disabled:
+      busy ||
+      !!account.action ||
+      account.loading ||
+      account.listError ||
+      (!account.status && !!api.claudeNativeAccountStatus),
+    onConnect: () =>
+      account.run(
+        "signIn",
+        account.multiple ? { add: true } : undefined,
+        onConnected,
+      ),
+  };
+}
+
 export function ClaudeNativeAccountCard({
   account,
   busy,
   api,
   showInstaller,
+  connections = [],
 }: {
   account: ReturnType<typeof useClaudeNativeAccount>;
   busy: boolean;
   api: AssistantAPI;
   showInstaller: boolean;
+  connections?: readonly AssistantConnection[];
 }) {
+  const managed = useAccountPicker();
+  const connect = claudeAccountConnectAction(account, api, busy);
   const [confirmSignOut, setConfirmSignOut] = useState<string>();
   const {
     status,
@@ -243,8 +300,22 @@ export function ClaudeNativeAccountCard({
     : status?.state === "connected"
       ? [{ id: LEGACY_CLAUDE_ACCOUNT_ID, ...status }]
       : [];
+  if (
+    managed &&
+    multiple &&
+    ready &&
+    !rows.length &&
+    !signingIn &&
+    !loading &&
+    !listError &&
+    !error &&
+    state !== "failed" &&
+    (!api.claudeNativeAccountStatus || !!state)
+  )
+    return null;
   return (
     <AssistantAccountSection
+      provider="claude"
       title={t(
         multiple
           ? "assistant.claudeNativeAccounts"
@@ -264,31 +335,23 @@ export function ClaudeNativeAccountCard({
               </button>
             )}
           </>
-        ) : multiple && ready && api.signInClaudeNativeAccount ? (
+        ) : !managed && connect ? (
           <button
             type="button"
-            disabled={disabled}
+            disabled={connect.disabled}
             onClick={() => {
               setConfirmSignOut(undefined);
-              run("signIn", { add: true });
+              connect.onConnect();
             }}
           >
-            {t("assistant.claudeNativeAddAccount")}
-          </button>
-        ) : !multiple &&
-          (state === "signed-out" || state === "failed") &&
-          api.signInClaudeNativeAccount ? (
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={() => run("signIn")}
-          >
-            {t("assistant.claudeNativeSignIn")}
+            {connect.label}
           </button>
         ) : undefined
       }
     >
-      {(!ready || (!multiple && state !== "connected" && !signingIn)) && (
+      {(!ready ||
+        (multiple && state === "failed" && !rows.length) ||
+        (!multiple && state !== "connected" && !signingIn)) && (
         <p
           className="assistant-connection-status"
           role={state === "failed" ? "alert" : "status"}
@@ -332,6 +395,14 @@ export function ClaudeNativeAccountCard({
         <ul className="assistant-account-list">
           {rows.map((row, index) => {
             const displayName = claudeNativeAccountDisplayName(row, index);
+            const links = connections
+              .filter(
+                (c) =>
+                  c.auth === "claude-account" &&
+                  (c.claudeNativeAccountId ?? LEGACY_CLAUDE_ACCOUNT_ID) ===
+                    row.id,
+              )
+              .map((c) => c.name);
             const confirming =
               confirmSignOut === row.id && row.state === "connected";
             const canReconnect =
@@ -340,6 +411,8 @@ export function ClaudeNativeAccountCard({
               <AssistantAccountRow
                 key={row.id}
                 label={displayName}
+                connections={links}
+                connected={row.state === "connected"}
                 status={
                   <span role="status">{claudeNativeStatusText(row)}</span>
                 }
@@ -377,41 +450,27 @@ export function ClaudeNativeAccountCard({
                 }
               >
                 {confirming && (
-                  <div className="assistant-connection-delete">
-                    <p>
-                      {t(
-                        multiple
-                          ? "assistant.claudeNativeSignOutAccountConfirm"
-                          : "assistant.claudeNativeSignOutConfirm",
-                        {
-                          name: displayName,
-                        },
-                      )}
-                    </p>
-                    <div className="assistant-connection-actions">
-                      <button
-                        type="button"
-                        disabled={disabled}
-                        onClick={() => setConfirmSignOut(undefined)}
-                      >
-                        {t("assistant.cancel")}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={disabled}
-                        onClick={() => {
-                          setConfirmSignOut(undefined);
-                          run("signOut", multiple ? row.id : undefined);
-                        }}
-                      >
-                        {t(
-                          multiple
-                            ? "assistant.chatGPTSignOut"
-                            : "assistant.claudeNativeSignOut",
-                        )}
-                      </button>
-                    </div>
-                  </div>
+                  <AccountSignOutDialog
+                    label={displayName}
+                    scope={t(
+                      multiple
+                        ? "assistant.claudeNativeSignOutAccountConfirm"
+                        : "assistant.claudeNativeSignOutConfirm",
+                      { name: displayName },
+                    )}
+                    links={links}
+                    busy={disabled}
+                    confirm={t(
+                      multiple
+                        ? "assistant.chatGPTSignOut"
+                        : "assistant.claudeNativeSignOut",
+                    )}
+                    onClose={() => setConfirmSignOut(undefined)}
+                    onConfirm={() => {
+                      setConfirmSignOut(undefined);
+                      run("signOut", multiple ? row.id : undefined);
+                    }}
+                  />
                 )}
               </AssistantAccountRow>
             );

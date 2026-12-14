@@ -29,8 +29,14 @@ const root = await realpath(await mkdtemp(path.join(tmpdir(), "goga-nav-ui-")));
 const language = process.argv[3] || "python";
 const f = fixtures.find((f) => f.language === language);
 if (!f) throw Error("Unsupported fixture language");
-const sources = f.files,
-  source = f.source,
+// With two local modules this import requires the explicitly selected
+// workspace; a synthetic PATH containing go would mask GUI SDK regressions.
+const sources = language === "golang" ? {
+  ...f.files,
+  "lib/go.mod": "module example.test/app/lib\ngo 1.23\n",
+  "desktop.fixture.work": "go 1.23\nuse (\n .\n ./lib\n)\n",
+} : f.files;
+const source = f.source,
   [lineNo, word, targetPath, , targetSymbol] = f.queries.at(-1);
 let child, owned, shell;
 let complete = false;
@@ -61,12 +67,14 @@ try {
       process.env.NAVIGATION_GO_BINARY ||
       execFileSync("/usr/bin/which", ["go"], { encoding: "utf8" }).trim();
     assert.ok(path.isAbsolute(go));
-    projectEnv.push({
-      key: "PATH",
-      value: path.dirname(go) + ":/usr/bin:/bin",
-      runtime: false,
-      secret: false,
-    });
+    const goRoot = execFileSync(go, ["env", "GOROOT"], {
+      encoding: "utf8", cwd: fixture.repo,
+      env: { ...appLaunchOptions(root).env, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GOTELEMETRY: "off" },
+    }).trim();
+    assert.ok(path.isAbsolute(goRoot));
+    for (const [key, value] of Object.entries({
+      PATH: "/usr/bin:/bin", GOROOT: goRoot, GOWORK: path.join(fixture.repo, "desktop.fixture.work"),
+    })) projectEnv.push({ key, value, runtime: false, secret: false });
   }
   if (f.prepareSwift)
     execFileSync("/usr/bin/xcrun", ["swift", "build", "--enable-index-store"], {
@@ -198,58 +206,87 @@ try {
   for (let i = 1; i <= parts.length; i++)
     await click(tree(parts.slice(0, i).join("/")));
   const sc = "document.querySelector('.yaml-code-editor')?.shadowRoot";
-  const line = sc + "?.querySelectorAll('.cm-line')[" + lineNo + "]";
-  await until(() => js("!!(" + line + ")"), "source editor");
-  // A real mouse click inside the call, followed by the real F12 keybinding.
-  const go = async () => {
-    const coord =
-      await js(`(()=>{const line=${line},pos=line.textContent.indexOf(${JSON.stringify(word)})+1;
-    const walker=document.createTreeWalker(line,NodeFilter.SHOW_TEXT);
+  const coords = async (lineNo, word) => {
+    const line = sc + "?.querySelectorAll('.cm-line')[" + lineNo + "]";
+    await until(() => js("!!(" + line + ")"), "source editor");
+    return js(`(()=>{const line=${line},start=line.textContent.indexOf(${JSON.stringify(word)});
+    if(start<0) throw Error("Fixture token absent");
+    const pos=start+1,walker=document.createTreeWalker(line,NodeFilter.SHOW_TEXT);
     let off=0,node;while(node=walker.nextNode()){if(off+node.length>pos){
-      const r=document.createRange();r.setStart(node,pos-off);r.setEnd(node,Math.min(pos-off+1,node.length));
+      const r=document.createRange();r.setStart(node,pos-off);r.setEnd(node,pos-off+1);
       const b=r.getBoundingClientRect();return {x:b.x+b.width/2,y:b.y+b.height/2};
-    }off+=node.length;}throw Error("Fixture token absent");})()`);
+    }off+=node.length;}throw Error("Fixture text absent");})()`);
+  };
+  const mouseClick = async (coord, modifiers = 0) => {
     for (const type of ["mousePressed", "mouseReleased"])
       await shell.send("Input.dispatchMouseEvent", {
-        type,
-        ...coord,
-        button: "left",
-        clickCount: 1,
-      });
-    for (const type of ["keyDown", "keyUp"])
-      await shell.send("Input.dispatchKeyEvent", {
-        type,
-        key: "F12",
-        code: "F12",
-        windowsVirtualKeyCode: 123,
+        type, ...coord, modifiers, button: "left", clickCount: 1,
       });
   };
-  await go();
+  const go = async (line = lineNo, name = word) => {
+    await mouseClick(await coords(line, name));
+    for (const type of ["keyDown", "keyUp"])
+      await shell.send("Input.dispatchKeyEvent", {
+        type, key: "F12", code: "F12", windowsVirtualKeyCode: 123,
+      });
+  };
   const hasFile = (name) =>
     js(
       "document.querySelector('.ov-file-path')?.textContent.includes(" +
         JSON.stringify(name) +
         ")",
     );
+  const selectedText = () => js("(" + sc + "?.getSelection?.() ?? window.getSelection()).toString()");
+  const back = async () => {
+    await click("[...document.querySelectorAll('.ov-file-actions button')].find(b=>/back|previous|назад/i.test(b.ariaLabel||''))");
+    await until(() => hasFile(path.basename(source)), "Back did not restore the source");
+  };
+  if (language === "golang") {
+    // Exercise the actual Go package import (a quoted path) before its target is open.
+    const [row, importPath, target, , decl] = f.queries[0];
+    await go(row, importPath);
+    await until(() => hasFile(path.basename(target)), "F12 on the package import");
+    assert.equal(await selectedText(), decl);
+    await back();
+    const [typeRow, typeName, typeFile, , typeDecl] = f.queries[1];
+    const coord = await coords(typeRow, typeName);
+    // Holding Cmd after the pointer stops should underline a real type, but
+    // must not open the destination or steal the caret until the click.
+    await shell.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...coord });
+    const meta = (down) => shell.send("Input.dispatchKeyEvent", {
+      type: down ? "keyDown" : "keyUp", key: "Meta", code: "MetaLeft",
+      windowsVirtualKeyCode: 91, modifiers: down ? 4 : 0,
+    });
+    const marked = () => js(`Array.from(${sc}?.querySelectorAll('.nav-symbol') ?? [])
+      .some(e => e.textContent===${JSON.stringify(typeName)} &&
+        getComputedStyle(e).textDecorationLine.includes('underline') && getComputedStyle(e).cursor==='pointer')`);
+    await meta(true);
+    try {
+      await until(marked, "Cmd-hover should mark the Go struct reference");
+      assert.ok(await hasFile(path.basename(source)), "Hover must not navigate");
+    } finally { await meta(false); }
+    await until(async () => !await marked(), "Releasing Command should remove the link");
+    await meta(true);
+    try {
+      await until(marked, "Go struct should become clickable again");
+      await mouseClick(coord, 4);
+    } finally { await meta(false); }
+    await until(() => hasFile(path.basename(typeFile)), "Cmd-click on a Go struct");
+    assert.equal(await selectedText(), typeDecl, "Cmd-click should select the type declaration");
+    await back();
+  }
+  await go();
   await until(
     () => hasFile(path.basename(targetPath)),
     "F12 did not open unopened module",
   );
-  const selected = await js(
-    "(" + sc + "?.getSelection?.() ?? window.getSelection()).toString()",
-  );
+  const selected = await selectedText();
   assert.equal(
     selected,
     targetSymbol,
     "F12 should select the identifier, not its whole line",
   );
-  await click(
-    "[...document.querySelectorAll('.ov-file-actions button')].find(b=>/back|previous|назад/i.test(b.ariaLabel||''))",
-  );
-  await until(
-    () => hasFile(path.basename(source)),
-    "Back did not restore the source",
-  );
+  await back();
   // Change the destination in-memory, hide it, then navigate again. A result
   // read from disk would now place the selection two lines too early.
   const tab = (p) =>
@@ -322,6 +359,7 @@ try {
       profile: "disposable",
       language,
       realF12: source + " → " + targetPath,
+      ...(language === "golang" ? { packageImport: true, structCmdHoverAndClick: true } : {}),
       back: source,
       selected,
       hiddenDirtySelection: draftSelection,

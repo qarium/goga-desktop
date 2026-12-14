@@ -179,7 +179,7 @@ it("ignores late metadata from another owner and keeps source reads and drafts i
   expect(view()!.state.doc.toString()).not.toContain("FROM q draft");
 });
 
-it("places image immediately after pipelines and before tools in both settings contexts", async () => {
+it("places image immediately after configuration and before tools in both settings contexts", async () => {
   api.readProjectSettings = vi.fn(async () => ({
     version: "s",
     profiles: [],
@@ -208,7 +208,7 @@ it("places image immediately after pipelines and before tools in both settings c
     const labels = Array.from(nav.querySelectorAll("button")).map(
       (x) => x.textContent,
     );
-    expect(labels[labels.indexOf("Конвейеры") + 1]).toBe("Образ");
+    expect(labels.slice(labels.indexOf("Образ") - 1, labels.indexOf("Образ") + 1)).toEqual(["Конфигурация", "Образ"]);
     expect(labels.indexOf("Образ")).toBeLessThan(labels.indexOf("Инструменты"));
   };
   check("Разделы настроек проекта");

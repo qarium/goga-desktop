@@ -1,3 +1,5 @@
+import { resolveSkillSlash } from "../../shared/assistant-skill-command";
+import { t } from "../../shared/i18n";
 import { assistantGitEvidenceAvoids } from "./git-context-evidence";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import { constants } from "node:fs";
@@ -7,6 +9,7 @@ import { isNativeInspectionTool, isAssistantSkillId, type NativeAssistantIssue }
 import { readOptionalSourceFile, type SourceRootIdentity } from "../project-documents";
 import { hasAssistantSecret, maskAssistantSecrets } from "./env-secret-values";
 import { openCodeChatGPTModelGateway, openCodeEndpointGateway } from "./model-gateway";
+import { assistantReplyLanguageRule, withConnectionInstructions } from "./connection-instructions";
 import { OpenCodeTurnError } from "./opencode-issue";
 import type { OpenCodePage } from "./opencode-page-egress";
 import { createOpenCodePatchControls } from "./opencode-patch-controls";
@@ -94,7 +97,7 @@ function stockPermissionPreview(request: RequestPermissionRequest, secrets:reado
     if (raw.name === "skill" && !isAssistantSkillId(args.id)) return;
     const detail = raw.name + "\n" + JSON.stringify(args);
     if (visibleText(detail,16_384)) return {label:raw.name,detail,
-      activityArgument: raw.name === "skill" ? String(args.id) : raw.name === "question" ? undefined :
+      activityArgument: raw.name === "skill" ? String(args.id) :
         raw.name === "read" ? nativeReadActivityArgument(workspace,args.path,secrets) : safeWorkspaceToolArgument(raw.name,args.pattern,secrets)};
   }
   if (kind === "edit" && raw.stock === "edit" && Object.hasOwn(raw,"paths") &&
@@ -233,7 +236,17 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
     // unrestricted shell. Only this Main-owned lease can attest the policy.
     if ((lease.planShell === true) !== planShell) throw workspaceIssue();
     const skills = direct ? lease.skills : undefined;
-    const skillVersions = skills && new Map(skills.map(entry => [entry.id,entry.sha256]));
+    const external = new Map((direct && !input.applicationDiagnostics ? input.externalSkills : [])?.map(s=>[s.name,s]));
+    if (external.size !== (direct && !input.applicationDiagnostics ? input.externalSkills?.length ?? 0 : 0) ||
+        [...external.keys()].some(id=>!isAssistantSkillId(id) || skills?.some(s=>s.id===id))) throw workspaceIssue();
+    // References are stable across pulls; unlike bundled contents, previous approved
+    // reads may legitimately differ from the next without invalidating chat history.
+    const skillVersions = (skills || external.size) ? new Map([
+      ...(skills ?? []).map(entry => [entry.id,entry.sha256] as const),
+      ...[...external.keys()].map(id => [id,"live:"+id] as const),
+    ]) : undefined;
+    const slash = (text:string) => !direct || input.applicationDiagnostics ? undefined :
+      resolveSkillSlash(text,(skills??[]).map(s=>s.id),[...external.values()]);
     const workspaceActivitySecrets = [input.token, ...(input.projectShell?.secrets ?? [])].filter(Boolean);
     const previewSecrets = workspaceActivitySecrets.flatMap(secret => [secret, JSON.stringify(secret).slice(1, -1)]);
     // Capture directory identities before the child can write inside them.
@@ -354,6 +367,9 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
       child.once("close",(code,by) => resolve(code === 0 && by === null));
       child.once("error",() => resolve(false));
     });
+    // Direct policy already owns the language rule. Projected SDK shares
+    // the same default without replacing any of its stock instructions.
+    const connectionInstructions = withConnectionInstructions(direct ? "" : assistantReplyLanguageRule, input.systemPrompt);
     const session = await connectOpenCodeSdkWorker(child,{
       type:"start",model:input.model,...(chatCompletions && {modelProtocol:"chat-completions" as const}),shell:direct ? input.plan !== true || planShell : !!shell,exa:!!exa,web:!!web,
       ...(direct && {direct:true as const}),
@@ -366,6 +382,9 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
       ...(direct && input.auto === true && {auto:true as const}),
       ...(input.applicationDiagnostics && {applicationDiagnostics:true as const}),
       ...(!input.applicationDiagnostics && skills && {skills:skills.map(({relatedSources: _relatedSources,...entry}) => entry)}),
+      ...(external.size > 0 && {externalSkills:[...external.values()].map(s=>({id:s.name,
+        description:JSON.stringify({folder:s.folderName,skill:s.skillName})}))}),
+      ...(connectionInstructions && {connectionInstructions}),
       ...(input.nativeState && {resumeSessionId:input.nativeState.sessionId}),
       ...(selected && {selectedFile:selected.relative}),
       ...(projected && {workspaceTools:true}),
@@ -373,10 +392,28 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
       ...(input.plan === true && {plan:true as const}),
       ...(shell && pipelineInfo && {pipelineInfo:true as const}),
       ...(input.contextWindowTokens !== undefined && {contextWindowTokens:input.contextWindowTokens}),
-    },{ signal,fetch:egress.fetch,revalidate:owner });
+    },{ signal,fetch:egress.fetch,revalidate:owner,
+      requestedSkill:text=>{
+        const match=slash(text);
+        if(match?.kind!=="match")return;
+        return {id:match.id,notLoaded:t("assistantErrors.skillSlashNotLoaded",{
+          command:maskAssistantSecrets(text.trimStart().split(/\s/,1)[0]!,previewSecrets)})};
+      },externalSkill:async(id,active)=>{
+      await owner(active);
+      const ref=external.get(id);
+      if(!ref)throw workspaceIssue();
+      const content=await ref.read();
+      await owner(active);
+      return content;
+    } });
     sessionId = session.sessionId;
     await owner(signal);
     return {
+      ambiguousSkillCommand(text) {
+        const match=slash(text);
+        if(match?.kind==="ambiguous") return t("assistantErrors.skillSlashAmbiguous",{
+          commands:maskAssistantSecrets(match.commands.join(", "),previewSecrets)});
+      },
       acceptsGitEvidence: item => assistantGitEvidenceAvoids(item, workspaceActivitySecrets),
       ...(skills && {relatedSkillIds: (kind) => skills.flatMap(entry =>
         entry.relatedSources?.includes(kind) ? [entry.id] : [])}),
@@ -461,13 +498,14 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
           // A review must show the exact action; presenting only masked input
           // would approve changes/commands the user did not see.
           if (!preview || hasAssistantSecret(preview.detail, previewSecrets) ||
-              (input.plan === true && (!planShell || preview.label !== "stock_exec"))) return;
+              (input.plan === true && !(preview.label === "skill" && external.has(preview.activityArgument ?? "")) &&
+                (!planShell || preview.label !== "stock_exec"))) return;
           await owner(signal);
           let activated = false;
           return {
             detail:preview.detail,
             ...(preview.label==="stock_edit" && preview.identity && {identity:preview.identity}),
-            ...(planShell ? {label:"stock_plan_exec" as const,local:true as const} :
+            ...(planShell && preview.label === "stock_exec" ? {label:"stock_plan_exec" as const,local:true as const} :
               isNativeInspectionTool(preview.label) ? {label:preview.label,activityArgument:preview.activityArgument} :
               {label:preview.label,mutates:true as const}),
             async prepare(active: AbortSignal) {

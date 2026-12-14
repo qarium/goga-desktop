@@ -571,3 +571,73 @@ it("admits a command excerpt only from an instrumented terminal and never echoes
   expect(await plainCapture).toBe("selected output");
   f.manager.dispose();
 });
+
+it("keeps the dock live without taking keyboard focus from the workspace", () => {
+  const f = fixture();
+  f.ready();
+  const grant = f.manager.attach(ref, f.source);
+  f.manager.show(ref, { x: 10, y: 500, width: 640, height: 220 }, true, false);
+  expect(f.wc.focus).not.toHaveBeenCalled();
+  expect(f.wc.send).toHaveBeenCalledWith("terminal-screen:command", {kind: "select", grant, focus: false});
+  fake.ipc.emit("terminal-screen:input", f.event, { ...grant, text: "typed after click" });
+  expect(f.source.input).toHaveBeenCalledExactlyOnceWith("typed after click");
+});
+
+it("explicit activation focuses the already selected view, subsequent dock geometry stays passive", () => {
+  const f = fixture(); f.ready();
+  const grant = f.manager.attach(ref, f.source);
+  const bounds = {x:10,y:400,width:500,height:150};
+  f.manager.show(ref, bounds, true, false);
+  f.manager.show(ref, bounds, true, "explicit");
+  f.manager.show(ref, {...bounds,width:520}, true, false);
+  expect(f.wc.focus).toHaveBeenCalledTimes(1);
+  expect(f.wc.send).toHaveBeenLastCalledWith("terminal-screen:command",{kind:"select",grant,focus:true});
+  expect(f.source.input).not.toHaveBeenCalled();
+  f.manager.dispose();
+});
+
+it("reads only an explicitly requested folded session and discards captures on presentation changes", async () => {
+  const f = fixture(); f.ready();
+  const grant = f.manager.attach(ref, {...f.source, commandToken:"f".repeat(32)});
+  const other = {...ref, sessionId:"other"};
+  f.manager.attach(other, f.source);
+  const bounds = {x:0, y:0, width:800, height:400};
+  f.manager.show(ref, bounds);
+  f.manager.hide();
+  f.view.setVisible.mockClear();
+  f.wc.focus.mockClear();
+  await expect(f.manager.excerpt(ref)).rejects.toThrow();
+  const capture = f.manager.excerpt(ref, true);
+  const command = f.wc.send.mock.lastCall[1];
+  const commandExcerpt = {command:"monitor", output:"still running", running:true};
+  fake.ipc.emit("terminal-screen:excerpt", f.event, {...grant, requestId:command.requestId, commandExcerpt});
+  expect(await capture).toEqual(commandExcerpt);
+  expect(command).toMatchObject({kind:"excerpt", folded:true, grant});
+  expect(f.view.setVisible).not.toHaveBeenCalled();
+  expect(f.wc.focus).not.toHaveBeenCalled();
+
+  const pending = f.manager.excerpt(ref, true);
+  const {requestId} = f.wc.send.mock.lastCall[1];
+  f.manager.show(other, bounds);
+  fake.ipc.emit("terminal-screen:excerpt", f.event, {...grant, requestId, commandExcerpt});
+  await expect(pending).rejects.toThrow();
+  await expect(f.manager.excerpt(ref, true)).rejects.toThrow();
+  f.manager.show(ref, bounds, false);
+  f.manager.hide();
+  await expect(f.manager.excerpt(ref, true)).rejects.toThrow();
+  f.manager.dispose();
+});
+
+it.each(["loss","remove"])("revokes a pending folded sample on %s without delivering a stale reply", async (kind) => {
+  const f = fixture(); f.ready();
+  const grant = f.manager.attach(ref, f.source);
+  f.manager.show(ref, {x:0, y:0, width:800, height:400});
+  f.manager.hide();
+  const pending = f.manager.excerpt(ref, true);
+  const {requestId} = f.wc.send.mock.lastCall[1];
+  if (kind === "remove") f.manager.remove(ref);
+  else f.wc.emit("render-process-gone", {}, {reason:"crashed"});
+  fake.ipc.emit("terminal-screen:excerpt", f.event, {...grant, requestId, text:"stale"});
+  await expect(pending).rejects.toThrow();
+  f.manager.dispose();
+});

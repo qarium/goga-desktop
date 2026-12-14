@@ -2,6 +2,16 @@
 
 A project is a local folder. In **No topic**, Desktop works in that original folder. A topic lets you work in a separate Git working copy. Before editing, launching, or transferring commits, check the project and topic in the header. If Desktop offers more than one working copy for the topic, select the one you intend to use. Use the copy button beside the path to copy the full folder path for the current project or topic.
 
+## Keep Terminal open while you work
+
+In **Terminal**, choose **Pin terminal to bottom** between the assistant and restart buttons. The section stays open, and the highlighted pin shows that the panel will appear below other sections, including a running dashboard. Select **Terminal** at any time to work with the same tabs at full size. There is no second panel on that screen.
+
+Drag the panel’s divider to change its height. The arrow at the far right collapses the panel to one row or expands it again. Opening the full **Terminal** section does not change this setting: when you leave, the panel returns as you left it.
+
+The panel follows the project or topic you open, including the owner of a run. The project header identifies the working copy; the panel does not repeat it. Home and the app’s general Settings hide the panel without unpinning it. Return to a project to see its panel in the same expanded or collapsed state. The project’s own **Settings** tab still shows the panel. Switching away does not move or restart a shell: when you return, you get its tabs, the selected terminal and its output back. For an unavailable working copy, the app does not substitute another project's shell.
+
+**Unpin terminal** removes the panel without leaving the current page. Its sessions are still available in the ordinary **Terminal** section. Collapsing or unpinning does not stop a running command.
+
 ## Find and organize topics
 
 Use the **Topics** tab to filter the table or board by year and search for a topic. Both views use the same list, which loads when you select the project. Desktop refreshes the selected project and year in the background; refresh pauses on Home and when the window is hidden. Use **Refresh list** when you need the latest state immediately. Topic operations require a Git repository.
@@ -31,15 +41,19 @@ Select the topics on the board or in the table, then choose **Delete selected to
 
 ## View a large text file in Project
 
+In **Project**, click **Only CODEMANIFEST and .usages** beside the file search box to show manifests, `.usages` and its contents, and the folders that lead to them. Search now looks only in this view. Click the filter again to restore the full tree; open tabs and unsaved edits stay in place.
+
 Open a file from the **Project** file tree. Files up to and including 20 MiB open in full. For larger files, Desktop loads one part at a time. Use the end-of-file button to jump straight to the latest lines of a log. **Find in file** searches the whole file, not just the part on screen, and opens the part containing the match.
 
 Files larger than 1 MiB are read-only in Project, including when the file opens in full.
 
 ## Edit a project document
 
-The project's **Settings** tab provides editors for project configuration and Goga documents. Use the actions in the editor header to:
+Open [**Processes**](processes.md) to edit pipelines, workflows and project profiles. The project's **Settings** tab contains launch settings, configuration, the image and tools. In **Settings → Launch**, unused environment rows are ignored when saving or leaving. To pass a variable with an empty value, enter its name and leave its value blank.
 
-- **Rename** a workflow, pipeline, project profile, or tool YAML file without moving it to a different folder. Unsaved edits stay with the renamed file. Update references to the old name yourself.
+In the Settings file editors, use the actions in the header to:
+
+- **Rename** a tool YAML file without moving it to a different folder. Unsaved edits stay with the renamed file. Update references to the old name yourself.
 - **Reload from disk** to read changes made in another editor. If you have a draft, Desktop asks before replacing it.
 - **Expand document** to use the workspace for editing. Collapse it or press Esc to return without losing the selection or edit history.
 

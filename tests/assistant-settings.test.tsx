@@ -9,16 +9,183 @@ import {
   cleanup,
   act,
 } from "@testing-library/react";
-import { afterEach, it, expect, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, it, expect, vi } from "vitest";
 import { Settings } from "../src/renderer/Settings";
 import { AssistantSettings } from "../src/renderer/assistant/AssistantSettings";
 import { installHistoryWorker } from "./helpers/history-worker";
 import { setLocale } from "../src/shared/i18n";
 import type { AssistantConnectionInput } from "../src/shared/assistant";
+// jsdom has <dialog>, but does not implement opening or closing the native modal.
+const dialogPrototype = HTMLDialogElement.prototype;
+const installedDialogMethods: ("showModal" | "close")[] = [];
+beforeAll(() => {
+  for (const method of ["showModal", "close"] as const) {
+    if (typeof dialogPrototype[method] === "function") continue;
+    installedDialogMethods.push(method);
+    Object.defineProperty(dialogPrototype, method, {
+      configurable: true, value(this: HTMLDialogElement) { this.open = method === "showModal"; },
+    });
+  }
+});
+afterAll(() => {
+  for (const method of installedDialogMethods) Reflect.deleteProperty(dialogPrototype, method);
+});
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
+function openSettingsSection(name: "Connections" | "Accounts" | "Archive") {
+  fireEvent.click(screen.getByRole("button", { name }));
+}
+async function providerChoice(name: string) {
+  const open = await screen.findByRole<HTMLButtonElement>("button", { name: "Connect account" });
+  await waitFor(() => expect(open.disabled).toBe(false));
+  fireEvent.click(open);
+  const picker = within(await screen.findByRole("dialog", { name: "Connect account" }));
+  const button = await picker.findByRole<HTMLButtonElement>("button", { name });
+  await waitFor(() => expect(button.disabled).toBe(false));
+  return button;
+}
+
+it("separates connections, accounts and archives and keeps editing out of the list", async () => {
+  setLocale("en");
+  const row = { id: "a", name: "One", agent: "codex", envKeys: [], endpoint: "", model: "m" };
+  const api = {
+    listConnections: vi.fn(async () => [row]), listSavedArchives: vi.fn(async () => []),
+    listChatGPTAccounts: vi.fn(async () => []), listChatGPTModels: vi.fn(),
+    saveConnection: vi.fn(), removeConnection: vi.fn(), signInChatGPTAccount: vi.fn(),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  expect(screen.getByRole("button", { name: "Connections" }).getAttribute("aria-current")).toBe("page");
+  const edit = await screen.findByRole("button", { name: "Edit One" });
+  expect(screen.queryByRole("region", { name: "ChatGPT accounts" })).toBeNull();
+  expect(api.listSavedArchives).not.toHaveBeenCalled();
+  fireEvent.click(edit);
+  expect(screen.queryByRole("button", { name: "Edit One" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Add connection" })).toBeNull();
+  fireEvent.change(screen.getByLabelText("Connection name"), { target: { value: "Do not keep" } });
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(await screen.findByRole("button", { name: "Edit One" })).toBeTruthy();
+  expect(api.saveConnection).not.toHaveBeenCalled();
+  openSettingsSection("Accounts");
+  expect(screen.getByRole("button", { name: "Accounts" }).getAttribute("aria-current")).toBe("page");
+  expect(await screen.findByText("No accounts yet")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Edit One" })).toBeNull();
+  expect(api.listSavedArchives).not.toHaveBeenCalled();
+  openSettingsSection("Archive");
+  expect(screen.getByRole("button", { name: "Archive" }).getAttribute("aria-current")).toBe("page");
+  await waitFor(() => expect(api.listSavedArchives).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("region", { name: "ChatGPT accounts" })).toBeNull();
+  expect(api.signInChatGPTAccount).not.toHaveBeenCalled();
+  expect(api.removeConnection).not.toHaveBeenCalled();
+});
+
+it("asks before leaving a changed draft via navigation and never writes it on discard", async () => {
+  setLocale("en");
+  const api = {
+    listConnections: vi.fn(async () => []), saveConnection: vi.fn(), listSavedArchives: vi.fn(async () => []),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(screen.getByRole("button", { name: "Add connection" }));
+  const name = screen.getByLabelText("Connection name");
+  fireEvent.change(name, { target: { value: "Not saved" } });
+  openSettingsSection("Archive");
+  expect(screen.getByRole("dialog", { name: "Discard changes?" })).toBeTruthy();
+  expect(api.listSavedArchives).not.toHaveBeenCalled();
+  fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(name).toHaveProperty("value", "Not saved");
+  expect(api.listSavedArchives).not.toHaveBeenCalled();
+  openSettingsSection("Archive");
+  fireEvent.click(within(screen.getByRole("dialog", { name: "Discard changes?" })).getByRole("button", { name: "Discard" }));
+  await waitFor(() => expect(api.listSavedArchives).toHaveBeenCalledOnce());
+  expect(screen.queryByLabelText("Connection name")).toBeNull();
+  expect(api.saveConnection).not.toHaveBeenCalled();
+  openSettingsSection("Connections");
+  fireEvent.click(screen.getByRole("button", { name: "Add connection" }));
+  expect(screen.getByLabelText("Connection name")).not.toHaveProperty("value", "Not saved");
+});
+
+it.each([
+  ["codex", "chatgpt"], ["codex", "codex-custom"], ["claude", "claude-account"],
+  ["claude", "claude-custom"], ["qwen", undefined], ["opencode", undefined],
+] as const)("edits and clears additional instructions only for the chosen %s / %s connection", async (agent, auth) => {
+  setLocale("en");
+  const account = auth === "chatgpt" || auth === "claude-account";
+  const row = {
+    id: "selected", name: "Selected", agent, auth, envKeys: [],
+    ...(auth === "chatgpt" ? { chatGPTAccountId: "account" } : {}),
+    model: auth === "claude-account" ? "" : "fixture", endpoint: account ? "" : "https://model.example/v1",
+    systemPrompt: "Keep the original tone.",
+  };
+  const api = {
+    listConnections: vi.fn(async () => [row, { ...row, id: "other", name: "Other", systemPrompt: "Other tone." }]),
+    saveConnection: vi.fn(async (value: AssistantConnectionInput) => ({ ...row, ...value })),
+    listChatGPTAccounts: vi.fn(async () => [{ id: "account", label: "Work", linked: true }]),
+    listChatGPTModels: vi.fn(async () => [{ id: "fixture", name: "Fixture", default: true }]),
+    signInChatGPTAccount: vi.fn(), signInClaudeNativeAccount: vi.fn(),
+    claudeNativeAccountStatus: vi.fn(async () => ({ state: "connected" })),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  const value = "Отвечай кратко.\n  Сохраняй отступы.";
+  for (const [before, after] of [[row.systemPrompt, value], [value, ""]]) {
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Selected" }));
+    const field = screen.getByRole("textbox", { name: "Additional instructions" });
+    expect(field).toHaveProperty("value", before);
+    fireEvent.change(field, { target: { value: after } });
+    const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save connection" });
+    await waitFor(() => expect(save.disabled).toBe(false));
+    fireEvent.click(save);
+    await waitFor(() => expect(api.saveConnection).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "selected", systemPrompt: after }),
+    ));
+  }
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Other" }));
+  expect(screen.getByRole("textbox", { name: "Additional instructions" })).toHaveProperty("value", "Other tone.");
+});
+
+it("does not ask the open chat to reload when only connection instructions change", async () => {
+  setLocale("en");
+  const row = { id: "a", name: "Local", agent: "qwen", endpoint: "http://127.0.0.1:1234/v1", model: "fixture", envKeys: [] };
+  const api = { listConnections: vi.fn(async () => [row]), saveConnection: vi.fn(async (input: AssistantConnectionInput) => ({ ...row, ...input })) };
+  vi.stubGlobal("goga", { assistant: api });
+  const reload = vi.fn();
+  window.addEventListener("goga-assistant-connections", reload);
+  try {
+    render(<AssistantSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Local" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Additional instructions" }), { target: { value: "Use French." } });
+    fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+    expect(await screen.findByRole("button", { name: "Edit Local" })).toBeTruthy();
+    expect(api.saveConnection).toHaveBeenCalledOnce();
+    expect(reload).not.toHaveBeenCalled();
+  } finally {
+    window.removeEventListener("goga-assistant-connections", reload);
+  }
+});
+
+it("protects a draft changed only by removing a saved environment variable", async () => {
+  setLocale("en");
+  const row = { id: "env", name: "Build", agent: "codex", envKeys: ["BUILD_ENV"],
+    endpoint: "https://api.openai.com/v1", model: "fixture" };
+  const api = { listConnections: vi.fn(async () => [row]), saveConnection: vi.fn() };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Build" }));
+  const advanced = screen.getByText("Advanced");
+  if (!advanced.closest("details")?.open) fireEvent.click(advanced);
+  fireEvent.click(screen.getByRole("button", { name: "Remove BUILD_ENV" }));
+  openSettingsSection("Accounts");
+  const prompt = screen.getByRole("dialog", { name: "Discard changes?" });
+  fireEvent.click(within(prompt).getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("button", { name: "Remove BUILD_ENV" })).toBeNull();
+  expect(screen.getByLabelText("Connection name")).toHaveProperty("value", "Build");
+  expect(api.saveConnection).not.toHaveBeenCalled();
+});
+
 it("renaming a connection keeps credentials; explicitly replacing them never echoes the stored value or probes the model", async () => {
   setLocale("en");
   const p = {
@@ -37,7 +204,7 @@ it("renaming a connection keeps credentials; explicitly replacing them never ech
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Edit / }));
   const secret = screen.getByLabelText("OpenAI API key") as HTMLInputElement;
   expect(secret.type).toBe("password");
   expect(secret.value).toBe("");
@@ -51,7 +218,7 @@ it("renaming a connection keeps credentials; explicitly replacing them never ech
     ),
   );
   expect(api.saveConnection.mock.calls[0][0]).not.toHaveProperty("envPatch");
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Edit / }));
   fireEvent.change(screen.getByLabelText("OpenAI API key"), {
     target: { value: "fixture-only" },
   });
@@ -77,7 +244,7 @@ it("edits explicit secret marks without returning or replacing saved environment
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Edit / }));
   const secret = screen.getByRole("checkbox", { name: "Secret: REGION" }) as HTMLInputElement;
   expect(secret.checked).toBe(true);
   expect(screen.getByRole("textbox", { name: "Variable name" })).toHaveProperty("readOnly", true);
@@ -153,7 +320,7 @@ it("reads formatted archives only in settings and clears an archive only after c
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
   expect(api.listSavedArchives).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Archived accounts and workspaces" }));
+  openSettingsSection("Archive");
   fireEvent.click(await screen.findByRole("button", { name: "Workspace A · Retired" }));
   const answer = await screen.findByRole("heading", { name: "Archived answer" });
   await waitFor(() =>
@@ -367,10 +534,43 @@ it("shows the adapter test result in the selected connection row only", async ()
   const row = (await screen.findByText("Alpha")).closest("article");
   expect(row).not.toBeNull();
   const { within } = await import("@testing-library/react");
-  fireEvent.click(within(row!).getByRole("button", { name: "Check adapter" }));
+  expect(within(row!).queryByRole("button", { name: "Check adapter" })).toBeNull();
+  fireEvent.click(within(row!).getByRole("button", { name: "Actions for Alpha" }));
+  fireEvent.click(screen.getByRole("button", { name: "Check adapter" }));
   expect(await within(row!).findByText("Adapter protocol ready")).toBeTruthy();
   expect(api.checkConnection).toHaveBeenCalledWith("a");
   expect(api.send).not.toHaveBeenCalled();
+});
+
+it("removes only the chosen connection, with confirmation, without signing out its account", async () => {
+  setLocale("en");
+  const rows = ["A", "B"].map(id => ({
+    id, name: "Team " + id, agent: "codex", auth: "chatgpt", endpoint: "", model: "M",
+    chatGPTAccountId: "shared", chatGPTLinked: true, envKeys: [],
+  }));
+  const api = {
+    listConnections: vi.fn(async () => rows), removeConnection: vi.fn(async () => undefined),
+    signOutChatGPTAccount: vi.fn(), checkConnection: vi.fn(), saveConnection: vi.fn(),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  const actions = await screen.findByRole("button", { name: "Actions for Team A" });
+  const ask = () => {
+    fireEvent.click(actions);
+    fireEvent.click(screen.getByRole("button", { name: "Remove connection" }));
+    return within(screen.getByRole("dialog", { name: "Remove connection" }));
+  };
+  fireEvent.click(ask().getByRole("button", { name: "Cancel" }));
+  expect(api.removeConnection).not.toHaveBeenCalled();
+  const confirm = ask();
+  expect(confirm.getByText("Team A")).toBeTruthy();
+  fireEvent.click(confirm.getByRole("button", { name: "Remove connection" }));
+  await waitFor(() => expect(screen.queryByRole("article", { name: "Team A" })).toBeNull());
+  expect(screen.getByRole("article", { name: "Team B" })).toBeTruthy();
+  expect(api.removeConnection).toHaveBeenCalledExactlyOnceWith("A");
+  expect(api.signOutChatGPTAccount).not.toHaveBeenCalled();
+  expect(api.checkConnection).not.toHaveBeenCalled();
+  expect(api.saveConnection).not.toHaveBeenCalled();
 });
 
 it("connects a ChatGPT account independently and saves the selected account and model for Codex", async () => {
@@ -394,12 +594,14 @@ it("connects a ChatGPT account independently and saves the selected account and 
   render(<AssistantSettings />);
   expect(screen.queryByText(/macOS may ask for Keychain access/)).toBeNull();
   expect(screen.queryByLabelText("Remember authorization")).toBeNull();
-  const connect = screen.getByRole("button", { name: "Connect ChatGPT" });
+  openSettingsSection("Accounts");
+  const connect = await providerChoice("Connect ChatGPT");
   await waitFor(() => expect(connect).toHaveProperty("disabled", false));
   fireEvent.click(connect);
   await screen.findByText("Work account");
   expect(api.saveConnection).not.toHaveBeenCalled();
   expect(api.listChatGPTModels).not.toHaveBeenCalled();
+  openSettingsSection("Connections");
   fireEvent.click(screen.getByRole("button", { name: "Add connection" }));
   expect(screen.getByLabelText("Connection mode")).toHaveProperty(
     "value",
@@ -450,10 +652,11 @@ it("fills the only linked account when sign-in finishes with a new connection fo
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  const connect = screen.getByRole("button", { name: "Connect ChatGPT" });
-  await waitFor(() => expect(connect).toHaveProperty("disabled", false));
   fireEvent.click(screen.getByRole("button", { name: "Add connection" }));
+  fireEvent.change(screen.getByLabelText("Connection name"), { target: { value: "My draft" } });
   expect(screen.getByLabelText("Model")).toHaveProperty("disabled", true);
+  const connect = screen.getByRole("button", { name: "Connect account" });
+  await waitFor(() => expect(connect).toHaveProperty("disabled", false));
   fireEvent.click(connect);
   await screen.findByRole("option", { name: "New model" });
   expect(screen.getByLabelText("ChatGPT account")).toHaveProperty(
@@ -461,6 +664,7 @@ it("fills the only linked account when sign-in finishes with a new connection fo
     "sole",
   );
   expect(screen.getByLabelText("Model")).toHaveProperty("disabled", false);
+  expect(screen.getByLabelText("Connection name")).toHaveProperty("value", "My draft");
   expect(api.listChatGPTModels).toHaveBeenCalledExactlyOnceWith("sole");
   expect(api.saveConnection).not.toHaveBeenCalled();
   expect(api.send).not.toHaveBeenCalled();
@@ -479,8 +683,8 @@ it("does not preselect an account or load models when several ChatGPT accounts a
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  await screen.findByText("Second account");
   fireEvent.click(screen.getByRole("button", { name: "Add connection" }));
+  await screen.findByRole("option", { name: "Second account" });
   expect(screen.getByLabelText("ChatGPT account")).toHaveProperty("value", "");
   expect(screen.getByLabelText("Model")).toHaveProperty("disabled", true);
   expect(api.listChatGPTModels).not.toHaveBeenCalled();
@@ -517,7 +721,7 @@ it("ignores an out-of-order catalog from a different account and clears the prev
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Edit / }));
   await screen.findByRole("option", { name: "Model A" });
   expect(screen.getByText(/retired is no longer available/)).toBeTruthy();
   expect(
@@ -638,7 +842,7 @@ it("cancels browser sign-in without creating a connection or losing a settings d
   fireEvent.change(screen.getByLabelText("Connection name"), {
     target: { value: "Draft Codex" },
   });
-  const connect = screen.getByRole("button", { name: "Connect ChatGPT" });
+  const connect = screen.getByRole("button", { name: "Connect account" });
   await waitFor(() => expect(connect).toHaveProperty("disabled", false));
   fireEvent.click(connect);
   expect(api.signInChatGPTAccount).toHaveBeenCalledOnce();
@@ -648,7 +852,7 @@ it("cancels browser sign-in without creating a connection or losing a settings d
     expect(api.cancelChatGPTAccountSignIn).toHaveBeenCalledOnce(),
   );
   expect(
-    await screen.findByRole("button", { name: "Connect ChatGPT" }),
+    await screen.findByRole("button", { name: "Connect account" }),
   ).toHaveProperty("disabled", false);
   expect(await screen.findByRole("alert")).toHaveProperty(
     "textContent",
@@ -687,13 +891,16 @@ it("disconnects an account only on explicit sign-out and keeps the profile avail
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
+  openSettingsSection("Accounts");
   fireEvent.click(await screen.findByRole("button", { name: "Sign out…" }));
   expect(api.signOutChatGPTAccount).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
   expect(
     await screen.findByText(/could not confirm external revocation/),
   ).toBeTruthy();
-  expect(await screen.findByText("Team Codex")).toBeTruthy();
+  openSettingsSection("Connections");
+  expect(await screen.findByRole("button", { name: "Edit Team Codex" })).toBeTruthy();
+  openSettingsSection("Accounts");
   expect(api.removeConnection).not.toHaveBeenCalled();
   expect(api.signOutChatGPTAccount).toHaveBeenCalledExactlyOnceWith("a");
   fireEvent.click(await screen.findByRole("button", { name: "Sign in again" }));
@@ -737,10 +944,10 @@ it("keeps recovery available while editing and restores the account without a ne
     const notice = screen.getByText(
       "Goga needs access to macOS Keychain to open your saved connections.",
     );
-    const connect = screen.getByRole("button", { name: "Connect ChatGPT" });
+    fireEvent.click(screen.getByRole("button", { name: "Add connection" }));
+    const connect = screen.getByRole("button", { name: "Connect account" });
     expect(connect).toHaveProperty("disabled", true);
     expect(connect.getAttribute("aria-describedby")).toBe(notice.id);
-    fireEvent.click(screen.getByRole("button", { name: "Add connection" }));
     expect(screen.getByLabelText("Connection mode")).toBeTruthy();
     expect(unlock.isConnected).toBe(true);
     expect(api.unlockSavedConnections).not.toHaveBeenCalled();
@@ -750,17 +957,17 @@ it("keeps recovery available while editing and restores the account without a ne
     expect(refresh).not.toHaveBeenCalled();
     expect(api.listChatGPTAccounts).not.toHaveBeenCalled();
     fireEvent.click(unlock);
-    expect(await screen.findByText("Saved work account")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry Keychain access" })).toBeNull());
     expect(
       screen.queryByRole("button", { name: "Retry Keychain access" }),
     ).toBeNull();
     expect(refresh).toHaveBeenCalledOnce();
-    expect(
-      await within(screen.getByRole("region", { name: "ChatGPT accounts" }))
-        .findByText("Saved account label"),
-    ).toBeTruthy();
-    expect(connect).toHaveProperty("disabled", false);
+    expect(await screen.findByRole("option", { name: "Saved account label" })).toBeTruthy();
+    // Listing accounts and binding the sole linked account to the draft are separate updates.
+    expect(await screen.findByRole("button", { name: "Connect another account" })).toHaveProperty("disabled", false);
     expect(screen.getByLabelText("Connection mode")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("button", { name: "Edit Saved work account" })).toBeTruthy();
     expect(api.listChatGPTAccounts).toHaveBeenCalledOnce();
     expect(api.signInChatGPTAccount).not.toHaveBeenCalled();
   } finally {
@@ -824,9 +1031,9 @@ it("adds a distinct Codex custom server mode without key or ChatGPT authorizatio
       model: "code-model",
     }),
   );
-  expect(
-    await screen.findByText("Codex · Custom server · code-model"),
-  ).toBeTruthy();
+  const item = within(await screen.findByRole("article", { name: "Custom Codex" }));
+  expect(item.getByText("Codex · code-model")).toBeTruthy();
+  expect(item.getByText("Custom server")).toBeTruthy();
   expect(api.signInChatGPTAccount).not.toHaveBeenCalled();
 });
 
@@ -909,52 +1116,55 @@ it("adds a Claude Code custom HTTPS server without requiring an API key", async 
       model: "lab/claude-model",
     }),
   );
-  expect(await screen.findByText("Claude Code · Custom server · lab/claude-model")).toBeTruthy();
+  const item = within(await screen.findByRole("article", { name: "Custom Claude" }));
+  expect(item.getByText("Claude Code · lab/claude-model")).toBeTruthy();
+  expect(item.getByText("Custom server")).toBeTruthy();
 });
 
 it.each([
   [
-    "en", "Assistant connections", "ChatGPT accounts", "Connect ChatGPT",
+    "en", "ChatGPT accounts", "Connect ChatGPT",
     "Claude Code accounts", "Connect Claude",
   ],
   [
-    "ru", "Подключения ассистента", "Аккаунты ChatGPT", "Подключить ChatGPT",
+    "ru", "Аккаунты ChatGPT", "Подключить ChatGPT",
     "Аккаунты Claude Code", "Подключить Claude",
   ],
 ] as const)(
-  "keeps %s account settings concise without changing action placement",
-  async (locale, heading, chatGPT, connectChatGPT, claude, connectClaude) => {
+  "uses one localized account picker in %s, outside the connection list",
+  async (locale, chatGPT, connectChatGPT, claude, connectClaude) => {
     setLocale(locale);
     vi.stubGlobal("goga", {
       assistant: {
         listConnections: vi.fn(async () => []),
-        listChatGPTAccounts: vi.fn(async () => []),
+        listChatGPTAccounts: vi.fn(async () => [{ id: "work", label: "Work", linked: true }]),
         signInChatGPTAccount: vi.fn(),
         listChatGPTModels: vi.fn(),
-        claudeNativeAccountStatus: vi.fn(async () => ({ state: "signed-out" })),
-        listClaudeNativeAccounts: vi.fn(async () => []),
+        claudeNativeAccountStatus: vi.fn(async () => ({ state: "connected" })),
+        listClaudeNativeAccounts: vi.fn(async () => [{ id: personalClaudeFixture, state: "connected" }]),
         signInClaudeNativeAccount: vi.fn(),
       },
     });
     render(<AssistantSettings />);
-    const main = screen.getByRole("heading", { name: heading }).closest("header");
-    expect(main?.querySelector("p")).toBeNull();
-    for (const [name, action] of [
-      [chatGPT, connectChatGPT],
-      [claude, connectClaude],
-    ]) {
-      const card = screen.getByRole("region", { name });
-      const button = await within(card).findByRole("button", { name: action });
-      const intro = card.querySelector("header");
-      expect(intro?.querySelector("h3")?.textContent).toBe(name);
-      expect(intro?.querySelector("p")).toBeNull();
-      expect(button.hasAttribute("aria-describedby")).toBe(false);
-      expect(intro?.nextElementSibling).toBe(button.parentElement);
+    expect(screen.queryByRole("region", { name: chatGPT })).toBeNull();
+    const tab = locale === "en" ? "Accounts" : "Аккаунты";
+    const connect = locale === "en" ? "Connect account" : "Подключить аккаунт";
+    fireEvent.click(screen.getByRole("button", { name: tab }));
+    for (const [provider, action] of [[chatGPT, connectChatGPT], [claude, connectClaude]]) {
+      const card = await screen.findByRole("region", { name: provider });
+      const row = within(await within(card).findByRole("listitem"));
+      expect(await row.findByText(locale === "en" ? "Connected" : "Подключён", { exact: true })).toBeTruthy();
+      expect(within(card).queryByRole("button", { name: action })).toBeNull();
+    }
+    fireEvent.click(screen.getByRole("button", { name: connect }));
+    const picker = within(screen.getByRole("dialog", { name: connect }));
+    for (const action of [connectChatGPT, connectClaude]) {
+      expect(await picker.findByRole("button", { name: action })).toBeTruthy();
     }
   },
 );
 
-it("places the connected Claude profile and its sign-out confirmation in a nested account row like ChatGPT", async () => {
+it("keeps ChatGPT and Claude sign-out actions on the account rows with an explicit confirmation dialog", async () => {
   setLocale("en");
   const signOutClaudeNativeAccount = vi.fn();
   vi.stubGlobal("goga", {
@@ -971,6 +1181,7 @@ it("places the connected Claude profile and its sign-out confirmation in a neste
     },
   });
   render(<AssistantSettings />);
+  openSettingsSection("Accounts");
   const chatGPT = within(
     screen.getByRole("region", { name: "ChatGPT accounts" }),
   );
@@ -979,7 +1190,7 @@ it("places the connected Claude profile and its sign-out confirmation in a neste
   );
   const chatGPTRow = within(await chatGPT.findByRole("listitem"));
   const claudeRow = within(await claude.findByRole("listitem"));
-  expect(chatGPTRow.getByText("ChatGPT connected")).toBeTruthy();
+  expect(chatGPTRow.getByText("Connected")).toBeTruthy();
   expect(claudeRow.getByText("Claude Code account 1")).toBeTruthy();
   expect(claudeRow.getByRole("status").textContent).toBe("Connected");
   expect(
@@ -993,9 +1204,9 @@ it("places the connected Claude profile and its sign-out confirmation in a neste
   expect(claudeSignOut.classList.contains("quiet")).toBe(true);
   fireEvent.click(claudeSignOut);
   expect(
-    claudeRow.getByRole("button", { name: "Sign out of Claude Code" }),
+    within(screen.getByRole("dialog")).getByRole("button", { name: "Sign out of Claude Code" }),
   ).toBeTruthy();
-  fireEvent.click(claudeRow.getByRole("button", { name: "Cancel" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
   expect(
     claudeRow.getByRole("button", { name: "Sign out of Claude Code…" }),
   ).toBeTruthy();
@@ -1023,8 +1234,9 @@ it("signs in through the native Claude Code action and restores status when sett
   };
   vi.stubGlobal("goga", { assistant: api });
   const first = render(<AssistantSettings />);
+  openSettingsSection("Accounts");
   const card = within(await screen.findByRole("region", { name: "Claude Code account" }));
-  const signIn = await card.findByRole("button", { name: "Sign in to Claude Code" });
+  const signIn = await providerChoice("Sign in to Claude Code");
   fireEvent.click(signIn);
   fireEvent.click(signIn);
   expect(api.signInClaudeNativeAccount).toHaveBeenCalledExactlyOnceWith();
@@ -1034,13 +1246,14 @@ it("signs in through the native Claude Code action and restores status when sett
   expect(api.saveConnection).not.toHaveBeenCalled();
   first.unmount();
   render(<AssistantSettings />);
+  openSettingsSection("Accounts");
   const reopened = within(await screen.findByRole("region", { name: "Claude Code account" }));
   await reopened.findByText("Connected");
   expect(api.claudeNativeAccountStatus).toHaveBeenCalledTimes(2);
   expect(api.signInClaudeNativeAccount).toHaveBeenCalledTimes(1);
   fireEvent.click(reopened.getByRole("button", { name: "Sign out of Claude Code…" }));
   expect(api.signOutClaudeNativeAccount).not.toHaveBeenCalled();
-  fireEvent.click(reopened.getByRole("button", { name: "Sign out of Claude Code" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Sign out of Claude Code" }));
   expect(api.signOutClaudeNativeAccount).toHaveBeenCalledExactlyOnceWith();
   expect(await reopened.findByText("Signed out")).toBeTruthy();
 });
@@ -1059,8 +1272,9 @@ it("does not display a late Claude browser result after cancelling sign-in", asy
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
+  openSettingsSection("Accounts");
   const card = within(await screen.findByRole("region", { name: "Claude Code account" }));
-  fireEvent.click(await card.findByRole("button", { name: "Sign in to Claude Code" }));
+  fireEvent.click(await providerChoice("Sign in to Claude Code"));
   fireEvent.click(await card.findByRole("button", { name: "Cancel Claude Code sign-in" }));
   expect(api.cancelClaudeNativeAccountSignIn).toHaveBeenCalledExactlyOnceWith();
   await card.findByText("Signed out");
@@ -1083,11 +1297,12 @@ it("offers one standalone upgrade when an older Claude component is installed", 
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
+  openSettingsSection("Accounts");
   const card = within(await screen.findByRole("region", { name: "Claude Code account" }));
   expect(card.queryByRole("button", { name: "Sign in to Claude Code" })).toBeNull();
   fireEvent.click(await card.findByRole("button", { name: "Install standalone component" }));
   expect(api.installPrivateClaude).toHaveBeenCalledExactlyOnceWith();
-  await card.findByRole("button", { name: "Sign in to Claude Code" });
+  await providerChoice("Sign in to Claude Code");
   expect(api.claudeNativeAccountStatus).toHaveBeenCalledTimes(2);
   expect(api.signInClaudeNativeAccount).not.toHaveBeenCalled();
 });
@@ -1112,7 +1327,7 @@ it("never carries a Z.AI URL, API key or environment into a native Claude Code c
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  fireEvent.click(await within(await screen.findByRole("article", { name: "Z.AI" })).findByRole("button", { name: "Edit" }));
+  fireEvent.click(await within(await screen.findByRole("article", { name: "Z.AI" })).findByRole("button", { name: /^Edit / }));
   expect(screen.getByLabelText("API key format")).toHaveProperty("value", "bearer");
   fireEvent.change(screen.getByLabelText("Connection mode"), { target: { value: "claude-account" } });
   expect(screen.getByLabelText("Connection mode")).toHaveProperty("value", "claude-account");
@@ -1128,7 +1343,9 @@ it("never carries a Z.AI URL, API key or environment into a native Claude Code c
   await waitFor(() => expect(api.saveConnection).toHaveBeenCalledExactlyOnceWith({
     id: "za", name: "Native Claude", agent: "claude", auth: "claude-account", endpoint: "", model: "",
   }));
-  expect(await screen.findByText("Claude Code · Claude Code account")).toBeTruthy();
+  const item = within(await screen.findByRole("article", { name: "Native Claude" }));
+  expect(item.getByText("Claude Code")).toBeTruthy();
+  expect(item.getByText("Claude Code account")).toBeTruthy();
   expect(api.signInClaudeNativeAccount).not.toHaveBeenCalled();
 });
 
@@ -1145,7 +1362,7 @@ it("persists the Claude Custom server Bearer option without changing which API k
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Edit / }));
   const format = screen.getByLabelText("API key format");
   expect(format).toHaveProperty("value", "api-key");
   expect(screen.getByRole("option", { name: "Bearer token (Authorization)" })).toBeTruthy();
@@ -1158,7 +1375,7 @@ it("persists the Claude Custom server Bearer option without changing which API k
     endpoint: profile.endpoint, model: profile.model, claudeCustomAuth: "bearer",
   });
 
-  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Edit / }));
   expect(screen.getByLabelText("API key format")).toHaveProperty("value", "bearer");
   expect(screen.getByLabelText("API key (optional)")).toHaveProperty("value", "");
   fireEvent.change(screen.getByLabelText("API key format"), { target: { value: "api-key" } });
@@ -1215,7 +1432,7 @@ it.each([
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Edit / }));
   expect(screen.getByLabelText("Connection mode")).toHaveProperty(
     "value",
     auth,
@@ -1231,7 +1448,7 @@ it.each([
   fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
   await screen.findByText("Renamed");
   expect(api.saveConnection.mock.calls[0][0]).not.toHaveProperty("envPatch");
-  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Edit / }));
   fireEvent.change(screen.getByLabelText("Model service URL"), {
     target: { value: "https://other.example.com/v1" },
   });
@@ -1247,7 +1464,7 @@ it.each([
       screen.queryByRole("button", { name: "Save connection" }),
     ).toBeNull(),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Edit / }));
   fireEvent.change(screen.getByLabelText("Model service URL"), {
     target: { value: "https://new.example.com/v1" },
   });
@@ -1408,7 +1625,7 @@ it.each([{ efforts: undefined }, { efforts: ["high"] }])(
     };
     vi.stubGlobal("goga", { assistant: api });
     render(<AssistantSettings />);
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Edit / }));
     await screen.findByRole("option", { name: "Current model" });
     const reasoning = screen.getByLabelText("Reasoning effort");
     expect(reasoning).toHaveProperty("value", "max");
@@ -1452,7 +1669,7 @@ it("reopens a supported saved level and resets it when switching accounts even w
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Edit / }));
   await screen.findByRole("option", { name: "High" });
   const reasoning = screen.getByLabelText("Reasoning effort");
   expect(reasoning).toHaveProperty("value", "high");
@@ -1475,6 +1692,66 @@ const personalClaudeFixture = "00000000-0000-4000-8000-000000000011";
 const teamClaudeFixture = "00000000-0000-4000-8000-000000000012";
 const teamClaudeEmail = "qa+team@example.invalid";
 
+it.each(["chatgpt", "claude-account"] as const)(
+  "connects another %s account in the editor, retaining its name and using the new account only on Save",
+  async (auth) => {
+    setLocale("en");
+    const claude = auth === "claude-account";
+    const oldId = personalClaudeFixture, newId = teamClaudeFixture;
+    let newClaudeLinked = false;
+    const catalog = async (id: string) => [{ id: "model-" + id, name: id === oldId ? "Original model" : "New model" }];
+    const api = {
+      listConnections: vi.fn(async () => []),
+      listChatGPTAccounts: vi.fn(async () => [{ id: oldId, label: "Original", linked: true }]),
+      signInChatGPTAccount: vi.fn(async () => ({ id: newId, label: "Connected", linked: true })),
+      listChatGPTModels: vi.fn(catalog),
+      claudeNativeAccountStatus: vi.fn(async () => ({ state: "connected" })),
+      listClaudeNativeAccounts: vi.fn(async () => [
+        { id: oldId, state: "connected" },
+        ...(newClaudeLinked ? [{ id: newId, email: teamClaudeEmail, state: "connected" }] : []),
+      ]),
+      signInClaudeNativeAccount: vi.fn(async () => {
+        newClaudeLinked = true;
+        return { state: "connected" };
+      }),
+      listClaudeNativeModels: vi.fn(catalog),
+      saveConnection: vi.fn(async (input) => ({ ...input, id: "saved", envKeys: [] })),
+      send: vi.fn(), checkConnection: vi.fn(),
+    };
+    vi.stubGlobal("goga", { assistant: api });
+    render(<AssistantSettings />);
+    fireEvent.click(screen.getByRole("button", { name: "Add connection" }));
+    if (claude) {
+      fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "claude" } });
+      fireEvent.change(screen.getByLabelText("Connection mode"), { target: { value: auth } });
+    }
+    const accountLabel = claude ? "Claude Code account" : "ChatGPT account";
+    const catalogSelect = screen.getByLabelText("Model");
+    await within(catalogSelect).findByRole("option", { name: "Original model" });
+    fireEvent.change(catalogSelect, { target: { value: "model-" + oldId } });
+    const name = screen.getByLabelText("Connection name");
+    fireEvent.change(name, { target: { value: "My unfinished connection" } });
+    fireEvent.click(screen.getByRole("button", { name: "Connect another account" }));
+    await within(catalogSelect).findByRole("option", { name: "New model" });
+    expect(screen.getByLabelText(accountLabel)).toHaveProperty("value", newId);
+    expect(name).toHaveProperty("value", "My unfinished connection");
+    expect(catalogSelect).toHaveProperty("value", "");
+    expect(api.saveConnection).not.toHaveBeenCalled();
+    expect(api.checkConnection).not.toHaveBeenCalled();
+    expect(api.send).not.toHaveBeenCalled();
+    expect(api.signInChatGPTAccount).toHaveBeenCalledTimes(claude ? 0 : 1);
+    expect(api.signInClaudeNativeAccount).toHaveBeenCalledTimes(claude ? 1 : 0);
+    fireEvent.change(catalogSelect, { target: { value: "model-" + newId } });
+    fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+    await waitFor(() => expect(api.saveConnection).toHaveBeenCalledExactlyOnceWith({
+      agent: claude ? "claude" : "codex", auth, name: "My unfinished connection",
+      endpoint: "", model: "model-" + newId, [claude ? "claudeNativeAccountId" : "chatGPTAccountId"]: newId,
+    }));
+    expect(await screen.findByRole("button", { name: "Edit My unfinished connection" })).toBeTruthy();
+    expect(screen.queryByLabelText("Connection name")).toBeNull();
+  },
+);
+
 it("starts Claude browser sign-in in one click and shows the provider email without saving a connection", async () => {
   setLocale("en");
   let linked = false;
@@ -1493,11 +1770,12 @@ it("starts Claude browser sign-in in one click and shows the provider email with
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  const card = within(screen.getByRole("region", { name: "Claude Code accounts" }));
-  const add = await card.findByRole<HTMLButtonElement>("button", { name: "Connect Claude" });
+  openSettingsSection("Accounts");
+  const add = await providerChoice("Connect Claude");
   await waitFor(() => expect(add.disabled).toBe(false));
   fireEvent.click(add);
   expect(api.signInClaudeNativeAccount).toHaveBeenCalledExactlyOnceWith({ add: true });
+  const card = within(await screen.findByRole("region", { name: "Claude Code accounts" }));
   expect(card.queryByRole("textbox")).toBeNull();
   const row = (await card.findByText(teamClaudeEmail)).closest("li")!;
   expect(card.queryByText("Old account label")).toBeNull();
@@ -1520,13 +1798,14 @@ it("signs out and reconnects only the selected Claude Code account row", async (
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
+  openSettingsSection("Accounts");
   const card = within(screen.getByRole("region", { name: "Claude Code accounts" }));
   const personal = within((await card.findByText("Claude Code account 1")).closest("li")!);
   const team = within((await card.findByText(teamClaudeEmail)).closest("li")!);
   fireEvent.click(team.getByRole("button", { name: "Sign out…" }));
   expect(personal.queryByRole("button", { name: "Sign out" })).toBeNull();
-  expect(team.getByText(/Sign out of «qa\+team@example\.invalid»/)).toBeTruthy();
-  fireEvent.click(team.getByRole("button", { name: "Sign out" }));
+  expect(within(screen.getByRole("dialog")).getByText(/Sign out of «qa\+team@example\.invalid»/)).toBeTruthy();
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Sign out" }));
   expect(api.signOutClaudeNativeAccount).toHaveBeenCalledExactlyOnceWith(teamClaudeFixture);
   await team.findByText("Signed out");
   expect(team.getByText("Claude Code account 2")).toBeTruthy();
@@ -1598,7 +1877,7 @@ it("preserves an accountless native Claude connection on the legacy profile even
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
   const card = await screen.findByRole("article", { name: "Existing Claude" });
-  fireEvent.click(within(card).getByRole("button", { name: "Edit" }));
+  fireEvent.click(within(card).getByRole("button", { name: /^Edit / }));
   const picker = screen.getByRole("combobox", { name: "Claude Code account" }) as HTMLSelectElement;
   expect(picker.value).toBe(legacyClaudeFixture);
   fireEvent.change(screen.getByLabelText("Connection name"), { target: { value: "Renamed Claude" } });
@@ -1621,17 +1900,17 @@ it("can cancel a new Claude browser sign-in before its account ID is known", asy
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  const card = within(screen.getByRole("region", { name: "Claude Code accounts" }));
-  const add = await card.findByRole("button", { name: "Connect Claude" }) as HTMLButtonElement;
+  openSettingsSection("Accounts");
+  const add = await providerChoice("Connect Claude");
   await waitFor(() => expect(add.disabled).toBe(false));
   fireEvent.click(add);
   expect(api.signInClaudeNativeAccount).toHaveBeenCalledExactlyOnceWith({ add: true });
-  fireEvent.click(await card.findByRole("button", { name: "Cancel Claude Code sign-in" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Cancel Claude Code sign-in" }));
   expect(api.cancelClaudeNativeAccountSignIn).toHaveBeenCalledExactlyOnceWith();
-  await card.findByRole("button", { name: "Connect Claude" });
+  await screen.findByText("No accounts yet");
   finish({state: "connected"});
   await waitFor(() => expect(api.listClaudeNativeAccounts).toHaveBeenCalledTimes(2));
-  expect(card.queryByText("Connected")).toBeNull();
+  expect(screen.queryByText("Connected")).toBeNull();
 });
 
 it("retries a failed Claude account lookup without trying to sign in automatically", async () => {
@@ -1646,6 +1925,7 @@ it("retries a failed Claude account lookup without trying to sign in automatical
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
+  openSettingsSection("Accounts");
   const card = within(screen.getByRole("region", { name: "Claude Code accounts" }));
   expect((await card.findByRole("alert")).textContent).toBe("Could not load Claude Code accounts.");
   expect(card.queryByText("fixture-only private status output")).toBeNull();
@@ -1667,10 +1947,11 @@ it("no longer shows a Claude account email after sign-out when refreshing the li
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
+  openSettingsSection("Accounts");
   const card = within(screen.getByRole("region", { name: "Claude Code accounts" }));
   const row = within((await card.findByText(teamClaudeEmail)).closest("li")!);
   fireEvent.click(row.getByRole("button", { name: "Sign out…" }));
-  fireEvent.click(row.getByRole("button", { name: "Sign out" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Sign out" }));
   await card.findByText("Could not load Claude Code accounts.");
   expect(row.getByText("Signed out")).toBeTruthy();
   expect(row.getByText("Claude Code account 1")).toBeTruthy();
@@ -1732,7 +2013,7 @@ it("does not borrow a stale Claude model catalogue or carry an explicit model ac
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Edit / }));
   await screen.findByText("Loading Claude Code models…");
   const picker = screen.getByRole("combobox", { name: "Model" });
   expect(picker).toHaveProperty("value", "fixture-opus");
@@ -1769,7 +2050,7 @@ it("keeps a saved unavailable Claude model selected until the user explicitly ch
   };
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Edit / }));
   const retry = await screen.findByRole("button", { name: "Retry loading models" });
   expect(screen.getByText("Could not load Claude Code models.")).toBeTruthy();
   expect(screen.queryByText("fixture confidential provider output")).toBeNull();
@@ -1814,4 +2095,154 @@ it("can save Default when Claude Code model discovery fails", async () => {
     agent: "claude", auth: "claude-account", name: "Default model fixture", endpoint: "",
     model: "", claudeNativeAccountId: teamClaudeFixture,
   }));
+});
+
+it("uses one folder control, shows its path, and keeps an edited name on a cancelled or changed pick", async () => {
+  setLocale("en");
+  const first = { id: "pick-1", path: "/demo/skills", name: "skills", skills: [{ name: "review" }] };
+  const second = { ...first, id: "pick-2", path: "/demo/updated", name: "updated" };
+  const api = {
+    listConnections: async () => [], assistantSkillFolders: async () => [],
+    assistantPickSkillFolder: vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(null).mockResolvedValueOnce(second),
+    assistantAddSkillFolder: vi.fn().mockResolvedValue(undefined),
+  };
+  vi.stubGlobal("goga", { assistant: api }); render(<AssistantSettings />);
+  fireEvent.click(screen.getByRole("button", { name: "Skills" }));
+  await screen.findByText("No skill folders connected.");
+  fireEvent.click(screen.getByRole("button", { name: "Add folder" }));
+  const modal = within(screen.getByRole("dialog"));
+  expect(modal.queryByRole("textbox")).toBeNull();
+  fireEvent.click(modal.getByRole("button", { name: "Choose folder…" }));
+  const change = await modal.findByRole<HTMLButtonElement>("button", { name: "Change folder…" });
+  const name = modal.getByRole<HTMLInputElement>("textbox", { name: "Name in Goga" });
+  expect(name.value).toBe("skills");
+  expect(change.getAttribute("aria-describedby")?.split(" ").some(id => document.getElementById(id)?.textContent === first.path)).toBe(true);
+  fireEvent.change(name, { target: { value: "My collection" } });
+  fireEvent.click(change); await waitFor(() => expect(change.disabled).toBe(false));
+  expect(name.value).toBe("My collection");
+  expect(modal.getByText(first.path)).toBeTruthy();
+  fireEvent.click(change); await modal.findByText(second.path);
+  expect(name.value).toBe("My collection");
+  fireEvent.click(modal.getByRole("button", { name: "Add" }));
+  await waitFor(() => expect(api.assistantAddSkillFolder).toHaveBeenCalledExactlyOnceWith("pick-2", "My collection"));
+});
+
+it("registers a named skill folder picked by the host and detaches only on confirmation", async () => {
+  setLocale("en");
+  const selected = { id: "pending", path: "/fixture/skills", name: "skills", skills: [{ name: "review" }] };
+  let folders: typeof selected[] = [];
+  const api = {
+    listConnections: async () => [], assistantSkillFolders: vi.fn(async () => folders),
+    assistantPickSkillFolder: vi.fn(async () => selected),
+    assistantAddSkillFolder: vi.fn(async (_ticket: string, name: string) => { folders = [{ ...selected, id: "folder", name }]; }),
+    assistantRemoveSkillFolder: vi.fn(async () => { folders = []; }),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(screen.getByRole("button", { name: "Skills" }));
+  expect(await screen.findByText("No skill folders connected.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Add folder" }));
+  const modal = within(screen.getByRole("dialog"));
+  fireEvent.click(modal.getByRole("button", { name: "Choose folder…" }));
+  await modal.findByText("/fixture/skills");
+  fireEvent.change(modal.getByRole("textbox", { name: "Name in Goga" }), { target: { value: "Team" } });
+  fireEvent.click(modal.getByRole("button", { name: "Add" }));
+  expect(await screen.findByRole("button", { name: "Disconnect Team" })).toBeTruthy();
+  expect(api.assistantAddSkillFolder).toHaveBeenCalledExactlyOnceWith("pending", "Team");
+  fireEvent.click(screen.getByRole("button", { name: "Disconnect Team" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+  expect(api.assistantRemoveSkillFolder).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Disconnect Team" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Disconnect" }));
+  expect(await screen.findByText("No skill folders connected.")).toBeTruthy();
+  expect(api.assistantRemoveSkillFolder).toHaveBeenCalledExactlyOnceWith("folder");
+});
+
+it("inherits new skills, preserves missing exclusions, and saves opt-outs only for the edited connection", async () => {
+  setLocale("en");
+  const row = { id: "local", name: "Local", agent: "qwen", endpoint: "http://127.0.0.1:1234/v1", model: "fixture", envKeys: [],
+    skillExclusions: { folder: ["missing"] } };
+  const api = {
+    listConnections: async () => [row], saveConnection: vi.fn(async (r: AssistantConnectionInput) => ({ ...row, ...r })),
+    assistantSkillFolders: vi.fn(async () => [{ id: "folder", name: "Team", path: "/fixture/skills", skills: [{ name: "one" },{ name:"two" }] }]),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  const reload = vi.fn(); window.addEventListener("goga-assistant-connections", reload);
+  try {
+    render(<AssistantSettings />);
+    fireEvent.click(await screen.findByRole("button", { name:"Edit Local" }));
+    const group = await screen.findByRole<HTMLInputElement>("checkbox", { name: "Team" });
+    expect(group.checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /Team.*fixture/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "two" }));
+    expect(group.indeterminate).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Skills" }));
+    expect(screen.getByRole("dialog", { name: "Discard changes?" })).toBeTruthy();
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }));
+    expect((screen.getByRole("checkbox", { name: "two" }) as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name:"Save connection" }));
+    await waitFor(()=>expect(api.saveConnection).toHaveBeenCalledWith(expect.objectContaining({
+      id: "local", skillExclusions: { folder: ["missing","two"] },
+    })));
+    expect(reload).not.toHaveBeenCalled();
+  } finally { window.removeEventListener("goga-assistant-connections",reload); }
+});
+
+it.each([
+  ["codex","chatgpt"], ["codex","codex-custom"], ["claude","claude-account"],
+  ["claude","claude-custom"], ["qwen",undefined], ["opencode",undefined],
+] as const)("can opt a whole folder out and back into new chats with %s / %s", async(agent,auth)=>{
+  setLocale("en");
+  const row={
+    id:"edited",name:"Fixture",agent,auth,envKeys:[],
+    endpoint:auth==="claude-account"||auth==="chatgpt"?"":"https://model.example/v1",
+    model:auth==="claude-account"?"":"fixture",...(auth==="chatgpt"?{chatGPTAccountId:"account"}:{}),
+  };
+  const api={
+    listConnections: vi.fn(async()=>[row]),
+    assistantSkillFolders: vi.fn(async()=>[{id:"folder",name:"Library",path:"/fixture/skills",skills:[{name:"review"}]}]),
+    saveConnection: vi.fn(async(r:AssistantConnectionInput)=>({...row,...r})),
+    listChatGPTAccounts: vi.fn(async()=>[{id:"account",label:"Work",linked:true}]),
+    listChatGPTModels: vi.fn(async()=>[{id:"fixture",name:"Fixture",default:true}]),
+    signInChatGPTAccount:vi.fn(),signInClaudeNativeAccount:vi.fn(),
+    claudeNativeAccountStatus:vi.fn(async()=>({state:"connected"})),
+  };
+  vi.stubGlobal("goga",{assistant:api});
+  render(<AssistantSettings/>);
+  for(const excludes of [true,false]){
+    fireEvent.click(await screen.findByRole("button",{name:"Edit Fixture"}));
+    const box=await screen.findByRole<HTMLInputElement>("checkbox",{name:"Library"});
+    expect(box.checked).toBe(excludes);
+    fireEvent.click(box);
+    const save=screen.getByRole<HTMLButtonElement>("button",{name:"Save connection"});
+    await waitFor(()=>expect(save.disabled).toBe(false));fireEvent.click(save);
+    await waitFor(()=>expect(api.saveConnection).toHaveBeenLastCalledWith(expect.objectContaining({
+      id:"edited",skillExclusions:excludes?{folder:false}:{},
+    })));
+  }
+});
+
+it("never installs on picker cancellation, empty folder, duplicate path or duplicate display name", async()=>{
+  setLocale("en");
+  const old={id:"old",name:"Team",path:"/fixture/team",skills:[{name:"review"}]};
+  const next={id:"ticket",name:"Team",path:"/fixture/other",skills:[{name:"draft"}]};
+  const api={listConnections:async()=>[],assistantSkillFolders:async()=>[old],
+    assistantPickSkillFolder:vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({...next,path:old.path})
+      .mockResolvedValueOnce({...next,skills:[]}).mockResolvedValueOnce(next),
+    assistantAddSkillFolder:vi.fn(),assistantRemoveSkillFolder:vi.fn()};
+  vi.stubGlobal("goga",{assistant:api});render(<AssistantSettings/>);
+  fireEvent.click(screen.getByRole("button",{name:"Skills"}));
+  await screen.findByRole("button",{name:"Disconnect Team"});
+  fireEvent.click(screen.getByRole("button",{name:"Add folder"}));
+  const modal=within(screen.getByRole("dialog"));
+  const pick=modal.getByRole<HTMLButtonElement>("button",{name:"Choose folder…"});
+  const add=modal.getByRole<HTMLButtonElement>("button",{name:"Add"});
+  fireEvent.click(pick);await waitFor(()=>expect(pick.disabled).toBe(false));expect(add.disabled).toBe(true);
+  for(const text of ["This folder is already connected.","No skills found.","This name is already in use."]){
+    fireEvent.click(pick);
+    await waitFor(()=>expect(modal.getByRole("alert").textContent).toContain(text));
+    expect(add.disabled).toBe(true);
+  }
+  fireEvent.click(modal.getByRole("button",{name:"Cancel"}));
+  expect(api.assistantAddSkillFolder).not.toHaveBeenCalled();
 });

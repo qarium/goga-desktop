@@ -7,6 +7,7 @@ import {
   type AssistantCodexReasoningEffort,
   type AssistantClaudeNativeModel,
   type AssistantConnection,
+  type AssistantSkillExclusions,
 } from "../../shared/assistant";
 import { t } from "../../shared/i18n";
 import { cleanEvidence } from "./compose";
@@ -17,6 +18,8 @@ export const isCustomServerMode = (mode: unknown): mode is CustomServerMode =>
   mode === "codex-custom" || mode === "claude-custom";
 export type Form = {
   name: string;
+  systemPrompt: string;
+  skillExclusions?: AssistantSkillExclusions;
   agent: AssistantAgent;
   endpoint: string;
   model: string;

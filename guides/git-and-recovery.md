@@ -12,6 +12,14 @@ Header Sync exchanges the matching branch between the topic copy and the origina
 
 For an incoming merge, derive the recovery paths from Git's result, not from every file under the copy. A fast-forward has a known target tree; with divergent commits, Git can generate destinations not present in either input (for example, after a directory rename). Check those paths for local collisions again before writing. Keep the index, owner and ref checks, verify the resulting commit, and pass that exact commit to the outgoing step. An unrelated ignored cache is not part of the operation.
 
+## Delete a local branch in No Topic
+
+The local branch list offers deletion for branches not checked out in any
+worktree. Confirmation names the branch and its tip. Deletion does not switch
+branches, discard working changes, remove a topic copy, or delete a remote
+branch. Unmerged commits are not a veto: the confirmation warns about them.
+Cancel does not write to Git.
+
 ## Delete a topic without a task
 
 The Topics form requires a non-blank task. The topic selector can still create
@@ -61,6 +69,20 @@ changed, keep the typed question and ask the user to attach fresh evidence.
 instructions or activation on click. Both Claude and OpenCode load it on
 request through their existing tool channels. Resolving a file does not
 continue a paused merge or rebase, or retry the original exchange.
+
+## Commit drafts and previous Git operations
+
+Selecting files and typing a commit message are local edits, not Git writes. A
+background recovery check must not disable them. The host still checks the
+actual journal and working copy when preparing and executing the commit.
+
+If Git exited successfully after switching branches but Desktop could not
+verify the result, Changes offers to review that **branch switch**, not retry a
+discard. Keeping the displayed state requires a fresh confirmation for the
+same working copy, revision, files and journal entry. It archives the original
+evidence locally, without restoring files, switching branches, touching Git's
+index, creating a commit or replaying the command. Commit remains a separate
+action. An active Git operation or unverifiable record is not auto-cleared.
 
 ## Write and report a result
 

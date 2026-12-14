@@ -29,6 +29,10 @@ function hasShellModal(document: Document): boolean {
 export function TerminalSurface(props: {
   api: TerminalAPI;
   enabled?: boolean;
+  /** A dock follows navigation without transferring keyboard input from the current page. */
+  preserveFocus?: boolean;
+  /** Single-use explicit user intent, tied to the current terminal owner. */
+  focusRequest?: {pending: boolean};
   visible?: boolean;
   scope: ScopeRef;
   revision: string;
@@ -87,16 +91,17 @@ export function TerminalSurface(props: {
         },
         bounds,
       };
+      const presentation = { ...target, ...(props.preserveFocus || props.focusRequest?.pending ? { preserveFocus: true as const } : {}) };
       void props.api
-        .request({ kind: "activate", ...target })
-        .then((activated) => {
-          if (
-            !activated &&
-            live &&
-            order === measurement &&
-            props.enabled !== false
-          )
-            return props.api.request({ kind: "show", ...target });
+        .request({ kind: "activate", ...presentation })
+        .then(async (activated) => {
+          if (!live || order !== measurement || props.enabled === false) return;
+          if (!activated) await props.api.request({ kind: "show", ...presentation });
+          // Only focus a presented screen, not a shell being created or a stale tab.
+          if (live && order === measurement && props.focusRequest?.pending) {
+            props.focusRequest.pending = false;
+            await props.api.request({ kind: "activate", ...target, takeFocus: true });
+          }
         })
         .catch(() => {
           if (live && order === measurement) {
@@ -164,6 +169,8 @@ export function TerminalSurface(props: {
   }, [
     props.api,
     props.enabled,
+    props.preserveFocus,
+    props.focusRequest,
     props.visible,
     scopeKey,
     props.tabId,

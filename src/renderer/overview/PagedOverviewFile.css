@@ -35,7 +35,6 @@
   border: 1px solid #2d405a;
   border-radius: 6px;
 }
-.ov-paged-find:focus-within { border-color: #66839f; }
 .ov-paged-find input {
   width: 16ch;
   min-width: 0;

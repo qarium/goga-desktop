@@ -9,7 +9,14 @@ import {
   navPointSchema,
 } from "../src/shared/overview-navigation";
 import { registerIPC } from "../src/main/ipc";
-import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -228,6 +235,70 @@ it("requires the project Go toolchain on its own PATH rather than reporting a mi
       (e) => e.reason,
     ),
   ).toBe("toolchain-unavailable");
+});
+async function goPrerequisites() {
+  const { bundledNavigationLaunch } =
+    await import("../src/host/navigation/assets");
+  const dir = await realpath(
+    await mkdtemp(path.join(tmpdir(), "goga-go-launch-")),
+  );
+  temp.push(dir);
+  const root = path.join(dir, "project"),
+    sdk = path.join(dir, "SDK with spaces"),
+    bin = path.join(sdk, "bin");
+  for (const sub of [root, bin, path.join(dir, "golang")])
+    await mkdir(sub, { recursive: true });
+  await writeFile(path.join(dir, "golang", "gopls"), "", { mode: 0o700 });
+  await writeFile(path.join(bin, "go"), "", { mode: 0o700 });
+  return {
+    dir,
+    root,
+    sdk,
+    bin,
+    launch: (env: NodeJS.ProcessEnv) =>
+      bundledNavigationLaunch(dir, root, "golang", env),
+  };
+}
+it("uses the configured Go SDK binary even when the GUI PATH omits it", async () => {
+  const { launch, sdk, bin, dir } = await goPrerequisites();
+  const result = await launch({ GOROOT: sdk, PATH: "/usr/bin:/bin" });
+  expect(result.env.PATH).toBe([bin, "/usr/bin", "/bin"].join(path.delimiter));
+  expect(result.command).toBe(path.join(dir, "golang", "gopls"));
+  expect(result.env.GOPROXY).toBe("off");
+});
+it("does not mix an invalid explicit Go SDK with the binary from a different SDK", async () => {
+  const { launch, dir, bin } = await goPrerequisites();
+  for (const invalid of [path.join(dir, "missing"), "relative"])
+    await expect(launch({ GOROOT: invalid, PATH: bin })).rejects.toMatchObject({
+      reason: "toolchain-unavailable",
+    });
+});
+it("passes the selected in-project Go workspace and explicit off/auto modes", async () => {
+  const { launch, root, bin } = await goPrerequisites();
+  const work = path.join(root, "local.work");
+  await writeFile(work, "go 1.23\nuse ./app\n");
+  for (const selected of [work, "off", "auto"])
+    expect((await launch({ PATH: bin, GOWORK: selected })).env.GOWORK).toBe(
+      selected,
+    );
+});
+it("never uses a workspace override from another copy or one reached by a symlink", async () => {
+  const { launch, root, dir, bin } = await goPrerequisites();
+  const external = path.join(dir, "sibling.work"),
+    link = path.join(root, "alias.work");
+  await writeFile(external, "go 1.23\nuse ./sibling\n");
+  await symlink(external, link);
+  for (const selected of [
+    external,
+    link,
+    "relative.work",
+    path.join(root, "missing.work"),
+  ])
+    await expect(launch({ PATH: bin, GOWORK: selected })).rejects.toMatchObject(
+      {
+        reason: "go-workspace-unavailable",
+      },
+    );
 });
 it("starts the semantic TypeScript service immediately for correct definitions on the first F12", async () => {
   const { bundledNavigationLaunch } =

@@ -1,3 +1,5 @@
+import { assistantTraceEnabled, traceAssistantEvent } from "./assistant-debug-trace";
+import { opencodeWorkerReasons, opencodeWorkerStages, opencodeWorkerTools } from "./assistant-debug-opencode-vocabulary";
 import { nativeImageRequestLimit } from "./native-read-image-format";
 import type { OpenCodeBundledSkill } from "./opencode-bundled-skills.mjs";
 import type { ContentBlock, PromptResponse, RequestPermissionRequest, SessionNotification } from "@agentclientprotocol/sdk";
@@ -35,6 +37,16 @@ function validPromptParts(content: ContentBlock[], direct: boolean) {
   return bytes <= (direct ? 240_000 : 120_000);
 }
 const id = z.string().regex(/^[A-Za-z0-9_.:-]{1,256}$/);
+const observation = z.strictObject({
+  type:z.literal("traceObservation"), sessionId:id, stage:z.enum(opencodeWorkerStages), callId:id,
+  messageId:id.optional(), jobId:id.optional(), tool:z.enum(opencodeWorkerTools).optional(),
+  reason:z.enum(opencodeWorkerReasons).optional(), exitCode:z.number().int().min(0).max(255).optional(),
+  timeoutMs:z.number().int().nonnegative().optional(),background:z.boolean().optional(),
+});
+const observationEvents = {
+  requested:"opencode.tool.requested", native_result:"opencode.tool.native_result",
+  history_reconcile:"opencode.history.reconcile", background_observed:"opencode.background.observed",
+} as const;
 const skillActivity = z.strictObject({
   type: z.literal("skillActivity"), sessionId: id, callId: id,
   skillId: z.string().refine(isAssistantSkillId),
@@ -46,14 +58,19 @@ const workspaceActivity = z.strictObject({
   state: z.enum(["running", "completed", "failed"]),
   argument: z.string().max(512).optional(),
 }).refine(({ state, argument }) => argument === undefined || state === "running");
+const externalSkillInvocation=z.strictObject({stock:z.literal("inspect"),name:z.literal("skill"),
+  args:z.strictObject({id:z.string().refine(isAssistantSkillId)})});
 const fetchRequest = z.strictObject({
   type: z.literal("fetch"), id, url: z.string().max(4096), method: z.enum(["GET", "POST", "DELETE"]),
   contentType: z.string().regex(/^[\x20-\x7e]{1,128}$/).optional(),
   body: z.string().optional(),
 }).refine(f => f.body === undefined || Buffer.byteLength(f.body) <= (isModelPost(f) ? nativeImageRequestLimit : maxBody));
+const executionOutcome = z.enum(["succeeded","failed","interrupted"]);
 const inbound = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("ready"), sessionId: id }),
   z.strictObject({ type: z.literal("failed") }),
+  z.strictObject({ type: z.literal("executionOutcome"), sessionId:id, outcome:executionOutcome }),
+  z.strictObject({ type: z.literal("reconcileTools"), sessionId:id }),
   z.strictObject({ type:z.literal("steered"), sessionId:id, id, status:z.enum(["admitted","accepted","idle","unknown"]) }),
   z.strictObject({ type: z.literal("complete"), stopReason: zPromptResponse.shape.stopReason }),
   z.strictObject({ type: z.literal("parkedQuestion"), sessionId: id,
@@ -82,6 +99,8 @@ export type OpenCodeSdkStart = {
   type: "start";
   model: string;
   modelProtocol?: "chat-completions";
+  /** Already formatted in Main; used only in the outgoing system context, never the chat history. */
+  connectionInstructions?: string;
   resumeSessionId?: string;
   /** Native worker uses its launch cwd and executes the original stock tool. */
   direct?: true;
@@ -98,6 +117,7 @@ export type OpenCodeSdkStart = {
   planShell?: true;
   auto?: true;
   skills?: readonly OpenCodeBundledSkill[];
+  externalSkills?: readonly {id:string;description:string}[];
   pipelineInfo?: true;
   contextWindowTokens?: number;
   shell: boolean;
@@ -112,6 +132,8 @@ export type OpenCodeSkillActivity = Pick<z.infer<typeof skillActivity>, "callId"
 export type OpenCodeWorkspaceActivity = Pick<z.infer<typeof workspaceActivity>, "callId" | "name" | "state" | "argument">;
 export type OpenCodeSteer = (messageId:string,content:ContentBlock[],onAdmission?:()=>void)=>Promise<"accepted"|"idle">;
 type Callbacks = {
+  unsettledToolCalls?():string[];
+  executionOutcome?(outcome:z.infer<typeof executionOutcome>):void;
   onSteerReady?(handler:OpenCodeSteer):void;
   backgroundTask?(job: NativeBackgroundTask):void;
   update?(notice: SessionNotification): void;
@@ -139,6 +161,8 @@ type Turn = {
   readonly skillCalls: Map<string, Omit<OpenCodeSkillActivity, "callId">>;
   cancelled: boolean;
   userDeclined: boolean;
+  reportedOutcome?: z.infer<typeof executionOutcome>;
+  missingTools?: Set<string>;
 };
 
 /** stdio is a private transport, not authorization. Strictly validate frames;
@@ -150,13 +174,23 @@ export async function connectOpenCodeSdkWorker(
     signal: AbortSignal;
     fetch(request: OpenCodeSdkFetch, signal: AbortSignal): Promise<Response>;
     revalidate?(signal: AbortSignal): Promise<void>;
+    requestedSkill?(text:string): {id:string;notLoaded:string}|undefined;
+    externalSkill?(id: string, signal: AbortSignal): Promise<string>;
   },
 ) {
   const { signal } = options;
+  const traceEvents = assistantTraceEnabled();
   signal.throwIfAborted();
   const installedSkills = new Set(
     start.direct && !start.applicationDiagnostics ? start.skills?.map(skill => skill.id) : [],
   );
+  const slash = (content:ContentBlock[]) => {
+    const last=content.at(-1);
+    if(!start.direct || start.applicationDiagnostics || last?.type!=="text")return {};
+    const selected=options.requestedSkill?.(last.text);
+    return selected ? {requestedSkill:selected} : {};
+  };
+  const externalIds=new Set(start.direct && !start.applicationDiagnostics ? start.externalSkills?.map(s=>s.id) : []);
   const startup = deferred<string>();
   const steers = new Map<string,{ ack:ReturnType<typeof deferred<"accepted"|"idle">>; body:string; onAdmission?:()=>void; admitted?:true; settled?:true }>();
   let sessionId: string | undefined;
@@ -178,6 +212,9 @@ export async function connectOpenCodeSdkWorker(
   function fail(error: Error) {
     if (ended) return;
     ended = error;
+    if(traceEvents && (current || liveJobs.size || capturing)) traceAssistantEvent("opencode.transport.closed",{
+      sessionId,reason:error instanceof OpenCodeTurnError ? error.issue.kind : "transport", count:liveJobs.size,
+    });
     clearTimeout(startupTimer);
     signal.removeEventListener("abort", gone);
     current?.abort.abort();
@@ -234,24 +271,49 @@ export async function connectOpenCodeSdkWorker(
     turn.approvalIds.add(item.id);
     turn.permissions.add(tool);
     let allow = false;
-    let unavailable = false;
+    let unavailable = false, rejected = false, skillContent: string | undefined;
     try {
       const approval = await turn.callbacks.approve(item.request, turn.abort.signal);
       if (!usable(turn)) return;
       await options.revalidate?.(turn.abort.signal);
       if (!usable(turn)) return;
-      if (approval) { approval.activate(); allow = true; }
+      if (approval) {
+        approval.activate();
+        const call=item.request.toolCall;
+        const parsed=call.kind==="other" && call.title==="skill" && externalIds.size
+          ? externalSkillInvocation.safeParse(call.rawInput) : undefined;
+        if(parsed?.success && externalIds.has(parsed.data.args.id)) {
+          if (!options.externalSkill) throw wireIssue("worker");
+          skillContent=await options.externalSkill(parsed.data.args.id,turn.abort.signal);
+          await options.revalidate?.(turn.abort.signal);
+          if(!usable(turn))return;
+        }
+        allow = true;
+      }
       else if (approval === false) {
+        rejected = true;
         // Denying one write-protected probe does not reject the whole
         // investigation, or its eventual independent repair-plan question.
         if (!(start.direct && start.plan && start.planShell && start.shell &&
             item.request.toolCall.kind === "execute")) turn.userDeclined = true;
       }
       else unavailable = true;
-    } catch { /* A failed owner check cannot grant a tool or continue via feedback. */ }
+    } catch { unavailable=true;skillContent=undefined; }
     if (allow && start.direct && item.request.toolCall.kind === "execute") turn.allowedShellCalls.add(tool);
+    if(traceEvents) traceAssistantEvent("opencode.approval.decided",{sessionId,callId:tool,requestId:item.id,
+      decision:allow?"authorized":rejected?"rejected":"unavailable"});
+    // Control frames remain small even for a large SKILL.md. These are pieces of
+    // one approved result, not new grants or independently callable filesystem reads.
+    const chunked=allow && skillContent!==undefined && skillContent.length>32_768;
+    if(chunked) {
+      for(let i=0;i<skillContent!.length;i+=32_768){
+        if(!usable(turn))return;
+        await send({type:"skillPart",id:item.id,text:skillContent!.slice(i,i+32_768)});
+      }
+    }
     if (usable(turn)) await send({
       type:"decision", id:item.id, allow,
+      ...(chunked ? {chunkedSkill:true} : allow && skillContent!==undefined ? {skillContent} : {}),
       ...(unavailable && { reason:"unavailable" }),
     });
   }
@@ -307,7 +369,19 @@ export async function connectOpenCodeSdkWorker(
   function frame(bytes: Uint8Array) {
     let item: z.infer<typeof inbound>;
     try {
-      item = inbound.parse(JSON.parse(new TextDecoder("utf-8", { fatal:true }).decode(bytes)));
+      const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal:true }).decode(bytes));
+      if (parsed && typeof parsed==="object" && "type" in parsed && parsed.type==="traceObservation") {
+        // Disabled routes retain the original strict protocol; only a
+        // negotiated, small observation can use this separate metadata lane.
+        if(!traceEvents || bytes.byteLength>2048) throw wireIssue("acpProtocol");
+        const obs=observation.safeParse(parsed);
+        if(obs.success && obs.data.sessionId===sessionId) {
+          const {type:_type,stage,...fields}=obs.data;
+          traceAssistantEvent(observationEvents[stage],fields);
+        }
+        return; // Observations never settle a tool, grant permission, or alter a receipt.
+      }
+      item = inbound.parse(parsed);
     } catch { throw wireIssue("acpProtocol"); }
     if ((bytes.byteLength > maxFrame || item.type === "fetch" && item.body && Buffer.byteLength(item.body) > maxBody) &&
         (!start.direct || item.type !== "fetch" || item.method !== "POST" ||
@@ -323,6 +397,17 @@ export async function connectOpenCodeSdkWorker(
     if (!dataFrame && (++controlFrames > 32_768 || (controlBytes += bytes.byteLength) > 128*1024*1024))
       throw wireIssue("acpProtocol");
     switch (item.type) {
+      case "reconcileTools": {
+        const turn=current;
+        if (!start.direct || !turn?.callbacks?.unsettledToolCalls || item.sessionId!==sessionId || turn.missingTools)
+          throw wireIssue("acpProtocol");
+        const callIds=usable(turn) ? turn.callbacks.unsettledToolCalls() : [];
+        if (callIds.length>maxActivityCalls || !callIds.every(value=>id.safeParse(value).success) ||
+            new Set(callIds).size!==callIds.length) throw wireIssue("acpProtocol");
+        turn.missingTools=new Set(callIds);
+        void send({type:"reconcileTools",sessionId,callIds}).catch(gone);
+        break;
+      }
       case "ready":
         if (sessionId || (start.resumeSessionId !== undefined && start.resumeSessionId !== item.sessionId))
           throw wireIssue("acpProtocol");
@@ -341,6 +426,17 @@ export async function connectOpenCodeSdkWorker(
         itemAck.settled=true;
         if (item.status === "unknown") itemAck.ack.reject(wireIssue("acpTransport"));
         else itemAck.ack.resolve(item.status);
+        break;
+      }
+      case "executionOutcome": {
+        const turn=current;
+        if (!turn || !usable(turn) || item.sessionId !== sessionId) break;
+        if (turn.reportedOutcome !== undefined && turn.reportedOutcome !== item.outcome)
+          throw wireIssue("acpProtocol");
+        if (turn.reportedOutcome === undefined) {
+          turn.reportedOutcome=item.outcome;
+          turn.callbacks?.executionOutcome?.(item.outcome);
+        }
         break;
       }
       case "failed":
@@ -373,6 +469,9 @@ export async function connectOpenCodeSdkWorker(
         break;
       }
       case "update":
+        if(traceEvents && item.notice.sessionId===sessionId && item.notice.update.sessionUpdate==="tool_call_update")
+          traceAssistantEvent("opencode.tool.receipt",{sessionId,callId:item.notice.update.toolCallId,
+            stage:"received",status:item.notice.update.status});
         if (current && usable(current) && item.notice.sessionId === sessionId)
           current.callbacks?.update?.(item.notice);
         break;
@@ -393,7 +492,8 @@ export async function connectOpenCodeSdkWorker(
           if (known || turn.workspaceCalls.size >= maxActivityCalls) break;
           turn.workspaceCalls.set(callId, { name, state });
         } else {
-          if (known?.name !== name || known.state !== "running") break;
+          if (known?.name !== name || (known.state !== "running" && !turn.missingTools?.has(callId))) break;
+          turn.missingTools?.delete(callId);
           known.state = state;
         }
         // Only the start may carry one bounded argument. Tool output is never a UI receipt.
@@ -412,7 +512,8 @@ export async function connectOpenCodeSdkWorker(
           if (known || turn.skillCalls.size >= maxActivityCalls) break;
           turn.skillCalls.set(callId, { skillId, state });
         } else {
-          if (known?.skillId !== skillId || known.state !== "running") break;
+          if (known?.skillId !== skillId || (known.state !== "running" && !turn.missingTools?.has(callId))) break;
+          turn.missingTools?.delete(callId);
           known.state = state;
         }
         turn.callbacks?.skillActivity?.({ callId, skillId, state });
@@ -426,6 +527,7 @@ export async function connectOpenCodeSdkWorker(
         if (!start.direct || !turn || !usable(turn) || item.sessionId !== sessionId ||
             !turn.allowedShellCalls.delete(item.toolCallId) || reportedJobs.has(item.id) || reportedJobs.size >= 256)
           throw wireIssue("acpProtocol");
+        if(traceEvents) traceAssistantEvent("opencode.background.started",{sessionId,callId:item.toolCallId,jobId:item.id});
         reportedJobs.add(item.id);
         const pending=deferred<Awaited<NativeBackgroundTask["result"]>>();
         liveJobs.set(item.id,pending);
@@ -446,6 +548,7 @@ export async function connectOpenCodeSdkWorker(
         if (!job || item.sessionId !== sessionId || item.state==="completed" && item.exitCode!==0 ||
             item.state==="failed" && item.exitCode===0 || ["cancelled","unknown"].includes(item.state) && item.exitCode!==undefined)
           throw wireIssue("acpProtocol");
+        if(traceEvents) traceAssistantEvent("opencode.background.result",{sessionId,jobId:item.id,status:item.state,exitCode:item.exitCode});
         liveJobs.delete(item.id);
         job.resolve({state:item.state,...(item.exitCode!==undefined && {exitCode:item.exitCode}),...(item.output && {output:item.output}),...(item.truncated && {truncated:true})});
         break;
@@ -505,7 +608,7 @@ export async function connectOpenCodeSdkWorker(
     }
   })();
   try {
-    await send(start);
+    await send({...start,executionOutcomes:true,...(traceEvents && {traceEvents:true})});
     const bound = await startup.promise;
     const steer:OpenCodeSteer = async (messageId, content, onAdmission) => {
         if (!id.safeParse(messageId).success || !validPromptParts(content,start.direct===true))
@@ -518,7 +621,7 @@ export async function connectOpenCodeSdkWorker(
         if (!current || !usable(current)) return "idle";
         const ack=deferred<"accepted"|"idle">();
         steers.set(messageId,{ack,body,onAdmission});
-        try { await send({type:"steer",sessionId:bound,id:messageId,content}); }
+        try { await send({type:"steer",sessionId:bound,id:messageId,content,...slash(content)}); }
         catch(error){ ack.reject(error); }
         return ack.promise;
       };
@@ -536,7 +639,7 @@ export async function connectOpenCodeSdkWorker(
         };
         current = turn;
         try {
-          await send({ type:"prompt", content });
+          await send({ type:"prompt", content, ...slash(content), ...(start.direct && callbacks?.unsettledToolCalls && {toolHistoryRecovery:true}) });
           callbacks?.onSteerReady?.(steer);
           return await turn.output.promise;
         } finally { turn.abort.abort(); }

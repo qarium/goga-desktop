@@ -1377,3 +1377,48 @@ it("binds live user input to its main frame, generation, turn and message ID", (
   expect(steer(shell,handle,0,token,msg,prompt)).toBe("accepted");
   expect(assistant.steer).toHaveBeenCalledExactlyOnceWith(handle,0,token,msg,prompt);
 });
+
+it("previews the selected workflow without a separate overlay switch", async () => {
+  const handlers = new Map<string, Function>();
+  const previewProcess = vi.fn(async () => ({ status: "ready" }));
+  registerIPC({ handle: (channel: string, fn: Function) => handlers.set(channel, fn) } as any, {
+    service: { previewProcess }, settings: {}, window: { webContents: { id: 1 } },
+    shellURL: "file:///app/index.html",
+  } as any);
+  const event = {sender:{id:1},senderFrame:{url:"file:///app/index.html",parent:null}};
+  const preview = handlers.get("goga:preview-process")!;
+  const request = { pipeline: "sample", workflow: "release-review", profile: null };
+  // The retired flag must not allow a selected workflow to be silently ignored.
+  expect(() => preview(event, "project", { ...request, compareOnly: true })).toThrow();
+  expect(previewProcess).not.toHaveBeenCalled();
+  await preview(event, "project", request);
+  expect(previewProcess).toHaveBeenCalledWith("project", request);
+});
+
+it("registers the four skill-folder operations as app settings and accepts only native selections", async () => {
+  const {IPC_SCOPES}=await import("../src/shared/operation-scopes");
+  const names=["assistant-skill-folders","assistant-pick-skill-folder","assistant-add-skill-folder","assistant-remove-skill-folder"];
+  const handlers=new Map<string,Function>(), shellURL="file:///fixture/index.html";
+  const valid={sender:{id:1}, senderFrame:{parent:null,url:shellURL}};
+  const id="c21383af-84f1-4274-b4fa-f44b72161cb3", folder={id,name:"Fixture",path:"/fixture/skills",skills:[]};
+  const library={list:vi.fn(async()=>[]), pick:vi.fn(async()=>folder), add:vi.fn(),remove:vi.fn()};
+  const pickSkillDirectory=vi.fn(async()=>folder.path);
+  registerIPC({handle:(channel,fn)=>void handlers.set(channel,fn)},{
+    service:{},settings:{},window:{webContents:{id:1}},shellURL,skillLibrary:library,pickSkillDirectory,
+  } as any);
+  const [list,pick,add,remove]=names.map(key=>{
+    expect(IPC_SCOPES[key]).toBe("home");
+    const fn=handlers.get("goga:"+key)!; expect(typeof fn).toBe("function");
+    expect(()=>fn({...valid,sender:{id:2}})).toThrow();return fn;
+  });
+  expect(()=>list(valid,"/untrusted")).toThrow();
+  await expect(pick(valid,"/untrusted")).rejects.toThrow();
+  expect(()=>add(valid,folder.path,folder.name)).toThrow();
+  expect(()=>remove(valid,folder.path)).toThrow();
+  expect(pickSkillDirectory).not.toHaveBeenCalled();expect(library.pick).not.toHaveBeenCalled();
+  expect(library.add).not.toHaveBeenCalled();expect(library.remove).not.toHaveBeenCalled();
+  await expect(list(valid)).resolves.toEqual([]);
+  await expect(pick(valid)).resolves.toEqual(folder); expect(library.pick).toHaveBeenCalledExactlyOnceWith(folder.path);
+  await add(valid,id,folder.name);expect(library.add).toHaveBeenCalledExactlyOnceWith(id,folder.name);
+  await remove(valid,id);expect(library.remove).toHaveBeenCalledExactlyOnceWith(id);
+});
