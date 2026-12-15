@@ -1,5 +1,6 @@
 import { assertDistributable } from "./navigation/package.mjs";
 import { fixtures } from "./navigation/fixtures.mjs";
+import { runPackagedProcesses } from "./processes/packaged-supervisor.mjs";
 import { smokeBudget } from "./smoke-budget.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -200,7 +201,7 @@ export async function verifyMountedProcesses(app, root, command) {
       PATH: process.env.PATH || "/usr/bin:/bin", LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8"},
   };
   await command(process.execPath, [smoke("qualify.mjs"), path.join(app, "Contents/Resources/processes-runtime")], options);
-  const {stdout} = await command(process.execPath, [smoke("packaged.mjs"), app], options);
+  const stdout = await runPackagedProcesses(app, { command, options, base: root });
   const result = JSON.parse(stdout);
   assert.equal(result.ok, true, "Processes smoke must report a completed real UI transaction");
   assert.equal(result.yamlEditors, 3);

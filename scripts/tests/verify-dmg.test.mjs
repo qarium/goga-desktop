@@ -370,8 +370,9 @@ test("mounted verification reserves time for all serial route contracts without 
   await assert.rejects(budget.run("overdue",["navigation"]), /deadline/i);
 });
 
-test("mounted Processes qualification uses the shipped runtime and signed UI, never a staged build or real profile", async () => {
-  const app = "/private/tmp/mounted DMG/Goga Desktop.app", root = "/private/tmp/disposable-profile";
+test("mounted Processes qualification uses the shipped runtime and signed UI, never a staged build or real profile", async (t) => {
+  const app = "/private/tmp/mounted DMG/Goga Desktop.app", root = await createVerificationRoot();
+  t.after(() => rm(root, {recursive:true,force:true}));
   const calls = [];
   const receipt = {ok:true, sourcesRewrittenBySwitch:0, yamlEditors:3};
   assert.deepEqual(await verifyMountedProcesses(app, root, async (node,args,options) => {
@@ -387,4 +388,26 @@ test("mounted Processes qualification uses the shipped runtime and signed UI, ne
   assert.match(calls[1][0], /processes\/packaged\.mjs$/);
   assert.equal(calls[1][1], app);
   await assert.rejects(verifyMountedProcesses(app,root,async () => ({stdout:'{"ok":false}'})),/real UI transaction/);
+});
+
+test("Processes: a stalled UI fails once at its last checkpoint and leaves no disposable profile", async (t) => {
+  const { runPackagedProcesses } = await import("../processes/packaged-supervisor.mjs");
+  const { readdir } = await import("node:fs/promises");
+  const base = await createVerificationRoot();
+  t.after(() => rm(base, {recursive:true,force:true}));
+  let attempts = 0;
+  const stages = [];
+  await assert.rejects(runPackagedProcesses("/fixture.app", {base, report: s => stages.push(s),
+    command: async (_exe, args, options) => {
+      attempts++;
+      assert.equal(args[2], "--owned");
+      assert.equal(options.timeout, 90_000);
+      await writeFile(join(args[3], "test-profile"), "synthetic");
+      options.onStderr(Buffer.from("processes-stage:first-"));
+      options.onStderr(Buffer.from("page\nprocesses-stage:untrusted-value\n"));
+      throw Error("Smoke command timed out");
+    }}), /^Error: Processes smoke timed out at stage: first-page$/);
+  assert.deepEqual(stages, ["first-page"]);
+  assert.equal(attempts, 1);
+  assert.deepEqual(await readdir(base), []);
 });

@@ -3,27 +3,21 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import {
-  mkdtemp,
   realpath,
   mkdir,
   writeFile,
   readFile,
   symlink,
-  rm,
   chmod,
 } from "node:fs/promises";
 import path from "node:path";
-import os from "node:os";
-import { chromium } from "playwright-core";
+import { fileURLToPath } from "node:url";
 import { checkFileSave, checkProcessesToolbar } from "../../tests/processes-toolbar-native.mjs";
 import { createFixture } from "../release-smoke-scenario.mjs";
-import { appLaunchOptions, observeChild } from "../packaged-app-smoke.mjs";
+import { appLaunchOptions, assertDisposableRoot, observeChild } from "../packaged-app-smoke.mjs";
 import { activePort, waitUntil } from "../smoke-cdp.mjs";
-const app = await realpath(process.argv[2]),
-  exe = path.join(app, "Contents/MacOS/Goga Desktop");
-const temp = await realpath(
-  await mkdtemp(path.join(os.tmpdir(), "goga-processes-ui-")),
-);
+import { checkpoint, runPackagedProcesses } from "./packaged-supervisor.mjs";
+
 async function checkSettingsLeave(page, projectId) {
   const sections = page.getByRole("tablist", { name: "Project sections" });
   const settings = sections.getByRole("button", { name: "Project settings", exact: true });
@@ -88,8 +82,13 @@ async function checkSettingsLeave(page, projectId) {
   await processes.click();
   await activeProcesses.waitFor();
 }
-let child, browser, closed;
-try {
+async function exercise(app, temp) {
+  await assertDisposableRoot(temp);
+  const { chromium } = await import("playwright-core");
+  const exe = path.join(app, "Contents/MacOS/Goga Desktop");
+  let child, browser, closed, checked = false;
+  try {
+  checkpoint("fixture");
   for (const d of ["app-data", "app-home", "app-tmp"])
     await mkdir(path.join(temp, d), { mode: 0o700 });
   const { repo, projectId } = await createFixture(temp),
@@ -189,6 +188,7 @@ extend:
   const readInputs = () =>
       Promise.all([p, w, f].map((x) => readFile(x, "utf8"))),
     before = await readInputs();
+  checkpoint("app-launch");
   child = spawn(
     exe,
     [
@@ -207,16 +207,20 @@ extend:
   closed = new Promise((r) => child.once("close", r));
   child.stdout.resume();
   child.stderr.resume();
+  checkpoint("cdp-port");
   const port = await activePort(
     path.join(temp, "app-data"),
     observeChild(child).assertAlive,
     25000,
   );
+  checkpoint("cdp-connect");
   browser = await chromium.connectOverCDP("http://127.0.0.1:" + port.port, {
-    noDefaults: true,
+    noDefaults: true, timeout: 18000,
   });
+  checkpoint("first-page");
   const ctx = browser.contexts()[0],
-    page = ctx.pages()[0] ?? (await ctx.waitForEvent("page"));
+    page = ctx.pages()[0] ?? (await ctx.waitForEvent("page", { timeout: 18000 }));
+  checkpoint("preload");
   await page.bringToFront();
   page.setDefaultTimeout(18000);
   // waitForFunction tests truthiness synchronously; a Promise for false is
@@ -230,7 +234,7 @@ extend:
   const project = page.locator(
     '[data-project-target="' + projectId + '"] .project-button',
   );
-  page.on("pageerror", (e) => console.error("Renderer:", e.message));
+  page.on("pageerror", () => console.error("Packaged renderer reported an exception"));
   // On a new profile the shell may restore the first project or start on Home.
   if (
     !(await page
@@ -238,7 +242,9 @@ extend:
       .isVisible())
   )
     await project.first().click();
+  checkpoint("settings");
   await checkSettingsLeave(page, projectId);
+  checkpoint("diagram");
   const node = (id) =>
     page.locator("button.ps-select-node").filter({ hasText: id });
   try {
@@ -296,6 +302,7 @@ extend:
       .getByRole("option", { name: option }).click();
   };
   const selectedStage = node("check_selected_overlay");
+  checkpoint("workflow");
   await selectWorkflow(/^qa:overlay(?:\s|$)/);
   assert.equal(await page.getByRole("checkbox", {name:"Apply this workflow to the preview"}).count(), 0,
     "Selecting a workflow must not require a second confirmation");
@@ -317,6 +324,7 @@ extend:
   await selectWorkflow(/^Automatic$/);
   await node("check_api").waitFor();
   await selectedStage.waitFor({state:"detached"});
+  checkpoint("toolbar");
   await checkProcessesToolbar(page);
   await node("check_ui").click();
   const toolbar = page.locator(".pw-workspace:visible .pw-toolbar");
@@ -335,6 +343,7 @@ extend:
   await page.getByRole("button", { name: "YAML", exact: true }).first().click();
   await page.locator(".cm-content").first().waitFor();
   assert.equal(await page.locator(".cm-content:visible").count(), 3);
+  checkpoint("yaml");
   const yamlWorkspace = page.getByRole("region", { name: "YAML workspace", exact: true });
   await yamlWorkspace.waitFor();
   assert.equal(await yamlWorkspace.getByRole("heading", { name: "YAML workspace" }).count(), 0);
@@ -388,6 +397,7 @@ extend:
   await page.keyboard.press("Escape");
   const saveAll = toolbar.getByRole("button", { name: "Save", exact: true });
   assert.ok(await saveAll.isDisabled());
+  checkpoint("save");
   const workflowText = before[1] + "# saved together with the profile\n";
   await workflowPane.locator(".cm-content").click();
   await page.keyboard.press("Meta+a");
@@ -456,6 +466,7 @@ extend:
     .click();
   await node("check_docs").waitFor();
   assert.deepEqual(await readInputs(), before);
+  checkpoint("library");
   // A read-only library pipeline does not own its project workflow. Edit a
   // literal stage of that template without replacing the generated suffix.
   await page.getByRole("combobox", { name: "Pipeline", exact: true }).click();
@@ -499,6 +510,7 @@ extend:
   assert.ok((await readFile(overrideFile, "utf8")).endsWith(workflowTail));
   assert.deepEqual(await readInputs(), before);
   await page.getByRole("combobox", { name: "Pipeline", exact: true }).click();
+  checkpoint("reorder");
   await page.getByRole("option", { name: /^zz:move\b/ }).click();
   const card = (id) => page.locator(".ps-stage-node").filter({ has: node(id) });
   await card("alpha").waitFor();
@@ -526,6 +538,7 @@ extend:
     [projectId, moved],
   );
   assert.equal(await readFile(movable, "utf8"), moved);
+  checkpoint("long-diagram");
   // A real preview on a fresh profile: expanding a long editable pipeline
   // must reflow the cards, not write or reorder its source.
   await page.getByRole("combobox", { name: "Pipeline", exact: true }).click();
@@ -595,10 +608,27 @@ extend:
       transport: "packaged Electron renderer/preload/main",
     }),
   );
+  checked = true;
 } finally {
+  if (checked) checkpoint("shutdown");
   if (browser) await browser.close().catch(() => {});
   if (child && child.exitCode === null && !child.signalCode)
     child.kill("SIGTERM");
   if (closed) await closed;
-  await rm(temp, { recursive: true, force: true });
+}
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [app, mode, root, ...extra] = process.argv.slice(2);
+  try {
+    if (!app || extra.length) throw Error("Invalid Processes smoke arguments");
+    if (!mode && !root) process.stdout.write(await runPackagedProcesses(await realpath(app)));
+    else if (mode === "--owned" && root) await exercise(await realpath(app), root);
+    else throw Error("Invalid Processes smoke arguments");
+  } catch (error) {
+    // Worker assertion/Playwright errors can contain rendered text. The owner
+    // reports only the last fixed checkpoint and whether the deadline expired.
+    console.error(mode ? "Processes worker failed" : error.message);
+    process.exitCode = 1;
+  }
 }
