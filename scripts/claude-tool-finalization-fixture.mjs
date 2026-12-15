@@ -95,10 +95,15 @@ export async function exerciseToolFinalization({assistant,open,cwd,imageTemp=cwd
     assert.equal(record.decisionCards,auto?0:1);assert.equal(record.approvals,(reject||auto)?0:1);assert.equal(record.issued,1);
     record.finalSaved=Boolean(value&&!reason&&msg?.text.includes(final));
     if(!image){
-      assert.equal(record.started,1);const visible=[reason,msg?.text,JSON.stringify(msg?.issue)].join(" ");
-      assert.ok(!record.finalSaved && reason,"Upstream failure incorrectly completed the turn");assert.ok(visible.includes("401"),"No cause for the observed upstream HTTP 401");
-      assert.ok(!visible.includes(secret),"Leaked raw provider error");
-      record.providerStatus=401;
+      assert.equal(record.started,1);
+      assert.equal(reason,undefined,"A recorded failure should return the visible chat");
+      assert.deepEqual(value?.messages.at(-1),msg,"Reopening lost the result of the approved Bash or the model failure");
+      assert.ok(!record.finalSaved && msg.assistantTurnOutcome?.execution!=="succeeded","Upstream failure incorrectly completed the turn");
+      assert.equal(msg.assistantTurnOutcome?.history,"notSaved");
+      assert.equal(msg.nativeIssue?.kind,"authorization","A verified model authentication failure must have a visible reason");
+      assert.equal(msg.nativeIssue?.status,401,"Lost the HTTP status from the model endpoint");
+      assert.ok(!JSON.stringify(stored.messages).includes(secret),"Leaked raw provider error");
+      record.providerStatus=msg.nativeIssue.status;
     }else{
       assert.equal(record.upstreamFollowUps,1,"Approved inline Read did not reach the test model after the completed tool");
       assert.ok(record.finalSaved,"Missing saved final reply after inline Read");

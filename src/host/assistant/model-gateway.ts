@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Agent } from "undici";
 import type { AssistantConnection, NativeAssistantIssue } from "../../shared/assistant";
 import { t } from "../../shared/i18n";
+import { modelHttpIssueKind } from "./inference-error";
 import type { ClaudeResponseIssue } from "./claude-response-issue";
 import type { ClaudeNativeWebSearchLease } from "./claude-native-web-search";
 import type { ClaudeNativeWebFetchMessagesLease } from "./claude-native-web-fetch-messages";
@@ -480,13 +481,7 @@ function openCodeIssueKind(failure: ObservedFailure): NativeAssistantIssue["kind
     if (reason === "planCapability" || reason === "planRoute" || reason === "invalidRequest" ||
         reason === "context" || reason === "outputLimit") return "unsupported";
     if (reason === "rateLimit" || temporaryReason(reason)) return "busy";
-    if (failure.kind === "http") {
-      if (failure.status === 401) return "authorization";
-      if (failure.status === 403) return "permission";
-      if (failure.status === 429 || failure.status === 503) return "busy";
-      if (failure.status === 400) return "unsupported";
-    }
-    return "provider";
+    return failure.kind === "http" ? modelHttpIssueKind(failure.status) : "provider";
   }
   switch (failure.kind) {
     case "incomplete": return "streamIncomplete";

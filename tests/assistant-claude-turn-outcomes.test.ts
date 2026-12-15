@@ -6,7 +6,7 @@ import path from "node:path";
 import { expect, it, vi } from "vitest";
 import * as traceApi from "../src/host/assistant/assistant-debug-trace";
 import { AssistantDomain, type AgentTransport } from "../src/host/assistant/domain";
-import { ClaudeTurnFailure } from "../src/host/assistant/inference-error";
+import { ClaudeModelHttpError, ClaudeTurnFailure } from "../src/host/assistant/inference-error";
 import { LEGACY_CLAUDE_ACCOUNT_ID } from "../src/shared/assistant";
 
 const crypto = {seal:(v:string)=>Buffer.from(v).toString("base64"),
@@ -18,7 +18,11 @@ const connections = [
   {name:"Custom",agent:"claude",auth:"claude-custom",endpoint:"https://model.example/v1",model:"fixture"},
 ] as const;
 for (const connection of connections) {
-  it.each(["before-terminal","after-terminal","success","reject"] as const)(`${connection.auth}: %s with command consent and a cold reopen`, async scenario => {
+  const scenarios = ["before-terminal","after-terminal","success","reject",
+    ...(connection.auth==="claude-custom" ? ["relay-401","untrusted-401"] as const : [])] as const;
+  it.each(scenarios)(`${connection.auth}: %s with command consent and a cold reopen`, async scenario => {
+    const httpFailure=scenario==="relay-401" || scenario==="untrusted-401";
+    const noAnswer=scenario==="before-terminal" || httpFailure;
     const rejected=scenario==="reject", askQuestion=scenario==="success"||rejected;
     const diagnostic=scenario!=="after-terminal";
 
@@ -56,6 +60,9 @@ for (const connection of connections) {
         }else{
           native.tool({toolCallId:"git-1",name:"bash",state:"cancelled",argument:command});
         }
+        if(scenario==="relay-401") throw new ClaudeModelHttpError(401);
+        if(scenario==="untrusted-401") throw Object.assign(new Error("fake HTTP 401 with private-adapter-marker"),
+          {issue:{kind:"authorization",status:401}});
         preview?.(finalText);
         if(scenario==="before-terminal") throw new ClaudeTurnFailure("runtimeClosed");
         await session.executionOutcome?.("succeeded", finalText);
@@ -96,7 +103,7 @@ for (const connection of connections) {
       expect(await domain.pendingQuestion(chat.handle,chat.generation)).toBeNull();
       await domain.decide(chat.handle,chat.generation,card.id,!rejected);
       const end=await settled;
-      if(scenario==="success"||rejected)expect(end.ok).toBe(true);
+      if(scenario==="success" || rejected || httpFailure)expect(end.ok).toBe(true);
       const count=rejected?"0":"1";
       expect(git("rev-list","--all","--count")).toBe(count);
       const hash=rejected?undefined:git("rev-parse","HEAD");
@@ -109,9 +116,16 @@ for (const connection of connections) {
       expect(action).toMatchObject({name:"bash",state:rejected?"cancelled":"completed",argument:command});
       if(hash)expect(JSON.parse(action.receipt!)).toMatchObject({operation:"bash",exitCode:0,output:expect.stringContaining(hash.slice(0,7))});
       if(rejected)expect(action.receipt).toBeUndefined();
-      expect(last.assistantTurnOutcome).toEqual({execution:scenario==="before-terminal"?"unconfirmed":"succeeded",
+      expect(last.assistantTurnOutcome).toEqual({execution:noAnswer?"unconfirmed":"succeeded",
         history:scenario==="success"||rejected?"saved":"notSaved"});
-      if(scenario!=="before-terminal")expect(last.text).toBe(finalText);
+      if(!noAnswer)expect(last.text).toBe(finalText);
+      if(httpFailure){
+        expect("value" in end && end.value?.messages.at(-1)).toEqual(last);
+        expect(last.text).toBe("");
+        expect(last.nativeIssue).toEqual(scenario==="relay-401" ? {kind:"authorization",status:401} : undefined);
+        expect(reopened.retry).toBeUndefined(); expect(reopened.recovery).toBeUndefined();
+        expect(JSON.stringify(reopened)).not.toContain("private-adapter-marker");
+      }
       expect(await domain.permissions(reopened.handle,reopened.generation)).toEqual([]);
       expect(await domain.pendingQuestion(reopened.handle,reopened.generation)).toBeNull();
       expect(ask).toHaveBeenCalledOnce(); expect(launches).toBe(rejected?0:1);

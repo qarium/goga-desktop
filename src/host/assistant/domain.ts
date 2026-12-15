@@ -27,7 +27,7 @@ import {
 } from "./question-input";
 import { assistantConnectionSecretValues, hasKnownAssistantCredential, scrub } from "./redaction";
 import { hasAssistantSecret, maskAssistantSecrets } from "./env-secret-values";
-import { AssistantInferenceError, AssistantRequestNotSentError, ClaudeTurnFailure } from "./inference-error";
+import { AssistantInferenceError, AssistantRequestNotSentError, ClaudeModelHttpError, ClaudeTurnFailure } from "./inference-error";
 import { readAssistantClosedAnswer, type AssistantPreviewListener } from "./live-answer";
 import { AssistantTurnEvidence } from "./turn-evidence";
 import { AssistantToolLedger, verifiedReceipt, workspaceActivityArgument } from "./turn-tool-activity";
@@ -4677,6 +4677,8 @@ export class AssistantDomain implements AssistantAPI {
               (error.reason==="refusal" || error.reason==="cancelled")))){
               message.text=confirmedClaude?.text || claudePreview;
               message.assistantTurnOutcome={execution:confirmedClaude?.execution ?? "unconfirmed",history:"notSaved"};
+              if (error instanceof ClaudeModelHttpError && confirmedClaude?.execution !== "succeeded")
+                message.nativeIssue = error.issue;
               if(error instanceof ClaudeTurnFailure && confirmedClaude?.execution!=="succeeded")
                 message.claudeFailure=error.reason;
               delete s.pending;

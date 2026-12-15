@@ -10,7 +10,7 @@ import { pipelineAuthoringPolicy } from "./pipeline-authoring";
 import { conversationReaderName } from "./conversation-reader";
 import { isRetiredAssistantTool, mayUseAssistantTool, pipelineAuthoringGuideToolName } from "./execution-policy";
 import { finishTextOnly } from "./evidence-answer";
-import { AssistantInferenceError, AssistantRequestNotSentError, ClaudeTurnFailure, nativeClaudeTurnFailure } from "./inference-error";
+import { AssistantInferenceError, AssistantRequestNotSentError, ClaudeModelHttpError, ClaudeTurnFailure, nativeClaudeTurnFailure } from "./inference-error";
 import {claudeReadImageTurn} from "./claude-read-images";
 import { ChatGPTSignInError } from "./siwc";
 import { isAssistantEnvironmentName } from "../../shared/assistant-environment";
@@ -924,10 +924,11 @@ export class ManagedACP implements AgentTransport {
         const denied = relay.authorizationDenied;
         const diagnostic = () => {
           if (signal.aborted) return;
-          if (denied?.aborted)
-            return new Error(t("assistantHost.customHttp", { status: denied.reason }));
+          if (denied?.aborted && (denied.reason === 401 || denied.reason === 403))
+            return new ClaudeModelHttpError(denied.reason);
           const issue = relay.failure();
           if (!issue) return;
+          if (claude && issue.kind === "http") return new ClaudeModelHttpError(issue.status);
           if(issue.kind==="localImage") return new ClaudeTurnFailure("localImage");
           if (issue.kind === "toolCatalog") return Error(t("assistantErrors.diagnoseToolsUnavailable"));
           if (claude && issue.kind === "media" && issue.claudeIssue)

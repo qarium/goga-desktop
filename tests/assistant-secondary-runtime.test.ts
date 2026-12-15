@@ -907,6 +907,7 @@ it.skipIf(process.env.GOGA_ASSISTANT_SECONDARY_FIXTURE !== "1" ||
         expect(calls.length).toBeGreaterThan(failedBefore);
         expect(error).toBeInstanceOf(Error);
         expect((error as Error).message).toBe(t("assistantHost.customHttp",{status:401}));
+        expect(error).toMatchObject({issue:{kind:"authorization",status:401}});
       });
     } finally { await rm(root,{recursive:true,force:true}); }
   },

@@ -1,5 +1,5 @@
 import { claudeFailureMessages } from "../../shared/claude-turn-failure";
-import type { ClaudeTurnFailureReason } from "../../shared/assistant";
+import type { ClaudeTurnFailureReason, NativeAssistantIssue } from "../../shared/assistant";
 import type {StopReason} from "@agentclientprotocol/sdk";
 import { t } from "../../shared/i18n";
 
@@ -22,6 +22,24 @@ export class AssistantRequestNotSentError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "AssistantRequestNotSentError";
+  }
+}
+
+/** Status alone is safe to persist. Do not inspect upstream error text. */
+export function modelHttpIssueKind(status: number): NativeAssistantIssue["kind"] {
+  if (status === 401) return "authorization";
+  if (status === 403) return "permission";
+  if (status === 429 || status === 503) return "busy";
+  if (status === 400) return "unsupported";
+  return "provider";
+}
+
+/** Only the host model gateway may report a measured HTTP failure here. */
+export class ClaudeModelHttpError extends Error {
+  readonly issue: NativeAssistantIssue;
+  constructor(status: number) {
+    super(t("assistantHost.customHttp", { status }));
+    this.issue = { kind: modelHttpIssueKind(status), status };
   }
 }
 
