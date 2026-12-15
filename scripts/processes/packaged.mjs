@@ -195,6 +195,9 @@ extend:
       // A normal Electron window can be occluded by another app during a UI test.
       // Keep real frames available to Playwright's pointer actionability checks.
       "--disable-backgrounding-occluded-windows",
+      // Per-process macOS preference: cover non-overlay scrollbars on every runner.
+      "-AppleShowScrollBars",
+      "Always",
       "--remote-debugging-port=0",
       "--remote-debugging-address=127.0.0.1",
       "--user-data-dir=" + path.join(temp, "app-data"),

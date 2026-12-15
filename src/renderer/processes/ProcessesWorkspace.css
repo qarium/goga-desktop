@@ -6,6 +6,9 @@
   min-height: 0;
   min-width: 0;
   overflow: auto;
+  /* The schema may scroll while YAML scrolls its individual editors. Keep
+     toolbar actions anchored in both views with classic system scrollbars. */
+  scrollbar-gutter: stable;
   background: var(--bg, #0b101d);
   color: var(--text, #e4ebf6);
 }

@@ -147,7 +147,8 @@ export async function checkProcessesToolbar(page) {
       assert.ok(
         Math.abs(after.x - nextOrigin.x - (before.x - origin.x)) <= 1 &&
           Math.abs(after.y - nextOrigin.y - (before.y - origin.y)) <= 1,
-        "The section assistant stays in place when switching views",
+        "The section assistant stays in place when switching views: " +
+          JSON.stringify({ before, origin, after, nextOrigin }),
       );
       const toggle = await expand.boundingBox();
       assert.ok(
