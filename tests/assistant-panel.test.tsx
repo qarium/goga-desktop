@@ -6749,6 +6749,21 @@ it("renders the saved Claude turn failure in its own history row with Tools", as
 });
 
 describe.each(["claude-account","claude-custom"] as const)("Claude turn outcome in reopened %s chat", auth => {
+  it("shows the reason for an empty reply after a rejected command", async () => {
+    const {api,handle,store}=liveClaudeFixture(true,auth);
+    store.get(handle)!.messages=[{role:"user",text:"Check fixture"},{role:"assistant",text:"",
+      claudeFailure:"noAnswer",assistantTurnOutcome:{execution:"unconfirmed",history:"notSaved"},
+      toolActivity:[{id:1,name:"bash",state:"cancelled"}]}];
+    render(<View />);
+    click("Assistant");
+    const reason=await screen.findByRole("alert");
+    expect(reason.textContent).toContain("Claude Code ended the turn without a final text response. Earlier actions were not repeated.");
+    const row=reason.closest("article")!;
+    expect(within(row).getByText("Session state was not saved.")).toBeDefined();
+    expect(within(row).getByText(/Tools · 1/)).toBeDefined();
+    expect(api.send).not.toHaveBeenCalled();
+    expect(api.decide).not.toHaveBeenCalled();
+  });
   it.each([
     ["succeeded","saved","Reply complete · Session saved"],
     ["succeeded","notSaved","Claude Code finished the reply. Desktop could not save the session for continuation."],
