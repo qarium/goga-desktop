@@ -30,15 +30,20 @@ async function checkSettingsLeave(page, projectId) {
 
   await settings.click();
   await add.waitFor();
+  checkpoint("settings-read-before");
   const before = await read();
+  checkpoint("settings-add-blank");
   await add.click();
+  checkpoint("settings-leave-blank");
   await rows.last().waitFor();
   await processes.click();
   await modal.or(activeProcesses).first().waitFor();
   assert.ok(!(await modal.isVisible()), "An untouched environment row must not prompt to save on leaving Settings");
   await activeProcesses.waitFor();
+  checkpoint("settings-check-blank");
   assert.equal((await read()).version, before.version, "Leaving with just a blank row must not persist settings");
 
+  checkpoint("settings-reopen");
   await settings.click();
   const settingsTabs = page.getByRole("navigation", { name: "Project settings sections" });
   await settingsTabs.waitFor();
@@ -46,16 +51,19 @@ async function checkSettingsLeave(page, projectId) {
     assert.equal(await settingsTabs.getByRole("button", { name, exact: true }).count(), 0,
       name + " belongs in Processes, not in project settings");
   }
+  checkpoint("settings-fill");
   await add.click();
   const key = "PROCESS_SMOKE_TEST";
   await rows.last().getByLabel(/^Name \d+$/).fill(key);
   await rows.last().getByLabel(/^Value \d+$/).fill("keep me");
   await add.click();
   await processes.click();
+  checkpoint("settings-save");
   await modal.getByRole("button", { name: "Save and continue", exact: true }).click();
   // The renderer returns validation errors to Settings instead of navigating.
   // Surface their text, not a timeout waiting for the destination. This fixture
   // contains only synthetic values; only the fact that our test key was saved is reported.
+  checkpoint("settings-leave-saved");
   const issue = page.locator(".project-settings-panel:visible [role=alert]:visible");
   await activeProcesses.or(issue).first().waitFor();
   if (await issue.count()) {
@@ -69,15 +77,19 @@ async function checkSettingsLeave(page, projectId) {
   }
   await activeProcesses.waitFor();
   assert.ok(!(await modal.isVisible()), "A blank row must not prevent saving and leaving Settings");
+  checkpoint("settings-check-saved");
   const saved = await read();
   assert.deepEqual(saved.value.env.map(({ key, value }) => [key, value]), [
     ...before.value.env.map(({ key, value }) => [key, value]), [key, "keep me"],
   ], "Only the real environment variable should be saved");
 
+  checkpoint("settings-global");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const globalTabs = page.getByRole("navigation", { name: "Settings sections", exact: true });
+  checkpoint("settings-global-profiles");
   await globalTabs.getByRole("button", { name: "Profiles", exact: true }).click();
   await page.getByRole("button", { name: /New profile/ }).waitFor();
+  checkpoint("settings-global-back");
   await page.locator(".structured-settings").getByRole("button", { name: /Back$/ }).click();
   await processes.click();
   await activeProcesses.waitFor();
@@ -195,6 +207,8 @@ extend:
       // A normal Electron window can be occluded by another app during a UI test.
       // Keep real frames available to Playwright's pointer actionability checks.
       "--disable-backgrounding-occluded-windows",
+      // This disposable UI test never needs access to the macOS login keychain.
+      "--use-mock-keychain",
       // Per-process macOS preference: cover non-overlay scrollbars on every runner.
       "-AppleShowScrollBars",
       "Always",
@@ -609,11 +623,20 @@ extend:
     }),
   );
   checked = true;
+} catch (error) {
+  // Log only a category before teardown: an assertion/selector may contain file content.
+  const category = error?.name === "TimeoutError" ? "action-timeout"
+    : error?.code === "ERR_ASSERTION" ? "assertion" : "worker";
+  process.stderr.write("processes-failure:" + category + "\n");
+  throw error;
 } finally {
   if (checked) checkpoint("shutdown");
-  if (browser) await browser.close().catch(() => {});
-  if (child && child.exitCode === null && !child.signalCode)
-    child.kill("SIGTERM");
+  const running = () => child && child.exitCode === null && !child.signalCode;
+  // If a real assertion has already failed, do not wait for another round-trip
+  // to the same unresponsive renderer before reporting it. Only our own child.
+  if (!checked && running()) child.kill("SIGKILL");
+  if (checked && browser) await browser.close({ reason: "Processes smoke finished" }).catch(() => {});
+  if (running()) child.kill("SIGTERM");
   if (closed) await closed;
 }
 }
