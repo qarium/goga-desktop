@@ -445,7 +445,10 @@ export async function connectOpenCodeSdkWorker(
         throw wireIssue(capturing ? "checkpoint" : "worker");
       case "parkedQuestion": {
         const turn = current;
-        if (!turn || !sessionId || start.questions !== true || item.sessionId !== sessionId || turn.userDeclined)
+        // The direct harness can continue after an explicit per-tool rejection.
+        // A later question is not consent to that call (or to any new action).
+        if (!turn || !sessionId || start.questions !== true || item.sessionId !== sessionId ||
+            (turn.userDeclined && !start.direct))
           throw wireIssue("acpProtocol");
         let spec: AssistantQuestionSpec;
         try { spec = parseAssistantQuestion(item.question.spec); }

@@ -1373,10 +1373,11 @@ run.each(["before-terminal","after-terminal","success"] as const)("one real comm
 },90_000);
 
 // Ordinary direct SDK session in With approval, not an Auto / Plan / projected fixture.
-run("stock question asks for an answer without an approval and the following Bash still needs one", async () => {
+run.each([false,true])("stock question asks for an answer without an approval and the following Bash still needs one (prior rejected call: %s)", async (priorReject) => {
   const root = await realpath(await mkdtemp("/private/tmp/goga-oc-question-consent-"));
   const home = path.join(root,"profile"), cwd = path.join(root,"project");
   const marker = path.join(cwd,"approved-once.txt"), command = "echo ran >> approved-once.txt";
+  const declinedMarker=path.join(cwd,"declined.txt"), declinedCommand="echo declined >> declined.txt";
   const title="Дата папки", query="Какую дату использовать в пути `.postmortems/agenda/ГГГГ-ММ-ДД/`?";
   const choices=[{label:"Дата запуска (Recommended)",description:"Совпадает с текущим концом периода."},
     {label:"Начало периода",description:"Использовать начало периода."}];
@@ -1387,7 +1388,7 @@ run("stock question asks for an answer without an approval and the following Bas
     const {dev,ino}=await lstat(cwd,{bigint:true});
     const bind=async()=>({owner:"fixture",workdir:{path:cwd,dev,ino},async checkOwner(){}});
     const staged=runtime=await stageOpenCodeSDKRuntime({resources:await realpath(resources!),expectedManifestSha256:process.env.GOGA_OPENCODE_SDK_FIXTURE_SHA!,signal:lifetime.signal});
-    let asked=0, ran=0;
+    let asked=0, ran=0, attemptedDeclined=0;
     const inference:typeof fetch=async(_url,init)=>{
       const raw=String(init?.body);
       const rows=JSON.parse(raw).input as {type:string;call_id?:string;tools?:unknown[]}[];
@@ -1397,6 +1398,10 @@ run("stock question asks for an answer without an approval and the following Bas
         assert.ok(raw.includes(choices[1]!.label));
         assert.equal(++ran,1);
         return sse(tool("shell","review_shell",{command}));
+      }
+      if (priorReject && !rows.some(r=>r.type==="function_call_output" && r.call_id==="call_declined_shell")) {
+        assert.equal(++attemptedDeclined,1,"A dismissed call must not be reissued");
+        return sse(tool("shell","declined_shell",{command:declinedCommand}));
       }
       assert.equal(++asked,1);
       return sse(tool("question","select_date",{questions:[{header:title,question:query,options:choices}]}));
@@ -1413,6 +1418,12 @@ run("stock question asks for an answer without an approval and the following Bas
     let first:Awaited<ReturnType<typeof api.send>>|undefined;
     const sending=api.send(chat.handle,chat.generation,prompt("Ask me for the date, then create a marker.")).then(c=>{first=c;});
     void sending.catch(()=>{});
+    if (priorReject) {
+      const denied=await ballot(api,chat.handle,chat.generation,"stock_exec",()=>({asked,attemptedDeclined}));
+      expect(denied.detail).toContain(declinedCommand);
+      await api.decide(chat.handle,chat.generation,denied.id,false);
+      await expect(lstat(declinedMarker)).rejects.toMatchObject({code:"ENOENT"});
+    }
     const presented=await vi.waitFor(async()=>{
       const [permission]=await api.permissions(chat.handle,chat.generation);
       if(permission)return {permission:permission.label};
@@ -1422,6 +1433,12 @@ run("stock question asks for an answer without an approval and the following Bas
     expect(presented).toMatchObject({interaction:{kind:"question",status:"waiting",question:{
       prompt:query,allowCustom:true,options:choices.map((option,i)=>({id:"o"+(i+1),...option}))}}});
     await sending;
+    if (priorReject) {
+      const tools=first!.messages.at(-1)?.toolActivity;
+      expect(tools).toHaveLength(1);
+      expect(tools![0]).toMatchObject({name:"shell"});
+      expect(tools![0]!.state).not.toBe("completed");
+    }
     const id=first!.interaction!.id;
     expect(await api.permissions(chat.handle,chat.generation)).toEqual([]);
     await app.dispose();app=mount(); chat=await app.assistant.open(scope,connection.id);
@@ -1438,6 +1455,8 @@ run("stock question asks for an answer without an approval and the following Bas
     expect(await readFile(marker,"utf8")).toBe("ran\n");
     expect(await app.assistant.permissions(chat.handle,chat.generation)).toEqual([]);
     expect(asked).toBe(1);expect(ran).toBe(1);
+    expect(attemptedDeclined).toBe(priorReject ? 1 : 0);
+    await expect(lstat(declinedMarker)).rejects.toMatchObject({code:"ENOENT"});
   } finally {
     await app?.dispose().catch(()=>{});lifetime.abort();await runtime?.close();
     await rm(root,{recursive:true,force:true});

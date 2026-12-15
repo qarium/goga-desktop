@@ -1285,7 +1285,9 @@ async function decision(row) {
 }
 
 function stockQuestion(t, form) {
-  if (!config.questions || !formId(form.id) || t.park || t.rejected ||
+  // Denying a previous tool doesn't deny a later, independent question.
+  // Outstanding decisions and still-active reviewed tools continue to block parking.
+  if (!config.questions || !formId(form.id) || t.park || (!config.direct && t.rejected) ||
       t.pending.size || [...t.activeTools.values()].some(tool => tool.reviewed) ||
       !hasKeys(form, ["id","sessionID","title","metadata","fields"]) ||
       !hasKeys(form.metadata, ["kind","tool"]) || form.metadata.kind !== "question" ||
@@ -1734,7 +1736,7 @@ async function prompt(input) {
         const missing=t.closedTools?.size ? await missingHostTools(t) : [];
         await reconcileTools(t,missing);
       }
-      refusal = (t.rejected === true || (!t.park && t.declinedPlanCommands.size > 0)) &&
+      refusal = !t.park && (t.rejected === true || t.declinedPlanCommands.size > 0) &&
         terminal !== "session.execution.succeeded";
       // Even with the session idle, OpenCode can precompute the summary for a
       // *future* compaction in a background fiber. It is not part of this

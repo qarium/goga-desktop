@@ -133,13 +133,21 @@ async function verify(root, app, provider, background) {
     ["glob",{pattern:"private-test-notes.*"},readName],
     ["grep",{pattern:"file-secret-marker",include:"*.txt"},readMarker],
     ["skill",{id:"goga-pipeline-yaml"},"Goga Desktop skill revision:"],
-    ["question",{questions:[{header:"Choice",question:"How should the fixture proceed?",options:[
-      {label:"Continue",description:"Continue with test data."},{label:"Stop",description:"Stop the fixture here."}]}]},undefined],
     ["websearch",{query:"no private data; fixture search"},undefined],
     ["webfetch",{url:"https://example.org/public-fixture",format:"markdown"},undefined],
   ].flatMap(([tool,args,success])=>(success?[false,true]:[false]).map(allow=>({
     tool,args,success,allow,id:tool+(allow?"Yes":"No")
   })));
+  const questions = ["Which fixture step can be skipped?", "Which fixture option should be used?"]
+    .map((prompt,i) => ({tool:"question",id:"inspectionQuestion"+i,args:{questions:[{
+      header:"Choice",question:prompt,options:[
+        {label:"First option",description:"First fixture choice."},
+        {label:"Second option",description:"Second fixture choice."},
+      ]}]}}));
+  const workspaceChecks = toolChecks.filter(c=>!c.tool.startsWith("web"));
+  const webChecks = toolChecks.filter(c=>c.tool.startsWith("web"));
+  const inspectionOrder = [...workspaceChecks, ...questions, ...webChecks].map(c=>c.id);
+  const issuedInspection = [];
   const starts=async()=> (await readFile(startsFile,"utf8")).split("\n").filter(Boolean);
   const secret="fixture-secret-"+randomUUID();
   const jobs=background?nativeBackgroundFixture(topic,{secret}):undefined,jobTrace=[];
@@ -326,17 +334,34 @@ async function verify(root, app, provider, background) {
           else action={tool:"read",id:results.length?"readYes":"readNo",path:readName};
           draft=replyText="Reviewed read complete.";
         } else if(foreground && turn===5) {
-          const results=input.filter(i=>(completions ? i.role==="tool" : i.type==="function_call_output") &&
-            toolChecks.some(c=>(completions?i.tool_call_id:i.call_id)==="call_"+c.id));
-          assert.ok(results.length<=toolChecks.length);
-          for(const [i,result] of results.entries()){
-            const c=toolChecks[i];assert.equal(completions?result.tool_call_id:result.call_id,"call_"+c.id);
-            if(c.success){
-              const content=JSON.stringify(completions?result.content:result.output);
-              assert.equal(content.includes(c.success),c.allow,"Wrong decision on "+c.id+": "+content.slice(0,180));
+          // A stock question parks the request. Desktop supplies the user's decision
+          // on continuation in a new user message, not as another approval / tool output.
+          const user=input.findLast(i=>i.role==="user");
+          const message=typeof user?.content==="string" ? user.content :
+            (user?.content??[]).map(part=>part.text??"").join("");
+          const answer=message.includes("Answer to the previous OpenCode question ");
+          if (answer && message.includes("The user skipped this question. No action was approved.")) {
+            action=questions[1];
+          } else {
+            if(answer) assert.ok(message.includes(": Second option"),"Model did not receive the selected answer");
+            const checks=answer?webChecks:workspaceChecks;
+            const results=input.filter(i=>(completions ? i.role==="tool" : i.type==="function_call_output") &&
+              checks.some(c=>(completions?i.tool_call_id:i.call_id)==="call_"+c.id));
+            assert.ok(results.length<=checks.length);
+            for(const [i,result] of results.entries()){
+              const c=checks[i];assert.equal(completions?result.tool_call_id:result.call_id,"call_"+c.id);
+              if(c.success){
+                const content=JSON.stringify(completions?result.content:result.output);
+                assert.equal(content.includes(c.success),c.allow,"Wrong decision on "+c.id+": "+content.slice(0,180));
+              }
             }
+            action=checks[results.length]??(answer?undefined:questions[0]);
           }
-          action=toolChecks[results.length]; draft=replyText="Reviewed catalog complete.";
+          if(action) {
+            assert.equal(action.id,inspectionOrder[issuedInspection.length],"Repeated or reordered native tool in inspection");
+            issuedInspection.push(action.id);
+          }
+          draft=replyText="Reviewed catalog complete.";
         } else if (foreground) {
           assert.ok(body.includes(prompts[turn]),"Missing current message in provider input");
           if (turn===1) assert.ok(body.includes(prompts[0]) && body.includes(answers[0]),"Native session did not retain the first exchange");
@@ -534,16 +559,52 @@ async function verify(root, app, provider, background) {
     assert.equal(reads.length,2); assert.equal(reads[0].name,"read"); assert.notEqual(reads[0].state,"completed");
     assert.equal(reads[1].name,"read"); assert.equal(reads[1].state,"completed");
     turn=5;
-    const inspectionIds=new Set(), inspectEnd=new AbortController(), inspect=api.send(recorded.handle,recorded.generation,{
+    const inspectionIds=new Set();
+    const questionChecks={skipped:0,answered:0,extraApprovals:0,webApprovals:0};
+    let inspection=api.send(recorded.handle,recorded.generation,{
       question:"Review the built-in workspace and interaction tools.",intent:"screen.help",attachments:[]});
-    void inspect.then(result=>{const last=result.messages.at(-1);inspectEnd.abort(Error("Inspection ended before decision: "+JSON.stringify({count:inspectionIds.size,expected:toolChecks[inspectionIds.size]?.id,last:last?.nativeIssue,tools:last?.toolActivity?.map(row=>[row.name,row.state])})));},err=>inspectEnd.abort(err));
-    for(const c of toolChecks){
-      const card=await awaitDecision(api,recorded,inspectionIds,inspectEnd.signal,c.tool);
-      assert.ok(typeof card.detail==="string" && card.detail.length>0,"Missing tool input: "+c.id);
-      assert.equal(await api.pendingQuestion(recorded.handle,recorded.generation),null,"Rejected question should never open");
-      inspectionIds.add(card.id);await api.decide(recorded.handle,recorded.generation,card.id,c.allow);
+    async function reviewTools(checks,flight) {
+      const ended=new AbortController();
+      void flight.then(chat=>ended.abort(Error("Inspection finished before tool decision: "+JSON.stringify({
+        decisions:inspectionIds.size,interaction:chat.interaction?.kind,issue:chat.messages.at(-1)?.nativeIssue,
+      }))),e=>ended.abort(e));
+      for(const c of checks){
+        const card=await awaitDecision(api,recorded,inspectionIds,ended.signal,c.tool);
+        assert.ok(typeof card.detail==="string" && card.detail.length>0,"Missing tool input: "+c.id);
+        inspectionIds.add(card.id);await api.decide(recorded.handle,recorded.generation,card.id,c.allow);
+        if(webChecks.includes(c)) questionChecks.webApprovals++;
+      }
     }
-    assertTurn((await inspect).messages.at(-1),"Reviewed catalog complete.");
+    await reviewTools(workspaceChecks,inspection);
+    for(const [i,q] of questions.entries()){
+      const guard=new AbortController();
+      let parked;
+      try {
+        parked=await Promise.race([inspection,awaitDecision(api,recorded,inspectionIds,guard.signal,"question")
+          .then(()=>{throw Error("Question unexpectedly requires tool approval");})]);
+      } finally { guard.abort(); }
+      const card=parked.interaction,spec=q.args.questions[0];
+      assert.equal(card?.kind,"question",JSON.stringify({expected:q.id,issued:issuedInspection,
+        issue:parked.messages.at(-1)?.nativeIssue,receipts:parked.messages.at(-1)?.toolActivity?.map(t=>[t.name,t.state])}));
+      assert.equal(card.status,"waiting");
+      assert.equal(card.question.prompt,spec.question);
+      assert.deepEqual(card.question.options.map(o=>o.label),spec.options.map(o=>o.label));
+      const pending=await api.permissions(parked.handle,parked.generation);
+      questionChecks.extraApprovals+=pending.length;
+      assert.deepEqual(pending,[]);
+      const reopened=await api.open(scope,connection.id);
+      assert.equal(reopened.interaction?.id,card.id);
+      const answer=i===0?{action:"decline"}:{action:"accept",optionIds:[card.question.options[1].id]};
+      const resolved=await api.resolveInteraction(parked.handle,parked.generation,card.id,{kind:"question",answer});
+      const exchange=resolved.messages.flatMap(m=>m.questionExchanges??[]).findLast(e=>e.prompt===spec.question);
+      assert.ok(exchange,"Missing question receipt");
+      assert.equal(exchange.answer,i===0?undefined:spec.options[1].label);
+      questionChecks[i===0?"skipped":"answered"]++;
+      inspection=api.continueInteraction(parked.handle,parked.generation,card.id);
+    }
+    await reviewTools(webChecks,inspection);
+    assertTurn((await inspection).messages.at(-1),"Reviewed catalog complete.");
+    assert.deepEqual(issuedInspection,inspectionOrder);
     // Auto must not wait for a manual click. No call to decide is made in
     // this turn, including when an unknown command starts a Docker child.
     turn=6;
@@ -593,7 +654,8 @@ async function verify(root, app, provider, background) {
     turn=10;
     const openPrimary=()=>api.open(primary,connection.id);
     const liveSteering=await steering.run({api,chat:await openPrimary(),reopen:openPrimary});
-    return {provider,nativeTools,sdkSeal,nativeShell,autoShell,makeCheck,readImages,diagramScreenshot,liveSteering,autoFileContents:true,directDocker:"docker version",sharedRead:true,sharedPatch:applied===patchLine+"\n",route:provider+" → native OpenCode SDK (direct)",architecture:process.arch,
+    return {provider,nativeTools,sdkSeal,nativeShell,autoShell,makeCheck,
+      questionChecks,readImages,diagramScreenshot,liveSteering,autoFileContents:true,directDocker:"docker version",sharedRead:true,sharedPatch:applied===patchLine+"\n",route:provider+" → native OpenCode SDK (direct)",architecture:process.arch,
       requests:requests.length,finalAnswers:2,sameNativeSession:true,sameVerifiedExecutable:true,externalRequests:0};
   } catch (error) {
     throw backendError ?? error;
@@ -634,6 +696,7 @@ async function main() {
     assert.deepEqual(report.makeCheck,{command:"make check",review:{rejectStarts:0,approveStarts:1},
       auto:{manualDecisions:0,starts:1},dockerConnections:{reject:0,approve:1,auto:1},exitCodes:[0,0],outputInTools:true},
       "Missing signed-app evidence for make and its Docker child");
+    assert.deepEqual(report.questionChecks,{skipped:1,answered:1,extraApprovals:0,webApprovals:2});
     assert.ok(report.nativeShell?.outputInTools && report.nativeShell.confirmedCommands===4 && report.nativeShell.rejectedCommands===4);
     process.stdout.write(JSON.stringify(report)+"\n");
   } finally {await rm(root,{recursive:true,force:true});}
