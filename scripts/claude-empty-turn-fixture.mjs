@@ -43,7 +43,7 @@ export async function exerciseClaudeEmptyTurn({assistant,open,cwd,question,recor
     for(const view of [value,await open()]){
       const m=view.messages.at(-1);assert.equal(m.claudeFailure,"noAnswer");
       assert.equal(m.text.trim(),"","An empty Claude reply must not be replaced with assistant prose");
-      assert.deepEqual(m.assistantTurnOutcome,{execution:"unconfirmed",history:"notSaved"});
+      assert.deepEqual(m.assistantTurnOutcome,{execution:"failed",history:"notSaved"});
       assert.equal(m.nativeInterruption,undefined);assert.equal(m.toolActivity?.length,1);
       assert.equal(m.toolActivity[0].name,"bash");assert.equal(m.toolActivity[0].state,"cancelled");assert.equal(view.retry,undefined);
     }
