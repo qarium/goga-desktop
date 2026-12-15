@@ -199,6 +199,8 @@ it(
     expect((await f.git(["rev-parse", "HEAD"])).trim()).toBe(sourceOid);
     expect((await f.git(["branch", "--show-current"])).trim()).toBe("main");
   }),
+  // The measured cost is the real Git ticket verification and merge, not fixture creation.
+  gitIntegrationBudget(15000),
 );
 
 it(
@@ -288,6 +290,7 @@ it.each(["pull", "switch-remote"] as const)(
     });
     await expect(f.host.executeGitBranch(preview.token)).rejects.toThrow();
   }),
+  gitIntegrationBudget(15000),
 );
 
 it(
