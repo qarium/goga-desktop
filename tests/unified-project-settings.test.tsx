@@ -7,7 +7,9 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
+import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   ProjectSettings,
@@ -73,6 +75,24 @@ async function ready() {
     name: "Исполняемый файл",
   })) as HTMLInputElement;
 }
+async function openProcessPicker(name: string) {
+  const picker = screen.getByRole<HTMLButtonElement>("combobox", { name });
+  // Receiving the catalog is asynchronous; a recorded request alone does not enable its picker.
+  await waitFor(() => expect(picker.disabled).toBe(false));
+  fireEvent.click(picker);
+  return within(await screen.findByRole("listbox", { name }));
+}
+async function processEditor(name: string) {
+  const region = await screen.findByRole("region", { name });
+  return waitFor(() => {
+    const content = region
+      .querySelector(".yaml-code-editor")
+      ?.shadowRoot?.querySelector<HTMLElement>(".cm-content");
+    const view = content && EditorView.findFromDOM(content);
+    if (!view) throw Error("Waiting for the selected process document");
+    return view;
+  });
+}
 function edit(value: string) {
   fireEvent.change(screen.getByLabelText("Исполняемый файл"), {
     target: { value },
@@ -93,6 +113,18 @@ beforeEach(() => {
   store = createSettingsDocuments();
   guard = { current: null };
   onSaved.mockClear();
+  const disk = new Map<
+    string,
+    { text: string; exists: boolean; version: string }
+  >();
+  const fileKey = (scope: ScopeRef, target: ProjectDocumentTarget) =>
+    JSON.stringify([documentScopeId(scope), target]);
+  const readDocument = async (scope: ScopeRef, target: ProjectDocumentTarget) =>
+    disk.get(fileKey(scope, target)) ?? {
+      text: `owner: ${label(scope)}\n`,
+      exists: true,
+      version: `file-${label(scope)}`,
+    };
   api = {
     readProjectSettings: vi.fn(async (scope: ScopeRef) => settings(scope)),
     saveProjectSettings: vi.fn(async (scope: ScopeRef, value: any) => ({
@@ -128,17 +160,16 @@ beforeEach(() => {
         entries: [{ kind: "file", path: "same.yml", editable: true }],
       },
     ]),
-    readProjectDocument: vi.fn(async (scope: ScopeRef) => ({
-      text: `owner: ${label(scope)}\n`,
-      exists: true,
-      version: `file-${label(scope)}`,
-    })),
+    readProjectDocument: vi.fn(readDocument),
+    readProcessSource: vi.fn((scope, { kind, name }) =>
+      readDocument(scope, { kind, name }),
+    ),
     saveProjectDocument: vi.fn(
-      async (_scope: ScopeRef, _target: any, text: string) => ({
-        text,
-        exists: true,
-        version: "file-saved",
-      }),
+      async (scope: ScopeRef, target: ProjectDocumentTarget, text: string) => {
+        const saved = { text, exists: true, version: "file-saved" };
+        disk.set(fileKey(scope, target), saved);
+        return saved;
+      },
     ),
   };
   window.goga = api;
@@ -246,8 +277,9 @@ it.each(cases)(
             owner ?? project.id,
           ),
         );
-        fireEvent.click(screen.getByRole("combobox", { name: tab }));
-        fireEvent.click(await screen.findByRole("option", { name: /same/ }));
+        const choices = await openProcessPicker(tab);
+        fireEvent.click(choices.getByRole("option", { name: /same/ }));
+        fireEvent.click(screen.getByRole("button", { name: "YAML" }));
       } else {
         await ready();
         fireEvent.click(screen.getByRole("button", { name: tab }));
@@ -270,21 +302,42 @@ it.each(cases)(
       await waitFor(() =>
         expect(store.get(source(owner, target)).document).toBeTruthy(),
       );
-      act(() =>
-        store.edit(
-          source(owner, target),
-          `draft: ${label(owner ?? project.id)}\n`,
-        ),
-      );
+      const draft = `draft: ${label(owner ?? project.id)}\n`;
+      if (processFile) {
+        const editor = await processEditor(tab);
+        expect(editor.state.doc.toString()).toBe(
+          `owner: ${label(owner ?? project.id)}\n`,
+        );
+        act(() =>
+          editor.dispatch({
+            changes: { from: 0, to: editor.state.doc.length, insert: draft },
+          }),
+        );
+      } else {
+        act(() => store.edit(source(owner, target), draft));
+      }
     }
     for (const owner of [a, b, undefined]) {
       const captured = source(owner, target);
-      expect(store.get(captured).text).toBe(
-        `draft: ${label(owner ?? project.id)}\n`,
-      );
-      await act(async () => {
-        await store.save(captured);
-      });
+      const draft = `draft: ${label(owner ?? project.id)}\n`;
+      expect(store.get(captured).text).toBe(draft);
+      if (processFile) {
+        view.rerender(workspace(owner));
+        const editor = await processEditor(tab);
+        expect(editor.state.doc.toString()).toBe(draft);
+        const save = screen.getByRole<HTMLButtonElement>("button", {
+          name: `Сохранить .goga/${target.kind}s/same.yml`,
+        });
+        await waitFor(() => expect(save.disabled).toBe(false));
+        fireEvent.click(save);
+        await waitFor(() =>
+          expect(store.projectRevision(owner ?? project.id)).toBe(1),
+        );
+      } else {
+        await act(async () => {
+          await store.save(captured);
+        });
+      }
       expect(api.saveProjectDocument).toHaveBeenLastCalledWith(
         owner ?? project.id,
         target,
@@ -293,6 +346,7 @@ it.each(cases)(
       );
       expect(store.projectRevision(owner ?? project.id)).toBe(1);
     }
+    expect(api.saveProjectDocument).toHaveBeenCalledTimes(3);
   },
 );
 
@@ -552,12 +606,26 @@ it("keeps personal profiles explicitly global and clone workflow suggestions sco
     exists: true,
     version: "home-v2",
   }));
+  const catalog = api.listProcessSources.getMockImplementation();
+  let deliver!: () => void;
+  api.listProcessSources.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        deliver = () => resolve(catalog());
+      }),
+  );
   render(<ProcessesWorkspace project={project} owner={a} store={store} />);
   await waitFor(() => expect(api.listProcessSources).toHaveBeenCalledWith(a));
-  fireEvent.click(screen.getByRole("combobox", { name: "Workflow" }));
   expect(
-    await screen.findByRole("option", { name: /same.*workflows/ }),
-  ).toBeTruthy();
+    screen.getByRole<HTMLButtonElement>("combobox", { name: "Workflow" })
+      .disabled,
+  ).toBe(true);
+  const opening = openProcessPicker("Workflow");
+  await act(async () => {
+    deliver();
+  });
+  const choices = await opening;
+  expect(choices.getByRole("option", { name: /same.*workflows/ })).toBeTruthy();
   const personal: DocumentSource = {
     scope: "home",
     kind: "profile",

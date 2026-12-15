@@ -9,7 +9,7 @@ import {
 import { retainedButton } from "./loading-test-helpers";
 // @vitest-environment jsdom
 import React from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import {
   act,
   cleanup,
@@ -17,6 +17,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { EditorView } from "@codemirror/view";
 import { openFirstProject } from "./helpers/open-first-project";
@@ -612,23 +613,49 @@ it.each(["save", "delete"] as const)(
   "project profile %s refreshes launch source without losing selected profile or task",
   async (action) => {
     appApi();
-    api.listProjectProfiles = vi.fn(async () => [
-      { name: "personal", path: ".goga/profiles/personal.yml", editable: true },
-    ]);
-    api.saveProjectDocument = vi.fn(
-      async (_id: string, _target: unknown, text: string) => ({
-        text,
-        version: "b".repeat(64),
-        exists: true,
-        relativePath: ".goga/profiles/personal.yml",
-      }),
-    );
-    discovery = {
+    // Processes focuses its real CodeMirror editor after creating a YAML source.
+    // jsdom has no implementation of the selection command used in a shadow root.
+    if (!document.execCommand) {
+      const previous = Object.getOwnPropertyDescriptor(document, "execCommand");
+      document.execCommand = () => false;
+      onTestFinished(() => {
+        if (previous) Object.defineProperty(document, "execCommand", previous);
+        else Reflect.deleteProperty(document, "execCommand");
+      });
+    }
+    const name = "personal";
+    const path = ".goga/profiles/personal.yml";
+    let localProfile = action === "delete";
+    const local = { kind: "profile", name, path, editable: true, origin: "project" };
+    const library = { ...local, editable: false, origin: "home" };
+    // Both screens observe the same backend state. A local save shadows the
+    // personal file; a confirmed deletion reveals it again, without removing it.
+    api.discover.mockImplementation(async () => ({
       ...discovery,
-      profiles: [
-        { name: "personal", source: action === "save" ? "home" : "project" },
-      ],
-    };
+      profiles: [{ name, source: localProfile ? "project" : "home" }],
+    }));
+    const processCatalog = () => ({
+      pipelines: [], workflows: [], profiles: localProfile ? [local, library] : [library],
+    });
+    const firstCatalog = deferred<ReturnType<typeof processCatalog>>();
+    api.listProcessSources = vi.fn(async () => processCatalog())
+      .mockImplementationOnce(() => firstCatalog.promise);
+    const doc = (exists: boolean) => ({
+      relativePath: path, text: "{}\n", exists, version: exists ? "b".repeat(64) : "missing",
+    });
+    api.readProjectDocument.mockImplementation(async () => doc(localProfile));
+    api.readProcessSource = vi.fn(async (_scope: unknown, file: { origin: string }) => doc(file.origin === "home" || localProfile));
+    api.saveProjectDocument = vi.fn(async () => {
+      localProfile = true;
+      return doc(true);
+    });
+    api.prepareDocumentDeletion.mockResolvedValue({
+      token: "profile-ticket", name, relativePath: path, profileFallback: true,
+    });
+    api.deleteDocument.mockImplementation(async () => {
+      localProfile = false;
+      return { status: "trashed" };
+    });
     render(<App />);
     await openFirstProject();
     await openPrototypeLaunch();
@@ -644,25 +671,33 @@ it.each(["save", "delete"] as const)(
     fireEvent.change(screen.getByLabelText("Что нужно сделать?"), {
       target: { value: "unsaved launch task" },
     });
-    await openPrototypeDocuments();
-    click("Профили");
-    fireEvent.click(
-      await screen.findByRole("button", {
-        name: "Файл .goga/profiles/personal.yml",
-      }),
-    );
     const before = api.discover.mock.calls.length;
-    discovery = {
-      ...discovery,
-      profiles: [
-        { name: "personal", source: action === "save" ? "project" : "home" },
-      ],
-    };
+    const owner = api.discover.mock.lastCall[0];
+    click("Процессы");
+    const workspace = within(await screen.findByRole("region", { name: "Процессы" }));
+    const picker = await workspace.findByRole<HTMLButtonElement>("combobox", { name: "Профиль" });
+    expect(picker.disabled).toBe(true);
+    await act(async () => firstCatalog.resolve(processCatalog()));
+    await waitFor(() => expect(picker.disabled).toBe(false));
+    fireEvent.click(picker);
     if (action === "save") {
-      await waitFor(() => expect(editor()).not.toBeNull());
-      click("Сохранить");
-      await waitFor(() => expect(api.saveProjectDocument).toHaveBeenCalled());
-    } else await remove();
+      fireEvent.click(await workspace.findByRole("option", { name: "Создать: Профиль…" }));
+      const dialog = within(await screen.findByRole("dialog"));
+      fireEvent.change(dialog.getByRole("textbox", { name: "Имя" }), { target: { value: name } });
+      fireEvent.click(dialog.getByRole("button", { name: "Создать" }));
+      await waitFor(() => expect(api.saveProjectDocument).toHaveBeenCalledWith(
+        owner, { kind: "profile", name }, "{}\n", "missing",
+      ));
+    } else {
+      fireEvent.click(await workspace.findByText(path, { exact: true }));
+      fireEvent.click(workspace.getByRole("button", { name: "YAML" }));
+      const pane = within(await workspace.findByRole("region", { name: "Профиль" }));
+      fireEvent.click(await pane.findByRole("button", { name: "Удалить" }));
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(dialog.getByText(path)).toBeTruthy();
+      fireEvent.click(dialog.getByRole("button", { name: "Переместить в корзину" }));
+      await waitFor(() => expect(api.deleteDocument).toHaveBeenCalledWith("profile-ticket"));
+    }
     expect(api.discover).toHaveBeenCalledTimes(before);
     if (screen.queryByRole("button", { name: "← Назад" }))
       fireEvent.click(screen.getByRole("button", { name: "← Назад" }));
