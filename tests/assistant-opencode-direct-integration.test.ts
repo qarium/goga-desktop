@@ -1693,6 +1693,15 @@ describe.runIf(!!resources && process.platform==="darwin" && process.arch==="arm
         }[];
         const foreground=profile.auth==="chatgpt" ? rows.some(r=>r.type==="additional_tools" && r.tools?.length) : payload.tools?.length;
         if(!foreground) return modelResponse("Fixture title");
+        // Stock OpenCode keeps its tool catalog on speculative checkpoints, but
+        // uses its own summarizer instructions rather than a Desktop assistant turn.
+        const last=rows.at(-1);
+        if(precompute && last?.role==="user" && JSON.stringify(last.content).includes(summaryMarker)) {
+          // The SDK may revisit that same checkpoint after the cold continuation.
+          assert.deepEqual(observations.slice(0,2),["request","result"]);
+          summaryObserved=true;
+          return pendingSummary(init?.signal);
+        }
         // Inspect the actual provider wire on every tool round and after a cold resume.
         const system = rows.filter(row => row.role === (chatWire ? "system" : "developer"))
           .map(row => typeof row.content === "string" ? row.content : "").join("\n");
@@ -1702,10 +1711,6 @@ describe.runIf(!!resources && process.platform==="darwin" && process.arch==="arm
           system.indexOf("You are the Goga Desktop assistant.") < system.indexOf(prefix));
         assert.ok(system.includes(prefix + preference));
         assert.ok(!raw.includes(preference === firstPreference ? nextPreference : firstPreference));
-        if(precompute && rows.some(r=>r.role && JSON.stringify(r).includes(summaryMarker))) {
-          summaryObserved=true;
-          return pendingSummary(init?.signal);
-        }
         const users=rows.filter(r=>r.role==="user").map(r=>JSON.stringify(r.content));
         if(users.some(s=>s.includes(followup))) {
           observations.push("followup");
