@@ -273,6 +273,9 @@ it("places Create last beside Add column, after filters, while Refresh and Clear
   const clear = screen.getByRole("button", { name: "Очистить топики…" });
   const reset = screen.getByRole("button", { name: "Сбросить фильтры" });
   const bar = refresh.closest(".wv-toolbar")!;
+  const catalog = bar.closest(".topics-workspace")!;
+  expect(catalog.classList.contains("topics-catalog")).toBe(true);
+  expect(catalog.classList.contains("project-content")).toBe(false);
   const year = screen.getByRole("textbox", { name: "Год" });
   const search = screen.getByRole("searchbox");
   const left = bar.querySelector(".topic-search-row")!;
