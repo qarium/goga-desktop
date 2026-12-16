@@ -167,12 +167,9 @@ const assertReason = (parts: string[], stale = false) => {
   expect(
     compact!.textContent?.match(/незакоммиченные изменения/giu)?.length ?? 0,
   ).toBe(0);
-  expect(compact!.parentElement).toBe(button().parentElement?.parentElement);
-  expect(compact!.nextElementSibling).toBe(button().parentElement);
-  expect(
-    compact!.compareDocumentPosition(button()) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
+  const toolbar = button().closest(".topic-list-toolbar");
+  expect(toolbar).not.toBeNull();
+  expect(compact!.closest(".topic-list-toolbar")).toBe(toolbar);
   expect(el!.textContent).not.toMatch(/переключ/iu);
 };
 const noReason = () => {
@@ -188,14 +185,16 @@ const ui = (store = createTopicsStore(), p = project, revision = "1") => (
     onChanged={vi.fn()}
   />
 );
-it("places the complete reason before the refresh/create group in DOM order", async () => {
+it.each(["board", "table"])("keeps the reason with Create below the %s actions", async (view) => {
+  if (view === "board") localStorage.removeItem("goga.desktop.topicsBoard.v1.p");
   api.readTopicBoard.mockResolvedValue({ ...board, active: true });
   mount();
   await settled();
   const badge = document.querySelector(".topic-create-reason")!;
-  expect(badge.nextElementSibling).toBe(
-    document.querySelector(".topic-create-action"),
-  );
+  expect(badge).toBe(reason());
+  expect(badge.closest(".topic-search-row, .wv-toolbar-actions")).toBeNull();
+  expect(button().closest(".topic-list-toolbar")?.contains(badge)).toBe(true);
+  expect(button().compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 it("removes the redundant Подробнее disclosure from the create reason only", async () => {
   api.readTopicBoard.mockResolvedValue({ ...board, active: true });

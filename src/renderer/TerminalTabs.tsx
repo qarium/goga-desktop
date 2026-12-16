@@ -14,7 +14,8 @@ import {
   dismissActiveTopicPopup,
   hasNativeTopicPopup,
 } from "./TopicPickerPopup";
-import { TerminalPinButton } from "./TerminalDock";
+import { TerminalDockToggle, TerminalPinButton } from "./TerminalDock";
+import { ToolbarActions } from "./ToolbarActions";
 import { TerminalActionIcon } from "./TerminalActionIcon";
 
 import { TerminalPresetMenu } from "./TerminalPresetMenu";
@@ -452,22 +453,27 @@ export function TerminalTabs({
         </button>
       </div>
       <div className="terminal-tabtools">
-        {assistantAction}
-        <TerminalPinButton/>
-        <TooltipButton
-          buttonClassName="terminal-icon-button"
-          label={t("general.restartSession")}
-          tooltipLabel={t("general.restartSession")}
-          description={t("general.applyTheCurrentEnvironmentRunningCommandsWillRequireConfirmation")}
-          busy={busy}
-          disabled={unavailable || refreshDisabled}
-          onClick={() => {
-            closeMenus();
-            onRefresh();
-          }}
-        >
-          <TerminalActionIcon kind="refresh" />
-        </TooltipButton>
+        <ToolbarActions
+          assistant={assistantAction}
+          pin={<TerminalPinButton />}
+          refresh={
+            <TooltipButton
+              buttonClassName="terminal-icon-button"
+              label={t("general.restartSession")}
+              tooltipLabel={t("general.restartSession")}
+              description={t("general.applyTheCurrentEnvironmentRunningCommandsWillRequireConfirmation")}
+              busy={busy}
+              disabled={unavailable || refreshDisabled}
+              onClick={() => {
+                closeMenus();
+                onRefresh();
+              }}
+            >
+              <TerminalActionIcon kind="refresh" />
+            </TooltipButton>
+          }
+          collapse={<TerminalDockToggle />}
+        />
       </div>
       {active && adding && state && (
         <TopicPickerPopup

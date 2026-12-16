@@ -5,6 +5,9 @@
   align-items: center;
   margin-bottom: 4px;
 }
+.assistant-connection-fields .assistant-model-field-error {
+  color: var(--feedback-error-fg);
+}
 .assistant-settings-nav button,
 .assistant-page-header button,
 .assistant-connection-form .assistant-editor-back {
@@ -88,6 +91,16 @@
   display: grid;
   gap: 8px;
   justify-items: start;
+}
+dialog.assistant-discard-dialog {
+  width: min(420px, calc(100% - 24px));
+}
+.assistant-settings .assistant-discard-dialog > header {
+  align-items: center;
+  flex-wrap: nowrap;
+}
+.assistant-discard-dialog > .form-actions {
+  gap: 8px;
 }
 @container (max-width: 460px) {
   .assistant-editor-choice {

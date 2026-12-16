@@ -103,6 +103,23 @@ beforeEach(() => {
   window.goga = api;
 });
 afterEach(cleanup);
+it.each(["pointer", "keyboard"])("warms just profile names on %s intent and reuses the pending read", async (intent) => {
+  let complete!: (result: { profiles: string[] }) => void;
+  api.listSettings.mockReturnValueOnce(new Promise((resolve) => { complete = resolve; }));
+  render(<Settings />);
+  expect(api.listSettings).not.toHaveBeenCalled();
+  const profiles = screen.getByRole("button", { name: "Профили" });
+  if (intent === "pointer") fireEvent.pointerEnter(profiles);
+  else fireEvent.focus(profiles);
+  await waitFor(() => expect(api.listSettings).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("status")).toBeNull();
+  fireEvent.click(profiles);
+  expect(screen.getByRole("status").getAttribute("aria-busy")).toBe("true");
+  await act(async () => complete({ profiles: ["warm"] }));
+  expect(await screen.findByRole("button", { name: "warm" })).toBeTruthy();
+  expect(api.listSettings).toHaveBeenCalledOnce();
+  expect(api.readSettings).not.toHaveBeenCalled();
+});
 it("separates personal tabs, retains drafts through profile creation and reads only after consent", async () => {
   render(<Settings />);
   fireEvent.click(screen.getByRole("button", { name: "Конфигурация" }));
@@ -304,11 +321,11 @@ it("allows leaving during a pending read without showing its result in a differe
 });
 it("keeps late tool reads under their original full-path identity", async () => {
   let finish!: (doc: any) => void;
-  api.readProjectDocument.mockImplementationOnce(
-    () =>
-      new Promise((resolve) => {
-        finish = resolve;
-      }),
+  const readDocument = api.readProjectDocument.getMockImplementation();
+  api.readProjectDocument.mockImplementation((id: string, target: { path?: string }) =>
+    target.path === "env/local/config.yml"
+      ? new Promise((resolve) => { finish = resolve; })
+      : readDocument(id, target),
   );
   await projectTools();
   fireEvent.click(screen.getByRole("button", { name: "Папка env" }));
@@ -496,12 +513,13 @@ it("uses the returned version after successful A save while B remains selected",
   expect(editor()).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Конфигурация" }));
   expect(editor()!.state.doc.toString()).toBe(text);
+  act(() => editor()!.dispatch({ changes: { from: 0, insert: "# second\n" } }));
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
   await waitFor(() =>
     expect(api.saveProjectDocument).toHaveBeenLastCalledWith(
       "p",
       { kind: "config" },
-      text,
+      "# second\n" + text,
       "after-save",
     ),
   );

@@ -92,7 +92,18 @@ it("asks before leaving a changed draft via navigation and never writes it on di
   const name = screen.getByLabelText("Connection name");
   fireEvent.change(name, { target: { value: "Not saved" } });
   openSettingsSection("Archive");
-  expect(screen.getByRole("dialog", { name: "Discard changes?" })).toBeTruthy();
+  const dialog = screen.getByRole("dialog", { name: "Discard changes?" });
+  const cancel = within(dialog).getByRole("button", { name: "Cancel" });
+  const discard = within(dialog).getByRole("button", { name: "Discard" });
+  expect(Array.from(dialog.querySelectorAll("footer.form-actions > button"))).toEqual([cancel, discard]);
+  fireEvent.click(cancel);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(name).toHaveProperty("value", "Not saved");
+  openSettingsSection("Archive");
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Close confirmation" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(name).toHaveProperty("value", "Not saved");
+  openSettingsSection("Archive");
   expect(api.listSavedArchives).not.toHaveBeenCalled();
   fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -232,6 +243,67 @@ it("renaming a connection keeps credentials; explicitly replacing them never ech
   expect(api.checkConnection).not.toHaveBeenCalled();
   expect(api.send).not.toHaveBeenCalled();
 });
+it.each([
+  ["claude", "claude-custom", "https://models.example.com/v1", "ANTHROPIC_API_KEY", "API key (optional)"],
+  ["codex", "codex-custom", "https://models.example.com/v1", "OPENAI_API_KEY", "API key (optional)"],
+  ["claude", undefined, "https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "Anthropic API key"],
+  ["codex", undefined, "https://api.openai.com/v1", "OPENAI_API_KEY", "OpenAI API key"],
+  ["qwen", undefined, "https://api.openai.com/v1", "OPENAI_API_KEY", "OpenAI API key"],
+  ["opencode", undefined, "https://api.openai.com/v1", "OPENAI_API_KEY", "OpenAI API key"],
+  ["qwen", undefined, "http://localhost:8080/v1", "OPENAI_API_KEY", "Value for OPENAI_API_KEY"],
+] as const)("shows a presentation-only saved key mask for %s at %s (%s)", async (agent, auth, endpoint, keyName, fieldLabel) => {
+  setLocale("en");
+  const profile = { id: "fixture", name: "Fixture", agent, auth, endpoint, model: "test", envKeys: [keyName] };
+  const api = {
+    listConnections: vi.fn(async () => [profile]),
+    saveConnection: vi.fn(async (_input: AssistantConnectionInput) => profile),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Fixture" }));
+  if (endpoint.startsWith("http:")) fireEvent.click(screen.getByText("Advanced"));
+  const key = screen.getByLabelText<HTMLInputElement>(fieldLabel);
+  expect(key.type).toBe("password");
+  expect(key.placeholder).toBe("••••••••");
+  expect(key.value).toBe("");
+  const description = key.getAttribute("aria-describedby");
+  const hint = description ? document.getElementById(description)?.textContent : key.getAttribute("aria-description");
+  expect(hint).toBe("Saved · enter a value to replace");
+  fireEvent.change(key, { target: { value: "temporary-fixture" } });
+  fireEvent.change(key, { target: { value: "" } });
+  expect(key.placeholder).toBe("••••••••");
+  fireEvent.change(screen.getByLabelText("Connection name"), { target: { value: "Renamed" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+  await waitFor(() => expect(api.saveConnection).toHaveBeenCalledOnce());
+  const request = api.saveConnection.mock.calls[0][0];
+  expect(request).not.toHaveProperty("env");
+  expect(request).not.toHaveProperty("envPatch");
+  expect(JSON.stringify(request)).not.toContain("••••••••");
+});
+
+it("clears a saved key mask on explicit removal, and submits removal only on Save", async () => {
+  setLocale("en");
+  const profile = { id: "custom", name: "Fixture", auth: "claude-custom", agent: "claude", endpoint: "https://models.example/v1", model: "test", envKeys: ["ANTHROPIC_API_KEY"] };
+  const api = {
+    listConnections: vi.fn(async () => [profile]),
+    saveConnection: vi.fn(async (_input: AssistantConnectionInput) => ({ ...profile, envKeys: [] })),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Fixture" }));
+  const key = screen.getByLabelText<HTMLInputElement>("API key (optional)");
+  expect(key.placeholder).toBe("••••••••");
+  fireEvent.click(screen.getByRole("button", { name: "Remove saved key" }));
+  expect(key.placeholder).toBe("");
+  expect(key.value).toBe("");
+  expect(api.saveConnection).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+  await waitFor(() => expect(api.saveConnection).toHaveBeenCalledOnce());
+  expect(api.saveConnection.mock.calls[0][0].envPatch).toEqual({ ANTHROPIC_API_KEY: null });
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Fixture" }));
+  expect(screen.getByLabelText<HTMLInputElement>("API key (optional)").placeholder).toBe("");
+});
+
 it("edits explicit secret marks without returning or replacing saved environment values", async () => {
   setLocale("en");
   const profile = {
@@ -1349,6 +1421,39 @@ it("never carries a Z.AI URL, API key or environment into a native Claude Code c
   expect(api.signInClaudeNativeAccount).not.toHaveBeenCalled();
 });
 
+it.each([
+  { agent: "claude", auth: "claude-custom", invalid: "glm-5.3[2m]", fixed: "glm-5.3[1m]" },
+  { agent: "codex", auth: "codex-custom", invalid: "glm-5.3[1m]", fixed: "glm-5.3" },
+  { agent: "codex", auth: "codex-custom", invalid: "m".repeat(129), fixed: "m".repeat(128) },
+  { agent: "qwen", auth: undefined, invalid: "invalid value", fixed: "team/model:3" },
+  { agent: "claude", auth: "claude-custom", invalid: "", fixed: "glm-5.3" },
+])("reports the model format at the edited input before saving ($agent/$invalid)", async ({agent, auth, invalid, fixed}) => {
+  setLocale("en");
+  const profile = { id: "test-model", name: "Test model", agent, auth,
+    endpoint: auth ? "https://models.example.com/v1" : "http://127.0.0.1:11434/v1", model: "old-model", envKeys: [] };
+  const api = { listConnections: vi.fn(async () => [profile]),
+    saveConnection: vi.fn(async (value) => ({ ...profile, ...value })) };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: /^Edit / }));
+  const field = screen.getByRole("textbox", { name: "Model" });
+  fireEvent.change(field, { target: { value: invalid } });
+  fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+  expect(api.saveConnection).not.toHaveBeenCalled();
+  expect(field.getAttribute("aria-invalid")).toBe("true");
+  expect(document.activeElement).toBe(field);
+  const problem = screen.getByRole("alert");
+  expect(problem.id).toBe(field.getAttribute("aria-describedby"));
+  expect(problem.textContent).toMatch(/model/i);
+  if (auth === "claude-custom" && invalid) expect(problem.textContent).toContain("[1m]");
+  fireEvent.change(field, { target: { value: fixed } });
+  expect(field.getAttribute("aria-invalid")).not.toBe("true");
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+  await waitFor(() => expect(api.saveConnection).toHaveBeenCalledTimes(1));
+  expect(api.saveConnection.mock.calls[0][0].model).toBe(fixed);
+});
+
 it("persists the Claude Custom server Bearer option without changing which API key is stored", async () => {
   setLocale("en");
   const profile = {
@@ -1987,7 +2092,7 @@ it("loads the sole connected Claude account’s catalogue and saves the selected
     name: "Subscription fixture", agent: "claude", auth: "claude-account",
     endpoint: "", model: "fixture-sonnet", claudeNativeAccountId: teamClaudeFixture,
   }));
-  expect(api.listClaudeNativeModels).toHaveBeenCalledExactlyOnceWith(teamClaudeFixture);
+  expect(api.listClaudeNativeModels.mock.calls).toEqual([[teamClaudeFixture], [teamClaudeFixture, "fixture-sonnet"]]);
   expect(api.signInClaudeNativeAccount).not.toHaveBeenCalled();
   expect(api.send).not.toHaveBeenCalled();
 });
@@ -2245,4 +2350,396 @@ it("never installs on picker cancellation, empty folder, duplicate path or dupli
   }
   fireEvent.click(modal.getByRole("button",{name:"Cancel"}));
   expect(api.assistantAddSkillFolder).not.toHaveBeenCalled();
+});
+
+it.each(["claude-account", "claude-custom"] as const)(
+  "shows the correct Claude effort control for %s and isolates the setting on mode switches",
+  async auth => {
+    setLocale("en");
+    const supported = "claude-opus-4-6", other = "glm-5.3[1m]";
+    const initial: AssistantConnectionInput = {
+      id: "model-effort", agent: "claude", auth, name: "Effort fixture",
+      model: supported, endpoint: auth === "claude-account" ? "" : "https://models.example.org",
+      ...(auth === "claude-account" && { claudeNativeAccountId: teamClaudeFixture }),
+    };
+    let current = initial;
+    const api = {
+      listConnections: vi.fn(async () => [{ ...current, envKeys: [] }]),
+      claudeNativeAccountStatus: vi.fn(async () => ({ state: "signed-out" })),
+      listClaudeNativeAccounts: vi.fn(async () => [{ id: teamClaudeFixture, state: "connected" }]),
+      listClaudeNativeModels: vi.fn(async (_account: string, selected?: string) => [
+        { id: supported, name: "Supported fixture", ...(selected === supported && { efforts: ["low", "high"] }) },
+        { id: other, name: "Unrecognized fixture" },
+      ]),
+      getClaudeCustomEffortCapabilities: vi.fn(async ({ model }: { model: string }) => ({
+        status: "known", levels: model === supported ? ["low", "high"] : [],
+      })),
+      saveConnection: vi.fn(async (input: AssistantConnectionInput) => {
+        current = input;
+        return { ...input, envKeys: [] };
+      }),
+    };
+    vi.stubGlobal("goga", { assistant: api });
+    render(<AssistantSettings />);
+    const open = async () => fireEvent.click(await screen.findByRole("button", { name: "Edit Effort fixture" }));
+    const save = () => fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+    await open();
+    const effortRole = auth === "claude-account" ? "combobox" : "textbox";
+    const effort = await screen.findByRole(effortRole, { name: "Reasoning effort" });
+    if (auth === "claude-account") {
+      expect(within(effort).getByRole("option", { name: "Claude Code default", selected: true })).toBeTruthy();
+      expect(within(effort).queryByRole("option", { name: "Off" })).toBeNull();
+    } else {
+      expect(effort.getAttribute("placeholder")).toBe("Claude Code default");
+    }
+    fireEvent.change(effort, { target: { value: "high" } });
+    save();
+    await waitFor(() => expect(api.saveConnection).toHaveBeenCalledOnce());
+    expect(current).toMatchObject({ model: supported, claudeEffort: "high" });
+    expect(current).not.toHaveProperty("reasoningEffort");
+    await open();
+    expect(await screen.findByRole(effortRole, { name: "Reasoning effort" })).toHaveProperty("value", "high");
+    const model = screen.getByLabelText("Model");
+    fireEvent.change(model, { target: { value: other } });
+    if (auth === "claude-custom") {
+      expect(screen.queryByRole("button", { name: "Check supported levels" })).toBeNull();
+      const custom = screen.getByRole("textbox", { name: "Reasoning effort" });
+      expect(custom).toHaveProperty("value", "high");
+      fireEvent.change(custom, { target: { value: "" } });
+    } else {
+      expect(screen.queryByRole("combobox", { name: "Reasoning effort" })).toBeNull();
+    }
+    fireEvent.change(model, { target: { value: supported } });
+    expect(await screen.findByRole(effortRole, { name: "Reasoning effort" })).toHaveProperty("value", "");
+    save();
+    await waitFor(() => expect(api.saveConnection).toHaveBeenCalledTimes(2));
+    expect(current).not.toHaveProperty("claudeEffort");
+    await open();
+    fireEvent.change(await screen.findByRole(effortRole, { name: "Reasoning effort" }), { target: { value: auth === "claude-custom" ? "provider.v2" : "high" } });
+    const nextMode = auth === "claude-account" ? "claude-custom" : "claude-account";
+    fireEvent.change(screen.getByLabelText("Connection mode"), { target: { value: nextMode } });
+    expect(screen.queryByRole("combobox", { name: "Reasoning effort" })).toBeNull();
+    const nextModel = screen.getByLabelText("Model");
+    if (nextMode === "claude-account") await within(nextModel).findByRole("option", { name: "Supported fixture" });
+    fireEvent.change(nextModel, { target: { value: supported } });
+    expect(await screen.findByRole(nextMode === "claude-custom" ? "textbox" : "combobox", { name: "Reasoning effort" })).toHaveProperty("value", "");
+  },
+);
+
+it("keeps the Account model selector usable when an effort probe fails, ignoring late results for other models", async () => {
+  setLocale("en");
+  const rows = [{ id: "fixture-one", name: "One" }, { id: "fixture-two", name: "Two" }];
+  let resolveFirst!: (value: { id: string; name: string; efforts: string[] }[]) => void;
+  const initial = {
+    id: "race", name: "Capability fixture", agent: "claude" as const, auth: "claude-account" as const,
+    model: rows[0].id, endpoint: "", envKeys: [], claudeEffort: "low" as const, claudeNativeAccountId: teamClaudeFixture,
+  };
+  const api = {
+    listConnections: vi.fn(async () => [initial]),
+    claudeNativeAccountStatus: vi.fn(async () => ({ state: "signed-out" })),
+    listClaudeNativeAccounts: vi.fn(async () => [{ id: teamClaudeFixture, state: "connected" }]),
+    listClaudeNativeModels: vi.fn(async (_account: string, selected?: string) => {
+      if (!selected) return rows;
+      if (selected === rows[0].id) return new Promise<{id: string; name: string; efforts: string[]}[]>(r => { resolveFirst = r; });
+      throw Error("Capability unavailable");
+    }),
+    saveConnection: vi.fn(async (input: AssistantConnectionInput) => ({ ...input, envKeys: [] })),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Capability fixture" }));
+  const picker = screen.getByRole("combobox", { name: "Model" });
+  await waitFor(() => expect(resolveFirst).toBeTypeOf("function"));
+  fireEvent.change(picker, { target: { value: rows[1].id } });
+  await waitFor(() => expect(api.listClaudeNativeModels).toHaveBeenCalledWith(teamClaudeFixture, rows[1].id));
+  await act(async () => resolveFirst([{ ...rows[0], efforts: ["low"] }]));
+  expect(picker).toHaveProperty("value", rows[1].id);
+  expect(screen.queryByRole("combobox", { name: "Reasoning effort" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+  await waitFor(() => expect(api.saveConnection).toHaveBeenCalledOnce());
+  expect(api.saveConnection.mock.calls[0][0]).toMatchObject({ model: rows[1].id });
+  expect(api.saveConnection.mock.calls[0][0]).not.toHaveProperty("claudeEffort");
+});
+
+it.each([true, false])(
+  "renaming a Claude Account connection with known unsupported capabilities (%s) never silently loses an unverified choice",
+  async (knownUnsupported) => {
+    setLocale("en");
+    const model = "fixture-only", row = { id: model, name: "Selected model" };
+    const api = {
+      listConnections: vi.fn(async () => [{ id: "stored-effort", name: "Saved effort", agent: "claude", auth: "claude-account",
+        model, claudeEffort: "low", claudeNativeAccountId: teamClaudeFixture, envKeys: [], endpoint: "" }]),
+      claudeNativeAccountStatus: vi.fn(async () => ({ state: "signed-out" })),
+      listClaudeNativeAccounts: vi.fn(async () => [{ id: teamClaudeFixture, state: "connected" }]),
+      listClaudeNativeModels: vi.fn(async (_account: string, selected?: string) => [
+        selected && knownUnsupported ? { ...row, efforts: [] } : row,
+      ]),
+      saveConnection: vi.fn(async (input: AssistantConnectionInput) => ({ ...input, envKeys: [] })),
+    };
+    vi.stubGlobal("goga", { assistant: api });
+    render(<AssistantSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Saved effort" }));
+    await waitFor(() => expect(api.listClaudeNativeModels).toHaveBeenCalledWith(teamClaudeFixture, model));
+    expect(screen.queryByRole("combobox", { name: "Reasoning effort" })).toBeNull();
+    fireEvent.change(screen.getByRole("textbox", { name: "Connection name" }), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+    await waitFor(() => expect(api.saveConnection).toHaveBeenCalledOnce());
+    const input = api.saveConnection.mock.calls[0][0];
+    if (knownUnsupported) expect(input).not.toHaveProperty("claudeEffort");
+    else expect(input.claudeEffort).toBe("low");
+  },
+);
+
+const customEffortFixture = {
+  id: "c0e9e050-4c66-4ac3-a5a1-000000000001", name: "Custom effort fixture", agent: "claude", auth: "claude-custom",
+  endpoint: "https://models.example.org/anthropic", model: "glm-5.3[1m]", envKeys: ["ANTHROPIC_API_KEY"],
+};
+const customEffortField = () => screen.getByRole<HTMLInputElement>("textbox", {name:"Reasoning effort"});
+
+it.each([
+  ["no-metadata", /did not report supported levels/i],
+  ["failure", /check failed:.*Desktop/i],
+  ["absent", undefined],
+] as const)("distinguishes %s while offering manual Claude Custom effort", async (state, expected) => {
+  setLocale("en");
+  const query = vi.fn(async () => {
+    if (state === "failure") throw Error("personal synthetic diagnostic that must not be shown");
+    return { status: "not-reported" };
+  });
+  const api = {
+    listConnections: vi.fn(async () => [{ ...customEffortFixture, claudeEffort: "xhigh" }]),
+    ...(state !== "absent" && { getClaudeCustomEffortCapabilities: query }),
+    saveConnection: vi.fn(async (input: AssistantConnectionInput) => ({ ...input, envKeys: [] })),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Custom effort fixture" }));
+  if (expected) await screen.findByText(expected);
+  else expect(screen.queryByText(/not checked yet/i)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Check supported levels" })).toBeNull();
+  expect(screen.queryByText(/personal synthetic diagnostic/)).toBeNull();
+  expect(customEffortField()).toHaveProperty("placeholder", "Claude Code default");
+  expect(screen.getByLabelText("Reasoning effort")).toHaveProperty("value", "xhigh");
+  fireEvent.change(screen.getByLabelText("Connection name"), { target: { value: "Renamed" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+  await waitFor(() => expect(api.saveConnection).toHaveBeenCalledWith(expect.objectContaining({
+    name: "Renamed", model: "glm-5.3[1m]", claudeEffort: "xhigh",
+  })));
+  expect(query).toHaveBeenCalledTimes(state === "absent" ? 0 : 1);
+});
+
+it.each([
+  [{status:"failed", reason:"http", httpStatus:401}, /check failed:.*401.*(authenticat|key)/i],
+  [{status:"failed", reason:"http", httpStatus:404}, /check failed:.*404.*not found/i],
+  [{status:"failed", reason:"http", httpStatus:502}, /check failed:.*HTTP 502/i],
+  [{status:"failed", reason:"server-error", providerCode:1001}, /check failed:.*server.*1001/i],
+  [{status:"failed", reason:"server-error"}, /check failed:.*server returned an error/i],
+  [{status:"failed", reason:"network"}, /check failed:.*(connect|reach)/i],
+  [{status:"failed", reason:"timeout"}, /check failed:.*time/i],
+  [{status:"failed", reason:"invalid-response"}, /check failed:.*invalid/i],
+  [{status:"failed", reason:"too-large"}, /check failed:.*too large/i],
+] as const)("shows a safe reason without blocking manual entry or requiring a retry: %o", async (failure, expected) => {
+  setLocale("en");
+  const query = vi.fn().mockResolvedValue(failure);
+  const api = { listConnections: vi.fn(async () => [customEffortFixture]), getClaudeCustomEffortCapabilities: query };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Custom effort fixture" }));
+  const hint = await screen.findByText(expected);
+  const select = screen.getByLabelText("Reasoning effort");
+  expect(select.getAttribute("aria-describedby")).toBe(hint.id);
+  fireEvent.change(select, { target: { value: "xhigh" } });
+  expect(screen.queryByRole("button", { name: "Check supported levels" })).toBeNull();
+  expect(select).toHaveProperty("value", "xhigh");
+  fireEvent.change(screen.getByLabelText("Model"), { target: { value: "some-new-model" } });
+  expect(screen.queryByText(expected)).toBeNull();
+  expect(query).toHaveBeenCalledTimes(1);
+});
+
+it("displays a provider error code in Russian for a Custom model but never embeds the remote message", async () => {
+  setLocale("ru");
+  const api = {
+    listConnections: vi.fn(async () => [customEffortFixture]),
+    getClaudeCustomEffortCapabilities: vi.fn(async () => ({
+      status:"failed", reason:"server-error", providerCode:1001, message:"PRIVATE_FIXTURE_TEXT",
+    })),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "Редактировать «Custom effort fixture»" }));
+  await screen.findByText(/Не удалось проверить уровни: сервер вернул ошибку \(код 1001\)/);
+  expect(screen.queryByText(/PRIVATE_FIXTURE_TEXT/)).toBeNull();
+  const select = screen.getByLabelText("Уровень рассуждения");
+  expect(select).toBeInstanceOf(HTMLInputElement);
+});
+
+it("checks only the opened saved target, never the edited draft, and ignores its late reply", async () => {
+  setLocale("en");
+  let finish!: (result: { status: "known"; levels: string[] }) => void;
+  const query = vi.fn((_input: unknown) => new Promise(resolve => { finish = resolve; }));
+  const api = { listConnections: vi.fn(async () => [customEffortFixture]), getClaudeCustomEffortCapabilities: query };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Custom effort fixture" }));
+  await waitFor(() => expect(query).toHaveBeenCalledExactlyOnceWith({
+    endpoint: customEffortFixture.endpoint, model: customEffortFixture.model, connectionId: customEffortFixture.id,
+  }));
+  expect(screen.queryByRole("button", { name: "Check supported levels" })).toBeNull();
+  fireEvent.change(screen.getByLabelText("Model"), { target: { value: "synthetic" } });
+  await act(async () => finish({ status: "known", levels: ["medium", "max"] }));
+  expect(screen.queryByText(/server-reported levels|checking which levels/i)).toBeNull();
+  fireEvent.change(screen.getByLabelText("Model service URL"), { target: { value: "https://other.example.org" } });
+  fireEvent.change(screen.getByLabelText("API key format"), { target: { value: "bearer" } });
+  const key = screen.getByLabelText("API key (optional)");
+  fireEvent.change(key, { target: { value: "synthetic-token" } });
+  fireEvent.blur(key);
+  expect(customEffortField().disabled).toBe(false);
+  expect(query).toHaveBeenCalledTimes(1);
+});
+
+it.each([[], ["low", "medium"]].map(levels => ({levels})))("allows a provider-specific level even if the server does not advertise it ($levels)", async ({levels}) => {
+  setLocale("en");
+  const api = {
+    listConnections: vi.fn(async () => [{ ...customEffortFixture, claudeEffort: "provider.v2" }]),
+    getClaudeCustomEffortCapabilities: vi.fn(async () => ({ status: "known", levels })),
+    saveConnection: vi.fn(async (input: AssistantConnectionInput) => ({ ...input, envKeys: [] })),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Custom effort fixture" }));
+  await screen.findByText(levels.length ? /server-reported levels: low, medium/i : /does not support reasoning effort/i);
+  const field = customEffortField();
+  expect(field.value).toBe("provider.v2");
+  fireEvent.change(field, { target: { value: "Custom_1.2-beta" } });
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save connection" });
+  expect(save.disabled).toBe(false);
+  fireEvent.click(save);
+  await waitFor(() => expect(api.saveConnection).toHaveBeenCalledOnce());
+  expect(api.saveConnection.mock.calls[0][0].claudeEffort).toBe("Custom_1.2-beta");
+});
+
+it("shows the token-format error at the Custom effort field and blocks invalid drafts without changing the connection", async () => {
+  setLocale("en");
+  const api = {listConnections: async () => [customEffortFixture], saveConnection: vi.fn()};
+  vi.stubGlobal("goga", {assistant: api});
+  render(<AssistantSettings />);
+  fireEvent.click(await screen.findByRole("button", {name:"Edit Custom effort fixture"}));
+  const field = customEffortField();
+  const save = screen.getByRole<HTMLButtonElement>("button", {name:"Save connection"});
+  for (const value of ["two words", " leading", ".initial", "a".repeat(65)]) {
+    fireEvent.change(field, {target:{value}});
+    expect(field.value).toBe(value);
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    const error = screen.getByRole("alert");
+    expect(field.getAttribute("aria-describedby")?.split(" ")).toContain(error.id);
+    expect(save.disabled).toBe(true);
+    fireEvent.submit(save.form!);
+    expect(api.saveConnection).not.toHaveBeenCalled();
+  }
+  fireEvent.change(field, {target:{value:"a".repeat(64)}});
+  expect(field.getAttribute("aria-invalid")).toBeNull();
+  expect(save.disabled).toBe(false);
+});
+
+it("does not reuse a removed saved key or send its reference under a different auth scheme", async () => {
+  setLocale("en");
+  const query = vi.fn(async (_input: unknown) => ({ status: "not-reported" }));
+  const api = { listConnections: vi.fn(async () => [customEffortFixture]), getClaudeCustomEffortCapabilities: query };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Custom effort fixture" }));
+  await screen.findByText(/did not report supported levels/i);
+  fireEvent.click(screen.getByRole("button", { name: "Remove saved key" }));
+  expect(screen.queryByText(/did not report supported levels/i)).toBeNull();
+  fireEvent.change(screen.getByLabelText("API key format"), { target: { value: "bearer" } });
+  expect(customEffortField().disabled).toBe(false);
+  expect(query).toHaveBeenCalledTimes(1);
+});
+
+it("saves or clears manual effort without a capability service and without rewriting a custom model name", async () => {
+  setLocale("en");
+  let current: AssistantConnectionInput = {
+    name: customEffortFixture.name, agent: "claude", auth: "claude-custom",
+    id: customEffortFixture.id, endpoint: customEffortFixture.endpoint, model: customEffortFixture.model,
+  };
+  const api = {
+    listConnections: vi.fn(async () => [{ ...current, envKeys: [] }]),
+    saveConnection: vi.fn(async (input: AssistantConnectionInput) => {
+      current = input;
+      return { ...input, envKeys: [] };
+    }),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  for (const [before, next] of [["", "Vendor-A"], ["Vendor-A", ""]] as const) {
+    fireEvent.click(await screen.findByRole("button", { name: "Edit Custom effort fixture" }));
+    const effort = screen.getByLabelText("Reasoning effort");
+    expect(effort).toHaveProperty("value", before);
+    fireEvent.change(effort, { target: { value: next } });
+    fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+    await screen.findByRole("button", { name: "Edit Custom effort fixture" });
+    expect(current.model).toBe("glm-5.3[1m]");
+    if (next) expect(current.claudeEffort).toBe(next);
+    else expect(current).not.toHaveProperty("claudeEffort");
+  }
+});
+
+it("edits and clears a Codex Custom effort without changing credentials or querying a catalogue", async () => {
+  setLocale("en");
+  let current: AssistantConnectionInput = {
+    id:"019a7a96-0000-7000-8000-000000000001",name:"Custom Codex effort",agent:"codex",auth:"codex-custom",
+    model:"custom-model",endpoint:"https://model.example.org/v1",
+  };
+  const api = {listConnections: vi.fn(async () => [{...current,envKeys:["OPENAI_API_KEY"]}]),
+    saveConnection:vi.fn(async (input:AssistantConnectionInput) => {
+      current=input; return {...current,envKeys:["OPENAI_API_KEY"]};
+    }),
+    listChatGPTModels:vi.fn(),getClaudeCustomEffortCapabilities:vi.fn(),
+  };
+  vi.stubGlobal("goga",{assistant:api});
+  render(<AssistantSettings/>);
+  for(const [before,after] of [["","Deep_2.V-1"],["Deep_2.V-1",""]] as const) {
+    fireEvent.click(await screen.findByRole("button",{name:"Edit Custom Codex effort"}));
+    const effort=screen.getByRole<HTMLInputElement>("textbox",{name:"Reasoning effort"});
+    expect(effort.placeholder).toBe("Default");
+    expect(effort.value).toBe(before);
+    expect(screen.queryByRole("combobox",{name:"Reasoning effort"})).toBeNull();
+    fireEvent.change(effort,{target:{value:after}});
+    if(after) {
+      fireEvent.change(screen.getByLabelText("Model"),{target:{value:"edited-model"}});
+      expect(effort.value).toBe(after);
+    }
+    fireEvent.click(screen.getByRole("button",{name:"Save connection"}));
+    await screen.findByRole("button",{name:"Edit Custom Codex effort"});
+    if(after) expect(current.reasoningEffort).toBe(after);
+    else expect(current).not.toHaveProperty("reasoningEffort");
+    expect(current).not.toHaveProperty("claudeEffort");
+    expect(current).not.toHaveProperty("envPatch");
+  }
+  expect(api.getClaudeCustomEffortCapabilities).not.toHaveBeenCalled();
+  expect(api.listChatGPTModels).not.toHaveBeenCalled();
+});
+
+it("validates manual Codex Custom effort locally and never leaks it to another connection mode", async () => {
+  setLocale("en");
+  const row = {id:"019a7a96-0000-7000-8000-000000000001",name:"Codex custom fixture",
+    auth:"codex-custom",agent:"codex",model:"custom", endpoint:"https://model.example.org/v1",envKeys:[]};
+  const api = {listConnections:async()=>[row],saveConnection:vi.fn()};
+  vi.stubGlobal("goga",{assistant:api}); render(<AssistantSettings/>);
+  fireEvent.click(await screen.findByRole("button",{name:"Edit Codex custom fixture"}));
+  const field=screen.getByRole<HTMLInputElement>("textbox",{name:"Reasoning effort"});
+  const save=screen.getByRole<HTMLButtonElement>("button",{name:"Save connection"});
+  for(const bad of ["has a space","x".repeat(65)]) {
+    fireEvent.change(field,{target:{value:bad}});
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    expect(field.getAttribute("aria-describedby")).toContain(screen.getByRole("alert").id);
+    expect(save.disabled).toBe(true);
+    fireEvent.submit(save.form!); expect(api.saveConnection).not.toHaveBeenCalled();
+  }
+  fireEvent.change(field,{target:{value:"Meticulous"}});
+  expect(save.disabled).toBe(false);
+  fireEvent.change(screen.getByLabelText("Connection mode"),{target:{value:"api"}});
+  expect(screen.queryByRole("textbox",{name:"Reasoning effort"})).toBeNull();
+  fireEvent.change(screen.getByLabelText("Connection mode"),{target:{value:"codex-custom"}});
+  expect(screen.getByRole<HTMLInputElement>("textbox",{name:"Reasoning effort"}).value).toBe("");
 });

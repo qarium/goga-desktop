@@ -13,22 +13,13 @@
   width: min(380px, 100%);
 }
 .history-toolbar-actions {
-  display: inline-flex;
   flex: none;
-  align-items: center;
-  gap: 6px;
+  min-height: 36px;
   margin-inline-start: auto;
 }
 .history-readonly {
   color: var(--muted);
   font-size: 11px;
-}
-.history-controls .history-refresh {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 8px;
-  flex: none;
 }
 .history-root {
   font:
@@ -297,9 +288,6 @@
   }
 }
 
-.history-prune-trigger {
-  align-self: end;
-}
 .history-prune-dialog {
   max-width: 640px;
 }

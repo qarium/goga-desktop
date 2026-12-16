@@ -5,6 +5,7 @@ import {
   type OverviewEntry,
 } from "../../shared/project-overview";
 import { t } from "../../shared/i18n";
+import { resources } from "../../shared/locale-packs.generated";
 
 const rangeError = () => Error(t("assistantPlaces.selectRange"));
 const sourceError = () => Error(t("assistantPlaces.scopeError"));
@@ -66,6 +67,25 @@ function fragmentTitle(
     (whole ? " · " + t("assistantPlaces.whole") : "")
   );
 }
+const wholeFileSuffixes = Object.values(resources).map(
+  ({ translation }) => " · " + translation["assistantPlaces.whole"],
+);
+
+/** Read the whole-buffer marker written by fragmentTitle, even after a locale switch.
+ * Presentation only: this remains captured text, never a locator for reading the file. */
+export function wholeFileCapture(title: string) {
+  const suffix = wholeFileSuffixes.find(marker => title.endsWith(marker));
+  if (!suffix) return;
+  const match = /^(.+):1–([1-9]\d*) \[0:([1-9]\d*)\]$/u.exec(title.slice(0, -suffix.length));
+  if (!match || !isAssistantDocumentPath(match[1])) return;
+  const last = Number(match[2]), end = Number(match[3]);
+  if (!Number.isSafeInteger(end) || last > end) return;
+  return { path: match[1], range: { lines: { from: 1, to: last }, offsets: { from: 0, to: end } } };
+}
+export function wholeCapturedFilePath(title: string): string | undefined {
+  return wholeFileCapture(title)?.path;
+}
+
 export function captureRanges(
   path: string,
   state: EditorState | undefined,

@@ -19,7 +19,8 @@ import type {
 } from "../shared/terminal-control";
 import { TerminalSurface } from "./TerminalSurface";
 import "./TerminalWorkspace.css";
-import { DockActions, TerminalPinButton, useTerminalDock } from "./TerminalDock";
+import { TerminalDockToggle, TerminalPinButton, useTerminalDock } from "./TerminalDock";
+import { ToolbarActions } from "./ToolbarActions";
 import { preparationErrorMessage } from "./preparation-error";
 import { AssistantIcon } from "./assistant/AssistantContext";
 import { FailureHelp } from "./assistant/FailureHelp";
@@ -68,7 +69,13 @@ export function TerminalWorkspace(props: Props) {
   if (props.blocked)
     return (
       <section className="terminal-workspace project-content">
-        <div className="terminal-workspace-toolbar"><TerminalPinButton/><DockActions/></div>
+        <div className="terminal-workspace-toolbar">
+          {dock?.mode === "pinned" ? (
+            <div className="terminal-dock-actions">
+              <ToolbarActions pin={<TerminalPinButton />} collapse={<TerminalDockToggle />} />
+            </div>
+          ) : <TerminalPinButton />}
+        </div>
         <p id={dock?.bodyId} hidden={dock?.mode === "pinned" && dock.collapsed} role="alert">{props.blocked}</p>
       </section>
     );
@@ -574,7 +581,6 @@ function Workspace({
         onRefresh={() => { if (folded) dock.revealOutput(); void prepare(); }}
         onError={message => setError(message, "terminal.menu.open")}
       />
-      <DockActions/>
       </div>
       <div className="terminal-workspace-output" id={dock?.bodyId} hidden={folded}>
       <RetainedViews activeKey={folded ? null : "output"}>

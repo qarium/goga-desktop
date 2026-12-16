@@ -2,10 +2,12 @@ import { type ReactNode, useId } from "react";
 import { isAssistantApiCredentialName } from "../../shared/assistant-environment";
 import { Eye, EyeOff, X } from "lucide-react";
 import {
-  ASSISTANT_AGENTS,
+  ASSISTANT_AGENTS, isAssistantCodexReasoningEffort,
   type AssistantAgent,
   type AssistantChatGPTAccount,
   type AssistantClaudeNativeAccount,
+  type AssistantClaudeEffort,
+  type AssistantClaudeCustomEffortCapabilities,
 } from "../../shared/assistant";
 import { t } from "../../shared/i18n";
 import { claudeNativeStatusText } from "./ClaudeNativeAccount";
@@ -29,8 +31,44 @@ import {
   type Variable,
 } from "./connection-form-model";
 
+// Presentation only: never place the mask in the draft or its save payload.
+const savedKeyMask = "••••••••";
+
+type CustomEffortCheck = AssistantClaudeCustomEffortCapabilities | { status: "loading" };
+
+function customEffortHint(check: CustomEffortCheck): string | undefined {
+  switch (check.status) {
+    case "loading": return t("assistant.claudeCustomEffortChecking");
+    case "not-reported": return t("assistant.claudeCustomEffortNotReported");
+    case "known": return check.levels.length
+      ? t("assistant.claudeCustomEffortReported", { levels: check.levels.join(", ") })
+      : t("assistant.claudeCustomEffortUnsupported");
+    case "failed": {
+      let reason: string;
+      if (check.reason === "http") {
+        switch (check.httpStatus) {
+          case 401: reason = t("assistant.claudeEffortHttp401"); break;
+          case 403: reason = t("assistant.claudeEffortHttp403"); break;
+          case 404: reason = t("assistant.claudeEffortHttp404"); break;
+          case 405: reason = t("assistant.claudeEffortHttp405"); break;
+          case 429: reason = t("assistant.claudeEffortHttp429"); break;
+          default: reason = t("assistant.claudeEffortHttpError", { status: check.httpStatus });
+        }
+      } else if (check.reason === "server-error") {
+        reason = check.providerCode === undefined ? t("assistant.claudeEffortServerError")
+          : t("assistant.claudeEffortServerCode", { code: check.providerCode });
+      } else {
+        reason = t(`assistant.claudeEffortFailure.${check.reason}`);
+      }
+      return t("assistant.claudeCustomEffortFailed", { reason });
+    }
+  }
+}
+
 export function ConnectionFields({
   form,
+  modelError,
+  onModelInvalid,
   vars,
   busy,
   browser,
@@ -42,6 +80,9 @@ export function ConnectionFields({
   selectedClaudeAccountId,
   originalClaudeAccountId,
   claudeModelCatalog,
+  claudeEfforts,
+  customEffortCheck,
+  customEffortInvalid,
   retryClaudeModels,
   accounts,
   accountLinked,
@@ -56,6 +97,8 @@ export function ConnectionFields({
   removeVariable,
 }: {
   form: Form;
+  modelError?: string;
+  onModelInvalid: () => void;
   vars: readonly Variable[];
   busy: boolean;
   browser: boolean;
@@ -67,6 +110,9 @@ export function ConnectionFields({
   selectedClaudeAccountId: string;
   originalClaudeAccountId?: string;
   claudeModelCatalog?: ClaudeNativeModelCatalog;
+  claudeEfforts: readonly AssistantClaudeEffort[];
+  customEffortCheck?: CustomEffortCheck;
+  customEffortInvalid: boolean;
   retryClaudeModels: () => void;
   accounts: readonly AssistantChatGPTAccount[];
   accountLinked: boolean;
@@ -84,10 +130,13 @@ export function ConnectionFields({
   const endpointHint = useId();
   const modelHint = useId();
   const reasoningHint = useId();
+  const effortErrorId = useId();
+  const savedKeyHint = useId();
+  const effortHint = customEffortCheck && customEffortHint(customEffortCheck);
   const selectedModel = chatGPTSelectedModel(catalog, form.model);
   const reasoningEfforts = modelReasoningEfforts(selectedModel);
   const unsupportedEffort =
-    form.reasoningEffort && !reasoningEfforts.includes(form.reasoningEffort)
+    form.mode === "chatgpt" && isAssistantCodexReasoningEffort(form.reasoningEffort) && !reasoningEfforts.includes(form.reasoningEffort)
       ? form.reasoningEffort
       : undefined;
   const reasoningMessage = !selectedModel
@@ -100,6 +149,7 @@ export function ConnectionFields({
         ? t("assistant.chatGPTReasoningNoChoices")
         : undefined;
   const custom = isCustomServerMode(form.mode);
+  const codexCustom = form.mode === "codex-custom";
   const nativeAccount = form.mode === "claude-account";
   const hasDedicatedKey = custom || form.mode === "api";
   const key = apiKeyName(form.agent);
@@ -272,7 +322,7 @@ export function ConnectionFields({
                       model,
                       reasoningEffort:
                         form.reasoningEffort &&
-                        efforts.includes(form.reasoningEffort)
+                        efforts.some(level => level === form.reasoningEffort)
                           ? form.reasoningEffort
                           : undefined,
                     });
@@ -391,6 +441,7 @@ export function ConnectionFields({
                         ...form,
                         claudeNativeAccountId: e.target.value,
                         model: "",
+                        claudeEffort: undefined,
                       })
                     }
                   >
@@ -442,6 +493,7 @@ export function ConnectionFields({
                       ...form,
                       claudeNativeAccountId: selectedClaudeAccountId,
                       model: e.target.value,
+                      claudeEffort: undefined,
                     })
                   }
                 >
@@ -499,11 +551,61 @@ export function ConnectionFields({
             <label>
               {t("assistant.model")}
               <input
+                name="model"
+                aria-label={t("assistant.model")}
                 required
+                onInvalid={(event) => {
+                  const field = event.currentTarget;
+                  event.preventDefault();
+                  onModelInvalid();
+                  const firstInvalid = Array.from(field.form?.elements ?? []).find(control =>
+                    (control instanceof HTMLInputElement || control instanceof HTMLSelectElement ||
+                      control instanceof HTMLTextAreaElement) && control.willValidate && !control.validity.valid);
+                  if (firstInvalid === field) field.focus();
+                }}
+                aria-invalid={modelError ? true : undefined}
+                aria-describedby={modelError ? modelHint : undefined}
                 value={form.model}
                 onChange={(e) => setForm({ ...form, model: e.target.value })}
               />
+              {modelError && (
+                <small id={modelHint} role="alert" className="assistant-model-field-error">
+                  {modelError}
+                </small>
+              )}
             </label>
+          )}
+          {claudeEfforts.length > 0 && (
+            <label>
+              {t("assistant.claudeEffortLabel")}
+              <select
+                value={form.claudeEffort ?? ""}
+                onChange={e => setForm({ ...form, claudeEffort: claudeEfforts.find(level => level === e.target.value) })}
+              >
+                <option value="">{t("assistant.claudeEffortDefault")}</option>
+                {claudeEfforts.map(level => (
+                  <option key={level} value={level}>{t(`assistant.chatGPTReasoning.${level}`)}</option>
+                ))}
+              </select>
+            </label>
+          )}
+          {custom && (
+            <>
+              <label>
+                {t("assistant.chatGPTReasoningEffort")}
+                <input type="text" name={codexCustom ? "codexCustomEffort" : "claudeCustomEffort"} spellCheck={false} autoCapitalize="none"
+                  autoComplete="off" placeholder={t(codexCustom ? "assistant.chatGPTReasoningDefault" : "assistant.claudeEffortDefault")}
+                  aria-invalid={customEffortInvalid || undefined}
+                  aria-describedby={[effortHint && reasoningHint, customEffortInvalid && effortErrorId].filter(Boolean).join(" ") || undefined}
+                  value={(codexCustom ? form.reasoningEffort : form.claudeEffort) ?? ""}
+                  onChange={e => setForm({ ...form, [codexCustom ? "reasoningEffort" : "claudeEffort"]: e.target.value || undefined })}
+                />
+              </label>
+              {customEffortInvalid && <small id={effortErrorId} role="alert" className="assistant-model-field-error">
+                {t("assistant.customReasoningEffortInvalid")}
+              </small>}
+              {effortHint && <small id={reasoningHint} role="status">{effortHint}</small>}
+            </>
           )}
           {hasDedicatedKey && (
             <>
@@ -538,9 +640,8 @@ export function ConnectionFields({
                   autoComplete="new-password"
                   spellCheck={false}
                   value={credential?.value ?? ""}
-                  placeholder={
-                    credential?.stored ? t("assistant.envStored") : undefined
-                  }
+                  placeholder={credential?.stored ? savedKeyMask : undefined}
+                  aria-describedby={credential?.stored && !credential.value ? savedKeyHint : undefined}
                   onChange={(e) => {
                     const value = e.target.value;
                     if (credential) {
@@ -551,6 +652,9 @@ export function ConnectionFields({
                   }}
                 />
               </label>
+              {credential?.stored && !credential.value && (
+                <small id={savedKeyHint}>{t("assistant.envStored")}</small>
+              )}
               {!custom && <small>{t("assistant.apiCredentialNote")}</small>}
               {credential?.stored && (
                 <button
@@ -610,8 +714,9 @@ export function ConnectionFields({
                             autoComplete={secret ? "new-password" : "off"}
                             spellCheck={false}
                             placeholder={
-                              v.stored ? t("assistant.envStored") : undefined
+                              v.stored ? (secret ? savedKeyMask : t("assistant.envStored")) : undefined
                             }
+                            aria-description={v.stored && secret && !v.value ? t("assistant.envStored") : undefined}
                             value={v.value}
                             onChange={(e) =>
                               updateVar(v.id, { value: e.target.value })

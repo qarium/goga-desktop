@@ -127,6 +127,14 @@ it("keeps the system and schemas identical across sections while sending only th
   expect(policies[3].sectionGuide).not.toContain("Which document, which data");
 });
 
+it("keeps Goga's general-chat guidance in the system context, not duplicated in the screen reference", () => {
+  const {system, sectionGuide} = assistantTransportTurnPolicy({ ...userPrompt, intent:"screen.help" }, undefined, false);
+  for (const shared of ["Keep four concepts distinct", "A screen label is context", "For a simple greeting, greet the user briefly"]) {
+    expect(system.split(shared)).toHaveLength(2);
+    expect(sectionGuide).not.toContain(shared);
+  }
+});
+
 it("initializes each inference context with the same operating rules and just its advertised tools", () => {
   const heading = "# Goga Desktop assistant";
   const manifest = (system: string) => system.split("Available tools for this turn:\n")[1]?.split("\n\n")[0];

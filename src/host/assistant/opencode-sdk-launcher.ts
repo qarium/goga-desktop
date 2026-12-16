@@ -425,13 +425,15 @@ async function copyVerifiedAssets(source: string, immutable: string, files: Entr
 }
 
 async function readVerifiedSkills(source: string, files: Entry[], signal: AbortSignal) {
-  if (files.length > openCodeSkillLimits.count + 1) throw new OpenCodeBundledSkillsUnavailable();
-  let total = 0;
+  if (files.length > openCodeSkillLimits.count + openCodeSkillLimits.screenCount + 1) throw new OpenCodeBundledSkillsUnavailable();
+  let screenBytes = 0, domainBytes = 0;
   const assets = new Map<string,Buffer>();
   try {
     for (const entry of files) {
       if (entry.bytes < 1 || entry.bytes > openCodeSkillLimits.assetBytes ||
-          (entry.path !== openCodeSkillRegistryAsset && (total += entry.bytes) > openCodeSkillLimits.bodyBytes))
+          (entry.path !== openCodeSkillRegistryAsset && (entry.path.startsWith("skills/goga-ui-")
+            ? (screenBytes += entry.bytes) > openCodeSkillLimits.screenBodyBytes
+            : (domainBytes += entry.bytes) > openCodeSkillLimits.bodyBytes)))
         throw invalid();
       const bytes = await ordinaryFile(path.join(source,entry.path),entry.bytes,signal);
       if (bytes.length !== entry.bytes || sha256(bytes) !== entry.sha256) throw invalid();

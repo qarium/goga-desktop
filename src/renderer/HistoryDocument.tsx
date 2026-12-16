@@ -1,3 +1,4 @@
+import { ToolbarActions } from "./ToolbarActions";
 import { Maximize2, Minimize2 } from "lucide-react";
 import { HintButton } from "./ActionHint";
 import { t as msg } from "../shared/i18n";
@@ -176,8 +177,8 @@ export function HistoryDocument({
             showTopButton={readable}
             heading={<><h3>{title}</h3><span>{format}</span></>}
             actions={(readable || closeFile) && (
-              <>
-                {readable && (
+              <ToolbarActions
+                expand={readable && (
                   <HintButton
                     type="button"
                     className="document-heading-icon"
@@ -193,14 +194,14 @@ export function HistoryDocument({
                     {expanded ? <Minimize2 size={16} aria-hidden /> : <Maximize2 size={16} aria-hidden />}
                   </HintButton>
                 )}
-                {closeFile && (
+                close={closeFile && (
                   <CloseDocumentButton
                     path={closeFile.path}
                     disabled={!active}
                     onClose={() => { collapse(false); closeFile.onClose(); }}
                   />
                 )}
-              </>
+              />
             )}
           >
             {children}

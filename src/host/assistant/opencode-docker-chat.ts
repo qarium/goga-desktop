@@ -14,7 +14,8 @@ import {
 import { openCodeGuestSnapshots } from "./opencode-snapshot";
 import { createOpenCodePatchControls } from "./opencode-patch-controls";
 import { openCodeChatGPTModelGateway } from "./model-gateway";
-import { assistantReplyLanguageRule, withConnectionInstructions } from "./connection-instructions";
+import { assistantDesktopInstructions } from "./system-prompt";
+import { withConnectionInstructions } from "./connection-instructions";
 import { startOpenCodeResponsesRelay } from "./opencode-responses-relay";
 import { createExaEgress } from "./exa-egress";
 import { createOpenCodePageEgress, type OpenCodePage } from "./opencode-page-egress";
@@ -158,7 +159,7 @@ export async function startOpenCodeDockerChat(
       rejectActiveTurn?.(terminalFailure);
       lifecycle.abort();
     }
-    const guestConnectionInstructions = withConnectionInstructions(assistantReplyLanguageRule, input.systemPrompt);
+    const guestConnectionInstructions = withConnectionInstructions(assistantDesktopInstructions, input.systemPrompt);
     const relay = await openCodeChatGPTModelGateway(
       input.model,
       input.token,

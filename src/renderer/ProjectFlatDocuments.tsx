@@ -1,3 +1,4 @@
+import { ToolbarActions } from "./ToolbarActions";
 import { RefreshCw, Sparkles } from "lucide-react";
 import { FailureHelp } from "./assistant/FailureHelp";
 import { ProjectCatalogHelp } from "./assistant/ProjectCatalogHelp";
@@ -211,25 +212,31 @@ export function ProjectFlatDocuments({
         <small className="tool-root">{folder}/</small>
         {kind !== "profile" && (
           <div className="project-catalog-actions">
-            <ProjectCatalogHelp
-              kind={kind}
-              owner={scope}
-              catalog={catalog}
-              store={store}
-              active={viewActive}
-              disabled={refreshing || !!error}
-              selected={pipeline ? selected : undefined}
+            <ToolbarActions
+              assistant={
+                <ProjectCatalogHelp
+                  kind={kind}
+                  owner={scope}
+                  catalog={catalog}
+                  store={store}
+                  active={viewActive}
+                  disabled={refreshing || !!error}
+                  selected={pipeline ? selected : undefined}
+                />
+              }
+              refresh={
+                <HintButton
+                  type="button"
+                  className="quiet project-catalog-action"
+                  aria-label={msg("project.refresh")}
+                  hint={msg("project.refresh")}
+                  disabled={!viewActive || refreshing}
+                  onClick={refreshCatalog}
+                >
+                  <RefreshCw size={16} aria-hidden="true" />
+                </HintButton>
+              }
             />
-            <HintButton
-              type="button"
-              className="quiet project-catalog-action"
-              aria-label={msg("project.refresh")}
-              hint={msg("project.refresh")}
-              disabled={!viewActive || refreshing}
-              onClick={refreshCatalog}
-            >
-              <RefreshCw size={16} aria-hidden="true" />
-            </HintButton>
           </div>
         )}
       </div>

@@ -31,13 +31,16 @@ const owner = (id: string) =>
   id === "primary"
     ? "fixture"
     : { ...ids, contextId: id, topic: id, branch: id };
+const diagnosticRef = "7e76b033-52d2-4bb4-95c4-15d14b76cb0f";
 const table = new Map(),
   writes: string[] = [];
 const chat = (h: string) => {
-  if (!table.has(h)) table.set(h, { handle: h, generation: 0, messages: [] });
+  if (!table.has(h)) table.set(h, { handle: h, generation: 0, messages: [], desktopDiagnostics: true });
   return table.get(h);
 };
 const api = {
+  verifyDiagnosticFailure: async ({ scope, ref }: { scope: Parameters<typeof scopeKey>[0]; ref: string }) =>
+    ref === diagnosticRef && scopeKey(scope) === scopeKey(ids),
   listConnections: async () => [
     { id: "fixture", name: "Isolated adapter", agent: "qwen", envKeys: [] },
   ],
@@ -101,7 +104,7 @@ const termApi = {
   request: (req: any) =>
     req.kind === "activate"
       ? bridge.bounds("terminal", req.bounds).then(() => true)
-      : Promise.resolve(null),
+      : req.kind === "hide" ? bridge.bounds("terminal", null) : Promise.resolve(null),
 };
 const report = (e: unknown) => {
   throw e;
@@ -226,7 +229,7 @@ function Shell() {
             <FailureHelp
               owner={owner("a") as any}
               action="Update A"
-              occurrenceId="attempt-a"
+              diagnosticRef={diagnosticRef}
               log={"line\n".repeat(100) + "API_TOKEN=do-not-send"}
               error="Simulated conflict"
             />
@@ -239,4 +242,4 @@ function Shell() {
   );
 }
 createRoot(document.getElementById("root")!).render(<Shell />);
-Object.assign(window, { fixtureI18n: t, fixtureWrites: writes });
+Object.assign(window, { fixtureI18n: t, fixtureWrites: writes, fixtureDiagnosticRef: diagnosticRef });

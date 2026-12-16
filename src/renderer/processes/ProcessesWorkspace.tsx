@@ -1,3 +1,5 @@
+import { ToolbarActions } from "../ToolbarActions";
+import { useAssistantScreenView } from "../assistant/active-screen-view";
 import {
   useCallback,
   useEffect,
@@ -15,6 +17,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Undo2,
 } from "lucide-react";
 import { t } from "../../shared/i18n";
 import type {
@@ -36,6 +39,8 @@ import { ProcessPicker, fileChoices } from "./ProcessesWorkspacePicker";
 import { ProcessCreate, type CreateAction } from "./ProcessesWorkspaceCreate";
 import { ProcessesHelp } from "../assistant/ProcessesHelp";
 import { HintButton } from "../ActionHint";
+import { WorkspaceViewSwitch } from "../WorkspaceViewToolbar";
+import { DiscardFileDraftsDialog } from "../DiscardFileDraftsDialog";
 import { LoadingState } from "../LoadingBoundary";
 import { ProcessesYaml } from "./ProcessesWorkspaceYaml";
 import { useProcessDocument } from "./ProcessesWorkspaceSource";
@@ -498,6 +503,39 @@ function Workspace({
     [store, id, keyOf(pipeline), keyOf(workflow), keyOf(profile)],
   );
   const pending = useSyncExternalStore(store.subscribe, readPending);
+  // Use the same scoped inventory as Save: switching YAML columns does not
+  // forget hidden process drafts or pull in unrelated Settings drafts.
+  const discardRows = (rows: typeof pending, kind?: DocumentKind) => {
+    const file = kind && docs[kind].file;
+    return rows.filter(({target, entry}) =>
+      entry.text !== entry.document?.text &&
+      (!kind || (file?.origin === "project" && (
+        (kind === target.kind && file.name === target.name) ||
+        groupedByDoc[kind].some(t => t.kind === target.kind && t.name === target.name)
+      )))
+    );
+  };
+  const discardable = (rows: typeof pending) => active && !saving && store.canDiscardProcessDrafts(scope,rows);
+  const [discardRequest, setDiscardRequest] = useState<{
+    read: typeof readPending; kind?: DocumentKind; rows: typeof pending;
+  } | null>(null);
+  const canConfirmDiscard = () => {
+    if (!discardRequest || discardRequest.read !== readPending) return false;
+    const rows = discardRows(readPending(), discardRequest.kind);
+    return discardable(rows) && rows.length === discardRequest.rows.length &&
+      rows.every((r,i) => r.entry === discardRequest.rows[i].entry && r.target === discardRequest.rows[i].target);
+  };
+  const confirmable = canConfirmDiscard();
+  useEffect(() => {
+    if (discardRequest && !confirmable) {
+      setDiscardRequest(null);
+      if (active && discardRequest.read === readPending) setWarning(t("processesWorkspace.discardChanged"));
+    }
+  }, [active, discardRequest, confirmable, readPending]);
+  function requestDiscard(kind?: DocumentKind) {
+    const rows = discardRows(readPending(), kind);
+    if (discardable(rows)) setDiscardRequest({read:readPending, kind, rows});
+  }
   const blocked = pending.find(
     ({ target, entry, locked }) =>
       entry.busy ||
@@ -617,6 +655,7 @@ function Workspace({
   };
   const showYaml =
     sel.mode === "yaml" || (!pipeline && (!!workflow || !!profile));
+  useAssistantScreenView("processes", showYaml ? "yaml" : "schema");
   const hasYamlDocuments = showYaml && kinds.some((k) => docs[k].file);
   const refreshLabel = !showYaml && stale
     ? t("processesWorkspace.updating")
@@ -643,57 +682,65 @@ function Workspace({
       className="pw-workspace"
       aria-label={t("processesWorkspace.title")}
     >
-      <div className="pw-toolbar">
+      <div className="pw-toolbar wv-toolbar">
         <div className="pw-picker-group" ref={pickerGroup}>{kinds.map(choice)}</div>
-        <div className="pw-toolbar-actions">
-          <div
+        <div className="wv-toolbar-actions pw-toolbar-actions">
+          <WorkspaceViewSwitch<Selection["mode"]>
             className="pw-switch"
-            role="group"
-            aria-label={t("processesWorkspace.viewMode")}
-          >
-            <button
-              type="button"
-              aria-pressed={!showYaml}
-              onClick={() => patch({ mode: "schema" })}
-            >
-              <GitFork size={14} />
-              {t("processesWorkspace.schema")}
-            </button>
-            <button
-              type="button"
-              aria-pressed={showYaml}
-              onClick={() => patch({ mode: "yaml" })}
-            >
-              <FileCode2 size={14} />
-              {t("processesWorkspace.yaml")}
-            </button>
+            label={t("processesWorkspace.viewMode")}
+            value={showYaml ? "yaml" : "schema"}
+            onChange={(mode) => patch({ mode })}
+            options={[
+              { value: "schema", label: t("processesWorkspace.schema"), icon: GitFork },
+              { value: "yaml", label: t("processesWorkspace.yaml"), icon: FileCode2 },
+            ]}
+          />
+          <div className="pw-toolbar-buttons">
+            <ToolbarActions
+              save={
+                <HintButton
+                  type="button"
+                  className="wv-toolbar-icon pw-save"
+                  aria-label={t("general.save")}
+                  hint={blocked ? localPath(blocked.target.kind, blocked.target.name) : t("general.save")}
+                  disabled={!canSave}
+                  onClick={() => void saveAll()}
+                >
+                  <Save size={16} aria-hidden />
+                </HintButton>
+              }
+              reset={
+                <HintButton
+                  type="button"
+                  className="wv-toolbar-icon"
+                  aria-label={t("processesWorkspace.discardAll")}
+                  hint={t("processesWorkspace.discardAll")}
+                  disabled={!discardable(discardRows(pending))}
+                  onClick={() => requestDiscard()}
+                >
+                  <Undo2 size={16} aria-hidden />
+                </HintButton>
+              }
+              assistant={<ProcessesHelp owner={scope} disabled={!active} />}
+              refresh={
+                <HintButton
+                  type="button"
+                  className="wv-toolbar-icon pw-reload"
+                  hint={t("project.refresh")}
+                  aria-label={t("project.refresh")}
+                  disabled={catalogBusy}
+                  onClick={() => retry((n) => n + 1)}
+                >
+                  {refreshLabel ? (
+                    <span role="status" aria-label={refreshLabel} aria-busy="true">
+                      <span className="loading-spinner" aria-hidden="true" />
+                    </span>
+                  ) : <RefreshCw size={16} aria-hidden />}
+                </HintButton>
+              }
+              expand={<span className="pw-yaml-toolbar-slot" ref={setYamlToolbarSlot} />}
+            />
           </div>
-          <HintButton
-            type="button"
-            className="pw-toolbar-icon pw-save"
-            aria-label={t("general.save")}
-            hint={blocked ? localPath(blocked.target.kind, blocked.target.name) : t("general.save")}
-            disabled={!canSave}
-            onClick={() => void saveAll()}
-          >
-            <Save size={16} aria-hidden />
-          </HintButton>
-          <span className="pw-yaml-toolbar-slot" ref={setYamlToolbarSlot} />
-          <ProcessesHelp owner={scope} disabled={!active} />
-          <HintButton
-            type="button"
-            className="pw-toolbar-icon pw-reload"
-            hint={t("project.refresh")}
-            aria-label={t("project.refresh")}
-            disabled={catalogBusy}
-            onClick={() => retry((n) => n + 1)}
-          >
-            {refreshLabel ? (
-              <span role="status" aria-label={refreshLabel} aria-busy="true">
-                <span className="loading-spinner" aria-hidden="true" />
-              </span>
-            ) : <RefreshCw size={16} aria-hidden />}
-          </HintButton>
         </div>
       </div>
       {(pipeline?.origin === "home" || pending.length > 1) && (
@@ -737,6 +784,8 @@ function Workspace({
       )}
       {hasYamlDocuments ? (
         <ProcessesYaml
+          onDiscard={requestDiscard}
+          canDiscard={(k) => !!docs[k].dirty && discardable(discardRows(pending, k))}
           toolbarSlot={yamlToolbarSlot}
           saveDisabled={!catalog || !!catError || saving}
           copyPipeline={copyPipeline}
@@ -834,6 +883,22 @@ function Workspace({
             onSource={openSource}
           />
         </>
+      )}
+      {discardRequest && confirmable && (
+        <DiscardFileDraftsDialog
+          paths={discardRequest.rows.map(({target,entry}) => entry.document?.relativePath || localPath(target.kind,target.name))}
+          onCancel={() => setDiscardRequest(null)}
+          onConfirm={() => {
+            setDiscardRequest(null);
+            if (!canConfirmDiscard() || !store.discardProcessDrafts(scope, discardRequest.rows)) {
+              setWarning(t("processesWorkspace.discardChanged"));
+              return;
+            }
+            setWarning("");
+            // Resume observing saved files immediately, e.g. a newer disk copy after a conflict.
+            retry(n => n + 1);
+          }}
+        />
       )}
       {varsOpen && r.value && (
         <ProcessVariables

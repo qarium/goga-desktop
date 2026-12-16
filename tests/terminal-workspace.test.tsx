@@ -1092,23 +1092,35 @@ it("attaches an existing session's output from the folded dock without expanding
   }
 });
 
-it("keeps unpin icon-only but named in expanded and folded dock toolbars", async () => {
+it("keeps the named unpin icon before restart and the toggle last in both dock states", async () => {
   const f = fixture();
   const unpin = vi.fn();
+  const assistant = vi.spyOn(assistantControls, "AssistantIcon").mockReturnValue(<button aria-label="Assistant"/>);
   const dock = (folded: boolean) => <TerminalDock mode="pinned" pinned collapsed={folded}
     onPin={() => {}} onUnpin={unpin} onToggleCollapsed={() => {}}>
     <TerminalWorkspace api={f.api} scope="p" />
   </TerminalDock>;
-  const ui = render(dock(false));
-  await screen.findByTestId("terminal-screen");
-  for (const folded of [false, true]) {
-    ui.rerender(dock(folded));
-    const button = screen.getByRole("button", { name: "Открепить терминал" });
-    expect(button.textContent).toBe("");
-    expect(button.querySelector("svg")).not.toBeNull();
-    fireEvent.click(button);
+  try {
+    const ui = render(dock(false));
+    await screen.findByTestId("terminal-screen");
+    for (const folded of [false, true]) {
+      ui.rerender(dock(folded));
+      const button = screen.getByRole("button", { name: "Открепить терминал" });
+      const tools = button.closest(".terminal-tabtools")!;
+      expect(Array.from(tools.querySelectorAll("button"))).toEqual([
+        screen.getByRole("button", { name: "Assistant" }),
+        button,
+        screen.getByRole("button", { name: "Обновить сессию" }),
+        screen.getByRole("button", { name: folded ? "Развернуть панель терминала" : "Свернуть панель терминала" }),
+      ]);
+      expect(button.textContent).toBe("");
+      expect(button.querySelector("svg")).not.toBeNull();
+      fireEvent.click(button);
+    }
+    expect(unpin).toHaveBeenCalledTimes(2);
+  } finally {
+    assistant.mockRestore();
   }
-  expect(unpin).toHaveBeenCalledTimes(2);
 });
 
 it("does not seed an empty owner until its folded output is expanded", async () => {

@@ -69,6 +69,7 @@ function fixture(projectedEdits = false, stockExecution = false, nativeModes = f
   const legacy = {
     open: raw,
     send: vi.fn(async () => makeChat()),
+    steer: vi.fn<NonNullable<AssistantAPI["steer"]>>(async () => "accepted"),
     clear: vi.fn(async () => makeChat(1)),
     beginReset: vi.fn(async () => makeChat(1)),
     undoReset: vi.fn(async () => makeChat(2)),
@@ -99,6 +100,7 @@ function fixture(projectedEdits = false, stockExecution = false, nativeModes = f
   const native = {
     open: vi.fn(async (_scope?: ScopeRef | null, _id?: string, _principal?: string) => makeChat()),
     send: vi.fn<AssistantAPI["send"]>(async () => makeChat()),
+    steer: vi.fn<NonNullable<AssistantAPI["steer"]>>(async () => "accepted"),
     cancel: vi.fn<AssistantAPI["cancel"]>(async () => {}),
     beginReset: vi.fn<AssistantAPI["beginReset"]>(async () => makeChat(1)),
     undoReset: vi.fn<AssistantAPI["undoReset"]>(async () => makeChat(2)),
@@ -118,6 +120,49 @@ function fixture(projectedEdits = false, stockExecution = false, nativeModes = f
 }
 
 describe("reply-only OpenCode host routing", () => {
+  it.each(["codex","qwen","opencode"] as const)("passes %s only the supported passive screen on send and steer, never in a saved draft", async agent => {
+    const { legacy, native, route } = fixture();
+    const endpoint: AssistantConnection = {agent, id:"endpoint", name:"Endpoint", model:"fixture",
+      endpoint:"https://model.example/v1", envKeys:[]};
+    legacy.listConnections.mockResolvedValue([endpoint]);
+    const chat = await route.open(topic, endpoint.id);
+    const user = { ...textPrompt, question:"Where am I?", attachments:[] };
+    const next = { ...user, question:"And now?" };
+    const firstScreen = {screen:"settings", section:"workspace"} as const;
+    const nextScreen = {screen:"home"} as const;
+    const supportsScreen = agent !== "opencode";
+    await route.saveComposer(chat.handle,0,{...user, screenContext:firstScreen});
+    expect(native.saveComposer).toHaveBeenCalledExactlyOnceWith(rawHandle,0,user);
+    await route.send(chat.handle,0,{...user,screenContext:firstScreen},"turn");
+    expect(native.send).toHaveBeenCalledExactlyOnceWith(rawHandle,0,
+      supportsScreen ? {...user,screenContext:firstScreen} : user, "turn");
+    expect(await route.steer!(chat.handle,0,"turn","follow",{...next,screenContext:nextScreen})).toBe("accepted");
+    expect(native.steer).toHaveBeenCalledExactlyOnceWith(rawHandle,0,"turn","follow",
+      supportsScreen ? {...next,screenContext:nextScreen} : next);
+    expect(legacy.send).not.toHaveBeenCalled();
+  });
+
+  it.each(["claude-account","claude-custom","unrelated"] as const)("passes %s only its public screen metadata on a legacy turn but not in a saved draft", async auth => {
+    const { legacy, native, route } = fixture();
+    const isClaude = auth !== "unrelated";
+    const profile: AssistantConnection = {...other, ...(isClaude ? {auth} : {agent:"codex",auth:"chatgpt",chatGPTLinked:false}), id:other.id};
+    legacy.listConnections.mockResolvedValue([profile]);
+    const chat=await route.open(topic,profile.id);
+    const screenContext={screen:"settings",section:"workspace"} as const;
+    const body={...textPrompt,screenContext,nativeContext:[{kind:"workspace-file" as const,path:"notes.md"}]};
+    const expected=isClaude?{...textPrompt,screenContext}:textPrompt;
+    await route.send(chat.handle,0,body,"turn");
+    expect(legacy.send).toHaveBeenCalledExactlyOnceWith(rawHandle,0,expected,"turn");
+    expect(await route.steer!(chat.handle,0,"turn","next",body)).toBe("accepted");
+    expect(legacy.steer).toHaveBeenCalledExactlyOnceWith(rawHandle,0,"turn","next",expected);
+    await route.saveComposer(chat.handle,0,body);
+    expect(legacy.saveComposer).toHaveBeenCalledExactlyOnceWith(rawHandle,0,textPrompt);
+    if(isClaude){
+      await expect(route.send(chat.handle,0,{...textPrompt,screenContext:{screen:"settings",section:"arbitrary text"}},"turn")).rejects.toThrow();
+      expect(legacy.send).toHaveBeenCalledOnce();
+    }
+    expect(native.send).not.toHaveBeenCalled();
+  });
   it("keeps Claude model discovery in the Settings backend when OpenCode routing is mounted", async () => {
     const { legacy, native, route } = fixture();
     const accountId = "00000000-0000-4000-8000-000000000001";
@@ -880,4 +925,42 @@ it("only projects verified OpenCode outcomes of assistant messages to the reopen
   ]});
   const chat=await route.open(topic,auth.id);
   expect(chat.messages.map(m=>m.openCodeOutcome)).toEqual([undefined,outcome,undefined]);
+});
+
+it.each([
+  ["linked", {}, true],
+  ["unlinked", {chatGPTLinked:false}, false],
+  ["missing account", {chatGPTAccountId:""}, false],
+  ["temporary", {lifetime:"session" as const}, false],
+] as const)("permits the saved Codex Account fallback screen only for a linked persistent identity (%s)", async (_label, overrides, eligible) => {
+  const {route,legacy,native} = fixture();
+  const connection = {...auth,...overrides};
+  legacy.listConnections.mockResolvedValue([connection]);
+  legacy.open.mockResolvedValue(makeChat());
+  // The legacy host handles general chats when native qualification is unavailable.
+  const chat = await route.open(null,connection.id);
+  const base = {...textPrompt, intent:"overview.file", attachments:[{kind:"file",title:".gitignore",text:"dist/"}]};
+  const payload = {...base,screenContext:{screen:"overview" as const}};
+  await route.send(chat.handle,0,payload);
+  await route.steer!(chat.handle,0,"turn","steer",payload);
+  await route.saveComposer(chat.handle,0,payload);
+  expect(legacy.send).toHaveBeenCalledExactlyOnceWith(rawHandle,0,eligible ? payload : base,undefined);
+  expect(legacy.steer).toHaveBeenCalledExactlyOnceWith(rawHandle,0,"turn","steer",eligible ? payload : base);
+  expect(legacy.saveComposer).toHaveBeenCalledExactlyOnceWith(rawHandle,0,base);
+  expect(native.open).not.toHaveBeenCalled();
+});
+
+it("returns each saved user's own validated screen on reopening; neither invents old screens nor trusts supplied help IDs", async () => {
+  const {native,route}=fixture(false,true);
+  const ctx={screen:"settings",section:"assistants",view:"accounts"} as const;
+  native.open.mockResolvedValue({...makeChat(),messages:[
+    {role:"user",text:"First screen",screenContext:ctx},
+    {role:"user",text:"Old row"},
+    {role:"user",text:"Invalid",screenContext:{...ctx,relatedSkills:["fake"]} as typeof ctx},
+    {role:"assistant",text:"Reply",screenContext:ctx},
+  ]});
+  expect((await route.open(topic,auth.id)).messages).toEqual([
+    {role:"user",text:"First screen",screenContext:ctx},
+    {role:"user",text:"Old row"},{role:"user",text:"Invalid"},{role:"assistant",text:"Reply"},
+  ]);
 });

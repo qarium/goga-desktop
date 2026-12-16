@@ -316,6 +316,10 @@ it("stages the verified registry as a skills-only native Claude plugin, with no 
   ]));
   expect(JSON.parse(await readFile(path.join(plugin.path,".claude-plugin","plugin.json"),"utf8"))).toMatchObject({name:"goga-desktop"});
   expect(await readFile(path.join(plugin.path,"skills","goga-pipeline-create","SKILL.md"),"utf8")).toContain("name: goga-pipeline-create");
+  const id="goga-ui-processes";
+  const source=await readFile(new URL("../resources/assistant/skills/"+id+"/SKILL.md",import.meta.url),"utf8");
+  const staged=await readFile(path.join(plugin.path,"skills",id,"SKILL.md"),"utf8");
+  expect(staged).toBe(source.replace(/^description: [^\r\n]+/m,"description: UI"));
   expect(options.settings.sandbox.filesystem?.denyWrite).toContain(plugin.path);
   await expect(lstat(path.join(plugin.path,".mcp.json"))).rejects.toThrow();
   await expect(lstat(path.join(workspace.workdir.path,".claude"))).rejects.toThrow();

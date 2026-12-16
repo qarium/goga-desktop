@@ -1,3 +1,4 @@
+import { assistantScreenContextSchema } from "../../shared/assistant-screen";
 import { isAssistantGitContext } from "../../shared/assistant-git-context";
 import { protectedAssistantGitContext } from "./git-context-evidence";
 import { openCodeDiagnosticsReceipt, openCodeDiagnosticsTool } from "./opencode-responses";
@@ -168,7 +169,7 @@ export const openCodeNativeContextSchema = z.array(z.union([
   return true;
 });
 export const openCodeFollowUpsSchema=z.array(z.strictObject({
-  id:identifier,text,sentContext:openCodeNativeContextSchema.optional(),attachments:z.tuple([desktopError]).optional(),
+  id:identifier,text,screenContext:assistantScreenContextSchema.optional(),sentContext:openCodeNativeContextSchema.optional(),attachments:z.tuple([desktopError]).optional(),
   delivery:z.enum(["waiting","notDelivered","unknown"]).optional(),
 })).refine(items=>new Set(items.map(item=>item.id)).size===items.length);
 const assistantText = z
@@ -177,6 +178,7 @@ const assistantText = z
     text,
     attachments: z.tuple([desktopError]).optional(),
     sentContext: openCodeNativeContextSchema.optional(),
+    screenContext: assistantScreenContextSchema.optional(),
     followUps:openCodeFollowUpsSchema.optional(),
     nativeInterruption: z
       .enum(["stopped", "disconnected", "interrupted"])
@@ -199,10 +201,11 @@ const assistantText = z
           message.nativeInterruption==="disconnected" || message.nativeInterruption==="interrupted"))) &&
       (!message.nativeIssue || (message.role === "assistant" &&
         message.nativeInterruption === "disconnected" && !message.nativeFailure)) &&
-      ((!message.attachments && !message.sentContext && !message.followUps) || message.role === "user") &&
+      ((!message.attachments && !message.sentContext && !message.followUps && !message.screenContext) || message.role === "user") &&
       (!message.questionExchanges || message.role === "assistant"),
   );
 const prepared = z.strictObject({
+  screenContext: assistantScreenContextSchema.optional(),
   id: phaseKey,
   selectedFile: z
     .string()
@@ -269,7 +272,7 @@ const view = z
         (intent && !intent.failed))) return false;
     if (intent) {
       const unsent = snapshot.messages.at(intent.failed ? -2 : -1);
-      if (snapshot.interrupted || (unsent?.sentContext !== undefined && (intent.noRetry ||
+      if (snapshot.interrupted || (unsent?.screenContext !== undefined && !same(unsent.screenContext,intent.screenContext)) || (unsent?.sentContext !== undefined && (intent.noRetry ||
         !same(unsent.sentContext, intent.nativeContext ?? (intent.nativeSource && [intent.nativeSource])))))
         return false;
       if (intent.failed)
@@ -698,6 +701,7 @@ function advance(
         intent.selectedFile !== previous.selectedFile ||
         !same(intent.nativeSource, previous.nativeSource) ||
         !same(intent.nativeContext, previous.nativeContext) ||
+        !same(intent.screenContext, previous.screenContext) ||
         intent.plan !== previous.plan ||
         intent.autonomous !== previous.autonomous ||
         intent.noRetry !== previous.noRetry ||
@@ -715,6 +719,7 @@ function advance(
         previous.selectedFile === intent.selectedFile &&
         same(previous.nativeSource, intent.nativeSource) &&
         same(previous.nativeContext, intent.nativeContext) &&
+        same(previous.screenContext, intent.screenContext) &&
         same(next.messages, prior.messages.slice(0, -1)),
       );
       if (previous?.id === intent.id || (!newMessage && !retry))

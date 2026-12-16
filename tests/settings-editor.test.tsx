@@ -8,6 +8,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { EditorView } from "@codemirror/view";
 import { undo } from "@codemirror/commands";
@@ -22,6 +23,10 @@ const source =
   '# Комментарий\r\nunknown: "🙂"\nflag: true\r\nbody: |\n  <img src=x onerror=alert(1)>\n';
 let api: any;
 beforeEach(() => {
+  // CodeMirror can measure between user actions. jsdom has no text-range
+  // geometry; this suite exercises document state, not browser layout.
+  Range.prototype.getClientRects ??= () => Object.assign([], { item: () => null });
+  Range.prototype.getBoundingClientRect ??= () => new DOMRect();
   api = {
     listSettings: vi.fn(async () => ({ profiles: ["personal"] })),
     readSettings: vi.fn(async () => ({ text: source, version: "v1" })),
@@ -45,7 +50,7 @@ async function openEditor() {
   expect(input()!.closest(".cm-editor")).not.toBeNull();
   return EditorView.findFromDOM(input()!)!;
 }
-it("opens the real YAML editor only after explicit consent and preserves unedited source in IPC", async () => {
+it("reveals personal YAML only with consent; the file toolbar stays muted until an edit and saves exact source", async () => {
   render(<Settings />);
   fireEvent.click(screen.getByRole("button", { name: "Конфигурация" }));
   await waitFor(() => expect(api.listSettings).toHaveBeenCalled());
@@ -57,12 +62,22 @@ it("opens the real YAML editor only after explicit consent and preserves unedite
   ).toBeNull();
   expect(view.state.doc.toString()).toBe(source);
   expect(document.querySelector("img")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: "Сохранить" });
+  const reset = screen.getByRole<HTMLButtonElement>("button", { name: "Отменить изменения" });
+  expect(save.closest(".editor-heading")).not.toBeNull();
+  expect(reset.parentElement).toBe(save.parentElement);
+  expect(save.disabled).toBe(true);
+  expect(reset.disabled).toBe(true);
+  expect(save.querySelector("svg")).not.toBeNull();
+  expect(reset.querySelector("svg")).not.toBeNull();
+  act(() => view.dispatch({ changes: { from: 0, insert: "# edit\r\n" } }));
+  expect(reset.disabled).toBe(false);
+  fireEvent.click(save);
   await screen.findByRole("status");
   expect(api.saveSettings).toHaveBeenCalledWith(
     "config",
     undefined,
-    source,
+    "# edit\r\n" + source,
     "v1",
   );
   expect(EditorView.findFromDOM(input()!)).toBe(view);
@@ -123,20 +138,39 @@ it("keeps one view and history during save, then uses the returned version", asy
   await act(async () => resolve({ text: draft, version: "v2" }));
   expect(view.state.readOnly).toBe(false);
   expect(view.state.selection.main.head).toBe(4);
+  act(() => { expect(undo(view)).toBe(true); });
+  expect(view.state.doc.toString()).toBe(source);
   fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
   await waitFor(() =>
     expect(api.saveSettings).toHaveBeenLastCalledWith(
       "config",
       undefined,
-      draft,
+      source,
       "v2",
     ),
   );
   await waitFor(() => expect(view.state.readOnly).toBe(false));
-  act(() => {
-    expect(undo(view)).toBe(true);
-  });
-  expect(view.state.doc.toString()).toBe(source);
+});
+it("cancels a private draft reset without reading; confirmation adopts the latest disk version without hiding or writing", async () => {
+  render(<Settings />);
+  fireEvent.click(screen.getByRole("button", { name: "Конфигурация" }));
+  const view = await openEditor();
+  const reset = screen.getByRole<HTMLButtonElement>("button", { name: "Отменить изменения" });
+  act(() => view.dispatch({ changes: { from: 0, insert: "# unsaved\n" } }));
+  fireEvent.click(reset);
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog.querySelector("li")?.textContent).toBe("~/.goga/config.yml");
+  fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+  expect(view.state.doc.toString()).toBe("# unsaved\n" + source);
+  expect(api.readSettings).toHaveBeenCalledTimes(1);
+  api.readSettings.mockResolvedValueOnce({ text: "updated: true", version: "v2", exists: true });
+  fireEvent.click(reset);
+  fireEvent.click(screen.getByRole("button", { name: "Сбросить изменения" }));
+  expect(EditorView.findFromDOM(input()!)).toBe(view);
+  await waitFor(() => expect(view.state.doc.toString()).toBe("updated: true"));
+  expect(reset.disabled).toBe(true);
+  expect(api.saveSettings).not.toHaveBeenCalled();
+  expect(api.readSettings).toHaveBeenCalledTimes(2);
 });
 it("unmounts hidden/switched documents and explicitly opens personal profiles", async () => {
   render(<Settings />);
@@ -170,6 +204,105 @@ it("unmounts hidden/switched documents and explicitly opens personal profiles", 
   expect(input()).toBeNull();
 });
 
+const closeProfile = (name = "personal") =>
+  screen.getByRole<HTMLButtonElement>("button", {
+    name: `Закрыть файл ~/.goga/profiles/${name}.yml`,
+  });
+async function openPersonalProfile() {
+  render(<Settings selectedTab="profiles" />);
+  await screen.findByRole("button", { name: "personal" });
+  return openEditor();
+}
+it("closes a clean personal profile from the file toolbar without writing or prompting", async () => {
+  await openPersonalProfile();
+  const close = closeProfile();
+  expect(close.parentElement).toBe(screen.getByRole("button", { name: "Сохранить" }).parentElement);
+  expect(close.querySelector("svg")).not.toBeNull();
+  expect(screen.queryByRole("button", { name: "Скрыть без сохранения" })).toBeNull();
+  fireEvent.click(close);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(input()).toBeNull();
+  expect(screen.getByRole("button", { name: "Открыть редактор" })).toBeTruthy();
+  expect(api.saveSettings).not.toHaveBeenCalled();
+});
+it("keeps the same private editor on Stay or Escape and discards only on explicit confirmation", async () => {
+  const view = await openPersonalProfile();
+  act(() => view.dispatch({ changes: { from: 0, insert: "# private\n" } }));
+  fireEvent.click(closeProfile());
+  const dialog = screen.getByRole("dialog", { name: "Сохранить изменения перед закрытием?" });
+  expect(dialog.textContent).toContain("~/.goga/profiles/personal.yml");
+  expect(dialog.textContent).not.toContain("# private");
+  const stay = within(dialog).getByRole("button", { name: "Остаться" });
+  expect(document.activeElement).toBe(stay);
+  fireEvent.click(stay);
+  fireEvent.click(closeProfile());
+  fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(EditorView.findFromDOM(input()!)).toBe(view);
+  expect(view.state.doc.toString()).toBe("# private\n" + source);
+  fireEvent.click(closeProfile());
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Отменить изменения" }));
+  expect(input()).toBeNull();
+  expect(api.saveSettings).not.toHaveBeenCalled();
+  expect(api.readSettings).toHaveBeenCalledTimes(1);
+  expect((await openEditor()).state.doc.toString()).toBe(source);
+});
+it("preserves a private draft and its version after failed close-save, then closes only after a successful retry", async () => {
+  const view = await openPersonalProfile();
+  act(() => view.dispatch({ changes: { from: 0, insert: "# edit\n" } }));
+  api.saveSettings.mockRejectedValueOnce(Error("Changed externally"));
+  const saveOnClose = () => {
+    fireEvent.click(closeProfile());
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Сохранить" }));
+  };
+  saveOnClose();
+  expect((await screen.findByRole("alert")).textContent).toContain("Changed externally");
+  expect(EditorView.findFromDOM(input()!)).toBe(view);
+  expect(view.state.doc.toString()).toBe("# edit\n" + source);
+  let finish!: (value: unknown) => void;
+  api.saveSettings.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  saveOnClose();
+  expect(closeProfile().disabled).toBe(true);
+  expect(EditorView.findFromDOM(input()!)).toBe(view);
+  expect(api.saveSettings).toHaveBeenLastCalledWith("profile", "personal", "# edit\n" + source, "v1");
+  await act(async () => finish({ text: "# edit\n" + source, version: "v2", exists: true }));
+  expect(input()).toBeNull();
+  expect(api.saveSettings).toHaveBeenCalledTimes(2);
+});
+it("keeps a neighbouring draft open when a delayed save-and-close succeeds", async () => {
+  let finish!: (value: unknown) => void;
+  api.saveSettings.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const store = createSettingsDocuments();
+  store.createProfile("other");
+  const other = { scope: "home", kind: "profile", name: "other" } as const;
+  store.edit(other, "draft: other\n");
+  render(<Settings selectedTab="profiles" documents={store} />);
+  await screen.findByRole("button", { name: "personal" });
+  const view = await openEditor();
+  act(() => view.dispatch({ changes: { from: 0, insert: "# edited\n" } }));
+  fireEvent.click(closeProfile());
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Сохранить" }));
+  fireEvent.click(screen.getByRole("button", { name: "other" }));
+  const neighbour = EditorView.findFromDOM(input()!)!;
+  await act(async () => finish({ text: "# edited\n" + source, version: "v2", exists: true }));
+  expect(EditorView.findFromDOM(input()!)).toBe(neighbour);
+  expect(neighbour.state.doc.toString()).toBe("draft: other\n");
+  expect(store.get(other).memoryOnly).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "personal" }));
+  expect(input()).toBeNull();
+  expect(api.readSettings).toHaveBeenCalledTimes(1);
+});
+it("offers the first save when closing a new, untouched personal profile", async () => {
+  const store = createSettingsDocuments();
+  store.createProfile("new");
+  api.listSettings.mockResolvedValue({ profiles: [] });
+  render(<Settings selectedTab="profiles" documents={store} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Закрыть файл ~/.goga/profiles/new.yml" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(input()).toBeNull());
+  expect(api.saveSettings).toHaveBeenCalledExactlyOnceWith("profile", "new", "{}\n", "missing");
+  expect(api.readSettings).not.toHaveBeenCalled();
+});
 it.each(["config", "profile"])(
   "supports line indentation in the %s editor without touching source line endings",
   async (kind) => {
@@ -281,6 +414,8 @@ it.each(projectTargets)(
     const rename = target.kind === "config" || target.kind === "dockerfile" ? [] : [screen.getByRole("button", { name: "Переименовать файл" })];
     expect(Array.from(tools!.children)).toEqual([
       heading.querySelector(".format"),
+      screen.getByRole("button", { name: "Сохранить" }),
+      screen.getByRole("button", { name: "Отменить изменения" }),
       ...rename,
       screen.getByRole("button", { name: "Обновить с диска" }),
       button,
@@ -318,6 +453,8 @@ it.each(projectTargets)(
     expect(Array.from(tools!.children)).toEqual([
       screen.getByRole("status"),
       heading.querySelector(".format"),
+      screen.getByRole("button", { name: "Сохранить" }),
+      screen.getByRole("button", { name: "Отменить изменения" }),
       ...rename,
       screen.getByRole("button", { name: "Обновить с диска" }),
       sizeButton(true),
@@ -432,8 +569,10 @@ it("keeps normal save, discard and deletion confirmation behavior while expanded
     "v1",
   );
   act(() => view.dispatch({ changes: { from: 0, insert: "# discarded\n" } }));
+  api.readProjectDocument.mockResolvedValueOnce({ text: "# saved\n" + source, version: "v2", exists: true });
   fireEvent.click(screen.getByRole("button", { name: "Отменить изменения" }));
-  expect(view.state.doc.toString()).toBe("# saved\n" + source);
+  fireEvent.click(screen.getByRole("button", { name: "Сбросить изменения" }));
+  await waitFor(() => expect(view.state.doc.toString()).toBe("# saved\n" + source));
   expectFileStatus(
     document.querySelector(".document-heading-tools")!,
     "Файл: нет изменений",
@@ -486,8 +625,9 @@ it.each([40, 249, 250, 800])(
       name: "Сохранить",
     }) as HTMLButtonElement;
     expectFileStatus(contextSlot(), "Файл: нет изменений");
-    // A hidden leading icon placeholder offsets the centered label even at rest.
-    expect(save.childElementCount).toBe(0);
+    const icon = save.querySelector("svg");
+    expect(icon).not.toBeNull();
+    act(() => view.dispatch({ changes: { from: 0, insert: "# change\n" } }));
     let finish!: (v: any) => void;
     api.saveProjectDocument = vi.fn(
       () =>
@@ -501,7 +641,8 @@ it.each([40, 249, 250, 800])(
       expect(save.disabled).toBe(true);
       fireEvent.click(save);
       expect(api.saveProjectDocument).toHaveBeenCalledTimes(1);
-      expect(save.textContent).toBe("Сохранить");
+      expect(save.getAttribute("aria-label")).toBe("Сохранить");
+      expect(save.textContent).toBe("");
       expect(
         document.querySelector(".document-save-feedback .loading-spinner"),
       ).toBeNull();
@@ -510,10 +651,10 @@ it.each([40, 249, 250, 800])(
         !!document.querySelector(".document-save-feedback .loading-spinner"),
       ).toBe(duration >= 250);
       if (duration >= 250) expectFileStatus(contextSlot(), "Сохраняем…");
-      else expectFileStatus(contextSlot(), "Файл: нет изменений");
-      expect(save.childElementCount).toBe(0);
+      else expectFileStatus(contextSlot(), "Файл: есть изменения");
+      expect(save.querySelector("svg")).toBe(icon);
       await act(async () =>
-        finish({ text: source, version: "v2", exists: true }),
+        finish({ text: "# change\n" + source, version: "v2", exists: true }),
       );
       const feedback = expectFileStatus(contextSlot(), "Файл: сохранен");
       expect(feedback.getAttribute("data-tone")).toBe("success");
@@ -523,7 +664,7 @@ it.each([40, 249, 250, 800])(
       expect(
         document.querySelector(".document-save-feedback .loading-spinner"),
       ).toBeNull();
-      expect(save.disabled).toBe(false);
+      expect(save.disabled).toBe(true);
       expect(EditorView.findFromDOM(input()!)).toBe(view);
       act(() => vi.advanceTimersByTime(1000));
       expect(
@@ -627,6 +768,7 @@ it.each(["another file", "another project"])(
       </ProjectStatusShell>
     );
     const ui = render(panel(a));
+    act(() => store.edit(a, "# change\n" + source));
     let finish!: (v: unknown) => void;
     api.saveProjectDocument = vi.fn(
       () =>
@@ -667,6 +809,7 @@ it("shows green success in the context bar for exactly three seconds without bri
   const view = EditorView.findFromDOM(input()!)!;
   const initialStatus = expectFileStatus(contextSlot(), "Файл: нет изменений");
   expect(initialStatus.getAttribute("data-tone")).toBe("neutral");
+  act(() => view.dispatch({ changes: { from: 0, insert: "# change\n" } }));
   api.saveProjectDocument = vi.fn(async (_id, _target, text) => ({
     text,
     version: "v2",

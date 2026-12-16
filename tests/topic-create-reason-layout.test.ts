@@ -5,6 +5,10 @@ const topics = readFileSync(
   new URL("../src/renderer/Topics.css", import.meta.url),
   "utf8",
 );
+const toolbar = readFileSync(
+  new URL("../src/renderer/WorkspaceViewToolbar.css", import.meta.url),
+  "utf8",
+);
 const build = readFileSync(
   new URL("../src/renderer/BuildForm.css", import.meta.url),
   "utf8",
@@ -33,12 +37,12 @@ it("defines one shared amber badge with a button-height short state", () => {
   expect(build).not.toContain("topic-action-reason");
 });
 it("keeps both control groups centered and fixed-height rather than stretching with a long reason", () => {
-  expect(rules(topics, ".topic-create-action")).toMatch(/align-items: center/);
-  expect(rules(topics, ".topic-create-action")).toMatch(/flex: 0 0 auto/);
-  expect(rules(topics, ".topic-create-action")).toMatch(/flex-wrap: nowrap/);
-  expect(rules(topics, ".topic-create-action > button")).toMatch(
-    /height: 36px/,
-  );
+  expect(rules(topics, ".topic-search-row")).toMatch(/align-items: end/);
+  expect(rules(topics, ".topic-list-actions > button")).toMatch(/white-space: nowrap/);
+  expect(rules(topics, ".topic-actions")).toContain("margin-inline-start: auto");
+  expect(rules(topics, ".topic-list-toolbar .topic-create-reason")).toMatch(/min-height: 32px/);
+  expect(rules(topics, ".topic-list-actions > button")).toMatch(/(?:min-)?height: 32px/);
+  expect(rules(toolbar, ".wv-toolbar-actions .wv-toolbar-icon")).toMatch(/height: 32px/);
   expect(rules(build, ".build-launch-action")).toMatch(/align-items: center/);
   expect(rules(build, ".build-launch-action > .split-launch")).toMatch(
     /flex: 0 0 auto/,
@@ -48,17 +52,16 @@ it("keeps both control groups centered and fixed-height rather than stretching w
   );
 });
 it("allows complete badge blocks and meaningful text to wrap without fixed-width bases or clipping", () => {
-  expect(rules(topics, ".topics-heading:has(.topic-create-reason)")).toMatch(
+  expect(rules(toolbar, ".wv-toolbar")).toMatch(
     /flex-wrap: wrap/,
   );
+  expect(rules(topics, ".topic-create-feedback")).toContain("width: 100%");
+  expect(rules(topics, ".topic-search-row")).toContain("minmax(0,");
+  expect(rules(toolbar, ".wv-toolbar")).toContain("border-bottom: 1px solid");
+  expect(rules(topics, ".topic-filter-row")).toContain("border-bottom: 1px solid");
+  expect(rules(topics, ".topics-catalog > .loading-boundary")).toContain("display: block");
   expect(
-    rules(
-      topics,
-      ".topics-heading:has(.topic-create-reason) > div:first-child",
-    ),
-  ).toMatch(/flex: 0 0 auto/);
-  expect(
-    rules(topics, ".topics-heading:has(.topic-create-reason) > .topic-actions"),
+    rules(toolbar, ".wv-toolbar-actions"),
   ).toMatch(/flex-wrap: wrap/);
   expect(rules(build, ".build-launch-action")).toMatch(/flex-wrap: wrap/);
   expect(rules(shared, ".action-reason")).toMatch(/max-width: 100%/);

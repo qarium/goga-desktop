@@ -100,7 +100,8 @@ const api: DesktopAPI = {
     cancelPrivateClaudeInstall:()=>invoke("assistant-private-claude-cancel"),
     claudeNativeAccountStatus:()=>invoke("assistant-native-claude-status"),
     listClaudeNativeAccounts:()=>invoke("assistant-native-claude-accounts"),
-    listClaudeNativeModels:(accountId)=>invoke("assistant-native-claude-models", accountId),
+    getClaudeCustomEffortCapabilities:query=>invoke("assistant-custom-claude-effort", query),
+    listClaudeNativeModels:(accountId, model)=>model === undefined ? invoke("assistant-native-claude-models", accountId) : invoke("assistant-native-claude-models", accountId, model),
     signInClaudeNativeAccount:(request)=>request === undefined
       ? invoke("assistant-native-claude-sign-in")
       : invoke("assistant-native-claude-sign-in", request),

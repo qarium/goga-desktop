@@ -12,17 +12,11 @@
 .topic-board-help {
   display: flex;
   align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 14px;
+  min-height: 32px;
   color: var(--muted);
   font-size: 12px;
+  line-height: 16px;
 }
-.topic-board-help > span {
-  flex: 1;
-  min-width: 180px;
-}
-.topic-board-help button,
 .topic-board-message button {
   display: inline-flex;
   align-items: center;
@@ -382,29 +376,6 @@
   color: var(--muted);
   margin-top: 17px;
 }
-.topic-view-switch {
-  display: flex;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 3px;
-  background: #0b1423;
-}
-.topic-view-switch button {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-  min-height: 29px;
-  padding: 5px 10px;
-  font-size: 12px;
-  color: var(--muted);
-}
-.topic-view-switch button[aria-pressed="true"] {
-  background: #25414a;
-  color: #90ede0;
-}
 .topics-workspace .topic-selection {
   border: 1px solid #28676a;
   background: #103132;
@@ -423,9 +394,6 @@
   }
   .topic-board-unassigned-cards {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .topics-heading {
-    flex-wrap: wrap;
   }
   .topic-board-column {
     padding: 9px;

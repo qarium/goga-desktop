@@ -533,13 +533,41 @@ it("separates registry and file drafts by all six owner fields including revisio
   const refreshed = { ...a, revision: "revision-new" };
   view.rerender(panel(refreshed));
   expect((await ready()).value).toBe("shared-goga");
-  expect(
-    store.get(source(refreshed, { kind: "config" })).document,
-  ).toBeUndefined();
+  expect(api.readProjectDocument).toHaveBeenCalledWith(refreshed, { kind: "config" });
+  const fresh = store.get(source(refreshed, { kind: "config" }));
+  expect(fresh.text).toBe("owner: a\n");
+  expect(fresh.text).toBe(fresh.document?.text);
   expect(api.readProjectSettings).toHaveBeenLastCalledWith(refreshed);
   view.rerender(panel(a));
   expect((await ready()).value).toBe("old-revision-draft");
   expect(store.get(file).text).toBe("old: draft\n");
+});
+
+it("warms the exact working copy, ignoring a late Dockerfile path from its previous revision", async () => {
+  let finish!: (metadata: unknown) => void;
+  const refreshed = { ...a, revision: "revision-new" };
+  api.resolveProjectDockerfile = vi.fn()
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValue({ relativePath: "current/Dockerfile", configured: true });
+  api.listHistoryYears = vi.fn(async () => []);
+  const ui = render(panel(a));
+  await ready();
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledExactlyOnceWith(a);
+  ui.rerender(panel(refreshed));
+  await ready();
+  await act(async () => finish({ relativePath: "previous/Dockerfile", configured: true }));
+  expect(api.listHistoryYears.mock.calls).toEqual([[a], [refreshed]]);
+  expect(api.resolveProjectDockerfile.mock.calls).toEqual([[a], [refreshed]]);
+  expect(api.readProjectDocument.mock.calls).toEqual([
+    [a, { kind: "config" }],
+    [refreshed, { kind: "config" }],
+    [refreshed, { kind: "dockerfile", path: "current/Dockerfile" }],
+  ]);
+  expect(store.dockerfile(a)).toBeUndefined();
+  fireEvent.click(screen.getByRole("button", { name: "Образ" }));
+  await screen.findByText("current/Dockerfile");
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(2);
+  expect(api.readProjectDocument).toHaveBeenCalledTimes(3);
 });
 
 it.each(cases)(

@@ -1,3 +1,4 @@
+import { assistantDesktopInstructions } from "../src/host/assistant/system-prompt";
 import { expect, test, vi } from "vitest";
 import { startOpenCodeDockerChat } from "../src/host/assistant/opencode-docker-chat";
 
@@ -76,7 +77,7 @@ test('hydrates the exact native session before opening ACP and checkpoints that 
   }, signal);
   expect(launch.calls).toEqual(['configure', 'restore', 'gateway-relay', 'native-acp']);
   expect(launch.gateway.mock.calls.at(-1)?.[6]).toEqual({
-    guestConnectionInstructions:"Reply in the user's language unless they ask for another language.",
+    guestConnectionInstructions:assistantDesktopInstructions,
   });
   expect(launch.snapshot.restore).toHaveBeenCalledWith('ses_fixtureSession', persisted, expect.any(AbortSignal));
   expect(launch.connect).toHaveBeenCalledWith(undefined, expect.objectContaining({ resumeSessionId: 'ses_fixtureSession' }));

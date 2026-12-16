@@ -1,4 +1,5 @@
-import { usesClaudeEndpoint, usesOpenCodeEndpoint } from "../../shared/assistant";
+import { isSavedLinkedChatGPTAccount, usesClaudeEndpoint, usesLegacyScreenContext, usesNativeScreenContext, usesOpenCodeEndpoint } from "../../shared/assistant";
+import { assistantScreenContextSchema } from "../../shared/assistant-screen";
 import { openCodeDiagnosticsReceipt, openCodeDiagnosticsTool } from "./opencode-responses";
 import { randomUUID } from "node:crypto";
 import { isNativeInspectionTool, isAssistantSkillId, isAssistantWorkspaceToolName, NATIVE_ASSISTANT_FAILURE, NATIVE_ASSISTANT_INTERRUPTION } from "../../shared/assistant";
@@ -92,6 +93,7 @@ type NativeConsent = {
 };
 type Binding = {
   kind: Kind;
+  screenContext: boolean;
   logical: string;
   connection: string;
   principal?: string;
@@ -209,14 +211,7 @@ function sameConsent(
 }
 
 export function savedOpenCodeChatGPT(row: AssistantConnection | undefined): row is SavedChatGPT {
-  return (
-    row?.agent === "codex" &&
-    row.auth === "chatgpt" &&
-    row.chatGPTLinked === true &&
-    row.lifetime === undefined &&
-    typeof row.chatGPTAccountId === "string" &&
-    !!row.chatGPTAccountId
-  );
+  return isSavedLinkedChatGPTAccount(row);
 }
 export function openCodeChatGPTPrincipal(row: SavedChatGPT) {
   return JSON.stringify([
@@ -259,9 +254,9 @@ function replyPrompt({
   nativeContext,
   operationMode,
   autonomous,
-  diagnosticRef,
+  diagnosticRef, screenContext,
 }: AssistantPrompt, includeFileHint = false, nativeModes = false, stockExecution = false,
-  sending = false): AssistantPrompt {
+  sending = false, allowScreen = false): AssistantPrompt {
   const includeNativeSource = stockExecution && nativeSource !== undefined;
   const includeNativeContext = stockExecution && nativeContext !== undefined;
   return {
@@ -269,6 +264,7 @@ function replyPrompt({
     intent,
     attachments,
     ...(locale === undefined ? {} : { locale }),
+    ...(sending && allowScreen && screenContext !== undefined && {screenContext}),
     ...(includeNativeContext ? { nativeContext } : {}),
     ...(includeNativeSource ? { nativeSource } : {}),
     // Keep conflicting fields alongside a collection so the stock validator
@@ -280,11 +276,12 @@ function replyPrompt({
     ...(sending && diagnosticRef !== undefined && { diagnosticRef }),
   };
 }
-function withoutNativeContext(prompt: AssistantPrompt, allowDiagnostic = false): AssistantPrompt {
-  if (prompt.nativeSource === undefined && prompt.nativeContext === undefined &&
+function withoutNativeContext(prompt: AssistantPrompt, allowDiagnostic = false, allowScreen = false): AssistantPrompt {
+  if (prompt.screenContext === undefined && prompt.nativeSource === undefined && prompt.nativeContext === undefined &&
       (prompt.diagnosticRef === undefined || allowDiagnostic)) return prompt;
-  const { nativeSource: _, nativeContext: _context, diagnosticRef, ...rest } = prompt;
-  return allowDiagnostic && diagnosticRef !== undefined ? { ...rest, diagnosticRef } : rest;
+  const { nativeSource: _, nativeContext: _context, screenContext: _screen, diagnosticRef, ...rest } = prompt;
+  return { ...rest, ...(allowDiagnostic && diagnosticRef !== undefined && { diagnosticRef }),
+    ...(allowScreen && _screen !== undefined && { screenContext: assistantScreenContextSchema.parse(_screen) }) };
 }
 function nativeQuestionHistory(value: AssistantMessage["questionExchanges"]) {
   if (!Array.isArray(value) || value.length !== 1) return;
@@ -309,6 +306,7 @@ function replyMessage({
   text,
   attachments,
   sentContext,
+  screenContext,
   toolActivity,
   nativeInterruption,
   nativeFailure,
@@ -324,6 +322,7 @@ function replyMessage({
     ? nativeOpenCodeIssue(nativeIssue) : undefined;
   const outcome = role === "assistant" && !nativeFailure && openCodeOutcome && openCodeOutcomeSchema.safeParse(openCodeOutcome);
   const questions = binding.nativeModes && role === "assistant" ? nativeQuestionHistory(questionExchanges) : undefined;
+  const screen = role === "user" && screenContext !== undefined ? assistantScreenContextSchema.safeParse(screenContext) : undefined;
   const badges = role === "user" && binding.stockExecution && sentContext !== undefined
     ? openCodeNativeContextSchema.safeParse(sentContext) : undefined;
   const steered=role==="user" && followUps && openCodeFollowUpsSchema.safeParse(followUps);
@@ -335,6 +334,7 @@ function replyMessage({
     ...(outcome && outcome.success && {openCodeOutcome: outcome.data}),
     ...(attachments === undefined ? {} : { attachments }),
     ...(badges?.success && { sentContext: badges.data }),
+    ...(screen?.success && { screenContext: screen.data }),
     ...(tools.length > 0 && { toolActivity: tools }),
     ...(questions && { questionExchanges: questions }),
     ...(role === "assistant" && nativeInterruption && NATIVE_ASSISTANT_INTERRUPTION.includes(nativeInterruption) && { nativeInterruption }),
@@ -586,6 +586,7 @@ export function createAssistantReplyRouter(
         }
         if (!latest()) throw viewExpired();
         if (!validSnapshot(chat) || choices.get(logical) !== selected) throw changed();
+        const screenContext = kind === "opencode" ? usesNativeScreenContext(row) : usesLegacyScreenContext(row);
         const desktopDiagnostics = kind === "legacy" && row?.agent === "claude" && chat.desktopDiagnostics === true;
         const claudeLiveActions = kind === "legacy" && row?.agent === "claude" &&
           row.auth === "claude-account" && chat.claudeLiveActions === true;
@@ -606,6 +607,7 @@ export function createAssistantReplyRouter(
         ) {
           if (chat.generation < binding.generation) throw viewExpired();
           setGeneration(binding, chat.generation, true);
+          binding.screenContext = screenContext;
           binding.desktopDiagnostics = desktopDiagnostics;
           binding.claudeLiveActions = claudeLiveActions;
           binding.claudeLiveDiagnostics = claudeLiveDiagnostics;
@@ -614,6 +616,7 @@ export function createAssistantReplyRouter(
           rawOwners.set(chat.handle, ownership);
           binding = {
             kind,
+            screenContext,
             logical,
             connection,
             principal: selected,
@@ -648,8 +651,8 @@ export function createAssistantReplyRouter(
           b.raw,
           g,
           b.kind === "opencode"
-            ? replyPrompt(p, b.projectedEdits || b.stockExecution, b.nativeModes, b.stockExecution, true)
-            : withoutNativeContext(p, b.desktopDiagnostics),
+            ? replyPrompt(p, b.projectedEdits || b.stockExecution, b.nativeModes, b.stockExecution, true, b.screenContext)
+            : withoutNativeContext(p, b.desktopDiagnostics, b.screenContext),
           token,
         );
       }),
@@ -657,8 +660,8 @@ export function createAssistantReplyRouter(
       const host=engine(b);
       if (!host.steer) return "idle";
       return host.steer(b.raw,g,token,id,b.kind==="opencode"
-        ? replyPrompt(prompt,b.projectedEdits||b.stockExecution,b.nativeModes,b.stockExecution,true)
-        : withoutNativeContext(prompt,b.desktopDiagnostics));
+        ? replyPrompt(prompt,b.projectedEdits||b.stockExecution,b.nativeModes,b.stockExecution,true,b.screenContext)
+        : withoutNativeContext(prompt,b.desktopDiagnostics,b.screenContext));
     }),
     clear: (h, g) => chatOperation(h, g, (b) => engine(b).clear(b.raw, g), true),
     beginReset: (h, g, immediate) =>
@@ -860,6 +863,7 @@ export function createAssistantReplyRouter(
     signOutChatGPTAccount: legacy.signOutChatGPTAccount?.bind(legacy),
     listChatGPTModels: legacy.listChatGPTModels?.bind(legacy),
     listClaudeNativeModels: legacy.listClaudeNativeModels?.bind(legacy),
+    getClaudeCustomEffortCapabilities: legacy.getClaudeCustomEffortCapabilities?.bind(legacy),
     importPrivateClaude: legacy.importPrivateClaude?.bind(legacy),
   };
 }

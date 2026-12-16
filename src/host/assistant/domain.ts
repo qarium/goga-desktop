@@ -1,6 +1,10 @@
+import { discoverClaudeCustomEffort, abortedClaudeEffortProbe } from "./claude-custom-effort-capabilities";
+import { isAssistantClaudeEffort, isClaudeCustomEffortValue, claudeCustomEffortQuerySchema, claudeModelEfforts } from "../../shared/assistant-claude-effort";
+import { isClaudeCustomModelId, isStandardAssistantModelId } from "../../shared/assistant-model-id";
 import { desktopSkillSlashIds, listSkillSlashCommands } from "../../shared/assistant-skill-command";
 import {ambiguousChatSkill, skillExclusionsSchema, type AssistantSkillLibrary, type ExternalChatSkill} from "./skill-library";
 import { assistantTraceEnabled, traceAssistantEvent } from "./assistant-debug-trace";
+import { assistantScreenContextSchema } from "../../shared/assistant-screen";
 import { LiveFollowUps } from "./live-follow-ups";
 import { NativeBackgroundTasks, settleBackgroundRow, type NativeBackgroundTask } from "./native-background-tasks";
 import { usesClaudeEndpoint, usesOpenCodeEndpoint } from "../../shared/assistant";
@@ -11,6 +15,7 @@ import { parseAssistantProfilePatch } from "../../shared/assistant-profile-patch
 import { AsyncLocalStorage } from "node:async_hooks";
 import { overviewPathSchema } from "../../shared/project-overview";
 import {
+  assistantModelScreenFields,
   packAssistantConversationContext,
   assistantConversationOriginals,
   type AssistantConversationClarification,
@@ -45,7 +50,7 @@ import {
 import { workspaceReplaceTool } from "./workspace-write";
 import { assistantQuestionWaitMs, assistantToolCallLimit, nativeClaudeApprovalDetailBytes } from "./work-budget";
 import { processCatalogs, catalogSkillIds } from "../../shared/assistant-process-catalogs";
-import { bundledSkillReader, hasBundledSkills, readBundledSkill } from "./bundled-skill-reader";
+import { bundledSkillReader, bundledScreenSkillReader, hasBundledSkills, isPassiveClaudeSkillInvocation, readBundledSkill } from "./bundled-skill-reader";
 import {
   isAutomaticAssistantMutation,
   mayUseAssistantTool,
@@ -67,7 +72,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
   ASSISTANT_AGENTS,
-  ASSISTANT_CODEX_REASONING_EFFORTS,
+  isAssistantCodexReasoningEffort,
+  isCustomReasoningEffortValue,
   LEGACY_CLAUDE_ACCOUNT_ID,
   assistantCatalogDocumentKind,
   isAssistantCatalogDocumentName,
@@ -78,6 +84,8 @@ import {
   type AssistantChatGPTAccount,
   type AssistantChatGPTModel,
   type AssistantClaudeNativeModel,
+  type AssistantClaudeCustomEffortCapabilities,
+  type AssistantClaudeCustomEffortQuery,
   type AssistantDeferredInteraction,
   type AssistantInteractionDecision,
   type AssistantConnection,
@@ -149,6 +157,7 @@ const draftRef = z
   .strict();
 const pSchema = z
   .object({
+    screenContext: assistantScreenContextSchema.optional(),
     draftRef: draftRef.optional(),
     tools: z.boolean().optional(),
     toolPaths: z.array(overviewPathSchema).max(16).optional(),
@@ -168,7 +177,6 @@ const pSchema = z
       96000,
   );
 const id = z.string().uuid();
-const standardModelId = /^(?:[\w][a-zA-Z0-9_.:/-]{0,180})?$/;
 const maxConcurrentClaudeNativeModelLookups = 4;
 type CheckPrincipal = { auth: "chatgpt" | "claude-account"; id: string };
 const fields = z
@@ -182,7 +190,8 @@ const fields = z
     claudeCustomAuth: z.literal("bearer").optional(),
     claudeNativeAccountId: id.optional(),
     chatGPTAccountId: id.optional(),
-    reasoningEffort: z.enum(ASSISTANT_CODEX_REASONING_EFFORTS).optional(),
+    reasoningEffort: z.string().refine(value => value === "" || isCustomReasoningEffortValue(value)).optional(),
+    claudeEffort: z.string().refine(value => value === "" || isClaudeCustomEffortValue(value)).optional(),
     lifetime: z.literal("session").optional(),
     endpoint: z.string().max(512),
     agent: z.enum(ASSISTANT_AGENTS),
@@ -347,7 +356,7 @@ function withoutLegacyToolOptions(
 
 /** A saved composer cannot restore permissions or a questioning policy. */
 function composerPrompt(prompt: AssistantPrompt): AssistantPrompt {
-  const { operationMode: _mode, autonomous: _autonomous, diagnosticRef: _diagnostic, ...rest } =
+  const { operationMode: _mode, autonomous: _autonomous, diagnosticRef: _diagnostic, screenContext: _screen, ...rest } =
     withoutLegacyToolOptions(prompt);
   return rest;
 }
@@ -377,13 +386,21 @@ export function connectionFields(raw: AssistantConnectionInput) {
     (p.claudeNativeAccountId !== undefined && p.auth !== "claude-account") ||
     (p.auth === "claude-account"
       ? p.model !== "" && !isClaudeNativeModelId(p.model)
-      : !standardModelId.test(p.model)) ||
+      : p.auth === "claude-custom" ? !isClaudeCustomModelId(p.model) : !isStandardAssistantModelId(p.model)) ||
     Object.keys(p.env ?? p.envPatch ?? {}).length > 32 ||
     Object.keys(p.env ?? p.envPatch ?? {}).some(
       (k) => !isAssistantConnectionVariable(k),
     )
   )
     fail("invalid");
+  // An empty custom field means native default, not an empty value to send on the wire.
+  if (p.auth === "claude-custom" && p.claudeEffort === "") delete p.claudeEffort;
+  if (p.auth === "codex-custom" && p.reasoningEffort === "") delete p.reasoningEffort;
+  if (p.reasoningEffort !== undefined && p.auth !== "codex-custom" &&
+    !(p.auth === "chatgpt" && isAssistantCodexReasoningEffort(p.reasoningEffort))) return fail("invalid");
+  if (p.claudeEffort !== undefined && p.auth !== "claude-custom" && !(
+    p.auth === "claude-account" && !!p.model && isAssistantClaudeEffort(p.claudeEffort)
+  )) throw new PrivateFileError(t("assistantHost.claudeEffortNotSupported"));
   if (p.auth === "chatgpt") {
     if (
       p.agent !== "codex" ||
@@ -408,7 +425,7 @@ export function connectionFields(raw: AssistantConnectionInput) {
       return fail("invalid");
     return { ...p, name: p.name.trim() };
   }
-  if (!p.model || p.lifetime || p.chatGPTAccountId || p.reasoningEffort)
+  if (!p.model || p.lifetime || p.chatGPTAccountId)
     return fail("invalid");
   if (p.auth === "codex-custom" || p.auth === "claude-custom") {
     const isClaude = p.auth === "claude-custom";
@@ -501,6 +518,8 @@ function summary(p: Profile): AssistantConnection {
     ...(p.systemPrompt && { systemPrompt: p.systemPrompt }),
     endpoint: p.endpoint,
     envKeys: Object.keys(p.env).sort(),
+    ...(p.claudeEffort && { claudeEffort: p.claudeEffort }),
+    ...((p.auth === "codex-custom" || p.auth === "chatgpt") && p.reasoningEffort && { reasoningEffort: p.reasoningEffort }),
     secretEnvKeys: profileSecretEnvKeys(p),
     ...(p.auth ? { auth: p.auth } : {}),
     ...(p.auth === "claude-custom" && p.claudeCustomAuth === "bearer"
@@ -512,9 +531,6 @@ function summary(p: Profile): AssistantConnection {
     ...(p.auth === "chatgpt"
       ? {
           chatGPTLinked: !!p.chatGPTRegistration,
-          ...(p.reasoningEffort
-            ? { reasoningEffort: p.reasoningEffort }
-            : {}),
           ...(!p.lifetime && p.chatGPTRegistration
             ? { chatGPTAccountId: p.chatGPTRegistration }
             : {}),
@@ -637,6 +653,7 @@ export interface AgentTransport {
   listClaudeNativeModels?(
     accountId: string,
     signal: AbortSignal,
+    model?: string,
   ): Promise<AssistantClaudeNativeModel[]>;
   probe(
     p: AssistantRuntimeConnection,
@@ -713,6 +730,7 @@ type DeferredBoundary = {
   prompt: AssistantPrompt;
   model: string;
   reasoning: Profile["reasoningEffort"];
+  claudeEffort?: Profile["claudeEffort"];
   phase: "waiting" | "executing" | "ready" | "unknown";
   evidence?: string;
   fingerprint: string;
@@ -1143,9 +1161,10 @@ export class AssistantDomain implements AssistantAPI {
   private retiringClaudeNativeAccounts = new Set<string>();
   private claudeNativeAccountRevisions = new Map<string, number>();
   private modelLookups = new Map<AbortController, string>();
+  private readonly claudeCustomModelLookups = new Set<AbortController>();
   private readonly claudeNativeModelLookups = new Map<
     string,
-    { controller: AbortController; result: Promise<AssistantClaudeNativeModel[]> }
+    { account: string; controller: AbortController; result: Promise<AssistantClaudeNativeModel[]> }
   >();
   private accountSignIn?: AbortController;
   private accountSignOuts = new Set<string>();
@@ -1197,6 +1216,7 @@ export class AssistantDomain implements AssistantAPI {
     },
     private readonly requireOpenCodeForEndpoint = false,
     private readonly skillLibrary?: AssistantSkillLibrary,
+    private readonly customModelMetadataRequest?: typeof fetch,
   ) {}
   private async turnSecrets(p: Profile, binding: Bound, signal: AbortSignal, workdir?: AssistantWorkingDirectory) {
     const connection = connectionSecrets(p);
@@ -1538,9 +1558,13 @@ export class AssistantDomain implements AssistantAPI {
     if (claudeNativeAccount) {
       this.assertCurrentClaudeNativeAccount(claudeNativeAccount, claudeRevision);
       if (p.model) {
-        const models = await this.listClaudeNativeModels(claudeNativeAccount);
-        if (!models.some((entry) => entry.id === p.model))
-          throw new PrivateFileError(t("assistantHost.claudeNativeModelUnavailable"));
+        const models = await this.listClaudeNativeModels(claudeNativeAccount, p.claudeEffort ? p.model : undefined);
+        const selected = models.find(entry => entry.id === p.model);
+        if (!selected) throw new PrivateFileError(t("assistantHost.claudeNativeModelUnavailable"));
+        if (p.claudeEffort && selected.efforts === undefined)
+          throw new PrivateFileError(t("assistantHost.claudeNativeModelsUnavailable"));
+        if (p.claudeEffort && !claudeModelEfforts("claude-account", p.model, models).some(level => level === p.claudeEffort))
+          throw new PrivateFileError(t("assistantHost.claudeEffortNotSupported"));
       } else {
         // The native default is not a model selection. Keep existing Default
         // connections editable even if the account needs to sign in again.
@@ -1561,7 +1585,7 @@ export class AssistantDomain implements AssistantAPI {
         throw new PrivateFileError(t("assistantHost.chatGPTModelUnavailable"));
       if (
         p.reasoningEffort &&
-        !model.reasoningEfforts?.includes(p.reasoningEffort)
+        !model.reasoningEfforts?.some(level => level === p.reasoningEffort)
       )
         throw new PrivateFileError(
           t("assistantHost.chatGPTReasoningUnavailable"),
@@ -1652,7 +1676,7 @@ export class AssistantDomain implements AssistantAPI {
           this.revoke(prev.id);
         else if (
           next.model !== prev.model ||
-          next.reasoningEffort !== prev.reasoningEffort
+          next.reasoningEffort !== prev.reasoningEffort || next.claudeEffort !== prev.claudeEffort
         ) {
           // Changing the target cannot move a checkpoint, even if the user
           // later changes back while the older inference is still in flight.
@@ -1772,13 +1796,46 @@ export class AssistantDomain implements AssistantAPI {
     )
       return fail("changed");
   }
-  async listClaudeNativeModels(raw: string): Promise<AssistantClaudeNativeModel[]> {
+  async getClaudeCustomEffortCapabilities(raw: AssistantClaudeCustomEffortQuery): Promise<AssistantClaudeCustomEffortCapabilities> {
+    const parsed = claudeCustomEffortQuerySchema.safeParse(raw);
+    if (!parsed.success) return {status:"failed",reason:"invalid-request"};
+    if (this.closed) return {status:"failed",reason:"unavailable"};
+    if (this.claudeCustomModelLookups.size >= 4) return {status:"failed",reason:"busy"};
+    let endpoint: string;
+    try { endpoint = customClaudeEndpoint(parsed.data.endpoint); }
+    catch { return {status:"failed",reason:"invalid-request"}; }
+    const {connectionId, model, claudeCustomAuth} = parsed.data;
+    const controller = new AbortController();
+    this.claudeCustomModelLookups.add(controller);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]);
+    try {
+      let apiKey = parsed.data.apiKey;
+      if (connectionId && apiKey === undefined) {
+        const previous = await this.profile(connectionId);
+        // A saved key is scoped to the complete canonical path AND the auth
+        // scheme. Changing either in the draft makes this an unkeyed lookup.
+        if (previous.agent === "claude" && previous.auth === "claude-custom" &&
+          previous.claudeCustomAuth === claudeCustomAuth && sameConnectionEndpoint({endpoint,auth:"claude-custom"},previous))
+          apiKey = previous.env.ANTHROPIC_API_KEY;
+      }
+      signal.throwIfAborted();
+      return await discoverClaudeCustomEffort({endpoint,model,claudeCustomAuth,apiKey},signal,this.customModelMetadataRequest);
+    } catch {
+      return signal.aborted ? abortedClaudeEffortProbe(signal) : {status:"failed",reason:"unavailable"};
+    } finally {
+      this.claudeCustomModelLookups.delete(controller);
+    }
+  }
+  async listClaudeNativeModels(raw: string, model?: string): Promise<AssistantClaudeNativeModel[]> {
     const account = id.parse(raw);
+    if (model !== undefined && !isClaudeNativeModelId(model)) return fail("invalid");
+    // An effort catalogue belongs to one concrete model on one account.
+    const key = JSON.stringify([account, model]);
     const revision = this.claudeNativeAccountRevisions.get(account);
     this.assertCurrentClaudeNativeAccount(account, revision);
     const lookup = this.transport.listClaudeNativeModels;
     if (!lookup) return fail("unsupported");
-    const existing = this.claudeNativeModelLookups.get(account);
+    const existing = this.claudeNativeModelLookups.get(key);
     if (existing) {
       if (existing.controller.signal.aborted) return fail("changed");
       return existing.result;
@@ -1799,7 +1856,9 @@ export class AssistantDomain implements AssistantAPI {
         await this.requireRegisteredClaudeNativeAccount(account);
         assertCurrent();
         try {
-          const models = await lookup.call(this.transport, account, controller.signal);
+          const models = model === undefined
+            ? await lookup.call(this.transport, account, controller.signal)
+            : await lookup.call(this.transport, account, controller.signal, model);
           assertCurrent();
           return models.filter((model) => isClaudeNativeModelId(model.id));
         } catch (error) {
@@ -1808,9 +1867,9 @@ export class AssistantDomain implements AssistantAPI {
         }
       })
       .finally(() => {
-        this.claudeNativeModelLookups.delete(account);
+        this.claudeNativeModelLookups.delete(key);
       });
-    this.claudeNativeModelLookups.set(account, { controller, result });
+    this.claudeNativeModelLookups.set(key, { account, controller, result });
     return result;
   }
   async signOutChatGPTAccount(
@@ -1855,7 +1914,8 @@ export class AssistantDomain implements AssistantAPI {
     );
     try {
       this.revokeMatching((binding) => binding.claudeNativeAccountId === account);
-      this.claudeNativeModelLookups.get(account)?.controller.abort();
+      for (const lookup of this.claudeNativeModelLookups.values())
+        if (lookup.account === account) lookup.controller.abort();
       for (const [controller, principal] of this.checks)
         if (principal?.auth === "claude-account" && principal.id === account) controller.abort();
       await this.profiles((rows) => {
@@ -2014,7 +2074,7 @@ export class AssistantDomain implements AssistantAPI {
         controller.signal.aborted ||
         current.identity !== p.identity ||
         current.model !== p.model ||
-        current.reasoningEffort !== p.reasoningEffort
+        current.reasoningEffort !== p.reasoningEffort || current.claudeEffort !== p.claudeEffort
       )
         return fail("changed");
       return answer;
@@ -2726,7 +2786,7 @@ export class AssistantDomain implements AssistantAPI {
         this.current(s, g);
         const r = s.deferred;
         if (r?.id !== key || r.phase !== "ready" || r.focusedDiagnosticRef || r.model !== p.model ||
-          r.reasoning !== p.reasoningEffort || r.messageIndex !== s.messages.length - 1)
+          r.reasoning !== p.reasoningEffort || r.claudeEffort !== p.claudeEffort || r.messageIndex !== s.messages.length - 1)
           return fail("changed");
         return { value: r };
       });
@@ -3260,6 +3320,7 @@ export class AssistantDomain implements AssistantAPI {
               text: prompt.question,
               intent: prompt.intent,
               attachments: prompt.attachments,
+              ...(prompt.screenContext && {screenContext:prompt.screenContext}),
             },
             { role: "assistant", text: trackClaude ? "" : t("assistantHost.incompleteTurn") },
           );
@@ -3363,7 +3424,7 @@ export class AssistantDomain implements AssistantAPI {
             const key = prepared.kind === "question" ? prepared.question.id : randomUUID();
             s.deferred = {
               ...prepared, id: key, fingerprint, messageIndex: pending.index, prompt,
-              model: p.model, reasoning: p.reasoningEffort, phase: "waiting",
+              model: p.model, reasoning: p.reasoningEffort, ...(p.claudeEffort && { claudeEffort: p.claudeEffort }), phase: "waiting",
               ...(checked && resume && {
                 checkedFingerprints: [...(resume.checkedFingerprints ?? []), resume.fingerprint],
                 checkedResults: [...(resume.checkedResults ?? []), { version: checked.version, signature: checked.signature }],
@@ -3763,10 +3824,15 @@ export class AssistantDomain implements AssistantAPI {
       // as an extra field of the model payload or of the recovery checkpoint.
       const reader = !sessionPrincipal && !textOnly && !reviewPath && (workdir || originals.length)
         ? conversationReader(originals) : undefined;
-      const canReadBundledSkills = p.agent === "claude" && hasBundledSkills &&
-        b.scope !== null && !!workdir && !textOnly && !reviewPath;
+      // A general chat (or an unresolved working directory) never gains the
+      // workspace catalogue merely because this installed reference is available.
+      const fullSkillReader = b.scope !== null && !!workdir;
+      const skillReader = p.agent === "claude" && hasBundledSkills && !textOnly && !reviewPath
+        ? fullSkillReader ? bundledSkillReader
+          : p.auth === "claude-account" || p.auth === "claude-custom" ? bundledScreenSkillReader : undefined
+        : undefined;
       const tools: ToolInvocation | undefined =
-        !stockWorkspace && (reader || interaction || workspaceTools || deferredQuestion || web || canClaudeBash || canReadBundledSkills)
+        !stockWorkspace && (reader || interaction || workspaceTools || deferredQuestion || web || canClaudeBash || skillReader)
           ? {
               ...(durable && { deferredInteractions: true }),
               ...(canClaudeBash && { claudeWorkspaceBash: true as const }),
@@ -3795,7 +3861,7 @@ export class AssistantDomain implements AssistantAPI {
                 }] : []),
                 ...(web ? exaTools : []),
                 ...(reader ? [reader.tool] : []),
-                ...(canReadBundledSkills ? [bundledSkillReader] : []),
+                ...(skillReader ? [skillReader] : []),
                 ...(deferredAction && (!reviewPath || canCheckPipeline)
                   ? [checkedPath ? pipelineRepairTool(checkedPath, byModelBash)
                     : localRecheck ? localRepairTool(localRecheck.path) : actionToolForWorkspace(canCheckPipeline)] : []),
@@ -3928,8 +3994,8 @@ export class AssistantDomain implements AssistantAPI {
                 }
                 if (asking || pipelineInfo || shellExec) return prepareInteraction();
                 if (deferredChat || registration || transportEnded || manualAction?.adopted) return fail("busy");
-                if (name === bundledSkillReader.name && canReadBundledSkills) {
-                  const skill = readBundledSkill(args);
+                if (skillReader && name === skillReader.name) {
+                  const skill = readBundledSkill(args, !fullSkillReader);
                   await verify();
                   if (transportEnded || modelSignal.aborted || requestSignal?.aborted)
                     return fail("changed");
@@ -4134,8 +4200,8 @@ export class AssistantDomain implements AssistantAPI {
           const error = next.diagnosticRef ? await resolveError(next.diagnosticRef) : undefined;
           if (error) next.attachments = [...next.attachments,errorAttachment(error.text)];
           // Carry context as evidence, never as fresh tool/mode authority.
-          const text = next.attachments.length
-            ? JSON.stringify({question:next.question, intent:next.intent, attachments:next.attachments})
+          const text = next.attachments.length || next.screenContext
+            ? JSON.stringify({question:next.question, intent:next.intent, attachments:next.attachments,...assistantModelScreenFields(next)})
             : next.question;
           await this.chat(b,s=>{
             if (s.pending?.id !== turnId || this.flights.get(h)?.controller !== controller) return fail("changed");
@@ -4153,6 +4219,7 @@ export class AssistantDomain implements AssistantAPI {
             const user = s.messages[s.pending.index-1];
             if (user?.role !== "user") return fail("changed");
             (user.followUps ??= []).push({id:messageId,text:next.question,
+              ...(next.screenContext && {screenContext:next.screenContext}),
               ...(next.attachments.length && {attachments:next.attachments})});
             return {value:undefined,change:true};
           });
@@ -4208,6 +4275,11 @@ export class AssistantDomain implements AssistantAPI {
             await assertCurrent();
             if (signal.aborted || transportEnded) return false;
             if (isRead) {
+              if (label === "skill") {
+                // Only the already-validated native Skill input (not its activity title)
+                // can address this plugin. Any legacy/unrecognized call keeps its vote.
+                try { if (isPassiveClaudeSkillInvocation(JSON.parse(detail))) return true; } catch { /* ordinary review */ }
+              }
               // Parallel read/search operations each own their own exact vote;
               // a pending Read is not a reason to reject the next one silently.
               if (liveAuto?.enabled ?? prompt.operationMode === "auto") {
@@ -4720,6 +4792,7 @@ export class AssistantDomain implements AssistantAPI {
     for (const { controller } of this.flights.values()) controller.abort();
     for (const c of this.checks.keys()) c.abort();
     for (const c of this.modelLookups.keys()) c.abort();
+    for (const controller of this.claudeCustomModelLookups) controller.abort();
     for (const { controller } of this.claudeNativeModelLookups.values()) controller.abort();
     this.memory.clear();
     this.volatileIds.clear();

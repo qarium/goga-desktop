@@ -89,7 +89,7 @@ it("allows Claude installation only from the main shell and never accepts a rend
   await expect(install(event)).resolves.toBe("installed");
   await expect(cancel(event)).resolves.toBeUndefined();
 });
-it("loads native Claude model options only for a single account ID from the trusted shell", async () => {
+it("loads native Claude model options only for a valid account and optional model from the trusted shell", async () => {
   const handlers = new Map<string, Function>();
   const accountId = "a1b2c3d4-1111-4111-8111-123456789abc";
   const choices = [{ id: "fixture-model", name: "Fixture model" }];
@@ -104,11 +104,41 @@ it("loads native Claude model options only for a single account ID from the trus
   expect(() => list({ ...shell, senderFrame: { ...shell.senderFrame, parent: {} } }, accountId)).toThrow();
   expect(() => list(shell)).toThrow();
   expect(() => list(shell, { accountId, path: "/tmp/other" })).toThrow();
-  expect(() => list(shell, accountId, "fixture-model")).toThrow();
+  expect(() => list(shell, accountId, {path:"/tmp/other"})).toThrow();
+  expect(() => list(shell, accountId, "default")).toThrow();
+  expect(() => list(shell, accountId, "fixture-model", "extra")).toThrow();
   expect(() => list(shell, "../../elsewhere")).toThrow();
   expect(listClaudeNativeModels).not.toHaveBeenCalled();
   await expect(list(shell, accountId)).resolves.toEqual(choices);
   expect(listClaudeNativeModels).toHaveBeenCalledExactlyOnceWith(accountId);
+  await expect(list(shell, accountId, "fixture-model")).resolves.toEqual(choices);
+  expect(listClaudeNativeModels).toHaveBeenLastCalledWith(accountId, "fixture-model");
+});
+it("only discovers effort for a narrow, trusted custom-model request", async () => {
+  const handlers = new Map<string, Function>();
+  const getClaudeCustomEffortCapabilities = vi.fn(async () => ({status:"known", levels:["low"]}));
+  registerIPC({handle:(key:string, fn:Function) => handlers.set(key, fn)} as any, {
+    service:{}, settings:{}, window:{webContents:{id:1}}, shellURL:"file:///app/index.html",
+    assistant:{getClaudeCustomEffortCapabilities},
+  } as any);
+  const shell = {sender:{id:1}, senderFrame:{url:"file:///app/index.html", parent:null}};
+  const check = handlers.get("goga:assistant-custom-claude-effort")!;
+  const query = {endpoint:"https://custom.example.org/v1", model:"team/example[1m]", claudeCustomAuth:"bearer"};
+  expect(() => check({...shell, sender:{id:2}}, query)).toThrow();
+  expect(() => check({...shell, senderFrame:{...shell.senderFrame,parent:{}}}, query)).toThrow();
+  expect(() => check(shell, {...query, headers:{}})).toThrow();
+  expect(() => check(shell, {...query, connectionId:"not-a-uuid"})).toThrow();
+  expect(() => check(shell, {...query, model:"bad[2m]"})).toThrow();
+  expect(() => check(shell, {...query, apiKey:"malformed key"})).toThrow();
+  expect(() => check(shell, query, "extra")).toThrow();
+  expect(getClaudeCustomEffortCapabilities).not.toHaveBeenCalled();
+  await expect(check(shell, query)).resolves.toEqual({status:"known", levels:["low"]});
+  expect(getClaudeCustomEffortCapabilities).toHaveBeenCalledExactlyOnceWith(query);
+  const absentHandlers = new Map<string, Function>();
+  registerIPC({handle:(key:string, fn:Function) => absentHandlers.set(key, fn)} as any, {
+    service:{}, settings:{}, window:{webContents:{id:1}}, shellURL:"file:///app/index.html", assistant:{},
+  } as any);
+  expect(await absentHandlers.get("goga:assistant-custom-claude-effort")!(shell, query)).toEqual({status:"failed",reason:"unavailable"});
 });
 it("accepts only shell main-frame calls; native chooser is the only add-project path", async () => {
   const handlers = new Map<string, Function>();

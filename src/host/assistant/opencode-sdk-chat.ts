@@ -1,3 +1,4 @@
+import { isAssistantScreenSkillId } from "../../shared/assistant-screen-skill-ids";
 import { resolveSkillSlash } from "../../shared/assistant-skill-command";
 import { t } from "../../shared/i18n";
 import { assistantGitEvidenceAvoids } from "./git-context-evidence";
@@ -9,6 +10,7 @@ import { isNativeInspectionTool, isAssistantSkillId, type NativeAssistantIssue }
 import { readOptionalSourceFile, type SourceRootIdentity } from "../project-documents";
 import { hasAssistantSecret, maskAssistantSecrets } from "./env-secret-values";
 import { openCodeChatGPTModelGateway, openCodeEndpointGateway } from "./model-gateway";
+import { assistantDesktopInstructions } from "./system-prompt";
 import { assistantReplyLanguageRule, withConnectionInstructions } from "./connection-instructions";
 import { OpenCodeTurnError } from "./opencode-issue";
 import type { OpenCodePage } from "./opencode-page-egress";
@@ -235,17 +237,20 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
     // A missing or mismatched launch policy must never turn Plan into an
     // unrestricted shell. Only this Main-owned lease can attest the policy.
     if ((lease.planShell === true) !== planShell) throw workspaceIssue();
-    const skills = direct ? lease.skills : undefined;
+    // Only the launcher's authenticated package bytes qualify. A UI-looking
+    // name in a project, user folder or start request is never a screen guide.
+    const skills = !direct ? undefined : input.applicationDiagnostics
+      ? lease.skills?.filter(entry => isAssistantScreenSkillId(entry.id)) : lease.skills;
     const external = new Map((direct && !input.applicationDiagnostics ? input.externalSkills : [])?.map(s=>[s.name,s]));
     if (external.size !== (direct && !input.applicationDiagnostics ? input.externalSkills?.length ?? 0 : 0) ||
-        [...external.keys()].some(id=>!isAssistantSkillId(id) || skills?.some(s=>s.id===id))) throw workspaceIssue();
+        [...external.keys()].some(id=>!isAssistantSkillId(id) || isAssistantScreenSkillId(id) || skills?.some(s=>s.id===id))) throw workspaceIssue();
     // References are stable across pulls; unlike bundled contents, previous approved
     // reads may legitimately differ from the next without invalidating chat history.
     const skillVersions = (skills || external.size) ? new Map([
       ...(skills ?? []).map(entry => [entry.id,entry.sha256] as const),
       ...[...external.keys()].map(id => [id,"live:"+id] as const),
     ]) : undefined;
-    const slash = (text:string) => !direct || input.applicationDiagnostics ? undefined :
+    const slash = (text:string) => !direct ? undefined :
       resolveSkillSlash(text,(skills??[]).map(s=>s.id),[...external.values()]);
     const workspaceActivitySecrets = [input.token, ...(input.projectShell?.secrets ?? [])].filter(Boolean);
     const previewSecrets = workspaceActivitySecrets.flatMap(secret => [secret, JSON.stringify(secret).slice(1, -1)]);
@@ -367,9 +372,11 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
       child.once("close",(code,by) => resolve(code === 0 && by === null));
       child.once("error",() => resolve(false));
     });
-    // Direct policy already owns the language rule. Projected SDK shares
-    // the same default without replacing any of its stock instructions.
-    const connectionInstructions = withConnectionInstructions(direct ? "" : assistantReplyLanguageRule, input.systemPrompt);
+    // The sealed SDK appends this host-owned block to its system channel,
+    // not the user message. Preserve each harness's own tool/mode policy.
+    const codex = !input.provider || input.provider.kind === "codex";
+    const baseInstructions = codex ? assistantDesktopInstructions : direct ? "" : assistantReplyLanguageRule;
+    const connectionInstructions = withConnectionInstructions(baseInstructions, input.systemPrompt);
     const session = await connectOpenCodeSdkWorker(child,{
       type:"start",model:input.model,...(chatCompletions && {modelProtocol:"chat-completions" as const}),shell:direct ? input.plan !== true || planShell : !!shell,exa:!!exa,web:!!web,
       ...(direct && {direct:true as const}),
@@ -381,7 +388,9 @@ async function startSdkWorker(input: Options, parent: AbortSignal, direct?: Dire
       }}),
       ...(direct && input.auto === true && {auto:true as const}),
       ...(input.applicationDiagnostics && {applicationDiagnostics:true as const}),
-      ...(!input.applicationDiagnostics && skills && {skills:skills.map(({relatedSources: _relatedSources,...entry}) => entry)}),
+      ...(skills && {skills:skills.map(({relatedSources: _relatedSources,...entry}) => ({
+        ...entry, ...(isAssistantScreenSkillId(entry.id) && {screenHelp:true as const}),
+      }))}),
       ...(external.size > 0 && {externalSkills:[...external.values()].map(s=>({id:s.name,
         description:JSON.stringify({folder:s.folderName,skill:s.skillName})}))}),
       ...(connectionInstructions && {connectionInstructions}),

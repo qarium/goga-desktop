@@ -1,4 +1,7 @@
 {
+  "discardUnsavedTitle": "Сбросить несохранённые изменения?",
+  "discardUnsavedHint": "Будут сброшены только несохранённые правки в перечисленных файлах. Файлы на диске не изменятся.",
+  "discardUnsavedConfirm": "Сбросить изменения",
   "fileSaving": "Сохранение файлов",
   "autosaveWhenLeaving": "Автосохранение при переходе",
   "saveEditsWithoutAskingWhenLeavingOverviewOrProject": "Сохранять правки без напоминания при выходе из вкладок «Проект» или «Настройки проекта», смене проекта или топика и перед запуском.",
@@ -24,6 +27,10 @@
   "createDraft": "Создать черновик",
   "cancel": "Отмена",
   "personalProfiles": "ЛИЧНЫЕ ПРОФИЛИ",
+  "deletePersonalProfile": "Удалить профиль «{name}»",
+  "deletePersonalProfileDraft": "Удалить черновик «{name}»",
+  "saveBeforeClosing": "Сохранить изменения перед закрытием?",
+  "discardOnCloseHint": "Если отменить изменения, несохранённые правки будут потеряны. Файл на диске не изменится.",
   "projectProfilesCannotBeEditedHere": "Проектные профили здесь не редактируются.",
   "contentsOfTheSelectedPersonalProfileSwitchingProfilesPreserves": "Содержимое выбранного личного профиля. Черновики других профилей сохраняются при переключении.",
   "selectAProfile": "Выберите профиль.",

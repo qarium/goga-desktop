@@ -10,6 +10,7 @@ import {
   Minimize2,
   FileCode2,
   LockKeyhole,
+  Undo2,
 } from "lucide-react";
 import { t } from "../../shared/i18n";
 import { HintButton } from "../ActionHint";
@@ -29,7 +30,6 @@ import type { EditorView } from "@codemirror/view";
 import type { SettingsDocuments } from "../settings-documents";
 import {
   ProcessDocumentActions,
-  ProcessDocumentReload,
   ProcessDocumentSave,
 } from "./ProcessesWorkspaceActions";
 import type { BoundDocument } from "./ProcessesWorkspaceSource";
@@ -39,6 +39,8 @@ export function ProcessesYaml({
   edit,
   toolbarSlot,
   saveDisabled,
+  onDiscard,
+  canDiscard,
   copyPipeline,
   session,
   focus,
@@ -51,6 +53,8 @@ export function ProcessesYaml({
   edit: (k: DocumentKind, value: string) => void;
   toolbarSlot: HTMLElement | null;
   saveDisabled: boolean;
+  onDiscard: (k: DocumentKind) => void;
+  canDiscard: (k: DocumentKind) => boolean;
   copyPipeline?: ReactNode;
   session: ProcessesSession;
   focus?: { kind: DocumentKind; seq: number };
@@ -144,7 +148,7 @@ export function ProcessesYaml({
       {toolbarSlot && createPortal(
         <HintButton
           ref={expandAll}
-          className="pw-toolbar-icon"
+          className="wv-toolbar-icon"
           type="button"
           disabled={!open.length}
           aria-label={allLabel}
@@ -194,50 +198,68 @@ export function ProcessesYaml({
                   <code title={displayPath(file)}>{displayPath(file)}</code>
                 </div>
                 <span className="pw-source-tools">
-                  <ProcessDocumentSave
-                    doc={d}
-                    store={store}
-                    grouped={groupedKinds.includes(kind)}
-                    disabled={saveDisabled}
-                  />
-                  <ProcessDocumentReload doc={d} grouped={groupedKinds.includes(kind)} />
-                  {kind === "pipeline" && copyPipeline}
                   <ProcessDocumentActions
                     doc={d}
                     store={store}
                     grouped={groupedKinds.includes(kind)}
                     editor={() => editors.current[kind] ?? null}
                     onChanged={(name) => onChanged(kind, name)}
-                  />
-                  <HintButton
-                    type="button"
-                    className="document-heading-icon"
-                    aria-label={paneLabel}
-                    hint={
-                      single === kind
-                        ? t("general.collapseDocumentEsc")
-                        : t("general.expandToWorkspace")
+                    save={
+                      <ProcessDocumentSave
+                        doc={d}
+                        store={store}
+                        grouped={groupedKinds.includes(kind)}
+                        disabled={saveDisabled}
+                      />
                     }
-                    aria-expanded={single === kind}
-                    ref={(button) => {
-                      expandPane.current[kind] = button;
-                    }}
-                    onClick={() => setSolo(single === kind ? null : key)}
-                  >
-                    {single === kind ? (
-                      <Minimize2 size={16} aria-hidden />
-                    ) : (
-                      <Maximize2 size={16} aria-hidden />
-                    )}
-                  </HintButton>
-                  <CloseDocumentButton
-                    path={displayPath(file)}
-                    onClose={() => {
-                      pendingFocus.current = null;
-                      setAllExpanded(false);
-                      setSolo(null);
-                      onClose(kind);
-                    }}
+                    reset={
+                      <HintButton
+                        type="button"
+                        className="document-heading-icon"
+                        aria-label={t("processesWorkspace.discardFile", { path: displayPath(file) })}
+                        hint={groupedKinds.includes(kind) ? t("processesWorkspace.discardLinked")
+                          : t("processesWorkspace.discardFile", { path: displayPath(file) })}
+                        disabled={!canDiscard(kind)}
+                        onClick={() => onDiscard(kind)}
+                      >
+                        <Undo2 size={16} aria-hidden />
+                      </HintButton>
+                    }
+                    copy={kind === "pipeline" && copyPipeline}
+                    expand={
+                      <HintButton
+                        type="button"
+                        className="document-heading-icon"
+                        aria-label={paneLabel}
+                        hint={
+                          single === kind
+                            ? t("general.collapseDocumentEsc")
+                            : t("general.expandToWorkspace")
+                        }
+                        aria-expanded={single === kind}
+                        ref={(button) => {
+                          expandPane.current[kind] = button;
+                        }}
+                        onClick={() => setSolo(single === kind ? null : key)}
+                      >
+                        {single === kind ? (
+                          <Minimize2 size={16} aria-hidden />
+                        ) : (
+                          <Maximize2 size={16} aria-hidden />
+                        )}
+                      </HintButton>
+                    }
+                    close={
+                      <CloseDocumentButton
+                        path={displayPath(file)}
+                        onClose={() => {
+                          pendingFocus.current = null;
+                          setAllExpanded(false);
+                          setSolo(null);
+                          onClose(kind);
+                        }}
+                      />
+                    }
                   />
                 </span>
               </header>

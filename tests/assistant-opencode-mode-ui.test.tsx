@@ -3,12 +3,18 @@ import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { AssistantHeader, AssistantIcon, AssistantProvider } from "../src/renderer/assistant/AssistantContext";
+import registry from "../resources/assistant/skills/registry.json";
+import { captureMarkdown } from "../src/renderer/assistant/document-context";
 import { AssistantContextBadge } from "../src/renderer/assistant/AssistantContextBadge";
 import { ProcessesHelp } from "../src/renderer/assistant/ProcessesHelp";
 import { FailureHelp } from "../src/renderer/assistant/FailureHelp";
 import { terminalAssistantSource } from "../src/renderer/assistant/terminal-source";
+import { TopicsWorkspace } from "../src/renderer/TopicsWorkspace";
+import { createTopicsStore } from "../src/renderer/topics-model";
+import { RetainedViews } from "../src/renderer/RetainedViews";
+import { topicsBoardV4 } from "./fixtures/topics-board-v4";
 import { setLocale, t } from "../src/shared/i18n";
-import type { AssistantAPI, AssistantChat, AssistantPermission, AssistantPrompt } from "../src/shared/assistant";
+import type { AssistantAPI, AssistantChat, AssistantConnection, AssistantPermission, AssistantPrompt } from "../src/shared/assistant";
 
 // jsdom does not provide the native dialog top-layer methods.
 if (!HTMLDialogElement.prototype.showModal) Object.assign(HTMLDialogElement.prototype, {
@@ -31,7 +37,8 @@ const wholeBuffer = {
 } as const;
 function show(native: boolean, messages: AssistantChat["messages"] = [], retry?: AssistantChat["retry"], stock = false, diagnostics = false, app = false,
   verify = vi.fn(async (_value?:unknown) => true), hasRef = true, extra?: Partial<AssistantChat>,
-  validateGit = vi.fn(async ():Promise<void>=>{})) {
+  validateGit = vi.fn(async ():Promise<void>=>{}),
+  variant?: { route?: string; connection: {agent: "claude" | "codex" | "qwen"; auth?: AssistantConnection["auth"]; chatGPTLinked?:boolean; chatGPTAccountId?:string} }) {
   const chat: AssistantChat = {
     handle: "chat", generation: 0, messages,
     ...(native && { backend: "opencode-native-exa" }),
@@ -41,7 +48,7 @@ function show(native: boolean, messages: AssistantChat["messages"] = [], retry?:
     ...extra,
   };
   const api = {
-    listConnections: vi.fn(async () => [extra?.desktopDiagnostics
+    listConnections: vi.fn(async () => [variant ? {id:"connected", name:"Test connection", endpoint:"", model:"fixture", envKeys:[], ...variant.connection} : extra?.desktopDiagnostics
       ? {id:"connected", name:"Claude Code fixture", agent:"claude", auth:"claude-custom",
         endpoint:"https://models.example.org/anthropic/v1", model:"fixture", envKeys:[]}
       : { id: "connected", name: "Saved account",
@@ -67,9 +74,12 @@ function show(native: boolean, messages: AssistantChat["messages"] = [], retry?:
   let runningOutput = "working…\nAPI key: fixture-only";
   function Scenario() {
     const [section, setSection] = React.useState("pipelines");
-    return <AssistantProvider owner={app ? null : scope} label="Fixture" screen="overview" section={section} settings={() => {}}
+    return <AssistantProvider owner={app ? null : scope} label="Fixture" screen={variant?.route ?? "overview"} section={section} settings={() => {}}
         navigate={(_scope, admit) => admit()}>
       <AssistantHeader />
+      {variant && <AssistantIcon owner={scope} intent="project.document" label="Attach project file"
+        prepare={() => ({kind:"file",title:".gitignore",text:"fixture file",
+          nativeSource:{kind:"workspace-file",path:".gitignore"}})} />}
       <ProcessesHelp owner={scope} />
       <FailureHelp owner={app ? null : scope} action="Operation" error={attached}
         {...(hasRef ? { diagnosticRef } : { diagnosticOperation: "file.read" })} />
@@ -370,7 +380,9 @@ test("Claude uses the same visible badges for pipeline sources without changing 
   fireEvent.click(screen.getByRole("button", { name: "Open pipeline editor" }));
   const file = await screen.findByRole("group", { name: "File" });
   fireEvent.click(within(file).getByRole("button", { name: "Preview .goga/pipelines/verify.yml" }));
-  expect(within(file).getByRole("region").textContent).toContain(attached);
+  const region=within(file).getByRole("region");
+  expect(previewJSON(region)).toMatchObject({kind:"pipeline",path:pipelineItem.path,capture:"editor-snapshot",suggestedSkills:suggestedFor("pipeline-file")});
+  expect(region.textContent).not.toContain(attached);
   expect(api.send).not.toHaveBeenCalled();
   const input = screen.getByRole("textbox", { name: t("assistant.question") });
   fireEvent.change(input, { target: { value: "Explain this file" } });
@@ -551,7 +563,7 @@ test("only host-marked native chats show read/write and mode limitations; no att
   fireEvent.click(screen.getByRole("button", { name: "Include selection" }));
   const input = await screen.findByRole("textbox", { name: t("assistant.question") });
   await waitFor(() => expect(api.open).toHaveBeenCalled());
-  await screen.findByText(/only sends your message/i);
+  await screen.findByRole("group", {name: "Current screen: Project"});
   expect(screen.queryByRole("button", { name: t("assistant.modeReview") })).toBeNull();
   expect(screen.queryByText("Synthetic excerpt")).toBeNull();
   fireEvent.change(input, { target: { value: "public question" } });
@@ -592,16 +604,25 @@ test("freezes the queued message independently of the next draft’s badges", as
   }));
   await waitFor(() => expect(api.send).toHaveBeenCalledTimes(2));
   expect(api.send.mock.calls[0][2]).toEqual({
-    question: "First question", intent: "screen.help", locale: "en", attachments: [],
+    question: "First question", intent: "screen.help", locale: "en", attachments: [], screenContext: {screen:"overview"},
     nativeContext: [catalogItem],
   });
   expect(api.send.mock.calls[1][2]).toEqual({
-    question: "Queued editor question", intent: "screen.help", locale: "en", attachments: [],
+    question: "Queued editor question", intent: "screen.help", locale: "en", attachments: [], screenContext: {screen:"overview"},
     nativeContext: [pipelineItem, explicitFragment],
   });
   expect(JSON.stringify(api.saveComposer.mock.calls)).not.toContain("nativeContext");
   expect(JSON.stringify(api.saveComposer.mock.calls)).not.toContain(explicitFragment.text);
 });
+
+// Read only the user-visible preview; no test adapter may supply the metadata.
+function previewJSON(region: HTMLElement) {
+  const pre=region.querySelector("pre");
+  expect(pre).not.toBeNull();
+  return JSON.parse(pre!.textContent!);
+}
+const suggestedFor=(kind:string)=>registry.skills.filter(row=>row.relatedSources?.includes(kind))
+  .map(({id,when})=>({id,when}));
 
 test("shows what pipeline context will be sent and can send the same question without it", async () => {
   const api = show(true, [], undefined, true);
@@ -611,9 +632,10 @@ test("shows what pipeline context will be sent and can send the same question wi
   const preview = within(badge).getByRole("button", { name: "Preview " + name });
   expect(within(preview).getByText("verify.yml", { exact: true })).toBeDefined();
   fireEvent.click(preview);
-  const details = within(await screen.findByRole("region", { name: "Preview " + name }));
-  expect(details.getByText(name)).toBeDefined();
-  expect(details.getByText("Only the file path is included, not its contents.")).toBeDefined();
+  const details = await screen.findByRole("region", { name: "Preview " + name });
+  const descriptor=previewJSON(details);
+  expect(descriptor).toMatchObject({kind:"pipeline-file",path:name,capture:"path-only",suggestedSkills:suggestedFor("pipeline-file")});
+  expect(descriptor.suggestedSkills.map((skill:{id:string})=>skill.id)).toEqual(["goga-pipeline-yaml"]);
   fireEvent.keyDown(preview, { key: "Escape" });
   expect(screen.queryByRole("region", { name: "Preview " + name })).toBeNull();
   expect(document.activeElement).toBe(preview);
@@ -627,7 +649,7 @@ test("shows what pipeline context will be sent and can send the same question wi
   fireEvent.keyDown(input, { key: "Enter" });
   await waitFor(() => expect(api.send).toHaveBeenCalledOnce());
   expect(api.send.mock.calls[0][2]).toEqual({
-    question: "Do not send a locator", intent: "screen.help", locale: "en", attachments: [],
+    question: "Do not send a locator", intent: "screen.help", locale: "en", attachments: [], screenContext: {screen:"overview"},
   });
 });
 
@@ -639,9 +661,9 @@ test("shows a short catalog badge without opening or sending the attached direct
   const preview = within(badge).getByRole("button", { name: "Preview " + name });
   expect(within(preview).getByText(name, { exact: true })).toBeDefined();
   fireEvent.click(preview);
-  const details = within(await screen.findByRole("region", { name: "Preview " + name }));
-  expect(details.getByText(".goga/pipelines/")).toBeDefined();
-  expect(details.getByText("Only the folder path is included, not its files.")).toBeDefined();
+  const details=await screen.findByRole("region", {name:"Preview "+name});
+  expect(previewJSON(details)).toMatchObject({kind:"pipeline-catalog",path:".goga/pipelines/",capture:"path-only",
+    suggestedSkills:suggestedFor("pipeline-catalog")});
   expect(within(badge).getByRole("button", { name: t("assistant.remove", { name }) })).toBeDefined();
   expect(api.send).not.toHaveBeenCalled();
 });
@@ -678,7 +700,7 @@ test("keeps independent badges across sections, previews the explicit fragment, 
   fireEvent.keyDown(input, { key: "Enter" });
   await waitFor(() => expect(api.send).toHaveBeenCalledOnce());
   expect(api.send.mock.calls[0][2]).toEqual({
-    question, intent: "screen.help", locale: "en", attachments: [],
+    question, intent: "screen.help", locale: "en", attachments: [], screenContext: {screen:"overview"},
     nativeContext: [catalogItem, explicitFragment, workspaceItem],
   });
   expect(JSON.stringify(api.saveComposer.mock.calls)).not.toContain(wholeBuffer.text);
@@ -749,7 +771,7 @@ test.each([
   expect(archived.compareDocumentPosition(screen.getByText(question, { exact: true })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(api.send).toHaveBeenCalledTimes(1);
   expect(api.send.mock.calls[0][2]).toEqual({
-    question, intent: "screen.help", locale: "en", attachments: [], nativeContext: context,
+    question, intent: "screen.help", locale: "en", attachments: [], screenContext: {screen:"overview"}, nativeContext: context,
   });
   for (const text of [title, t(`assistantPlaces.${copy}Help`), t(`assistantPlaces.${copy}Example`)]) {
     expect(within(archived).getByText(text)).toBeDefined();
@@ -827,7 +849,7 @@ test("keeps the native prompt editable when startup failed before the host saved
   api.send.mockRejectedValueOnce(new Error("Isolated OpenCode worker unavailable"));
   fireEvent.click(screen.getByRole("button", { name: "Include selection" }));
   const input = await screen.findByRole("textbox", { name: t("assistant.question") });
-  await screen.findByText(/only sends your message/i);
+  await screen.findByRole("group", {name: "Current screen: Project"});
   fireEvent.change(input, { target: { value: "Keep this exact prompt" } });
   fireEvent.keyDown(input, { key: "Enter" });
   await screen.findByText(/Isolated OpenCode worker unavailable/);
@@ -883,7 +905,7 @@ test("places a fresh durable pre-send failure above the composer without restori
   });
   fireEvent.click(screen.getByRole("button", { name: "Include selection" }));
   const input = await screen.findByRole("textbox", { name: t("assistant.question") });
-  await screen.findByText(/only sends your message/i);
+  await screen.findByRole("group", {name: "Current screen: Project"});
   fireEvent.change(input, { target: { value: userQuestion.text } });
   fireEvent.keyDown(input, { key: "Enter" });
   const alert = await screen.findByRole("alert");
@@ -919,7 +941,7 @@ test("removes a duplicate transport error when the interrupted request was saved
   const api = show(true);
   fireEvent.click(screen.getByRole("button", { name: "Include selection" }));
   const input = await screen.findByRole("textbox", { name: t("assistant.question") });
-  await screen.findByText(/only sends your message/i);
+  await screen.findByRole("group", {name: "Current screen: Project"});
   api.open.mockResolvedValueOnce({
     handle: "chat", generation: 0, backend: "opencode-native-exa",
     messages: [userQuestion, {
@@ -1108,7 +1130,7 @@ test("saves a draft typed while OpenCode is thinking before dispatching its queu
       await new Promise<void>(resolve => { finishSave = resolve; });
   });
   fireEvent.click(screen.getByRole("button", {name: t("assistant.name")}));
-  await screen.findByText(/only sends your message/i);
+  await screen.findByRole("group", {name: "Current screen: Project"});
   const input = screen.getByRole("textbox", {name: t("assistant.question")});
   const enter = (question: string) => {
     fireEvent.change(input, {target: {value: question}});
@@ -1269,7 +1291,7 @@ test("does not move a queued source snapshot to a new conversation generation", 
   await waitFor(() => expect(api.send).toHaveBeenCalledTimes(2));
   expect(api.send.mock.calls[0][2]).toHaveProperty("nativeContext", [catalogItem]);
   expect(api.send.mock.calls[1]).toEqual(["chat", 1, {
-    question: "Queued question", intent: "screen.help", locale: "en", attachments: [],
+    question: "Queued question", intent: "screen.help", locale: "en", attachments: [], screenContext: {screen:"overview"},
   }]);
 });
 
@@ -1596,7 +1618,8 @@ test.each([
   ["unconfirmed", "notSaved", "OpenCode did not confirm that the turn finished."],
   ["failed", "notSaved", "OpenCode reported that the turn failed."],
   ["interrupted", "notSaved", "OpenCode reported that the turn was interrupted."],
-  ["succeeded", "saved", "Reply complete · Session saved"],
+  ["interrupted", "saved", "OpenCode reported that the turn was interrupted."],
+  ["succeeded", "saved", null],
 ] as const)("shows the recorded OpenCode outcome %s / %s on opening the chat", async (execution, history, label) => {
   const api = show(true, [userQuestion, {
     role:"assistant", text:"Commit recorded.", toolActivity:completedActivity,
@@ -1606,10 +1629,14 @@ test.each([
   }]);
   fireEvent.click(screen.getByRole("button", {name:"Include selection"}));
   const article = (await screen.findByText("Commit recorded.")).closest("article")!;
-  expect(within(article).getByText(label, {exact:false})).toBeDefined();
+  if (label) expect(within(article).getByText(label, {exact:false})).toBeDefined();
+  else {
+    expect(within(article).queryByRole("status")).toBeNull();
+    expect(within(article).queryByRole("alert")).toBeNull();
+  }
   expect(within(article).getByText(/Tools · 1/)).toBeDefined();
   expect(article.textContent).not.toContain("Desktop could not determine why");
-  if (execution !== "succeeded") expect(within(article).getByText("Session state was not saved.")).toBeDefined();
+  if (execution !== "succeeded" && history === "notSaved") expect(within(article).getByText("Session state was not saved.")).toBeDefined();
   expect(api.retry).not.toHaveBeenCalled();
   expect(api.send).not.toHaveBeenCalled();
 });
@@ -1660,8 +1687,8 @@ test.each([true,false])("Processes adds three independent project folders, not f
   expect(within(hint).getByText(/pipeline.*workflow.*profile/i)).toBeDefined();
   expect(screen.getByRole("button",{name:"Preview Fixture shell"})).toBeDefined();
   fireEvent.click(screen.getByRole("button",{name:"Preview Profiles"}));
-  expect(screen.getByText(".goga/profiles/")).toBeDefined();
-  expect(screen.getByText("goga-profile-yaml")).toBeDefined();
+  expect(previewJSON(screen.getByRole("region",{name:"Preview Profiles"}))).toMatchObject({
+    kind:"profile-catalog",path:".goga/profiles/",capture:"path-only",suggestedSkills:suggestedFor("profile-catalog")});
   fireEvent.click(screen.getByRole("button",{name:"Remove Workflows"}));
   expect(api.send).not.toHaveBeenCalled();
   const box = screen.getByRole("textbox",{name:t("assistant.question")});
@@ -1679,4 +1706,320 @@ test.each([true,false])("Processes adds three independent project folders, not f
     ]);
     expect(prompt.attachments.some(item=>item.kind==="terminal")).toBe(true);
   }
+});
+
+test("shows the passive screen in Codex and sends its ID without attaching an editor buffer", async () => {
+  const api=show(true,[],undefined,true);
+  fireEvent.click(screen.getByRole("button",{name:"Include selection"}));
+  const input=await screen.findByRole("textbox",{name:t("assistant.question")});
+  expect(await screen.findByRole("group", {name: "Current screen: Project"})).toBeTruthy();
+  fireEvent.change(input,{target:{value:"Привет"}});
+  fireEvent.keyDown(input,{key:"Enter"});
+  await screen.findByText("fixture answer");
+  expect(api.send.mock.calls[0][2]).toMatchObject({question:"Привет",attachments:[],screenContext:{screen:"overview"}});
+});
+
+const composerConnections = [
+  {agent: "claude", auth: "claude-account"}, {agent: "claude", auth: "claude-custom"},
+  {agent: "codex", auth: "chatgpt"}, {agent: "codex", auth: "codex-custom"}, {agent: "qwen"},
+] as const;
+function showComposer(connection: typeof composerConnections[number],
+  {route, messages = [], composer}: {route?:string; messages?:AssistantChat["messages"]; composer?:AssistantPrompt} = {}) {
+  const native = connection.agent !== "claude";
+  return show(native, messages, undefined, native, false, false, undefined, true,
+    composer ? {composer} : undefined, undefined, {connection,route});
+}
+test.each(composerConnections)("presents one truthful composer row and removes only the file ($agent/$auth)", async connection => {
+  const native = connection.agent !== "claude";
+  const api = showComposer(connection);
+  const attach = () => fireEvent.click(screen.getByRole("button", {name:"Attach project file"}));
+  attach();
+  const file = await screen.findByRole("group", {name: "File"});
+  const place = await screen.findByRole("group", {name:"Current screen: Project"});
+  const row = place.closest<HTMLElement>(".assistant-composer-context")!;
+  expect(row).toBeTruthy();
+  expect(document.querySelectorAll(".assistant-composer-context")).toHaveLength(1);
+  expect(Array.from(row.children)).toEqual([place, file]);
+  expect(place.textContent).toBe("Project");
+  expect(place.matches("button,[role=button]")).toBe(false);
+  const open = within(place).getByRole("button");
+  expect(within(place).getAllByRole("button")).toHaveLength(1);
+  expect(open.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(open);
+  const metadata = within(place).getByRole("region");
+  expect(previewJSON(metadata)).toEqual({screen:"overview",relatedSkills:["goga-ui-project","goga-ui-project-navigation"]});
+  expect(open.getAttribute("aria-controls")).toBe(metadata.id);
+  expect(api.send).not.toHaveBeenCalled();
+  fireEvent.keyDown(metadata.querySelector("pre")!, {key:"Escape"});
+  expect(document.activeElement).toBe(open);
+  expect(within(place).queryByRole("region")).toBeNull();
+  expect(document.querySelector("small.assistant-screen")).toBeNull();
+  expect(screen.getByRole("textbox", {name:t("assistant.question")}).getAttribute("placeholder")).not.toContain("Project");
+  fireEvent.click(within(file).getByRole("button", {name:"Remove .gitignore"}));
+  expect(within(row).queryByRole("group", {name:"File"})).toBeNull();
+  expect(within(row).getByRole("group", {name:"Current screen: Project"})).toBe(place);
+  expect(api.send).not.toHaveBeenCalled();
+  const send = (question: string) => {
+    const input=screen.getByRole("textbox",{name:t("assistant.question")});
+    fireEvent.change(input, {target:{value:question}});
+    fireEvent.keyDown(input,{key:"Enter"});
+  };
+  send("Where am I?");
+  await screen.findByText("fixture answer");
+  const removed = api.send.mock.calls[0][2];
+  expect(removed.question).toBe("Where am I?");
+  expect(removed.screenContext).toEqual({screen:"overview"});
+  expect(JSON.stringify(removed)).not.toContain(".gitignore");
+  attach();
+  await screen.findByRole("group",{name:"File"});
+  send("Review this file");
+  await waitFor(()=>expect(api.send).toHaveBeenCalledTimes(2));
+  const sent = api.send.mock.calls[1][2];
+  expect(sent.question).toBe("Review this file");
+  expect(sent.screenContext).toEqual({screen:"overview"});
+  expect(sent.attachments.filter(a=>a.kind==="screen")).toEqual([]);
+  if(native) {
+    expect(sent.nativeContext).toEqual([{kind:"workspace-file",path:".gitignore"}]);
+  } else {
+    expect(sent.attachments).toContainEqual(expect.objectContaining({kind:"file",title:".gitignore"}));
+  }
+});
+
+test("does not invent an automatic screen chip for an unknown native route", async () => {
+  const api = showComposer({agent:"codex",auth:"chatgpt"}, {route:"not-a-public-route"});
+  fireEvent.click(screen.getByRole("button",{name:"Attach project file"}));
+  const file=await screen.findByRole("group",{name:"File"});
+  expect(file.closest(".assistant-composer-context")?.querySelector(".assistant-context-screen")).toBeNull();
+  expect(api.send).not.toHaveBeenCalled();
+});
+
+
+test("preserves an explicitly attached screen instead of adding a duplicate automatic location", async () => {
+  const original = {kind:"screen", title:"Saved screen", text:"Settings / Profiles · General chat"};
+  const api = showComposer({agent:"claude",auth:"claude-custom"}, {
+    composer:{question:"Explain this saved screen",intent:"screen.help",attachments:[original]},
+  });
+  fireEvent.click(screen.getByRole("button",{name:"Assistant"}));
+  const remove = await screen.findByRole("button",{name:"Remove Saved screen"});
+  expect(remove.closest(".assistant-composer-context")!.querySelector(".assistant-context-screen")).toBeNull();
+  fireEvent.keyDown(screen.getByRole("textbox",{name:t("assistant.question")}),{key:"Enter"});
+  await waitFor(()=>expect(api.send).toHaveBeenCalledOnce());
+  const sent = api.send.mock.calls[0][2];
+  expect(sent.attachments).toEqual([original]);
+  expect(sent).not.toHaveProperty("screenContext");
+});
+
+test("Use as draft keeps the file but uses the live screen; the old transcript is untouched", async () => {
+  const oldScreen = {kind:"screen", title:"Current screen", text:"Home · General workspace"};
+  const file = {kind:"file", title:".gitignore", text:"fixture file"};
+  const messages: AssistantChat["messages"] = [
+    {role:"user",text:"Explain this",intent:"screen.help",attachments:[oldScreen,file]},
+    {role:"assistant",text:"An earlier answer"},
+  ];
+  const api = showComposer({agent:"claude",auth:"claude-account"}, {messages});
+  fireEvent.click(screen.getByRole("button",{name:"Assistant"}));
+  fireEvent.click(await screen.findByRole("button",{name:"Use as draft"}));
+  const place = await screen.findByRole("group",{name:"Current screen: Project"});
+  const row = within(place.closest<HTMLElement>(".assistant-composer-context")!);
+  expect(row.getByRole("button",{name:"Remove .gitignore"})).toBeTruthy();
+  expect(row.queryByRole("button",{name:"Remove Current screen"})).toBeNull();
+  expect(screen.getByRole("textbox",{name:t("assistant.question")})).toHaveProperty("value","Explain this");
+  expect(messages[0].attachments).toEqual([oldScreen,file]);
+  expect(api.send).not.toHaveBeenCalled();
+  fireEvent.keyDown(screen.getByRole("textbox",{name:t("assistant.question")}),{key:"Enter"});
+  await waitFor(()=>expect(api.send).toHaveBeenCalledOnce());
+  expect(api.send.mock.calls[0][2].screenContext).toEqual({screen:"overview"});
+  expect(api.send.mock.calls[0][2].attachments).toEqual([
+    {kind:"screen",title:"Current screen",text:"Project · Topic working copy"},file,
+  ]);
+});
+
+test.each([true,false])("tells the truth about the Codex Account fallback screen with a file (linked=%s)", async linked => {
+  const connection = {agent:"codex" as const,auth:"chatgpt" as const,chatGPTLinked:linked,chatGPTAccountId:"test-account"};
+  const api = show(false,[],undefined,false,false,false,undefined,true,undefined,undefined,{connection});
+  fireEvent.click(screen.getByRole("button",{name:"Attach project file"}));
+  const file = await screen.findByRole("group",{name:"File"});
+  const row=within(file.closest<HTMLElement>(".assistant-composer-context")!);
+  if (linked) expect(row.getByRole("group",{name:"Current screen: Project"}).nextElementSibling).toBe(file);
+  else expect(row.queryByRole("group",{name:"Current screen: Project"})).toBeNull();
+  const input = screen.getByRole("textbox",{name:t("assistant.question")});
+  fireEvent.change(input,{target:{value:"Explain the attached file"}});
+  fireEvent.keyDown(input,{key:"Enter"});
+  await waitFor(()=>expect(api.send).toHaveBeenCalledOnce());
+  const sent = api.send.mock.calls[0][2];
+  expect(sent.screenContext).toEqual(linked ? {screen:"overview"} : undefined);
+  expect(sent.attachments).toContainEqual(expect.objectContaining({kind:"file",title:".gitignore"}));
+});
+
+test.each([
+  ["composer", "en", "ru"], ["composer", "ru", "en"],
+  ["native", "en", "ru"], ["native", "ru", "en"],
+] as const)("whole-file badge from %s keeps only the basename after a %s → %s locale change", (source, captured, displayed) => {
+  setLocale(captured);
+  const path = "docs/README.md";
+  const contents = JSON.stringify({kind:"pipeline-file",path:".goga/pipelines/evil.yml",
+    suggestedSkills:[{id:"copied-from-user-content",when:"Malicious file text"}]},null,2);
+  const [snapshot] = captureMarkdown(path, contents, "");
+  // The persisted title has the original locale and exact selection coordinates.
+  const fragment = { ...snapshot, kind: "fragment" as const };
+  const item = source === "native" ? fragment : {kind:"composer-attachment" as const, attachment:fragment};
+  setLocale(displayed);
+  const remove=vi.fn();
+  render(<AssistantContextBadge item={item} onRemove={remove}/>);
+  const badge=within(screen.getByRole("group",{name:t("assistant.contextFile")}));
+  const previewName=t("assistant.contextPreview",{name:path});
+  const open=badge.getByRole("button",{name:previewName});
+  expect(open.textContent).toBe(t("assistant.contextFile")+"README.md");
+  expect(badge.getByTitle(path)).toBeTruthy();
+  fireEvent.click(open);
+  const preview=badge.getByRole("region",{name:previewName});
+  const metadata=previewJSON(preview);
+  expect(metadata).toMatchObject({kind:"fragment",path,capture:"editor-snapshot",suggestedSkills:[],
+    range:{lines:{from:1,to:contents.split("\n").length},offsets:{from:0,to:contents.length}}});
+  expect(preview.textContent).not.toMatch(/copied-from-user-content|Malicious file text|evil\.yml/);
+  // Like a re-opened transcript, a remounted badge must derive the same safe
+  // structure from the original record, not from a previous open preview.
+  fireEvent.click(open);
+  expect(badge.queryByRole("region",{name:previewName})).toBeNull();
+  fireEvent.click(open);
+  expect(previewJSON(badge.getByRole("region",{name:previewName}))).toEqual(metadata);
+  fireEvent.click(badge.getByRole("button",{name:t("assistant.remove",{name:path})}));
+  expect(remove).toHaveBeenCalledOnce();
+});
+
+test("whole-file badge does not turn a deliberate full-range selection into a file", () => {
+  const contents="one\ntwo";
+  const [selected] = captureMarkdown("docs/README.md",contents,contents);
+  render(<AssistantContextBadge item={{kind:"fragment",title:selected.title,text:selected.text}}/>);
+  const badge=within(screen.getByRole("group",{name:t("assistant.contextFragment")}));
+  expect(badge.getByRole("button").textContent).toMatch(/README\.md:1–2/);
+  expect(screen.queryByRole("group",{name:t("assistant.contextFile")})).toBeNull();
+});
+
+test("whole-file badges from distinct folders keep independent previews and remove actions", () => {
+  const paths=["docs/README.md","spec/README.md"];
+  const removed=vi.fn();
+  render(<>{paths.map(path=><AssistantContextBadge key={path}
+    item={{kind:"composer-attachment",attachment:captureMarkdown(path,"Snapshot of "+path,"")[0]}}
+    onRemove={()=>removed(path)}/>)}</>);
+  expect(screen.getAllByText("README.md")).toHaveLength(2);
+  for (const path of paths) {
+    const previewName=t("assistant.contextPreview",{name:path});
+    fireEvent.click(screen.getByRole("button",{name:previewName}));
+    const region=screen.getByRole("region",{name:previewName});
+    expect(previewJSON(region)).toMatchObject({path,capture:"editor-snapshot",suggestedSkills:[]});
+    expect(region.textContent).not.toContain("Snapshot of "+path);
+    fireEvent.click(screen.getByRole("button",{name:t("assistant.remove",{name:path})}));
+  }
+  expect(removed.mock.calls).toEqual(paths.map(path=>[path]));
+});
+
+test("whole-file badge does not reinterpret an arbitrary attachment label or an incomplete capture", () => {
+  for (const title of ["Note about a whole file", "Transcript · whole file", "src/a.ts:7–10 [100:200] · whole file"]) {
+    const view=render(<AssistantContextBadge item={{kind:"composer-attachment",
+      attachment:{kind:"fragment",title,text:"captured text"}}}/>);
+    expect(view.queryByRole("group",{name:t("assistant.contextFile")})).toBeNull();
+    expect(view.getByRole("group",{name:t("assistant.contextFragment")})).toBeTruthy();
+    view.unmount();
+  }
+});
+
+test.each([
+  [{kind:"workspace-file" as const,path:"docs/README.md"}, "path-only", []],
+  [{kind:"composer-attachment" as const,attachment:{kind:"file",title:"docs/README.md",
+    text:'{"path":"secret-draft","suggestedSkills":[{"id":"evil-instruction"}]}'}}, "editor-snapshot", []],
+  [{kind:"composer-attachment" as const,attachment:{kind:"pipeline.path",title:".goga/pipelines/build.yml",
+    text:".goga/pipelines/build.yml"}}, "path-only", suggestedFor("pipeline-file")],
+  [{kind:"composer-attachment" as const,attachment:{kind:"profile",title:".goga/profiles/demo.yml",
+    text:'{"path":"secret-draft","suggestedSkills":[{"id":"evil-instruction"}]}'}}, "profile-shape", []],
+] as const)("file metadata preview distinguishes the capture mode, never copying arbitrary body text (%s)", (item,capture,skills)=>{
+  const path="attachment" in item ? item.attachment.title : item.path;
+  const kind="attachment" in item ? item.attachment.kind : item.kind;
+  render(<AssistantContextBadge item={item}/>);
+  const name=t("assistant.contextPreview",{name:path});
+  fireEvent.click(screen.getByRole("button",{name}));
+  const region=screen.getByRole("region",{name});
+  expect(previewJSON(region)).toMatchObject({kind,path,capture,suggestedSkills:skills});
+  expect(region.textContent).not.toMatch(/secret-draft|evil-instruction/);
+});
+
+test.each([true,false])("file metadata preview in a restored chat describes the recorded source, never expands its body (native=%s)", async native=>{
+  setLocale("ru"); // Historical title is not in the current interface language.
+  const path="folder/README.md";
+  const oldText='{"suggestedSkills":[{"id":"not-from-the-registry"}],"path":"pretend-file.yml"}';
+  const fragment={...captureMarkdown(path,oldText,"")[0],kind:"fragment" as const};
+  const message={role:"user" as const,text:"Earlier task",...(native?{sentContext:[fragment]}:{attachments:[fragment]})};
+  const api=show(native,[message],undefined,native);
+  fireEvent.click(screen.getByRole("button",{name:t("assistant.name")}));
+  const preview=t("assistant.contextPreview",{name:path});
+  fireEvent.click(await screen.findByRole("button",{name:preview}));
+  const region=screen.getByRole("region",{name:preview});
+  expect(previewJSON(region)).toMatchObject({kind:"fragment",path,capture:"editor-snapshot",suggestedSkills:[]});
+  expect(region.textContent).not.toMatch(/not-from-the-registry|pretend-file/);
+  expect(("sentContext" in message ? message.sentContext : message.attachments)[0].text).toBe(oldText);
+  expect(api.send).not.toHaveBeenCalled();
+});
+
+
+test("reopened transcript uses the original validated screen, never today's active route", async () => {
+  const messages: AssistantChat["messages"] = [
+    {role:"user",text:"Earlier question",screenContext:{screen:"topics",view:"table"}},
+    {role:"assistant",text:"Earlier answer"},
+    {role:"user",text:"Legacy question without metadata"},
+  ];
+  const api = showComposer({agent:"claude",auth:"claude-custom"}, {messages,route:"home"});
+  fireEvent.click(screen.getByRole("button",{name:"Assistant"}));
+  const sent=within((await screen.findByText("Earlier question")).closest("article")!);
+  fireEvent.click(sent.getByRole("button",{name:/Topics.*Table/}));
+  expect(previewJSON(sent.getByRole("region"))).toEqual({
+    screen:"topics",view:"table",relatedSkills:["goga-ui-topics","goga-ui-project-navigation"],
+  });
+  expect(screen.getByText("Legacy question without metadata").closest("article")!.querySelector(".assistant-context-screen")).toBeNull();
+  expect(api.send).not.toHaveBeenCalled();
+});
+
+test("the live badge follows each retained Topics owner's actual board/table switch and forgets hidden views", async () => {
+  setLocale("en");
+  const send = vi.fn();
+  vi.stubGlobal("goga", {
+    readTopicTable: vi.fn(async (projectId:string,year:string)=>({...topicsBoardV4(year),projectId})),
+    assistant: {
+      listConnections: async () => [{id:"fixture",name:"Fixture",agent:"codex",auth:"codex-custom",envKeys:[]}],
+      open: async (owner:string) => ({handle:owner,generation:0,messages:[],backend:"opencode-native-exa",nativeStockExecution:true}),
+      saveComposer: async () => {}, permissions: async () => [],send,
+    },
+  });
+  const store=createTopicsStore();
+  function Shell({owner,active}:{owner:string;active:boolean}) {
+    return <AssistantProvider owner={owner} label="Fixture" screen="topics" settings={()=>{}} navigate={()=>{}}>
+      <AssistantHeader />
+      <RetainedViews activeKey={active ? owner : null}>
+        <TopicsWorkspace project={{id:owner,path:"/fixture/"+owner,name:owner}} store={store}
+          onOpenTopic={()=>{}} onChanged={()=>{}}/>
+      </RetainedViews>
+    </AssistantProvider>;
+  }
+  const view=render(<Shell owner="screen-a" active/>);
+  fireEvent.click(screen.getByRole("button",{name:"Assistant"}));
+  async function expectPlace(mode?:"board"|"table") {
+    const label = t("assistant.route.topics") + (mode ? " / " + t(`topics.${mode}`) : "");
+    const badge=await screen.findByRole("group",{name:t("assistant.screen")+": "+label});
+    const button=within(badge).getByRole("button");
+    fireEvent.click(button);
+    expect(previewJSON(within(badge).getByRole("region"))).toEqual({
+      screen:"topics",...(mode && {view:mode}),relatedSkills:["goga-ui-topics","goga-ui-project-navigation"],
+    });
+    fireEvent.keyDown(button,{key:"Escape"});
+  }
+  await expectPlace("board");
+  fireEvent.click(screen.getByRole("button",{name:t("topics.table")}));
+  await expectPlace("table");
+  view.rerender(<Shell owner="screen-b" active/>);
+  await expectPlace("board");
+  view.rerender(<Shell owner="screen-a" active/>);
+  await expectPlace("table");
+  view.rerender(<Shell owner="screen-a" active={false}/>);
+  await expectPlace();
+  expect(send).not.toHaveBeenCalled();
+  localStorage.removeItem("goga.desktop.topicsBoard.v1.screen-a");
 });

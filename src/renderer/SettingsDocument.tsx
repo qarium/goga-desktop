@@ -1,11 +1,13 @@
+import { ToolbarActions } from "./ToolbarActions";
 import { CloseDocumentButton } from "./CloseDocumentButton";
+import { DiscardFileDraftsDialog } from "./DiscardFileDraftsDialog";
 import { DocumentHelp } from "./assistant/ProjectDocumentHelp";
 import { FailureHelp } from "./assistant/FailureHelp";
 import { HintButton } from "./ActionHint";
 import { t } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { DocumentRenameDialog } from "./DocumentRenameDialog";
-import { Maximize2, Minimize2, RefreshCw, Pencil } from "lucide-react";
+import { Maximize2, Minimize2, RefreshCw, Pencil, Save, Undo2 } from "lucide-react";
 import { useProjectDocumentExpansion } from "./useProjectDocumentExpansion";
 import { ProjectDocumentStatus } from "./ProjectDocumentStatus";
 import { useDocumentSaveStatus } from "./useDocumentSaveStatus";
@@ -79,11 +81,20 @@ export function SettingsDocument({
   const key = documentKey(source);
   const active = useViewActive();
   const project = source.scope === "project";
+  const personalProfile = source.scope === "home" && source.kind === "profile";
   const dirty = !!draft.document && draft.text !== draft.document.text;
+  // A never-saved file still needs its first Save even if its initial text is unchanged.
+  const canSave = dirty || draft.document?.exists === false;
+  const actionsLocked = draft.busy || !!draft.deletion || store.isPublicationLocked(source);
+  const [resetConsent, setResetConsent] = useState<{
+    draft: DocumentDraft;
+    close: boolean;
+  } | null>(null);
   const [reloadConsent, setReloadConsent] = useState<DocumentDraft | null>(
     null,
   );
   useEffect(() => {
+    setResetConsent(null);
     setReloadConsent(null);
   }, [key, active]);
   const [renameKey, setRenameKey] = useState<string | null>(null);
@@ -138,8 +149,21 @@ export function SettingsDocument({
       (!draft.busy || !!draft.saving || !!draft.deleting || !!draft.reloading || !!draft.renaming),
     key,
   );
-  useEffect(() => () => store.cancelDeletion(source), [store, key]);
-  const deleteButton = isDeletableDocument(source) ? (
+  useEffect(() => {
+    if (project) return () => store.cancelDeletion(source);
+  }, [store, key]);
+  async function saveAndCloseProfile() {
+    setResetConsent(null);
+    if (store.get(source) !== draft || !(await store.save(source))) return;
+    const saved = store.get(source);
+    if (
+      store.editorIdentity(source) === editorKey &&
+      !saved.deletion &&
+      saved.text === saved.document?.text
+    )
+      store.discard(source);
+  }
+  const deleteButton = project && isDeletableDocument(source) ? (
     <button
       className="danger"
       type="button"
@@ -170,12 +194,40 @@ export function SettingsDocument({
       )}
     </>
   );
+  const fileActions = {
+    save: draft.document && (
+      <HintButton
+        type="button"
+        className="document-heading-icon"
+        aria-label={t("general.save")}
+        hint={t("general.save")}
+        data-post-save-refresh={(postSaveRefresh && canSave && !actionsLocked) || undefined}
+        disabled={actionsLocked || saveDisabled || !canSave}
+        onClick={() => void store.save(source)}
+      >
+        <Save size={16} aria-hidden />
+      </HintButton>
+    ),
+    reset: draft.document && (
+      <HintButton
+        type="button"
+        className="document-heading-icon"
+        aria-label={t("general.discardChanges")}
+        hint={t("general.discardChanges")}
+        disabled={actionsLocked || !dirty}
+        onClick={() => setResetConsent({ draft, close: false })}
+      >
+        <Undo2 size={16} aria-hidden />
+      </HintButton>
+    ),
+  };
   return (
     <section
       ref={pane}
       className={[
         "editor-pane",
         project ? "project-document-pane" : "",
+        personalProfile ? "personal-profile-pane" : "",
         expansion.expanded ? "project-document-expanded" : "",
       ]
         .filter(Boolean)
@@ -223,68 +275,88 @@ export function SettingsDocument({
                 />
               )}
               {format}
-              {active && draft.document && source.scope==="project" && <DocumentHelp key={editorKey} source={source} path={path} store={store} editor={()=>expansion.editor.current} ready={!draft.busy && mountedEditorKey === editorKey} auto={assistantCreate}/>}
-              {renamable && (
-                <HintButton
-                  type="button"
-                  className="document-heading-icon"
-                  aria-label={t("general.renameFile")}
-                  hint={t("general.renameFile")}
-                  disabled={draft.busy || !!draft.deletion}
-                  onClick={() => setRenameKey(key)}
-                >
-                  <Pencil size={16} aria-hidden />
-                </HintButton>
-              )}
-              {draft.document && !draft.memoryOnly && (
-                <HintButton
-                  type="button"
-                  className="document-heading-icon"
-                  aria-label={t("general.reloadFromDisk")}
-                  aria-busy={!!draft.reloading}
-                  hint={
-                    draft.reloading
-                      ? t("general.readingFileFromDisk")
-                      : t("general.reloadFromDisk")
-                  }
-                  disabled={draft.busy || !!draft.deletion}
-                  onClick={() =>
-                    dirty ? setReloadConsent(draft) : void store.reload(source)
-                  }
-                >
-                  <RefreshCw size={16} aria-hidden />
-                </HintButton>
-              )}
-              <HintButton
-                type="button"
-                className="document-size-toggle document-heading-icon"
-                disabled={!draft.document}
-                style={{ visibility: draft.document ? undefined : "hidden" }}
-                aria-expanded={expansion.expanded}
-                aria-label={
-                  expansion.expanded
-                    ? t("general.collapseDocument")
-                    : t("general.expandDocument")
-                }
-                hint={
-                  expansion.expanded
-                    ? t("general.collapseDocumentEsc")
-                    : t("general.expandToWorkspace")
-                }
-                onClick={expansion.toggle}
-              >
-                {expansion.expanded ? (
-                  <Minimize2 size={16} aria-hidden />
-                ) : (
-                  <Maximize2 size={16} aria-hidden />
+              <ToolbarActions
+                {...fileActions}
+                assistant={active && draft.document && source.scope==="project" && <DocumentHelp key={editorKey} source={source} path={path} store={store} editor={()=>expansion.editor.current} ready={!draft.busy && mountedEditorKey === editorKey} auto={assistantCreate}/>}
+                edit={renamable && (
+                  <HintButton
+                    type="button"
+                    className="document-heading-icon"
+                    aria-label={t("general.renameFile")}
+                    hint={t("general.renameFile")}
+                    disabled={draft.busy || !!draft.deletion}
+                    onClick={() => setRenameKey(key)}
+                  >
+                    <Pencil size={16} aria-hidden />
+                  </HintButton>
                 )}
-              </HintButton>
-              {onClose && (
-                <CloseDocumentButton path={path} onClose={onClose} disabled={draft.busy || !!draft.deletion} />
-              )}
+                refresh={draft.document && !draft.memoryOnly && (
+                  <HintButton
+                    type="button"
+                    className="document-heading-icon"
+                    aria-label={t("general.reloadFromDisk")}
+                    aria-busy={!!draft.reloading}
+                    hint={
+                      draft.reloading
+                        ? t("general.readingFileFromDisk")
+                        : t("general.reloadFromDisk")
+                    }
+                    disabled={draft.busy || !!draft.deletion}
+                    onClick={() =>
+                      dirty ? setReloadConsent(draft) : void store.reload(source)
+                    }
+                  >
+                    <RefreshCw size={16} aria-hidden />
+                  </HintButton>
+                )}
+                expand={
+                  <HintButton
+                    type="button"
+                    className="document-size-toggle document-heading-icon"
+                    disabled={!draft.document}
+                    style={{ visibility: draft.document ? undefined : "hidden" }}
+                    aria-expanded={expansion.expanded}
+                    aria-label={
+                      expansion.expanded
+                        ? t("general.collapseDocument")
+                        : t("general.expandDocument")
+                    }
+                    hint={
+                      expansion.expanded
+                        ? t("general.collapseDocumentEsc")
+                        : t("general.expandToWorkspace")
+                    }
+                    onClick={expansion.toggle}
+                  >
+                    {expansion.expanded ? (
+                      <Minimize2 size={16} aria-hidden />
+                    ) : (
+                      <Maximize2 size={16} aria-hidden />
+                    )}
+                  </HintButton>
+                }
+                close={onClose && (
+                  <CloseDocumentButton path={path} onClose={onClose} disabled={draft.busy || !!draft.deletion} />
+                )}
+              />
             </div>
           ) : (
-            format
+            <div className="document-heading-tools">
+              {format}
+              <ToolbarActions
+                {...fileActions}
+                close={personalProfile && draft.document && (
+                  <CloseDocumentButton
+                    path={path}
+                    disabled={actionsLocked}
+                    onClose={() => {
+                      if (canSave) setResetConsent({ draft, close: true });
+                      else if (store.get(source) === draft) store.discard(source);
+                    }}
+                  />
+                )}
+              />
+            </div>
           )}
         </div>
         <p className="description">{description}</p>
@@ -317,7 +389,20 @@ export function SettingsDocument({
             }}
           />
         )}
-        {draft.deletion && (
+        {active && resetConsent?.draft === draft && !actionsLocked && (
+          <DiscardFileDraftsDialog
+            paths={[path]}
+            onCancel={() => setResetConsent(null)}
+            onSave={resetConsent.close ? saveAndCloseProfile : undefined}
+            onConfirm={() => {
+              setResetConsent(null);
+              if (resetConsent.close) {
+                if (store.get(source) === draft) store.discard(source);
+              } else void store.discardFileEdits(source, draft);
+            }}
+          />
+        )}
+        {project && draft.deletion && (
           <DocumentDeleteConfirmation
             deletion={draft.deletion}
             dirty={dirty}
@@ -338,7 +423,6 @@ export function SettingsDocument({
                 >
                   {draft.busy ? t("general.reading") : t("general.openEditor")}
                 </button>
-                {deleteButton}
               </div>
             </div>
           ) : null
@@ -363,40 +447,24 @@ export function SettingsDocument({
             />
             <div className="document-editor-footer">
               {!project && <p className="hint">{saveHelp}</p>}
-              <div className="savebar">
+              {(!project || deleteButton) && <div className="savebar">
                 {!project && (
                   <span className={dirty ? "draft-status" : "saved-status"}>
                     {dirty ? t("general.unsavedDraft") : t("general.noChanges")}
                   </span>
                 )}
-                <div className="document-save-actions">
+                {!personalProfile && <div className="document-save-actions">
                   {deleteButton}
-                  <div className="document-save-primary-actions">
+                  {!project && (
                     <button
                       disabled={draft.busy}
-                      onClick={() =>
-                        source.scope === "project"
-                          ? store.reset(source)
-                          : store.discard(source)
-                      }
+                      onClick={() => store.discard(source)}
                     >
-                      {source.scope === "project"
-                        ? t("general.discardChanges")
-                        : t("general.hideWithoutSaving")}
+                      {t("general.hideWithoutSaving")}
                     </button>
-                    <button
-                      className="primary"
-                      data-post-save-refresh={
-                        (postSaveRefresh && !draft.busy) || undefined
-                      }
-                      disabled={draft.busy || saveDisabled}
-                      onClick={() => void store.save(source)}
-                    >
-                      {!project && draft.busy ? t("general.saving") : t("general.save")}
-                    </button>
-                  </div>
-                </div>
-              </div>
+                  )}
+                </div>}
+              </div>}
               {feedback}
             </div>
           </>
@@ -411,6 +479,7 @@ export function SettingsTabs({
   tabs,
   current,
   onChange,
+  onIntent,
   disabled = false,
   workspace = false,
 }: {
@@ -418,6 +487,7 @@ export function SettingsTabs({
   tabs: readonly (readonly [string, string])[];
   current: string;
   onChange: (tab: string) => void;
+  onIntent?: (tab: string) => void;
   disabled?: boolean;
   workspace?: boolean;
 }) {
@@ -432,6 +502,8 @@ export function SettingsTabs({
             disabled={disabled}
             aria-current={selected ? "page" : undefined}
             className={workspace ? "workspace-tab-select" : selected ? "selected" : ""}
+            onPointerEnter={() => onIntent?.(id)}
+            onFocus={() => onIntent?.(id)}
             onClick={() => onChange(id)}
           >
             {title}

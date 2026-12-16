@@ -1,3 +1,4 @@
+import { ToolbarActions } from "./ToolbarActions";
 import { t as trAssist } from "../shared/i18n";
 import type { EditorView } from "@codemirror/view";
 import { CommitHelp, ConflictHelp } from "./assistant/GitHelp";
@@ -790,40 +791,48 @@ function GitWorkspaceOwner({
                 <p>{msg("git.fromTheLastCommitToTheCurrentWorkingFiles")}</p>
               </div>
               <div className="git-workspace-heading-actions">
-                <span className="git-assistant-slot">
-                  {snapshot && (snapshot.operation !== "none" || conflicts > 0 || isConflict) ? (
-                    <ConflictHelp visible={body} owner={scope} snapshot={snapshot} file={file} conflicts={conflictPresentation}
-                      view={() => assistantView.current} blocked={!body || disabled || snapshotPending || snapshotFailed ||
-                        documentScopeId(snapshot.scope) !== owner || branchPending || !!commit.pending || !!commit.preview} />
-                  ) : <CommitHelp visible={body} owner={scope} snapshot={snapshot} commit={commit}
-                    blocked={commitEvidenceBlocked}/>}
-                </span>
-                <TooltipButton
-                  label={msg("git.refreshChanges")}
-                  tooltipLabel={msg("git.refreshChanges")}
-                  description={msg("git.rereadLocalFileChanges")}
-                  busy={snapshotPending}
-                  disabled={refreshBlocked}
-                  onClick={() => {
-                    commit.manualRefresh();
-                    if (discard.uncertain)
-                      discardRefreshRequested.current =
-                        issuedReadVersion.current;
-                    setRefresh((n) => n + 1);
-                  }}
-                  buttonClassName="icon-button"
-                >
-                  <RefreshCw size={16} aria-hidden="true" />
-                </TooltipButton>
-                <button
-                  ref={closeButton}
-                  type="button"
-                  className="icon-button"
-                  aria-label={msg("git.closeChanges")}
-                  onClick={onClose}
-                >
-                  ×
-                </button>
+                <ToolbarActions
+                  assistant={
+                    <span className="git-assistant-slot">
+                      {snapshot && (snapshot.operation !== "none" || conflicts > 0 || isConflict) ? (
+                        <ConflictHelp visible={body} owner={scope} snapshot={snapshot} file={file} conflicts={conflictPresentation}
+                          view={() => assistantView.current} blocked={!body || disabled || snapshotPending || snapshotFailed ||
+                            documentScopeId(snapshot.scope) !== owner || branchPending || !!commit.pending || !!commit.preview} />
+                      ) : <CommitHelp visible={body} owner={scope} snapshot={snapshot} commit={commit}
+                        blocked={commitEvidenceBlocked}/>}
+                    </span>
+                  }
+                  refresh={
+                    <TooltipButton
+                      label={msg("git.refreshChanges")}
+                      tooltipLabel={msg("git.refreshChanges")}
+                      description={msg("git.rereadLocalFileChanges")}
+                      busy={snapshotPending}
+                      disabled={refreshBlocked}
+                      onClick={() => {
+                        commit.manualRefresh();
+                        if (discard.uncertain)
+                          discardRefreshRequested.current =
+                            issuedReadVersion.current;
+                        setRefresh((n) => n + 1);
+                      }}
+                      buttonClassName="icon-button"
+                    >
+                      <RefreshCw size={16} aria-hidden="true" />
+                    </TooltipButton>
+                  }
+                  close={
+                    <button
+                      ref={closeButton}
+                      type="button"
+                      className="icon-button"
+                      aria-label={msg("git.closeChanges")}
+                      onClick={onClose}
+                    >
+                      ×
+                    </button>
+                  }
+                />
               </div>
             </header>
             {snapshot?.operation !== undefined &&

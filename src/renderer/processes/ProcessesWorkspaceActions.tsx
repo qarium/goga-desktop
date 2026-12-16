@@ -1,3 +1,4 @@
+import { ToolbarActions, type ToolbarActionSlots } from "../ToolbarActions";
 import { useEffect, useState } from "react";
 import { Pencil, RefreshCw, Save, Trash2 } from "lucide-react";
 import type { EditorView } from "@codemirror/view";
@@ -93,7 +94,7 @@ export function ProcessDocumentSave({
   );
 }
 
-export function ProcessDocumentReload({doc, grouped}: {doc: BoundDocument; grouped: boolean}) {
+function ProcessDocumentReload({doc, grouped}: {doc: BoundDocument; grouped: boolean}) {
   const active = useViewActive();
   const [consent, setConsent] = useState<BoundDocument["entry"]>(null);
   useEffect(() => { if (!active) setConsent(null); }, [active]);
@@ -136,7 +137,8 @@ export function ProcessDocumentActions({
   grouped,
   editor,
   onChanged,
-}: {
+  ...slots
+}: Pick<ToolbarActionSlots, "save" | "reset" | "copy" | "expand" | "close"> & {
   doc: BoundDocument;
   store: SettingsDocuments;
   grouped: boolean;
@@ -152,42 +154,49 @@ export function ProcessDocumentActions({
       if (local) store.cancelDeletion(local);
     };
   }, [active, file?.name, store]);
+  const refresh = <ProcessDocumentReload doc={doc} grouped={grouped} />;
   if (!file || !local || !entry?.document || !isDeletableDocument(local))
-    return null;
+    return <ToolbarActions {...slots} refresh={refresh} />;
   const disabled = entry.busy || grouped || !!entry.deletion || doc.conflict;
   return (
-    <span className="pw-document-actions">
-      {entry.document.exists && !entry.memoryOnly && (
-        <HintButton
-          className="document-heading-icon"
-          type="button"
-          aria-label={t("general.renameFile")}
-          hint={t("general.renameFile")}
-          disabled={disabled}
-          onClick={() => setRenaming(true)}
-        >
-          <Pencil size={16} aria-hidden />
-        </HintButton>
-      )}
-      <HintButton
-        className="document-heading-icon"
-        type="button"
-        aria-label={t("general.delete")}
-        hint={t("general.delete")}
-        disabled={disabled}
-        onClick={() => void store.prepareDeletion(local)}
-      >
-        <Trash2 size={16} aria-hidden />
-      </HintButton>
-      {window.goga?.assistant && (
-        <DocumentHelp
-          source={local}
-          path={file.path}
-          store={store}
-          editor={editor}
-          ready={active && !entry.busy}
-        />
-      )}
+    <>
+      <ToolbarActions
+        {...slots}
+        assistant={window.goga?.assistant && (
+          <DocumentHelp
+            source={local}
+            path={file.path}
+            store={store}
+            editor={editor}
+            ready={active && !entry.busy}
+          />
+        )}
+        edit={entry.document.exists && !entry.memoryOnly && (
+          <HintButton
+            className="document-heading-icon"
+            type="button"
+            aria-label={t("general.renameFile")}
+            hint={t("general.renameFile")}
+            disabled={disabled}
+            onClick={() => setRenaming(true)}
+          >
+            <Pencil size={16} aria-hidden />
+          </HintButton>
+        )}
+        refresh={refresh}
+        remove={
+          <HintButton
+            className="document-heading-icon"
+            type="button"
+            aria-label={t("general.delete")}
+            hint={t("general.delete")}
+            disabled={disabled}
+            onClick={() => void store.prepareDeletion(local)}
+          >
+            <Trash2 size={16} aria-hidden />
+          </HintButton>
+        }
+      />
       {renaming && active && (
         <DocumentRenameDialog
           original={file.name}
@@ -215,6 +224,6 @@ export function ProcessDocumentActions({
           }}
         />
       )}
-    </span>
+    </>
   );
 }

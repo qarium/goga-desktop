@@ -887,6 +887,7 @@ it.each([
   ["opencode",undefined,"http://127.0.0.1:50329/v1"],
 ] as const)("uses the selected %s endpoint in native OpenCode rather than another harness (%s)",async(agent,auth,endpoint)=>fixture(async ({home,legacy,owner,start,accessToken})=>{
   const profile:AssistantConnection={id:"model-provider",name:"Model provider",agent,auth,endpoint,model:"test-model",envKeys:["OPENAI_API_KEY"],providerRevision:"rev"};
+  if (auth === "codex-custom") profile.reasoningEffort = "Deep.v2_Custom-1";
   vi.mocked(legacy.listConnections).mockResolvedValue([profile]);
   const workspace={path:home,dev:1n,ino:2n};
   const key=vi.fn(async()=>"native-provider-private-key");
@@ -898,10 +899,21 @@ it.each([
     const chat=await app.assistant.open(topic,profile.id);
     expect(chat).toMatchObject({backend:"opencode-native-exa",nativeStockExecution:true,nativeModes:true});
     await app.assistant.send(chat.handle,chat.generation,send("endpoint turn"));
-    expect(start.mock.calls.at(-1)?.[0]).toMatchObject({model:profile.model,provider:{kind:agent,endpoint},token:"native-provider-private-key",directWorkspace:workspace});
+    expect(start.mock.calls.at(-1)?.[0]).toMatchObject({model:profile.model,provider:{kind:agent,endpoint,...(auth==="codex-custom" && {reasoningEffort:"Deep.v2_Custom-1"})},token:"native-provider-private-key",directWorkspace:workspace});
     expect(key).toHaveBeenCalledOnce();
     expect(accessToken).not.toHaveBeenCalled();
     expect(legacy.open).not.toHaveBeenCalled();
+    if (auth === "codex-custom") {
+      // The open chat owns an immutable provider binding, not a stale effort.
+      // Keep the same handle/history for new settings and for clearing the field.
+      for (const value of ["Next_Mode.v2", undefined]) {
+        vi.mocked(legacy.listConnections).mockResolvedValue([{...profile,reasoningEffort:value}]);
+        await app.assistant.send(chat.handle,chat.generation,send("next " + (value || "default")));
+        const target = start.mock.lastCall?.[0].provider;
+        expect(target?.reasoningEffort).toBe(value);
+        if (!value) expect(target).not.toHaveProperty("reasoningEffort");
+      }
+    }
     expect((await app.assistant.open(topic,profile.id)).messages[0].text).toBe("endpoint turn");
   } finally {await app.dispose();}
 }));
@@ -928,22 +940,23 @@ it.each(["codex-account","codex-custom","qwen"] as const)(
       let app=make();
       try{
         let chat=await app.assistant.open(topic.projectId,profile.id);
-        expect(chat.skillCommands?.filter(r=>r.folder)).toEqual([{command:"/original",label:"original",folder:"Engineering"}]);
-        expect(chat.skillCommands?.some(r=>r.command==="/goga-demonstration")).toBe(true);
+        expect(chat.skillCommands).toEqual([{command:"/original",label:"original",folder:"Engineering"}]);
         expect(JSON.stringify(chat.skillCommands)).not.toContain(folder);
         await create("later");excluded="original";
         const offered=async()=>{await app.assistant.send(chat.handle,chat.generation,send("ordinary question"));return start.mock.calls.at(-1)![0].externalSkills??[];};
         expect((await offered()).map(s=>s.skillName)).toEqual(["original"]);
         await app.dispose();app=make();chat=await app.assistant.open(topic.projectId,profile.id);
+        expect(chat.skillCommands?.map(r=>r.command)).toEqual(["/original"]);
         expect((await offered()).map(s=>s.skillName)).toEqual(["original"]);
         chat=await app.assistant.clear(chat.handle,chat.generation);await create("post-reset");
         const refreshed=await offered();expect(refreshed.map(s=>s.skillName)).toEqual(["excluded","later"]);
-        expect(chat.skillCommands?.filter(r=>r.folder).map(r=>r.command)).toEqual(["/excluded","/later"]);
+        expect(chat.skillCommands?.map(r=>r.command)).toEqual(["/excluded","/later"]);
         const cap=refreshed.find(s=>s.skillName==="excluded")!;expect(await cap.read()).toBe("body:excluded");
         await rename(folder,folder+"-absent");await expect(cap.read()).rejects.toThrow();
         expect(await library.list()).toMatchObject([{id:selected.id,unavailable:true}]);
         expect((await offered()).map(s=>s.skillName)).toEqual(["excluded","later"]);
         chat=await app.assistant.clear(chat.handle,chat.generation);expect(await offered()).toEqual([]);
+        expect(chat.skillCommands).toEqual([]);
       } finally {await app.dispose();}
     }),
 );

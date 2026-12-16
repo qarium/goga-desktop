@@ -13,6 +13,8 @@ Select a project or topic, then open **Processes** beside **Project**. This is w
 
 ## What the preview proves
 
+You do not have to change the project’s Goga version to view a diagram if Desktop has verified that its compiler matches the bundled one. This includes the development build `2.1.5.dev24+gc2dd9814e`. Other unverified builds do not silently fall back to a different compiler.
+
 The bundled preview uses the compatible Goga 2.1.6 compiler and template engine. It works from source text, including unsaved edits, and does not launch Docker, stages, or repository hooks. It therefore does not predict changes made by a runtime hook. Selecting a workflow always applies it to the preview, even when its name differs from the pipeline. If the two are incompatible, the preview reports the error. Choose **Without workflow** or close the workflow in YAML to see the pipeline on its own. For an unsupported or unverifiable Goga installation, the source editors remain available and the interface explains why it cannot show a verified graph.
 
 A stage can refer to an assistant by name without declaring it in these files. The editor still shows the diagram, including workflow changes, and keeps the reference in its original stage. The diagram does not certify that the assistant will be available at launch. You do not need to install a tool, change the template, or add a dummy declaration just to view the process.

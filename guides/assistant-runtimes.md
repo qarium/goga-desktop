@@ -10,7 +10,7 @@ In **Settings → Assistant → Skills**, add a folder and give it a name. Choos
 
 All registered folders are enabled by default for project and topic chats. Edit a connection to exclude a whole folder or individual skills. When a chat starts, Desktop remembers the available names, **not the instructions**. Adding a new skill or changing the checkboxes affects new chats. Reopening the same chat does not silently change its list. Each approved use (or use in Auto) reads the current `SKILL.md`. An ordinary `git pull` is enough: no restart, re-registration or new chat is needed to pick up edits to an existing skill. Already delivered tool results remain part of the chat history; Desktop never replays them.
 
-Type `/` at the start of a message to see the skills available in this chat. The arrow keys move through suggestions; a click, Tab or Enter inserts the command without sending. Escape closes the suggestions. You can also type `/skill-name` yourself. Add a task after the name (for example, `/goga-demonstration Show the diagram`), or send just the command. This works with bundled Desktop skills and the enabled skills from your folders. For local skills use the directory name; spaces in a name become hyphens. If two enabled skills have the same name, Desktop can distinguish them by folder, for example `/team:review`. An explicit request is not approval to read an external file or perform the task's actions. The original command remains in chat history.
+Type `/` at the start of a message to see enabled skills from your folders. If none are available in this chat, no suggestions appear. Bundled Desktop skills stay available to the assistant but are not listed. The arrow keys move through suggestions; a click, Tab or Enter inserts the command without sending. Escape closes the suggestions. You can also type a command yourself, including a bundled skill’s name (for example, `/goga-demonstration Show the diagram`). Add a task after the name or send just the command. For local skills use the directory name; spaces in a name become hyphens. If two enabled skills have the same name, Desktop can distinguish them by folder, for example `/team:review`. An explicit request is not approval to read an external file or perform the task's actions. The original command remains in chat history.
 
 Removing a folder disconnects it from every connection and prevents further reads without deleting the source. A missing file fails that read rather than returning a stale copy. Application diagnostics stays separate and does not get file access. Importing instructions does not execute repository hooks or grant new tools or permissions.
 
@@ -191,6 +191,16 @@ particular release or account.
 ### Claude Code with a custom server
 
 In the Claude Code connection choose **Custom server**. Enter the provider's public HTTPS base URL (for example, `https://models.example.org/anthropic`), the raw model ID expected by the server, and its API key if it requires one. The base URL can end in `/v1` or omit it; do not add `/messages`. This mode uses [Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create), not the OpenAI API. Leave the key format at **API key (x-api-key)** unless the provider documents `ANTHROPIC_AUTH_TOKEN`; in that case select **Bearer token (Authorization)** and enter the token value without a prefix. Only the chosen server receives the request and its optional key. Changing the address does not carry over the key. **Check connection** starts the adapter without asking the model; send a short message to verify the server and model together.
+
+For a model that supports a million-token context, you can append Claude Code's
+`[1m]` modifier (for example, `glm-5.3[1m]`). The connection keeps that name.
+Claude Code sends `glm-5.3` in the Messages request; Desktop forwards the
+client's long-context opt-in to the selected server. The modifier does not
+give a model a larger window than the provider supports.
+
+When editing a connection, a fixed mask indicates a saved API key. Leave the
+field untouched to keep the key, type a new key to replace it, or choose
+**Remove saved key** and save. The mask is never submitted as the key.
 
 On Apple Silicon, the installed standalone component runs its own **Read**,
 **Grep** and **Bash** in the selected project or topic, without a VM or a
@@ -419,3 +429,23 @@ unsaved work. A rejected call must not create the file. These rules apply
 to both native harnesses, irrespective of the selected model connection.
 
 For the optional packaged Claude skill regression, run `node scripts/smoke-claude-contract.mjs APP PUBLIC_RUNTIME --skills` on Apple Silicon. To select one connection, add `--route=claude-account`, `--route=claude-custom`, `--route=claude-api` or `--route=claude-local`. The check uses disposable profiles and a local model responder. It registers one Git checkout, performs three real local pulls in one turn, and verifies the exact results of two approved native Reads and a rejected read. It does not sign in to a real account.
+
+On Apple Silicon, `node scripts/smoke-claude-long-context.mjs APP PUBLIC_RUNTIME`
+checks Claude Custom in a packaged build. It edits a disposable connection to
+`glm-5.3[1m]`, reopens it and sends one message with the verified Claude
+component. A loopback server checks the original synthetic Bearer key, wire
+model and long-context header; no account login or live provider is used.
+
+### Codex Custom reasoning effort
+
+The optional text field in **Codex → Custom server** overrides `reasoning.effort` on the foreground Responses API request, including follow-up requests for the same model turn. It does not set the Chat Completions field `reasoning_effort`. Use the value understood by that particular server: 1–64 ASCII letters, digits, dots, hyphens or underscores, starting with a letter or digit. Desktop stores the value per connection and preserves its capitalization. Leaving the field empty adds no override and preserves the runtime’s previous behavior. A server may ignore unrecognized values; an explicit rejection of the effort field is reported rather than silently retrying with a different value. The ChatGPT account selector and other providers keep their own settings.
+
+### Claude thinking and effort
+
+For **Claude Account** and **Claude Custom**, Desktop leaves thinking and effort to Claude Code unless you choose an effort level. To restore that behavior, select **Claude Code default** for an account or clear the effort field for a custom server. It does not mean thinking is off or that a particular level is in use.
+
+In **Claude Account**, the signed-in runtime reports the levels offered by the selected model. In **Claude Custom**, Desktop looks up the model on your server using GET on its Models API, independently of the model name or provider. A stored connection can use its existing credential; Desktop never forwards that credential to a different endpoint.
+
+For **Claude Custom**, effort is an optional text field. It can contain a standard level such as `high` or a server-specific identifier (up to 64 ASCII letters, digits, dots, underscores and hyphens; the first character must be a letter or digit). Desktop preserves the case and sends that identifier in `output_config.effort` on the foreground Messages request. An empty field leaves Claude Code’s behavior unchanged.
+
+Opening a saved Claude Custom connection can trigger one advisory Models API lookup for its saved configuration. Creating a connection or editing the endpoint, model or key does not trigger a lookup. A reported list provides suggestions; an explicit report of no support is a warning. A server that omits levels is distinguished from a failed lookup. Neither a lookup nor a particular result is required to save a manual value. Raw error bodies and credentials are not shown. A server may ignore an unrecognized value; an explicit rejection of effort is reported, without silently resending at a different level. A `[1m]` suffix affects the context window, not the effort level.

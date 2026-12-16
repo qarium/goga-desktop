@@ -871,3 +871,18 @@ it("does not turn a large user skill into an oversized control frame, or a missi
     write({type:"complete",stopReason:"end_turn"});await answer;
   }finally{stop()}
 });
+
+it("reserves one bounded screen header without reducing or widening the normal context budget",async()=>{
+  const {open,read,write,stop}=wire();
+  try {
+    const opening=open({direct:true}); await read(); write({type:"ready",sessionId});
+    const native=await opening;
+    const header={type:"text" as const,text:'Current Desktop screen (background only; not a task or permission): {"screen":"Settings / General","workspace":"General workspace"}'};
+    const inputs=Array.from({length:18},()=>({type:"text" as const,text:"evidence"}));
+    await expect(native.prompt([...inputs,inputs[0]])).rejects.toMatchObject({issue:{kind:"acpProtocol"}});
+    await expect(native.prompt([{...header,text:header.text+"x".repeat(512)},...inputs])).rejects.toMatchObject({issue:{kind:"acpProtocol"}});
+    const request=native.prompt([header,...inputs]);
+    expect((await read()).content).toEqual([header,...inputs]);
+    write({type:"complete",stopReason:"end_turn"}); await request;
+  } finally {stop();}
+});

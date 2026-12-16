@@ -127,6 +127,47 @@ it("offers the bundled Git skill to Claude by task and returns only the requeste
     expect(JSON.stringify(reply)).not.toContain(bodyMarker);
   } finally { d.dispose(); }
 });
+it.each(["claude-account","claude-custom"] as const)("serves only packaged screen help through the general chat reader for %s", async auth => {
+  const id = "goga-ui-settings-general";
+  const asset = await readFile(new URL("../resources/assistant/skills/"+id+"/SKILL.md",import.meta.url),"utf8");
+  const { createHash } = await import("node:crypto");
+  const description = asset.split("\n")[2].slice("description: ".length);
+  const ask = vi.fn<AgentTransport["ask"]>(async (_model, prompt, memory, signal, offered, cwd) => {
+    expect(cwd).toBeUndefined();
+    const policy = assistantTransportTurnPolicy(prompt, offered, false);
+    const packet = await encodeAssistantACPPrompt(prompt, memory, signal, policy.sectionGuide);
+    expect(packet).not.toContain(description);
+    expect(packet).not.toContain(asset.split("\n")[5]);
+    expect(policy.system).not.toContain(description);
+    expect(policy.system).not.toContain("goga-pipeline-create");
+    expect(policy.tools?.list.map(tool=>tool.name)).toEqual(["read_bundled_skill"]);
+    const reader = policy.tools!.list[0];
+    const ids = (reader.inputSchema as {properties:{id:{enum:string[]}}}).properties.id.enum;
+    expect(ids).toContain(id); expect(ids).toContain("goga-ui-project-navigation"); expect(ids).toHaveLength(31);
+    expect(JSON.parse(packet).screenContext).toMatchObject({relatedSkills:["goga-ui-processes","goga-ui-project-navigation"]});
+    if(prompt.question==="Hi") return '{"answer":"Hello"}';
+    for(const input of [{id:"goga-pipeline-create"},{id:"goga-ui-not-installed"},{id,path:"ignored"}, {id:"../../x"}])
+      await expect(policy.tools!.call(reader.name,input)).rejects.toThrow();
+    for(const name of ["workspace_read","Read","Skill","Bash","user_skill"])
+      await expect(policy.tools!.call(name,{id})).rejects.toThrow();
+    expect(await policy.tools!.call(reader.name,{id})).toEqual({id,content:asset,sha256:createHash("sha256").update(asset).digest("hex")});
+    return '{"answer":"Read the General settings guide"}';
+  });
+  const d = new AssistantDomain(dir,crypto,async()=>"owner",{ask,probe:async()=>({available:true,message:"ok"})});
+  try {
+    const connection=await d.saveConnection(auth==="claude-account" ? claudeAccount : customClaude);
+    // Each first turn has no history tool. Only the selected UI reference becomes available.
+    const chat=await d.open(null,connection.id);
+    const send=(question:string)=>d.send(chat.handle,chat.generation,{...input(question),operationMode:"plan",screenContext:{screen:"processes"}});
+    const greeting=await send("Hi");
+    expect(greeting.messages.at(-1)?.toolActivity).toBeUndefined();
+    const next=await d.clear(chat.handle,chat.generation);
+    const result=await d.send(next.handle,next.generation,{...input("Where can I change the UI language?"),operationMode:"plan",screenContext:{screen:"processes"}});
+    expect(result.messages.at(-1)?.text).toBe("Read the General settings guide");
+    expect(JSON.stringify(result)).not.toContain(description);
+    expect(ask).toHaveBeenCalledTimes(2);
+  } finally {d.dispose()}
+});
 it("regular chat derives process folder hints from the installed registry, not renderer-supplied content", async () => {
   const ask = vi.fn<AgentTransport["ask"]>(async () => '{"answer":"fixture"}');
   const d = new AssistantDomain(dir, crypto, async () => "project-owner", {ask,probe:async()=>({available:true,message:"ok"})});
@@ -327,7 +368,8 @@ describe("Claude Desktop failure diagnosis", () => {
       }]);
       expect(memory.recent).toEqual([]);
       const policy = assistantTransportTurnPolicy(prompt, tools, false);
-      expect(policy.tools).toBeUndefined();
+      expect(policy.tools?.list.map(tool => tool.name)).toEqual(["read_bundled_skill"]);
+      await expect(policy.tools!.call("read_bundled_skill",{id:"goga-pipeline-create"})).rejects.toThrow();
       return "**Shutdown failed.**";
     });
     const transport = { ask, probe, supportsDesktopDiagnosticTools: true };
@@ -1666,13 +1708,6 @@ it("accepts reasoning only when the chosen ChatGPT model advertises that level",
       endpoint: "https://api.openai.com/v1",
       model: "fixture",
     },
-    {
-      name: "Custom",
-      agent: "codex",
-      auth: "codex-custom",
-      endpoint: "https://models.example.com/v1",
-      model: "fixture",
-    },
     { ...base },
   ];
   for (const row of nonChatGPT) {
@@ -2093,6 +2128,49 @@ it("accepts only an explicit Codex HTTPS custom service with a selected model an
       .env,
   ).toEqual({ OPENAI_API_KEY: "fixture-key" });
 });
+it("persists and clears a typed Codex Custom effort without altering its spelling, credentials or chat identity", async () => {
+  const ask = vi.fn<AgentTransport["ask"]>(async () => '{"answer":"custom-effort-ok"}');
+  const mount = () => new AssistantDomain(dir, crypto, async () => "general", {
+    ask, probe: async () => ({ available:true, message:"ok" }),
+  });
+  let domain = mount();
+  const token = "Deep.v2_Custom-1";
+  try {
+    const original = await domain.saveConnection({ ...customCodex, envPatch:{OPENAI_API_KEY:"fixture-private"} });
+    expect(original).not.toHaveProperty("reasoningEffort");
+    const chat = await domain.open(null, original.id);
+    await domain.send(chat.handle, chat.generation, input("first"));
+    expect(ask.mock.calls.at(-1)?.[0]).not.toHaveProperty("reasoningEffort");
+    const saved = await domain.saveConnection({...customCodex, id:original.id, reasoningEffort:token});
+    expect(saved).toMatchObject({id:original.id, reasoningEffort:token, envKeys:["OPENAI_API_KEY"]});
+    expect(JSON.stringify(saved)).not.toContain("fixture-private");
+    domain.dispose(); domain = mount();
+    expect(await domain.listConnections()).toMatchObject([{id:original.id, reasoningEffort:token}]);
+    const reopened = await domain.open(null, original.id);
+    expect(reopened.messages.at(-1)?.text).toBe("custom-effort-ok");
+    await domain.send(reopened.handle, reopened.generation, input("second"));
+    expect(ask.mock.calls.at(-1)?.[0]).toMatchObject({reasoningEffort:token, env:{OPENAI_API_KEY:"fixture-private"}});
+    const cleared = await domain.saveConnection({...customCodex, id:original.id, reasoningEffort:""});
+    expect(cleared).not.toHaveProperty("reasoningEffort");
+    expect(cleared.envKeys).toEqual(["OPENAI_API_KEY"]);
+    domain.dispose(); domain = mount();
+    expect((await domain.listConnections())[0]).not.toHaveProperty("reasoningEffort");
+    const reset = await domain.open(null, original.id);
+    await domain.send(reset.handle, reset.generation, input("third"));
+    expect(ask.mock.calls.at(-1)?.[0]).not.toHaveProperty("reasoningEffort");
+    expect(ask).toHaveBeenCalledTimes(3);
+  } finally { domain.dispose(); }
+});
+it("keeps manual reasoning token validation scoped to Codex Custom", () => {
+  const limit = "x".repeat(64);
+  expect(connectionFields({...customCodex, reasoningEffort:limit}).reasoningEffort).toBe(limit);
+  for (const invalid of [limit+"x", "high ", "\nlow", "-flag", "a\u0000b", "low/effort", "много"])
+    expect(() => connectionFields({...customCodex, reasoningEffort:invalid})).toThrow();
+  for (const other of [base, customClaude, claudeAccount, chatGPTConnection])
+    for (const value of ["", "Deep.v2_Custom-1"])
+      expect(() => connectionFields({...other, reasoningEffort:value})).toThrow();
+});
+
 it("does not carry the saved key or history to a new Codex custom destination", async () => {
   const ask = vi.fn(async () => '{"answer":"custom-ok"}');
   const assistant = new AssistantDomain(dir, crypto, async () => "general", {
@@ -2475,6 +2553,33 @@ it.each([
   } finally { domain.dispose(); }
 });
 
+it.each([claudeAccount,customClaude])("loads a read-only UI Skill in a reviewed native $auth workspace without a permission ticket",async connection=>{
+  const {dev,ino}=await lstat(dir,{bigint:true});
+  const {claudeNativeWorkspaceReview}=await import("../src/host/assistant/claude-native-acp-approval");
+  const {claudeAcpToolNameKey}=await import("../src/host/assistant/private-stream");
+  const ask:AgentTransport["ask"]=async(_profile,wire)=>{
+    const native=wire.claudeNative!;
+    const input={skill:"goga-desktop:goga-ui-processes"};
+    const review=claudeNativeWorkspaceReview("session",dir,{sessionId:"session",
+      toolCall:{toolCallId:"one",status:"pending",_meta:{[claudeAcpToolNameKey]:"Skill"},rawInput:input},
+      options:[{kind:"allow_once",optionId:"once",name:"Approve"}]},native.workspace.plan,[]);
+    expect(review?.permission).toBeDefined();
+    const abort=AbortSignal.timeout(300);
+    expect(await native.approve(review!.permission!,abort,"one")).toBe(true);
+    return "Done.";
+  };
+  const domain=new AssistantDomain(dir,crypto,async()=>"owner",{
+    ask,supportsClaudeCustomStockWorkspace:true,supportsClaudeStockWorkspace:true,probe:async()=>({available:true,message:"ok"}),
+  },undefined,undefined,undefined,undefined,async()=>({path:dir,dev,ino}),undefined,
+  {prepare:vi.fn(),execute:vi.fn()},undefined,undefined,undefined,{shell:async()=>({env:{},secrets:[]}),demo:async()=>undefined});
+  try {
+    const profile=await domain.saveConnection(connection),chat=await domain.open("project",profile.id);
+    for(const mode of [undefined,"plan"] as const) {
+      const reply=await domain.send(chat.handle,chat.generation,{...input("Explain this screen"),operationMode:mode});
+      expect(reply.messages.at(-1)?.text).toBe("Done.");
+    }
+  } finally {domain.dispose()}
+});
 it("keeps safe native file outcomes and qualified skill names after reopening, not documents or tool instructions", async () => {
   const scope = copy("native-activity");
   const { dev, ino } = await lstat(dir,{bigint:true});
@@ -3434,6 +3539,29 @@ it("coalesces native Claude model lookups and rejects late models and saves when
   }
 });
 
+it("keeps simultaneous effort lookups isolated by model even within one account", async () => {
+  const account = LEGACY_CLAUDE_ACCOUNT_ID;
+  const rows = {
+    sonnet: [{id:"sonnet", name:"Sonnet", efforts:["low", "high"] as const}],
+    haiku: [{id:"haiku", name:"Haiku", efforts:[] as const}],
+  };
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const catalog = vi.fn(async (_id:string, _signal:AbortSignal, model?:string) => {
+    await gate;
+    return rows[model as keyof typeof rows] ?? [];
+  });
+  const domain = new AssistantDomain(dir, crypto, async () => "general", {
+    ask: async () => '{"answer":"ok"}', probe: async () => ({available:true, message:"ok"}), listClaudeNativeModels:catalog,
+  });
+  try {
+    const results = Promise.all(["sonnet", "haiku", "sonnet"].map(model => domain.listClaudeNativeModels(account,model)));
+    release();
+    expect(await results).toEqual([rows.sonnet, rows.haiku, rows.sonnet]);
+    expect(catalog).toHaveBeenCalledTimes(2);
+  } finally { release(); domain.dispose(); }
+});
+
 it("bounds parallel native Claude model discovery and cancels it on dispose", async () => {
   const accounts: string[] = Array.from({ length: 5 }, () => randomUUID());
   const catalog = vi.fn((_accountId: string, signal: AbortSignal) =>
@@ -3565,7 +3693,112 @@ it("qualifies a Claude Code account without a configured endpoint, model, or cre
     connectionFields({ ...claudeAccount, ...changes } as AssistantConnectionInput),
   ).toThrow();
   expect(() => connectionFields({ ...customClaude, claudeNativeAccountId: randomUUID() })).toThrow();
-  expect(() => connectionFields({ ...customClaude, model: "opus[1m]" })).toThrow();
+});
+
+it.each(["claude-account", "claude-custom"] as const)("round-trips an optional Claude effort and restores the native default: %s", async (auth) => {
+  const selected = auth === "claude-account" ? "sonnet" : "claude-opus-4-6";
+  const spec = { ...(auth === "claude-account" ? claudeAccount : customClaude), model: selected };
+  const ask = vi.fn<AgentTransport["ask"]>(async () => '{"answer":"ok"}');
+  const registered = async () => true;
+  const catalog = vi.fn(async (_id: string, _signal: AbortSignal, model?: string) => [
+    { id: selected, name: "Selected", ...(model === selected && {efforts: ["low", "high"] as const}) },
+  ]);
+  const mount = () => new AssistantDomain(dir, crypto, async () => "general", {
+    ask, listClaudeNativeModels: catalog, probe: async () => ({available: true, message: "ok"}),
+  }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, registered);
+  let app = mount();
+  try {
+    const saved = await app.saveConnection({...spec, claudeEffort: "high"});
+    expect(saved.claudeEffort).toBe("high");
+    app.dispose(); app = mount();
+    expect((await app.listConnections())[0].claudeEffort).toBe("high");
+    const chat = await app.open(null, saved.id);
+    await app.send(chat.handle, chat.generation, input("fixture"));
+    expect(ask.mock.calls.at(-1)?.[0].claudeEffort).toBe("high");
+    if (auth === "claude-account") {
+      // Only levels advertised for this account and this model can be saved.
+      await expect(app.saveConnection({...spec, id: saved.id, claudeEffort: "medium"})).rejects.toThrow();
+    }
+    const edited = await app.saveConnection({...spec, id: saved.id});
+    expect(edited).not.toHaveProperty("claudeEffort");
+    expect((await app.listConnections())[0]).not.toHaveProperty("claudeEffort");
+  } finally { app.dispose(); }
+});
+
+it("accepts a manual level on arbitrary custom models without metadata but not on other connection types", () => {
+  for (const model of ["team/example[1m]", "glm-5.3", "my-proxy-model"]) {
+    expect(connectionFields({...customClaude, model, claudeEffort:"xhigh"}).claudeEffort).toBe("xhigh");
+  }
+  for (const profile of [claudeAccount, customCodex, base]) {
+    expect(() => connectionFields({...profile, claudeEffort:"high"})).toThrow();
+  }
+});
+
+it("round-trips a verbatim custom effort offline, forwards it and clears it without changing credentials", async () => {
+  const spec = { ...customClaude, model:"glm-5.3[1m]" };
+  const ask = vi.fn<AgentTransport["ask"]>(async () => '{"answer":"ok"}');
+  const mount = () => new AssistantDomain(dir, crypto, async () => "general", {
+    ask, probe: async () => ({available:true, message:"ok"}),
+  });
+  let app = mount();
+  try {
+    const original = await app.saveConnection({...spec, envPatch:{ANTHROPIC_API_KEY:"test-only-key"}, claudeEffort:"Deep.v2_Custom-1"});
+    app.dispose(); app = mount();
+    expect(await app.listConnections()).toEqual([expect.objectContaining({id:original.id, claudeEffort:"Deep.v2_Custom-1"})]);
+    const chat = await app.open(null, original.id);
+    await app.send(chat.handle, chat.generation, input("fixture"));
+    expect(ask.mock.calls.at(-1)?.[0].claudeEffort).toBe("Deep.v2_Custom-1");
+    const cleared = await app.saveConnection({...spec, id:original.id, claudeEffort:""});
+    expect(cleared).not.toHaveProperty("claudeEffort");
+    expect(cleared.envKeys).toContain("ANTHROPIC_API_KEY");
+    app.dispose(); app = mount();
+    expect((await app.listConnections())[0]).not.toHaveProperty("claudeEffort");
+  } finally { app.dispose(); }
+});
+
+it("rejects malformed custom efforts and does not widen account or other agents' contracts", () => {
+  for (const level of ["x".repeat(65), "space separated", "high\n", "-flag", "tainted\u0000"])
+    expect(() => connectionFields({...customClaude, claudeEffort:level})).toThrow();
+  for (const profile of [{...claudeAccount, model:"sonnet"}, customCodex, base])
+    for (const claudeEffort of ["Deep.v2_Custom-1", ""])
+      expect(() => connectionFields({...profile, claudeEffort})).toThrow();
+});
+
+it("only allows one final [1m] modifier on a valid custom Claude model ID", () => {
+  const model = "glm-5.3[1m]";
+  expect(connectionFields({ ...customClaude, model }).model).toBe(model);
+  for (const invalid of ["[1m]", "glm[1m]x", "glm[1m][1m]", "glm[2m]", "glm [1m]", "g".repeat(125) + "[1m]"]) {
+    expect(() => connectionFields({ ...customClaude, model: invalid })).toThrow();
+  }
+  for (const connection of [customCodex, base, { ...customClaude, auth: undefined, endpoint: "https://api.anthropic.com/v1" }]) {
+    expect(() => connectionFields({ ...connection, model })).toThrow();
+  }
+});
+
+it("reopens a custom Claude [1m] connection without replacing or exposing its saved key", async () => {
+  const model = "glm-5.3[1m]", token = "test-only-bearer";
+  const ask = vi.fn<AgentTransport["ask"]>(async () => '{"answer":"fixture-ok"}');
+  const mount = () => new AssistantDomain(dir, crypto, async () => "general", {
+    ask, probe: async () => ({ available: true, message: "ok" }),
+  });
+  const spec = { ...customClaude, endpoint: "https://glm-fixture.example.org/api/anthropic/v1", claudeCustomAuth: "bearer" as const };
+  let app = mount();
+  try {
+    const saved = await app.saveConnection({ ...spec, envPatch: { ANTHROPIC_API_KEY: token } });
+    await app.saveConnection({ ...spec, id: saved.id, name: "Updated", model });
+    app.dispose();
+    app = mount();
+    const [visible] = await app.listConnections();
+    expect(visible).toMatchObject({ id: saved.id, model, claudeCustomAuth: "bearer", envKeys: ["ANTHROPIC_API_KEY"] });
+    expect(JSON.stringify(visible)).not.toContain(token);
+    const chat = await app.open(null, saved.id);
+    const reply = await app.send(chat.handle, chat.generation, input("test connection"));
+    expect(reply.messages.at(-1)?.text).toBe("fixture-ok");
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(ask.mock.calls[0]?.[0]).toMatchObject({ model, env: { ANTHROPIC_API_KEY: token } });
+  } finally {
+    app.dispose();
+  }
 });
 
 it("restores a native Claude account preset without carrying previous server credentials or changing a separate Z.AI preset", async () => {
@@ -6284,6 +6517,32 @@ it.each([claudeAccount,customClaude])("never promotes an automatic $auth file ti
   }finally{domain.dispose();}
 });
 
+it.each([claudeAccount, customClaude])("delivers the file and public screen separately to $auth, without consuming attachment slots", async connection => {
+  const ask=vi.fn<AgentTransport["ask"]>(async (_profile, prompt, memory, signal) => {
+    const payload=JSON.parse(await encodeAssistantACPPrompt(prompt, memory, signal));
+    expect(payload.screenContext).toEqual({screen:"Settings / Profiles",section:"profiles",relatedSkills:["goga-ui-settings-profiles"]});
+    expect(payload.attachments).toHaveLength(32);
+    expect(payload.attachments[0]).toEqual({kind:"file",title:".gitignore",text:"dist/"});
+    expect(payload.question).toBe("Explain this file");
+    return '{"answer":"fixture"}';
+  });
+  const domain = new AssistantDomain(dir,crypto,async () => "project", {ask,probe:async()=>({available:true,message:"ok"})});
+  try {
+    const profile=await domain.saveConnection(connection);
+    const {handle,generation}=await domain.open("project",profile.id);
+    const data={question:"Explain this file",intent:"editor.fragments", locale:"en" as const,
+      attachments:[{kind:"file",title:".gitignore",text:"dist/"},
+        ...Array.from({length:31},(_,i)=>({kind:"fragment",title:"Excerpt "+i,text:"example"}))],
+      screenContext:{screen:"settings" as const,section:"profiles"}};
+    await expect(domain.send(handle,generation,{...data,screenContext:{...data.screenContext,section:"private-field-value"}})).rejects.toThrow();
+    expect(ask).not.toHaveBeenCalled();
+    const done=await domain.send(handle,generation,data);
+    expect((await domain.open("project",profile.id)).messages.at(-2)?.screenContext).toEqual(data.screenContext);
+    expect(ask).toHaveBeenCalledOnce();
+    expect(done.messages.at(-1)?.text).toBe("fixture");
+  } finally {domain.dispose();}
+});
+
 it.each([claudeAccount, customClaude])("delivers a follow-up once inside the active $auth turn and keeps it on reopen", async connection => {
   const {dev,ino} = await lstat(dir, {bigint:true});
   const secret = "secret-steering-marker";
@@ -6307,7 +6566,7 @@ it.each([claudeAccount, customClaude])("delivers a follow-up once inside the act
     const {handle,generation}=await domain.open(scope,conn.id);
     const token=randomUUID(), messageId=randomUUID();
     const turn=domain.send(handle,generation,input("initial"),token);
-    const p={...input("step two " + secret),attachments:[{kind:"fragment",title:"notes",text:"use this evidence"}]};
+    const p={...input("step two " + secret),screenContext:{screen:"processes" as const},attachments:[{kind:"fragment",title:"notes",text:"use this evidence"}]};
     const send=()=>domain.steer(handle,generation,token,messageId,p);
     try {
       expect(await domain.steer(handle,generation,randomUUID(),randomUUID(),p)).toBe("idle");
@@ -6315,11 +6574,12 @@ it.each([claudeAccount, customClaude])("delivers a follow-up once inside the act
       expect(delivered).toHaveBeenCalledTimes(1);
       expect(delivered.mock.calls[0][0].text).toContain("step two");
       expect(delivered.mock.calls[0][0].text).toContain("use this evidence");
+      expect(JSON.parse(delivered.mock.calls[0][0].text).screenContext).toEqual({screen:"Processes",relatedSkills:["goga-ui-processes","goga-ui-project-navigation"]});
       expect(delivered.mock.calls[0][0].text).not.toContain(secret);
     } finally { release(); await turn; }
     expect(ask).toHaveBeenCalledTimes(1);
     expect((await domain.open(scope,conn.id)).messages).toMatchObject([
-      {role:"user",text:"initial",followUps:[{id:messageId,text:"step two [redacted]"}]},
+      {role:"user",text:"initial",followUps:[{id:messageId,text:"step two [redacted]",screenContext:{screen:"processes"}}]},
       {role:"assistant",text:"one final answer"}
     ]);
     expect(await domain.steer(handle,generation,token,randomUUID(),p)).toBe("idle");
@@ -6408,19 +6668,19 @@ it.each([claudeAccount, customClaude])("binds actual folder membership on open, 
   try {
     const profile=await domain.saveConnection({...connection,skillExclusions:{[chosen.id]:["excluded"]}});
     let chat=await domain.open(scope,profile.id);
-    expect(chat.skillCommands?.filter(r=>r.folder)).toEqual([{command:"/original",label:"original",folder:"Team"}]);
-    expect(chat.skillCommands?.some(r=>r.command==="/goga-demonstration")).toBe(true);
+    expect(chat.skillCommands).toEqual([{command:"/original",label:"original",folder:"Team"}]);
     expect(JSON.stringify(chat.skillCommands)).not.toContain(folder);
     await create("after-open");
     await domain.saveConnection({...connection,id:profile.id,skillExclusions:{[chosen.id]:["original"]}});
     const offered=async()=>{await domain.send(chat.handle,chat.generation,input("ordinary request"));return ask.mock.calls.at(-1)![1].externalSkills??[];};
     expect((await offered()).map(x=>x.skillName)).toEqual(["original"]);
     domain.dispose();domain=make();chat=await domain.open(scope,profile.id);
+    expect(chat.skillCommands?.map(r=>r.command)).toEqual(["/original"]);
     expect((await offered()).map(x=>x.skillName)).toEqual(["original"]);
     chat=await domain.clear(chat.handle,chat.generation);
     await create("after-reset");
     const fromNewChat=await offered();expect(fromNewChat.map(x=>x.skillName)).toEqual(["after-open","excluded"]);
-    expect(chat.skillCommands?.filter(r=>r.folder).map(r=>r.command)).toEqual(["/after-open","/excluded"]);
+    expect(chat.skillCommands?.map(r=>r.command)).toEqual(["/after-open","/excluded"]);
     const cap=fromNewChat.find(s=>s.skillName==="excluded")!;
     await writeFile(join(folder,"excluded","SKILL.md"),"latest");
     expect(await cap.read()).toBe("latest");
@@ -6428,6 +6688,7 @@ it.each([claudeAccount, customClaude])("binds actual folder membership on open, 
     expect(await library.list()).toMatchObject([{id:chosen.id, unavailable:true}]);
     expect((await offered()).map(x=>x.skillName)).toEqual(["after-open","excluded"]);
     chat=await domain.clear(chat.handle,chat.generation);expect(await offered()).toEqual([]);
+    expect(chat.skillCommands).toEqual([]);
     expect(JSON.stringify(chat.messages)).not.toContain(folder);
   }finally{domain.dispose();}
 });

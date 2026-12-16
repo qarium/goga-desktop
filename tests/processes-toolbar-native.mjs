@@ -133,32 +133,39 @@ export async function checkProcessesToolbar(page) {
     assert.equal(await expand.count(), 0, "Expand all is only offered in YAML");
     await assertIconOnly(save);
     const before = await assistantPosition();
-    const origin = await toolbar.boundingBox();
+    const assertTrailingAction = async (control) => {
+      const box = await control.boundingBox();
+      const bounds = await toolbar.boundingBox();
+      const inset = bounds.x + bounds.width - box.x - box.width;
+      assert.ok(
+        Math.abs(inset - (p.x - panel.x)) <= 1,
+        `The last visible action uses the same inset as Pipeline; got ${inset}px`,
+      );
+    };
+    await assertTrailingAction(refresh);
     const originalAssistant = await assistant.elementHandle();
     try {
       await yaml.click();
       await checkProcessesYamlFocus(page, pane);
       const after = await assistantPosition();
-      const nextOrigin = await toolbar.boundingBox();
+      const yamlView = await modes.boundingBox();
       assert.ok(
         await assistant.evaluate((el, old) => el === old, originalAssistant),
         "Switching views keeps the same section assistant button",
       );
       assert.ok(
-        Math.abs(after.x - nextOrigin.x - (before.x - origin.x)) <= 1 &&
-          Math.abs(after.y - nextOrigin.y - (before.y - origin.y)) <= 1,
-        "The section assistant stays in place when switching views: " +
-          JSON.stringify({ before, origin, after, nextOrigin }),
+        Math.abs(after.x - yamlView.x - (before.x - view.x)) <= 1 &&
+          Math.abs(after.y - yamlView.y - (before.y - view.y)) <= 1,
+        "The assistant keeps its position within the view control group",
       );
-      const toggle = await expand.boundingBox();
+      await assertTrailingAction(expand);
+      const toggle = await expand.boundingBox(), reload = await refresh.boundingBox();
       assert.ok(
-        toggle &&
-          sameRow(after, toggle) &&
-          Math.min(
-            Math.abs(toggle.x - after.x - after.width),
-            Math.abs(after.x - toggle.x - toggle.width),
-          ) <= 16,
-        "Expand all is next to the assistant",
+        toggle && reload && sameRow(after, toggle) &&
+          toggle.x >= reload.x + reload.width - 1 &&
+          toggle.x - reload.x - reload.width <= 8 &&
+          reload.x - after.x - after.width <= 8,
+        "Assistant, refresh and expand all are adjacent in that order",
       );
       await expand.click();
       const restore = button(toolbar, "Restore");
@@ -170,6 +177,7 @@ export async function checkProcessesToolbar(page) {
       await restore.click();
       assert.equal(await expand.getAttribute("aria-expanded"), "false");
       await schema.click();
+      await assertTrailingAction(refresh);
     } finally {
       await originalAssistant.dispose();
     }
@@ -194,6 +202,7 @@ export async function checkProcessesToolbar(page) {
           controls[pickers.length].y >= controls[0].y + controls[0].height,
           "Controls wrap",
         );
+      await assertTrailingAction(refresh);
       await pickers[0].focus();
       for (const picker of pickers) {
         assert.ok(
@@ -221,6 +230,11 @@ export async function checkProcessesToolbar(page) {
       await page.keyboard.press("Tab");
       await page.keyboard.press("Enter");
       assert.equal(await yaml.getAttribute("aria-pressed"), "true");
+      await assertTrailingAction(expand);
+      assert.ok(
+        sameRow(await save.boundingBox(), await expand.boundingBox()),
+        "The toolbar icons wrap together on compact panes",
+      );
       await schema.click();
       assert.equal(await schema.getAttribute("aria-pressed"), "true");
     }

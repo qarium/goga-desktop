@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { once } from "node:events";
 import { createServer, ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
@@ -994,6 +994,148 @@ it("uses the same Messages routes for a Claude Code provider prefix as for an ex
   expect(upstream.mock.calls.map(([url]) => url)).toEqual([
     prefix + "/v1/messages", prefix + "/v1/messages/count_tokens",
   ]);
+});
+
+it("admits only the [1m] connection's wire model and qualified context beta on the pinned Claude Custom routes", async () => {
+  const { customClaudeModelGateway } = await import("../src/host/assistant/model-gateway");
+  const { createCustomClaudeRequest } = await import("../src/host/assistant/custom-codex-network");
+  const { PassThrough } = await import("node:stream");
+  const { EventEmitter } = await import("node:events");
+  const beta = "context-1m-2025-08-07";
+  const packets: { path: string; model: string; body: Record<string,unknown>; headers: import("node:http").OutgoingHttpHeaders }[] = [];
+  const send = (options: import("node:https").RequestOptions, respond: (res: import("node:http").IncomingMessage) => void) =>
+    Object.assign(new EventEmitter(), { end: (data: string) => {
+      const path = String(options.path);
+      const headers = options.headers as import("node:http").OutgoingHttpHeaders;
+      const body = JSON.parse(data);
+      packets.push({path, model: body.model, body, headers});
+      const count = path.endsWith("/count_tokens");
+      const reply = Object.assign(new PassThrough(), {
+        statusCode: 200, headers: {"content-type": count ? "application/json" : "text/event-stream"},
+      });
+      respond(reply as unknown as import("node:http").IncomingMessage);
+      reply.end(count ? '{"input_tokens":7}' : claudeStream);
+    }}) as unknown as import("node:http").ClientRequest;
+  const network = createCustomClaudeRequest(async () => [{address:"8.8.8.8",family:4}], send);
+  for (const tagged of [true, false]) {
+    const model = "glm-5.3" + (tagged ? "[1m]" : "");
+    const relay = await customClaudeModelGateway({...customClaudeProfile, model}, {}, new AbortController().signal, network);
+    closes.push(relay.close);
+    const post = (model: string, count = false, betas = "untrusted," + beta, extra = {}) => fetch(
+      relay.endpoint + (count ? "/messages/count_tokens" : "/messages"), {
+        method:"POST", headers:{"content-type":"application/json", "x-api-key":relay.token, "anthropic-beta":betas},
+        body: JSON.stringify({...claudeMessages, model, ...(!count && {stream:true, max_tokens:64}), ...extra}),
+      });
+    const before = packets.length;
+    for (const wrong of ["other-model", "glm-5.3[1m]"]) expect((await post(wrong)).ok).toBe(false);
+    expect(packets).toHaveLength(before);
+    for (const count of [false, true]) {
+      const response = await post("glm-5.3", count);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain(count ? "input_tokens" : "message_stop");
+      const packet = packets.at(-1)!;
+      expect(packet.path).toBe("/vendor/v1/messages" + (count ? "/count_tokens" : ""));
+      expect(packet.model).toBe("glm-5.3");
+      expect(packet.headers["anthropic-beta"]).toBe(tagged ? beta : undefined);
+    }
+    const effort = "effort-2025-11-24", interleaved = "interleaved-thinking-2025-05-14";
+    const flags = [beta, effort, interleaved, "unrelated-beta"].join(",");
+    const native = {thinking:{type:"adaptive",display:"omitted"},output_config:{effort:"low"}};
+    await (await post("glm-5.3", false, flags, native)).text();
+    expect(packets.at(-1)!.body).toMatchObject(native);
+    expect(String(packets.at(-1)!.headers["anthropic-beta"]).split(",").map(s=>s.trim()).sort())
+      .toEqual([...(tagged ? [beta] : []), effort, interleaved].sort());
+    await (await post("glm-5.3", false, flags)).text();
+    expect(packets.at(-1)!.headers["anthropic-beta"]).toBe(tagged ? beta : undefined);
+    await (await post("glm-5.3", true, "untrusted-only")).text();
+    expect(packets.at(-1)!.headers["anthropic-beta"]).toBeUndefined();
+  }
+});
+
+// The CLI may omit an effort for an unfamiliar model, or send its own default.
+it.each(["xhigh", "Deep-v2.1"])("pins only the real Desktop Messages effort %s and leaves native utility requests and Count Tokens untouched", async (effort) => {
+  const { customClaudeModelGateway, claudeDesktopTurnSystemLine } = await import("../src/host/assistant/model-gateway");
+  const upstream = vi.fn<typeof fetch>(async (url) => String(url).endsWith("/count_tokens")
+    ? Response.json({ input_tokens: 5 }) : Response.json({ type: "message", content: [] }));
+  const relay = await customClaudeModelGateway({...customClaudeProfile, model:"vendor/future[1m]", claudeEffort:effort}, {},
+    new AbortController().signal, upstream);
+  closes.push(relay.close);
+  const post = (system: string, output_config?: object, count = false) => fetch(relay.endpoint + (count ? "/messages/count_tokens" : "/messages"), {
+    method:"POST", headers:{"content-type":"application/json", "x-api-key":relay.token},
+    body:JSON.stringify({...claudeMessages, model:"vendor/future", system:[{type:"text",text:system}], output_config}),
+  });
+  for (const [system, output, count, expected] of [
+    [claudeDesktopTurnSystemLine, undefined, false, {effort}],
+    [claudeDesktopTurnSystemLine, {format:{type:"text"}, effort:"low"}, false, {format:{type:"text"},effort}],
+    ["Generate a title.", undefined, false, undefined],
+    [claudeDesktopTurnSystemLine, undefined, true, undefined],
+  ] as const) {
+    expect((await post(system,output,count)).ok).toBe(true);
+    expect(JSON.parse(String(upstream.mock.calls.at(-1)![1]?.body)).output_config).toEqual(expected);
+  }
+});
+
+it.each([
+  [{type:"invalid_request_error",param:"output_config.effort",message:"private"}, true],
+  [{type:"invalid_request_error",message:"This model does not support the effort parameter."}, true],
+  [{type:"invalid_request_error",message:"output_config.effort: value xhigh is not supported by this model"}, true],
+  [{type:"invalid_request_error",message:"Unsupported effort level: max"}, true],
+  [{type:"invalid_request_error",message:"Unknown field: effort-suffix"}, false],
+  [{type:"invalid_request_error",message:"Invalid parameter: output_config.format"}, false],
+  [{type:"invalid_request_error",param:"model",message:"Unknown model"}, false],
+  [{type:"invalid_request_error",message:"Unknown fields in effort-test credential"}, false],
+])("blocks a fresh CLI POST after a proven effort rejection, not unrelated validation errors (%j)", async (error, rejected) => {
+  const { customClaudeModelGateway, claudeDesktopTurnSystemLine } = await import("../src/host/assistant/model-gateway");
+  const upstream = vi.fn<typeof fetch>(() => Promise.resolve(Response.json({type:"error", error}, {status:400})));
+  const relay = await customClaudeModelGateway({...customClaudeProfile, claudeEffort:"max"}, {}, new AbortController().signal, upstream);
+  closes.push(relay.close);
+  const post = () => fetch(relay.endpoint+"/messages", {
+    method:"POST",headers:{"content-type":"application/json","x-api-key":relay.token},
+    body:JSON.stringify({...claudeMessages,system:claudeDesktopTurnSystemLine}),
+  });
+  const first = await post();
+  expect(first.status).toBe(400);
+  expect(await first.text()).not.toContain(error.message);
+  expect(relay.failure()).toEqual({kind:"http",status:400,...(rejected && {rejectedEffort:"max"})});
+  expect((await post()).ok).toBe(false);
+  expect(upstream).toHaveBeenCalledTimes(rejected ? 1 : 2);
+  for (const [,options] of upstream.mock.calls)
+    expect(JSON.parse(String(options?.body)).output_config?.effort).toBe("max");
+});
+
+it.each([
+  ["effort", true], ["other-field", false], ["oversize", false],
+] as const)("recognizes only confirmed manual effort errors through the pinned HTTPS transport (%s)", async (kind, rejected) => {
+  const error = {type:"invalid_request_error",param:kind === "other-field" ? "model" : "output_config.effort",
+    message:"PRIVATE-REPLY" + (kind === "oversize" ? "x".repeat(16385) : "")};
+  const { customClaudeModelGateway, claudeDesktopTurnSystemLine } = await import("../src/host/assistant/model-gateway");
+  const { createCustomClaudeRequest } = await import("../src/host/assistant/custom-codex-network");
+  const { PassThrough } = await import("node:stream");
+  const { EventEmitter } = await import("node:events");
+  const effort = "Deep-v2.1";
+  const send = vi.fn((options: import("node:https").RequestOptions,
+    respond: (res: import("node:http").IncomingMessage) => void) => Object.assign(new EventEmitter(), {
+    end: (body: string) => {
+      expect(options.path).toBe("/vendor/v1/messages");
+      expect(JSON.parse(body).output_config.effort).toBe(effort);
+      const reply = Object.assign(new PassThrough(), {statusCode:422,headers:{"content-type":"application/json"}});
+      respond(reply as unknown as import("node:http").IncomingMessage);
+      reply.end(JSON.stringify({type:"error",error}));
+    },
+  }) as unknown as import("node:http").ClientRequest);
+  const pinned = createCustomClaudeRequest(async () => [{address:"8.8.8.8",family:4}], send);
+  const relay = await customClaudeModelGateway({...customClaudeProfile,claudeEffort:effort}, {}, new AbortController().signal, pinned);
+  closes.push(relay.close);
+  const post = () => fetch(relay.endpoint+"/messages", {method:"POST",
+    headers:{"content-type":"application/json","x-api-key":relay.token},
+    body:JSON.stringify({...claudeMessages,system:claudeDesktopTurnSystemLine}),
+  });
+  const response = await post();
+  expect(response.status).toBe(422);
+  expect(await response.text()).not.toContain("PRIVATE-REPLY");
+  expect(relay.failure()).toEqual({kind:"http",status:422,...(rejected && {rejectedEffort:effort})});
+  await post();
+  expect(send).toHaveBeenCalledTimes(rejected ? 1 : 2);
 });
 
 it("keeps Claude's selected Bearer token on its pinned Messages server", async () => {
@@ -3695,3 +3837,91 @@ it.each(["cancelled","owner changed","double EOF"] as const)(
     expect(upstream).toHaveBeenCalledTimes(stop==="double EOF"?2:1);
     expect(before).toHaveBeenCalledTimes(stop==="cancelled"?1:2);
   });
+
+it("pins Claude Custom metadata GET to the exact encoded model and rejects redirects or non-public DNS", async () => {
+  const { createCustomClaudeModelRequest } = await import("../src/host/assistant/custom-codex-network");
+  const { PassThrough } = await import("node:stream");
+  const { EventEmitter } = await import("node:events");
+  let status = 200;
+  const resolver = vi.fn(async () => [{address:"8.8.8.8",family:4}]);
+  const send = vi.fn((options: import("node:https").RequestOptions, respond: (r:import("node:http").IncomingMessage)=>void) =>
+    Object.assign(new EventEmitter(), {end: (body: unknown) => {
+      expect(body).toBeUndefined();
+      const reply = Object.assign(new PassThrough(), {statusCode:status,headers:{
+        "content-type":"application/json",location:"https://elsewhere.example.org/v1/models/glm"}});
+      respond(reply as unknown as import("node:http").IncomingMessage); reply.end("{}");
+    }}) as unknown as import("node:http").ClientRequest);
+  const read = createCustomClaudeModelRequest(resolver,send);
+  const init = {method:"GET",redirect:"error" as const,headers:{
+    "x-api-key":"fixture",cookie:"not-forwarded","anthropic-beta":"effort-2025-11-24"}};
+  const base = "https://models.example.com:8443/vendor/v1";
+  const url = base + "/models/acme%2Fglm-5.3";
+  for (const candidate of [base+"/messages",base+"/models/",base+"/models/a/b",url+"?q=1",url+"#other",
+    base+"/models/acme%3Fother",base+"/models/%252F",base+"/models/..","http://models.example.org/v1/models/glm"])
+    await expect(read(candidate,init)).rejects.toThrow();
+  await expect(read(url,{...init,redirect:"follow"})).rejects.toThrow();
+  await expect(read(url,{...init,method:"POST",body:"{}"})).rejects.toThrow();
+  expect(resolver).not.toHaveBeenCalled();
+  resolver.mockResolvedValueOnce([{address:"8.8.8.8",family:4},{address:"127.0.0.1",family:4}]);
+  await expect(read(url,init)).rejects.toThrow();
+  expect(send).not.toHaveBeenCalled();
+  expect(await (await read(url,init)).text()).toBe("{}");
+  expect(send.mock.calls[0][0]).toMatchObject({hostname:"8.8.8.8",servername:"models.example.com",port:8443,agent:false,
+    rejectUnauthorized:true,method:"GET",path:"/vendor/v1/models/acme%2Fglm-5.3"});
+  expect(send.mock.calls[0][0].headers).toEqual({
+    host:"models.example.com:8443","anthropic-version":"2023-06-01",accept:"application/json","accept-encoding":"identity","x-api-key":"fixture"});
+  status=307;
+  await expect(read(url,init)).rejects.toMatchObject({status:307});
+  const { discoverClaudeCustomEffort } = await import("../src/host/assistant/claude-custom-effort-capabilities");
+  status=304;
+  expect(await discoverClaudeCustomEffort({endpoint:base,model:"acme/glm-5.3"},new AbortController().signal,read))
+    .toEqual({status:"failed",reason:"http",httpStatus:304});
+  expect(send).toHaveBeenCalledTimes(3);
+});
+
+describe("manual Codex Custom Responses effort", () => {
+  const model = "org/reasoner", endpoint = "https://models.example.org/vendor/v1";
+  const effort = "Deep.v2_Custom-1";
+  const payload = {model,stream:true,input:[{role:"user",content:"ping"}],tools:[openCodeTool("shell")]};
+  it.each(["sdk","fallback"] as const)("sends the exact saved string, preserves sibling reasoning keys and leaves empty native defaults alone (%s)",async route=>{
+    const {openCodeEndpointGateway} = await import("../src/host/assistant/model-gateway");
+    for (const setting of [undefined,effort]) {
+      const forward=vi.fn<typeof fetch>(async()=>new Response(planCreated+planComplete,{headers:{"content-type":"text/event-stream"}}));
+      const target = {kind:"codex" as const,custom:true,endpoint,...(setting && {reasoningEffort:setting})};
+      const relay = route === "sdk"
+        ? await openCodeEndpointGateway(model,target,"",new AbortController().signal,forward,async()=>{},()=>{},{native:true,direct:true})
+        : await customCodexModelGateway({...profile,model,auth:"codex-custom",endpoint,envKeys:[],reasoningEffort:setting},{},new AbortController().signal,forward);
+      closes.push(relay.close);
+      for(const original of [undefined,{summary:"auto",effort:"low"}]) {
+        const response=await openCodePost(relay,{...payload,...(original && {reasoning:original})});
+        await response.text(); expect(response.status).toBe(200);
+        expect(JSON.parse(String(forward.mock.lastCall?.[1]?.body)).reasoning).toEqual(setting ? {...original,effort:setting}:original);
+      }
+      if (route === "sdk") {
+        await (await openCodePost(relay,{...payload,tools:[]})).text();
+        expect(JSON.parse(String(forward.mock.lastCall?.[1]?.body))).not.toHaveProperty("reasoning");
+      }
+    }
+  });
+
+  it.each(["reasoning.effort","unrelated"] as const)("recognizes only explicit effort rejections on pinned HTTPS, never exposes provider text or replays (%s)",async param=>{
+    const {openCodeEndpointGateway} = await import("../src/host/assistant/model-gateway");
+    const {createCustomCodexRequest} = await import("../src/host/assistant/custom-codex-network");
+    const {PassThrough} = await import("node:stream"), {EventEmitter}=await import("node:events");
+    const failure=vi.fn(), send=vi.fn((_opts:import("node:https").RequestOptions,cb:(res:import("node:http").IncomingMessage)=>void)=>
+      Object.assign(new EventEmitter(),{end:()=>{
+        const r=Object.assign(new PassThrough(),{statusCode:422,headers:{"content-type":"application/json"}});
+        cb(r as unknown as import("node:http").IncomingMessage); r.end(JSON.stringify({error:{param,code:"unsupported_value",message:"PRIVATE REPLY"}}));
+      }}) as unknown as import("node:http").ClientRequest);
+    const pinned=createCustomCodexRequest(async()=>[{address:"8.8.8.8",family:4}],send);
+    const relay=await openCodeEndpointGateway(model,{kind:"codex",custom:true,endpoint,reasoningEffort:effort},"",new AbortController().signal,pinned,async()=>{},failure,{native:true,direct:true});
+    closes.push(relay.close);
+    const r=await openCodePost(relay,payload);
+    expect(r.status).toBe(422); expect(await r.text()).not.toContain("PRIVATE");
+    const issue=failure.mock.calls[0]?.[0]; expect(issue?.status).toBe(422);
+    if(param==="reasoning.effort") expect(issue).toMatchObject({kind:"unsupported",rejectedCodexEffort:effort});
+    else expect(issue).not.toHaveProperty("rejectedCodexEffort");
+    expect(JSON.stringify(issue)).not.toContain("PRIVATE");
+    await (await openCodePost(relay,payload)).text(); expect(send).toHaveBeenCalledTimes(1);
+  });
+});

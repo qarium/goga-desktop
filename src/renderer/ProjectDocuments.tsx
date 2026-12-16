@@ -7,6 +7,7 @@ import type { SpecificationsStateStore } from "./project-specifications-state";
 import { useViewActive } from "./RetainedViews";
 import { ProjectHistory } from "./ProjectHistory";
 import { ProjectDockerfile } from "./ProjectDockerfile";
+import type { ProjectSettingsPreload } from "./project-settings-preload";
 import type { TopicContextRef } from "../shared/worktrees";
 import { contextKey, contextRef } from "./topic-context";
 import { useReadScope } from "./read-request";
@@ -26,6 +27,7 @@ export function ProjectDocuments({
   owner,
   tab,
   store,
+  preload,
   savedSettingsVersion,
   specificationsState,
 }: {
@@ -33,6 +35,7 @@ export function ProjectDocuments({
   owner?: TopicContextRef;
   tab: string;
   store: SettingsDocuments;
+  preload?: ProjectSettingsPreload;
   savedSettingsVersion?: string;
   specificationsState?: SpecificationsStateStore;
 }) {
@@ -132,6 +135,8 @@ export function ProjectDocuments({
         key={owner ? contextKey(owner) : project.id}
         project={project}
         owner={owner}
+        firstYears={preload?.years}
+        refreshRevision={revision}
       />
     );
   if (tab === "image")
@@ -141,6 +146,7 @@ export function ProjectDocuments({
         project={project}
         owner={owner}
         store={store}
+        firstPath={preload?.image}
       />
     );
   if (tab === "workflows")

@@ -6,6 +6,7 @@ import { useReadScope } from "./read-request";
 import { LoadingBoundary } from "./LoadingBoundary";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { SettingsDocument, SettingsTabs } from "./SettingsDocument";
+import { PersonalProfileList } from "./PersonalProfileList";
 import {
   createSettingsDocuments,
   type SettingsDocuments,
@@ -87,6 +88,10 @@ export function Settings({
     tab === "assistants" || tab === "workspace" || tab === "terminal" || tab === "demonstrations";
   const viewActive = useViewActive();
   const read = useReadScope("settings");
+  // Only warm the catalog. Opening a personal file still requires an explicit action.
+  const [profilesIntent, setProfilesIntent] = useState(false);
+  const catalogActive = viewActive && (!standalone || profilesIntent);
+  useEffect(() => { setProfilesIntent(false); }, [tab, viewActive]);
   useEffect(() => {
     const since = seenRemovals.current;
     seenRemovals.current = removals;
@@ -112,7 +117,7 @@ export function Settings({
   const loadKey = JSON.stringify([revision, attempt]);
   const [settled, setSettled] = useState("");
   useEffect(() => {
-    if (!viewActive || standalone) return;
+    if (!catalogActive) return;
     let alive = true;
     const catalogRemovalRevision = store.removalRevision();
     setError("");
@@ -144,7 +149,7 @@ export function Settings({
     return () => {
       alive = false;
     };
-  }, [store, revision, attempt, viewActive, standalone]);
+  }, [store, revision, attempt, catalogActive, read]);
   function create() {
     const name = newName.trim();
     if (
@@ -192,6 +197,9 @@ export function Settings({
           ["profiles", t("general.profiles")],
         ]}
         current={tab}
+        onIntent={(id) => {
+          if (id === "profiles" && standalone && viewActive) setProfilesIntent(true);
+        }}
         onChange={setTab}
       />
       <RetainedViews activeKey={tab}>
@@ -245,20 +253,12 @@ export function Settings({
               </form>
             )}
             <div className="master-detail">
-              <div className="item-list">
-                <span className="eyebrow">{t("general.personalProfiles")}</span>
-                {profiles.map((name) => (
-                  <button
-                    key={name}
-                    className={profile === name ? "selected" : ""}
-                    aria-pressed={profile === name}
-                    onClick={() => setProfile(name)}
-                  >
-                    {name}
-                  </button>
-                ))}
-                <small>{t("general.projectProfilesCannotBeEditedHere")}</small>
-              </div>
+              <PersonalProfileList
+                store={store}
+                names={profiles}
+                selected={profile}
+                onSelect={setProfile}
+              />
               {profile ? (
                 <SettingsDocument
                   store={store}

@@ -1,4 +1,4 @@
-import { assistantReplyLanguageRule } from "../src/host/assistant/connection-instructions";
+import { assistantDesktopInstructions } from "../src/host/assistant/system-prompt";
 import { lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -121,7 +121,7 @@ async function workerAnswer(events: readonly TextEvent[], limit = 120_000, probe
   // Exercise the shipped collector and prompt boundary; no model, native SDK or profile is needed.
   const worker = await readFile(new URL("../src/native/opencode-sdk-worker.mjs", import.meta.url), "utf8");
   const source = ts.createSourceFile("worker.mjs", worker, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
-  const names = ["prompt", "collect", "closeSteers", "notice", "recordAnswerText", "requiredSkill", "applySteeredSkill", "validSkillSelection"];
+  const names = ["prompt", "passiveScreenBytes", "collect", "closeSteers", "notice", "recordAnswerText", "requiredSkill", "applySteeredSkill", "validSkillSelection"];
   const declarations = source.statements.filter(statement =>
     ts.isFunctionDeclaration(statement) && names.includes(statement.name?.text ?? ""));
   const frames: unknown[] = probe?.frames ?? [];
@@ -253,6 +253,24 @@ it.each([
   expect(policy).toContain("Do not ask the user questions");
 });
 
+it.each([false, true])("installs Goga's shared system context for Codex (custom=%s) without granting tools", async custom => {
+  const { lease, input } = await directFixture();
+  const extra = "Test-only connection preference.";
+  const worker = await startDirectOpenCodeSDKChat({
+    ...input, systemPrompt:extra, applicationDiagnostics:true, plan:true,
+    ...(custom && {provider:{kind:"codex",custom:true,endpoint:"https://custom.example/v1"}}),
+  }, new AbortController().signal);
+  try {
+    const frame = JSON.parse(await readFile(lease.database + ".start","utf8"));
+    const system = await emittedDirectInstructions(frame);
+    expect(system).toContain("This chat is not associated with a project or topic.");
+    for (const shared of ["# Goga Desktop assistant", "Keep four concepts distinct", "A screen label is context",
+      "For a simple greeting, greet the user briefly"]) expect(system.split(shared)).toHaveLength(2);
+    expect(system.endsWith("Additional instructions for this connection:\n" + extra)).toBe(true);
+    expect(system).not.toContain("Available tools for this turn:");
+  } finally { await worker.close(); await lease.close(); }
+});
+
 it.each([false, true])("sends project shell values only on the private stock-worker channel (Plan=%s)", async plan => {
   const { lease, input } = await directFixture();
   let worker: Awaited<ReturnType<typeof startDirectOpenCodeSDKChat>> | undefined;
@@ -267,7 +285,7 @@ it.each([false, true])("sends project shell values only on the private stock-wor
     expect(start.shell).toBe(true);
     expect(start.planShell).toBe(plan ? true : undefined);
     expect(start.projectShell).toEqual(projectShell);
-    expect(start.connectionInstructions).toBe("Additional instructions for this connection:\nprefer concise replies");
+    expect(start.connectionInstructions).toBe(assistantDesktopInstructions + "\n\nAdditional instructions for this connection:\nprefer concise replies");
   } finally { await worker?.close(); await lease.close(); }
 });
 
@@ -316,6 +334,7 @@ it("starts the stock worker in the authorized directory without a projection or 
     expect(lease.launch).toHaveBeenCalledExactlyOnceWith(undefined);
     expect(JSON.parse(await readFile(lease.database + ".start","utf8"))).toEqual({
       type:"start",model:"fixture",executionOutcomes:true,shell:true,exa:false,web:false,direct:true,
+      connectionInstructions:assistantDesktopInstructions,
     });
     await expect(readFile(alreadySaved,"utf8")).resolves.toBe("untouched");
   } finally { await worker?.close(); await lease.close(); }
@@ -488,7 +507,7 @@ it("projects only the chosen file, restores the same id and waits for clean chec
     expect(await readFile(path.join(lease.workspace,".goga/pipelines/example.yml"),"utf8")).toBe("selected-only");
     expect(worker.session.sessionId).toBe("ses_example_fixture");
     const frame = JSON.parse(await readFile(lease.database + ".start","utf8"));
-    expect(frame.connectionInstructions).toBe("Reply in the user's language unless they ask for another language.");
+    expect(frame.connectionInstructions).toBe(assistantDesktopInstructions);
     const update=vi.fn();
     await expect(worker.session.prompt([{type:"text",text:"new request"}],{update})).resolves.toMatchObject({stopReason:"end_turn"});
     expect(update).toHaveBeenCalledTimes(1);
@@ -545,7 +564,7 @@ it("passes only enabled Plan and question capabilities to the native SDK start",
     },new AbortController().signal);
     expect(JSON.parse(await readFile(lease.database + ".start","utf8"))).toEqual({
       type:"start",model:"fixture",executionOutcomes:true,shell:false,exa:false,web:false,plan:true,questions:true,
-      connectionInstructions:assistantReplyLanguageRule,
+      connectionInstructions:assistantDesktopInstructions,
     });
     await worker.session.prompt([{type:"text",text:"plan"}]);
     expect(pipeline.qualify).not.toHaveBeenCalled();
@@ -572,6 +591,7 @@ it.each([
     const start = JSON.parse(await readFile(lease.database + ".start", "utf8"));
     expect(start).toEqual({
       type: "start", model: "fixture", direct: true, executionOutcomes: true,
+      connectionInstructions:assistantDesktopInstructions,
       shell: true, exa: true, web: true,
       ...expected,
     });
@@ -598,6 +618,7 @@ it("uses a normal attachment-only application chat without a journal tool or wor
     }, new AbortController().signal);
     expect(JSON.parse(await readFile(lease.database + ".start","utf8"))).toEqual({
       type:"start",model:"fixture",executionOutcomes:true,direct:true,applicationDiagnostics:true,
+      connectionInstructions:assistantDesktopInstructions,
       shell:false,exa:false,web:false,plan:true,
     });
     await expect(worker.session.prompt([
@@ -632,7 +653,7 @@ it("passes the selected model's bounded context window in the private SDK start 
     }, new AbortController().signal);
     expect(JSON.parse(await readFile(lease.database + ".start", "utf8"))).toEqual({
       type: "start", model: "fixture", executionOutcomes:true, shell: false, exa: false, web: false, contextWindowTokens: 128_000,
-      connectionInstructions:assistantReplyLanguageRule,
+      connectionInstructions:assistantDesktopInstructions,
     });
   } finally { await worker?.close(); await lease.close(); }
 });
@@ -650,4 +671,55 @@ it("returns a typed stock question and commits its clean worker checkpoint befor
     });
     await expect(worker.captureNativeState(new AbortController().signal)).resolves.toEqual(checkpoint());
   } finally { await worker?.close(); await lease.close(); }
+});
+
+it("sends only verified installed screen guides into the Home worker, never an external or unknown UI-prefixed skill",async()=>{
+  const {lease,input}=await directFixture();
+  const skill=(id:string)=>({id,when:"fixture",description:"fixture",dependencies:[],content:id,sha256:"a".repeat(64)});
+  const skills=["goga-pipeline-yaml","goga-ui-home","goga-ui-not-shipped","goga-ui-settings-general"].map(skill);
+  let worker:Awaited<ReturnType<typeof startDirectOpenCodeSDKChat>>|undefined;
+  try {
+    worker=await startDirectOpenCodeSDKChat({...input,applicationDiagnostics:true,plan:true,
+      prepare:async()=>({...lease,skills}),
+      externalSkills:[{name:"user-example",folderName:"folder",skillName:"skill",path:"fixture/skill/SKILL.md",read:vi.fn()}],
+    },new AbortController().signal);
+    const start=JSON.parse(await readFile(lease.database+".start","utf8"));
+    expect(start.skills?.map((s:{id:string})=>s.id)).toEqual(["goga-ui-home","goga-ui-settings-general"]);
+    expect(start.skills.every((s:{screenHelp?:true})=>s.screenHelp===true)).toBe(true);
+    expect(start).toMatchObject({shell:false,web:false,exa:false,plan:true});
+    expect(start).not.toHaveProperty("externalSkills");
+  }finally{await worker?.close();await lease.close();}
+});
+
+it("handles an uninstalled screen hint without inventing a guide or issuing a tool call",async()=>{
+  const policy=await emittedDirectInstructions({applicationDiagnostics:true,plan:true});
+  expect(policy).toContain("a hinted guide is not in the current skill catalogue");
+});
+
+it("keeps worker registry quotas and digest checks separate; only marked package help skips ordinary approval",async()=>{
+  const {createHash}=await import("node:crypto");
+  const worker=await readFile(new URL("../src/native/opencode-sdk-worker.mjs",import.meta.url),"utf8");
+  const ast=ts.createSourceFile("worker.mjs",worker,ts.ScriptTarget.Latest,false,ts.ScriptKind.JS);
+  const names=["bytes","hasKeys","object","bundledSkillId","routingLine","trustedBundledSkills","toolConfig"];
+  const selected=ast.statements.filter(s=>ts.isVariableStatement(s)
+    ? s.declarationList.declarations.every(d=>names.includes(d.name.getText(ast)))
+    : ts.isFunctionDeclaration(s)&&names.includes(s.name?.text??""));
+  const {validate,rules}=runInNewContext(selected.map(s=>s.getText(ast)).join("\n")+
+    "\n({validate:trustedBundledSkills,rules:toolConfig})",{Buffer,createHash,provider:"goga"});
+  const rows=(n:number,ui:boolean,bytes:number)=>Array.from({length:n},(_,i)=>{
+    const content="x".repeat(bytes);
+    return {id:(ui?"goga-ui-fixture-":"fixture-")+i,description:"Fixture",when:"test",dependencies:[],content,
+      sha256:createHash("sha256").update(content).digest("hex"),...(ui&&{screenHelp:true})};
+  });
+  expect(validate([...rows(16,false,8192),...rows(32,true,32768)])).toBe(true);
+  for(const bad of [rows(17,false,1), rows(33,true,1), rows(16,false,8193), rows(32,true,32769),rows(1,true,65537),
+    [{...rows(1,true,1)[0],sha256:"0".repeat(64)}],[{...rows(1,false,1)[0],screenHelp:true}]]) expect(validate(bad)).toBe(false);
+  const skills=[...rows(1,false,1),...rows(1,true,1)], externalSkills=[{id:"user-fixture",description:"fixture"}];
+  const permissions=rules({direct:true,skills,externalSkills,model:"fixture"}).permissions;
+  expect(permissions.filter((r:{action:string})=>r.action==="skill")).toEqual([
+    {action:"skill",resource:"*",effect:"deny"},
+    {action:"skill",resource:skills[0].id,effect:"ask"},
+    {action:"skill",resource:skills[1].id,effect:"allow"},
+    {action:"skill",resource:"user-fixture",effect:"ask"},
+  ]);
 });

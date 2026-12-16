@@ -508,6 +508,9 @@
   min-height: 0;
 }
 .pw-workspace:has(.ps-expanded) > .pw-toolbar {
+  padding-block: 3px;
+}
+.pw-workspace:has(.ps-expanded) > .pw-toolbar :is(.pw-picker-group, .pw-switch) {
   display: none;
 }
 .process-schema.ps-expanded:has(> .ps-diagram),

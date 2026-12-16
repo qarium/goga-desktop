@@ -14,11 +14,17 @@ For other modes, open **Settings → Assistants → Add connection**. Give the c
 
 For **Codex**, choose **Custom server** to use a different public HTTPS service. Enter its base URL, for example `https://models.example.org/v1`, and the exact model ID. The server must support the [streaming Responses API](https://developers.openai.com/api/docs/guides/streaming-responses), not only Chat Completions. Enter a server-specific API key only if the service requires one. The server receives the question and its context when you select **Send**; use only a service you trust. Credentials do not carry over from ChatGPT or to a different server address. For a loopback service, keep using **Local model**.
 
+For **Codex → Custom server**, **Reasoning effort** is optional. Leave it empty to keep the connection’s existing behavior, or type a level your server accepts (for example, `high`). Desktop sends your value in `reasoning.effort` with its case unchanged. The model list is not needed. This does not change the model-based selector for ChatGPT accounts.
+
+For **Claude Code → Custom server**, type the server’s effort value in **Reasoning effort**, or leave it empty to use **Claude Code default**. For example, enter `high` if your model supports it. Desktop sends the value as written, including its capitalization. Use at most 64 letters (A–Z, a–z), digits, dots, underscores or hyphens, starting with a letter or digit. When you open a saved connection, Desktop can show levels reported by the server as suggestions. Entering a level or saving the form does not require a lookup. If the model rejects a value during a chat, Desktop does not silently retry at a different level.
+
 In **Settings → Assistants → Connections**, open a connection to edit **Additional instructions**. Use this optional field for preferences such as “Answer in Spanish unless I ask for another language.” The text follows Goga’s system instructions for that connection; it is not a chat message and does not change tool permissions. Saving or clearing it applies to your next turn, including in an existing conversation. An answer in progress and other connections using the same account are unchanged. By default the assistant replies in the user's language unless asked otherwise.
 
 Each connection has its own environment and conversations. **Check connection** probes the managed adapter; it does not send a question, authenticate a subscription or prove that the model will answer. Secret values are not echoed when editing settings. The agent does not inherit your shell, personal CLI profile or another connection's credentials. An adapter that is not installed or cannot run with isolation is unavailable: Desktop does not try a global CLI. See [managed runtimes and installation](assistant-runtimes.md). The five preset names do not imply five authenticated providers. Cursor is not qualified for a production turn.
 
 ## Ask from the right place
+
+Choose a connection in the chat header. Desktop remembers the last connection you chose for the primary project, for each topic, and for the general chat separately. Returning to that context, even after restarting Desktop, restores the connection if it is still available. Switching contexts does not copy the conversation or send another message.
 
 | Starting point | What you can review or do |
 | --- | --- |
@@ -31,7 +37,11 @@ Each connection has its own environment and conversations. **Check connection** 
 | Changes | Prepare a commit message or review an individual conflict block. Inserting the result into a draft does not create a commit or stage a file. |
 | Failed operations | Click the icon in the error. The attachment refers to that failed attempt and its available log, not the last operation you ran. You can return to the original details without retrying the operation. |
 
-The assistant chooses its instructions from the current screen or the source you open. Attachments do not grant file or command access.
+Claude and Codex use the same Goga guidance about the task, language, and Desktop terminology. Each connection keeps its own additional instructions, and the native agent still controls its tools. In the message composer, Claude, Codex and Qwen show the current screen as the first context badge. It follows navigation, includes the settings tab where applicable, and has no remove button. Files and other attachments appear beside it: remove one with its × without changing the current screen. Switching screens does not send a message. This is background for questions such as “What does this setting do?”, not an instruction to describe the screen on every turn. The screen label does not include field values or file contents, and it does not grant permissions. Use the relevant sparkle icon to attach more specific context.
+
+Select the screen badge to inspect its public route, active section or view, and the ID of its built-in help article. Opening the badge does not send a message or read the article. Ask about an icon, setting or unavailable control to let the assistant consult the relevant [screen reference](assistant-screen-help.md), including in general chat. A badge does not reveal the current value or explain by itself why a control is disabled.
+
+A whole file has a compact badge such as **File README.md**. Open it to inspect the attachment metadata as JSON: its project-relative path, whether the chat has a file reference or captured editor data, and any suggested skills. These are suggestions, not a record of skills loaded. The preview does not display or reread the file. An explicitly selected passage remains a **Fragment** and can still be previewed as text.
 
 ### Design a new pipeline
 

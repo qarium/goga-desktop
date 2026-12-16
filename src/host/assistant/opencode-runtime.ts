@@ -37,7 +37,7 @@ export interface OpenCodeRuntimeInput {
   systemPrompt?: string;
   externalSkills?: readonly import("./skill-library").ExternalChatSkill[];
   /** Omitted for ChatGPT/Responses. Endpoint and auth remain exclusively in Main. */
-  provider?: Readonly<{kind:"qwen"|"opencode"|"codex";endpoint:string;custom?:boolean}>;
+  provider?: Readonly<{kind:"qwen"|"opencode"|"codex";endpoint:string;custom?:boolean;reasoningEffort?:string}>;
   /** Effective provider catalogue window, qualified in Main for this exact
    * ChatGPT account and model. Omitted when the native SDK must use its default. */
   contextWindowTokens?: number;

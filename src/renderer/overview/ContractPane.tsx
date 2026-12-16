@@ -1,3 +1,4 @@
+import { ToolbarActions } from "../ToolbarActions";
 import { FailureHelp } from "../assistant/FailureHelp";
 import type { FailureSource } from "../assistant/failure-evidence";
 import { t as msg } from "../../shared/i18n";
@@ -103,19 +104,25 @@ export function ContractPane({
           <ArrowRight size={15} />
         </IconButton>
         <code title={cell.cell}>{cell.cell}</code>
-        <IconButton label={msg("overview.refreshContract")} disabled={busy} onClick={onRetry}>
-          <RefreshCw size={15} />
-        </IconButton>
-        <IconButton
-          label={msg("overview.openCODEMANIFESTInEditor")}
-          onClick={() =>
-            onSource(
-              (cell.cell === "." ? "" : cell.cell + "/") + "CODEMANIFEST",
-            )
+        <ToolbarActions
+          open={
+            <IconButton
+              label={msg("overview.openCODEMANIFESTInEditor")}
+              onClick={() =>
+                onSource(
+                  (cell.cell === "." ? "" : cell.cell + "/") + "CODEMANIFEST",
+                )
+              }
+            >
+              <FileCode2 size={16} />
+            </IconButton>
           }
-        >
-          <FileCode2 size={16} />
-        </IconButton>
+          refresh={
+            <IconButton label={msg("overview.refreshContract")} disabled={busy} onClick={onRetry}>
+              <RefreshCw size={15} />
+            </IconButton>
+          }
+        />
       </div>
       {busy && data !== null && (
         <p className="ov-hint" role="status">{msg("overview.refreshingContract")}</p>

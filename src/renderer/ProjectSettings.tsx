@@ -3,6 +3,7 @@ import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { createSpecificationsState, type SpecificationsStateStore } from "./project-specifications-state";
 import { saveProjectSettingsReconciled } from "./project-settings-save";
+import { useProjectSettingsPreload } from "./project-settings-preload";
 import { preparationErrorMessage } from "./preparation-error";
 import "./ProjectContent.css";
 import { RetainedViews, useViewActive } from "./RetainedViews";
@@ -336,6 +337,11 @@ export function ProjectSettings({
       current = false;
     };
   }, [scopeKey, catalogKey, !!doc, profileCatalogAttempt]);
+  const [launchRevision, setLaunchRevision] = useState(0);
+  const preload = useProjectSettingsPreload(
+    documentStore, scope, viewActive, tab,
+    documentStore.projectConfigRevision(scope), launchRevision,
+  );
   async function save() {
     if (!doc || !toSave || saving || inFlight.current || registryDraft.conflict)
       return false;
@@ -372,6 +378,7 @@ export function ProjectSettings({
           ? toSave
           : { ...toSave, startupTimeoutMinutes: Number(timeoutDraft) },
       );
+      if (alive.current) setLaunchRevision(revision => revision + 1);
       if (result.conflict) {
         documentStore.updateRegistryDraft(scope, (previous) => ({
           ...previous,
@@ -790,6 +797,7 @@ export function ProjectSettings({
           owner={owner}
           tab={tab}
           store={documentStore}
+          preload={preload}
           specificationsState={specificationsState ?? ownSpecifications}
           savedSettingsVersion={doc?.version}
         />

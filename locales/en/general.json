@@ -1,4 +1,7 @@
 {
+  "discardUnsavedTitle": "Discard unsaved changes?",
+  "discardUnsavedHint": "Only the unsaved edits listed below will be discarded. Files on disk won’t change.",
+  "discardUnsavedConfirm": "Discard changes",
   "fileSaving": "File saving",
   "autosaveWhenLeaving": "Autosave when leaving",
   "saveEditsWithoutAskingWhenLeavingOverviewOrProject": "Save edits without asking when leaving the Project or project Settings tab, switching projects or topics, or starting a run.",
@@ -24,6 +27,10 @@
   "createDraft": "Create draft",
   "cancel": "Cancel",
   "personalProfiles": "PERSONAL PROFILES",
+  "deletePersonalProfile": "Delete profile “{name}”",
+  "deletePersonalProfileDraft": "Delete draft “{name}”",
+  "saveBeforeClosing": "Save changes before closing?",
+  "discardOnCloseHint": "If you discard changes, you’ll lose your unsaved edits. The file on disk won’t change.",
   "projectProfilesCannotBeEditedHere": "Project profiles cannot be edited here.",
   "contentsOfTheSelectedPersonalProfileSwitchingProfilesPreserves": "Contents of the selected personal profile. Switching profiles preserves other drafts.",
   "selectAProfile": "Select a profile.",

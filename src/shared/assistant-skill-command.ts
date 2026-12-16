@@ -48,6 +48,10 @@ function catalogue(
       qualified: slug(s.folderName) + ":" + slug(s.skillName),
     })),
   ];
+  // Keep built-in help IDs authoritative even if a user folder contains the same skill name.
+  // The external item keeps its qualified command and unique-ID form.
+  const helpAliases = new Set(rows.filter(r => r.source === "builtin" && r.id.startsWith("goga-ui-"))
+    .flatMap(r => [r.short, r.qualified, "skill-id:" + r.id]));
   const names = new Map<string, Row[]>();
   for (const row of rows) {
     // Keep the unique-ID namespace available even when a folder has the same name.
@@ -56,6 +60,7 @@ function catalogue(
       ...(!row.qualified.startsWith("skill-id:") ? [row.qualified] : []),
       "skill-id:" + row.id,
     ]) {
+      if (row.source === "external" && helpAliases.has(alias)) continue;
       const matches = names.get(alias);
       if (!matches) names.set(alias, [row]);
       else if (!matches.includes(row)) matches.push(row);
@@ -75,6 +80,7 @@ export function listSkillSlashCommands(
 ): SkillSlashOption[] {
   const { rows, command } = catalogue(builtins, external);
   return rows
+    .filter(row => row.source === "external")
     .map((row) => ({
       command: command(row),
       label: row.label,

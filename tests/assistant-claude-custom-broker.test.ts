@@ -499,3 +499,87 @@ it.skipIf(process.env.GOGA_ASSISTANT_SECONDARY_FIXTURE !== "1" || !dist ||
     }
   },120000,
 );
+
+it("reads effort metadata on the selected custom server without moving a saved key to a different destination", async () => {
+  const { createDesktopAssistant } = await import("../src/main/assistant-composition");
+  const root = await mkdtemp(path.join(await realpath(tmpdir()),"goga-model-metadata-"));
+  const model = "vendor/glm-5.3[1m]";
+  const requests: {url:string; headers:Headers}[] = [];
+  let reply = () => Response.json({capabilities:{effort:{supported:true,high:{supported:true},low:{supported:false},xhigh:{supported:true}}}});
+  const upstream: typeof fetch = async (url,init) => {
+    expect(init?.method).toBe("GET");
+    expect(init?.redirect).toBe("error");
+    expect(init?.body).toBeUndefined();
+    requests.push({url:String(url),headers:new Headers(init?.headers)});
+    return reply();
+  };
+  const service = new HostService({home:root,dataDir:root});
+  const domain = await createDesktopAssistant({service,home:root,userData:root,appPath:root,resourcesPath:root,
+    executable:"unused",privateRuntimeRoot:root,packaged:false,nativeClaude:{has:vi.fn(),assertConnected:vi.fn()},
+    crypto:{seal:v=>Buffer.from(v).toString("base64"),open:v=>Buffer.from(v,"base64").toString()},customUpstream:upstream});
+  try {
+    const p = {endpoint,model};
+    const {createAssistantReplyRouter} = await import("../src/host/assistant/opencode-reply-routing");
+    const router = createAssistantReplyRouter(domain, {backend:domain,select:()=>false});
+    const read = router.getClaudeCustomEffortCapabilities!;
+    expect(await read({...p,apiKey:"draft-fixture"})).toEqual({status:"known",levels:["high","xhigh"]});
+    expect(requests[0].url).toBe(endpoint+"/v1/models/vendor%2Fglm-5.3");
+    expect(requests[0].headers.get("x-api-key")).toBe("draft-fixture");
+    const saved = await domain.saveConnection({name:"fixture",agent:"claude",auth:"claude-custom",claudeCustomAuth:"bearer",
+      ...p,env:{ANTHROPIC_API_KEY:"saved-fixture",UNRELATED_SECRET:"never-forward"}});
+    const key = {connectionId:saved.id,claudeCustomAuth:"bearer" as const,...p};
+    await read({...key,endpoint:endpoint+"/v1/"});
+    expect(requests.at(-1)?.headers.get("authorization")).toBe("Bearer saved-fixture");
+    for (const input of [{...key,endpoint:"https://elsewhere.example.org/anthropic"},{...key,endpoint:endpoint+"/another"},
+        {...key,claudeCustomAuth:undefined},{...key,apiKey:null}]) {
+      await read(input);
+      const headers = requests.at(-1)!.headers;
+      expect(headers.has("authorization") || headers.has("x-api-key")).toBe(false);
+    }
+    await read({...key,apiKey:"replaced-fixture"});
+    expect(requests.at(-1)?.headers.get("authorization")).toBe("Bearer replaced-fixture");
+    for (const request of requests) expect(JSON.stringify([...request.headers])).not.toContain("never-forward");
+
+    reply = () => Response.json({capabilities:{effort:{supported:false}}});
+    expect(await read(p)).toEqual({status:"known",levels:[]});
+    for (const [response, expected] of [
+      [()=>Response.json({id:model}), {status:"not-reported"}],
+      [()=>Response.json({capabilities:{effort:{supported:true,low:{supported:false}}}}), {status:"not-reported"}],
+      [()=>Response.json({capabilities:{effort:{low:{supported:"yes"}}}}), {status:"failed",reason:"invalid-response"}],
+      [()=>new Response(null,{status:404}), {status:"failed",reason:"http",httpStatus:404}],
+      [()=>new Response("secret echo",{status:401}), {status:"failed",reason:"http",httpStatus:401}],
+      [()=>new Response(null,{status:503}), {status:"failed",reason:"http",httpStatus:503}],
+      [()=>new Response("private response is not JSON"), {status:"failed",reason:"invalid-response"}],
+      [()=>Response.json([]), {status:"failed",reason:"invalid-response"}],
+      [()=>Response.json({success:true,data:null}), {status:"failed",reason:"invalid-response"}],
+      [()=>Response.json({type:"error",error:{code:"secret",message:"private"}}), {status:"failed",reason:"server-error"}],
+      [()=>Response.json({code:1001,msg:"Authentication parameter not received in Header, unable to authenticate",success:false}), {status:"failed",reason:"server-error",providerCode:1001}],
+      [()=>Response.json({success:false,code:"1211",msg:"private",data:null}), {status:"failed",reason:"server-error",providerCode:1211}],
+      [()=>Response.json({id:model,error:{code:12,message:"private"},capabilities:{effort:{supported:false}}}), {status:"failed",reason:"server-error",providerCode:12}],
+      [()=>new Response(" ".repeat(70_000)), {status:"failed",reason:"too-large"}],
+      [()=>{throw new Error("private network diagnostic");}, {status:"failed",reason:"network"}],
+    ] as const) {
+      reply = response;
+      expect(await read(p)).toEqual(expected);
+    }
+    expect(await read({...p,endpoint:"https://127.0.0.1/v1"})).toEqual({status:"failed",reason:"invalid-request"});
+  } finally { domain.dispose(); await rm(root,{recursive:true,force:true}); }
+});
+
+it("cancels an unfinished metadata response at the deadline without surfacing server data", async () => {
+  const { discoverClaudeCustomEffort } = await import("../src/host/assistant/claude-custom-effort-capabilities");
+  const expired = new AbortController();
+  const partial = new TextEncoder().encode('{"capabilities":');
+  const stop = vi.fn();
+  const streaming = new ReadableStream<Uint8Array>({
+    start: controller => controller.enqueue(partial),
+    cancel: stop,
+  });
+  const query = {endpoint,model:"glm-5.3"};
+  const pending = discoverClaudeCustomEffort(query,expired.signal, async () => new Response(streaming));
+  await new Promise(resolve => setImmediate(resolve));
+  expired.abort(new DOMException("private timeout", "TimeoutError"));
+  expect(await Promise.race([pending, new Promise(resolve=>setTimeout(()=>resolve("timed out"),100))]))
+    .toEqual({status:"failed",reason:"timeout"});
+  expect(stop).toHaveBeenCalledOnce();
+});

@@ -9,7 +9,7 @@ import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
-export async function localAccountModel({root, home, config, entry, respond, expectedSessions = 1}) {
+export async function localAccountModel({root, home, config, entry, respond, expectedSessions = 1, allowModelLookup = false}) {
   assert.equal(process.env.ELECTRON_RUN_AS_NODE, "1");
   assert.match(path.basename(root), /^goga-claude-packaged-contract-[A-Za-z0-9]{6}$/);
   assert.equal(process.env.HOME, home);
@@ -57,13 +57,16 @@ export async function localAccountModel({root, home, config, entry, respond, exp
     assert.equal(executable,entry);
     assert.deepEqual(args,[],"Test transport may only route the verified native ACP adapter");
     assert.equal(options.env.CLAUDE_AGENT_ACP_PROTOCOL,"v1");
-    assert.ok(options.env.CLAUDE_CODE_SHELL_PREFIX && options.env.GOGA_CLAUDE_STOCK_SHELL,
+    const scratch = path.relative(path.join(root,"app-tmp"),options.cwd);
+    const catalogProbe = allowModelLookup && /^goga-assistant-[A-Za-z0-9]{6}\/workspace$/.test(scratch) &&
+      !options.env.CLAUDE_CODE_SHELL_PREFIX && !options.env.GOGA_CLAUDE_STOCK_SHELL;
+    assert.ok(catalogProbe || options.env.CLAUDE_CODE_SHELL_PREFIX && options.env.GOGA_CLAUDE_STOCK_SHELL,
       "Account model substitution must not select Custom shell policy");
     assert.ok(!options.env.ANTHROPIC_API_KEY && !options.env.ANTHROPIC_AUTH_TOKEN && !options.env.ANTHROPIC_BASE_URL &&
       !options.env.CLAUDE_CODE_OAUTH_TOKEN && !options.env.CLAUDE_CODE_OAUTH_REFRESH_TOKEN);
     assert.equal(options.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,"1");
     assert.equal(options.env.XDG_CONFIG_HOME,config);
-    assert.ok(++starts<=expectedSessions,"Unexpected additional Account process");
+    assert.ok(catalogProbe || ++starts<=expectedSessions,"Unexpected additional Account process");
     return original.call(this, executable, args, {
       ...options, env: { ...options.env, ANTHROPIC_BASE_URL:address, ANTHROPIC_API_KEY:token,
         HTTPS_PROXY:address, HTTP_PROXY:address, NO_PROXY:"127.0.0.1,localhost",

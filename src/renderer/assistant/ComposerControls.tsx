@@ -108,7 +108,6 @@ export function AssistantSendControls({
   canSend,
   prepare,
   queued,
-  descriptionId,
   onStop,
   onSend,
 }: {
@@ -117,7 +116,6 @@ export function AssistantSendControls({
   canSend: boolean;
   prepare: boolean;
   queued: boolean;
-  descriptionId?: string;
   onStop(): void;
   onSend(): void;
 }) {
@@ -160,7 +158,6 @@ export function AssistantSendControls({
           aria-label={sendLabel}
           hint={t("assistant.sendHint", { action: sendLabel })}
           hintDelayMs={composerHintDelayMs}
-          aria-describedby={descriptionId}
           disabled={!canSend}
           onClick={onSend}
         >

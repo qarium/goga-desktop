@@ -19,6 +19,8 @@ import { createServer, type AddressInfo } from "node:net";
 import path from "node:path";
 import { userInfo } from "node:os";
 import { t } from "../../shared/i18n";
+import { isClaudeCustomModelId } from "../../shared/assistant-model-id";
+import { isAssistantClaudeEffort, isClaudeCustomEffortValue } from "../../shared/assistant";
 import {
   ASSISTANT_CODEX_REASONING_EFFORTS,
   type AssistantAgent,
@@ -39,6 +41,8 @@ export interface SecondaryInputs {
   importedClaudeRoot?: string;
   port: number;
   model: string;
+  claudeCustom?: true;
+  claudeEffort?: string;
   reasoningEffort?: AssistantCodexReasoningEffort;
   env: Record<string, string>;
   toolPort?: number;
@@ -125,7 +129,6 @@ export async function prepareNativeClaudeAccount(
             ...(catalog && { settings: { disableAllHooks: true } }),
             ...workspace?.options,
             ...((catalog || !persistSession) && { persistSession: false }),
-            thinking: { type: "disabled" },
             maxTurns: assistantModelRoundLimit,
           },
         },
@@ -266,7 +269,11 @@ export async function prepareSecondary(i: SecondaryInputs, stock?: ClaudeNativeW
     process.platform !== "darwin" ||
     process.arch !== "arm64" ||
     !["claude", "opencode", "codex"].includes(i.agent) ||
-    !/^[\w][\w.:/-]{0,127}$/.test(i.model)
+    (i.claudeEffort !== undefined && (!i.claudeCustom ||
+      !isClaudeCustomEffortValue(i.claudeEffort))) ||
+    !(i.claudeCustom
+      ? i.agent === "claude" && isClaudeCustomModelId(i.model)
+      : /^[\w][\w.:/-]{0,127}$/.test(i.model))
   )
     throw unavailable();
   const agent = i.agent as keyof typeof files;
@@ -390,7 +397,11 @@ export async function prepareSecondary(i: SecondaryInputs, stock?: ClaudeNativeW
       DISABLE_AUTOUPDATER: "1",
       CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
       ENABLE_TOOL_SEARCH: "false",
-      MAX_THINKING_TOKENS: "0",
+      // A custom Claude connection follows the installed CLI unless its model
+      // has an explicitly selected effort. No token-budget override in either case.
+      ...(!i.claudeCustom && { MAX_THINKING_TOKENS: "0" }),
+      // Nonstandard server identifiers belong only in output_config.effort; the CLI accepts a closed enum.
+      ...(isAssistantClaudeEffort(i.claudeEffort) && { CLAUDE_CODE_EFFORT_LEVEL: i.claudeEffort }),
       // The private Claude client has independent model response watchdogs.
       // The SDK requires a positive request duration; other guards can be off.
       API_TIMEOUT_MS: String(adapterCompatibilityTimeoutMs),
@@ -439,7 +450,7 @@ export async function prepareSecondary(i: SecondaryInputs, stock?: ClaudeNativeW
               allowDangerouslySkipPermissions: false,
               ...(i.claudeWorkspaceBroker && !i.claudeConfigDir && { persistSession: false }),
               model: i.model,
-              thinking: { type: "disabled" },
+              ...(!i.claudeCustom && { thinking: { type: "disabled" } }),
               maxTurns: assistantModelRoundLimit,
             },
           },

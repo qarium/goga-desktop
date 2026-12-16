@@ -1,3 +1,4 @@
+import { assistantScreenMetadata, assistantScreenPlace, publicAssistantScreens } from "./assistant-screen";
 import { resources } from "./locale-packs.generated";
 import type { AssistantMessage, AssistantPrompt } from "./assistant";
 import language from "./assistant-memory-language.json";
@@ -97,21 +98,24 @@ const publicScreenHints = new Set(
         .filter(([key]) => key.startsWith("assistant.route."))
         .map(([, value]) => value),
     ];
-    return routes.flatMap((route) =>
-      [
-        route,
-        ...sections.map((section) => route + " / " + t["project." + section]),
-      ].flatMap((place) =>
+    // Retain recognition of old, public localized badges (including pre-tab screens).
+    const places = [...routes.flatMap(route=>[route,...sections.map(section=>route+" / "+t["project."+section])]),
+      ...publicAssistantScreens.map(ctx=>assistantScreenPlace(ctx,key=>t[key]))];
+    return places.flatMap((place) =>
         ["general", "original", "topicCopy"].map((scope) =>
           JSON.stringify([
             t["assistant.screen"],
             place + " · " + t["assistant." + scope],
           ]),
         ),
-      ),
     );
   }),
 );
+
+/** An automatic screen snapshot from Desktop, not an explicitly attached source. */
+export function isAssistantPublicScreenHint(a: { kind?: string; title: string; text: string }) {
+  return a.kind === "screen" && publicScreenHints.has(JSON.stringify([a.title, a.text]));
+}
 
 /** Only known screen names and catalog directory hints are public metadata.
  * Ordinary conversation text is projected separately from these attachments. */
@@ -125,8 +129,7 @@ export function isAssistantHistoryPublicPrompt(p: {
   )?.[1];
   return p.attachments.every(
     (a) =>
-      (a.kind === "screen" &&
-        publicScreenHints.has(JSON.stringify([a.title, a.text]))) ||
+      isAssistantPublicScreenHint(a) ||
       (!!catalog &&
         a.kind === catalog &&
         a.title === `.goga/${catalog}s/` &&
@@ -514,12 +517,20 @@ function findOriginals(
   return selected.sort((a, b) => a.index - b.index).map(({ row }) => row);
 }
 
+/** Only a validated public navigation label leaves Desktop (never form values). */
+export function assistantModelScreenFields(prompt: Pick<AssistantPrompt, "screenContext" | "locale">) {
+  if (!prompt.screenContext) return {};
+  const labels = resources[prompt.locale ?? "en"].translation;
+  return {screenContext: {...assistantScreenMetadata(prompt.screenContext), screen: assistantScreenPlace(prompt.screenContext, key => labels[key])}};
+}
+
 /** The only prompt fields serialized for the model or charged against its context.
  * Hosts may enrich the same object with opaque runtime handles, credentials and
  * local filesystem identities. Never enumerate or stringify that object. */
-export function assistantModelPromptFields(prompt: Pick<AssistantPrompt, "locale" | "intent" | "attachments" | "question">) {
+export function assistantModelPromptFields(prompt: Pick<AssistantPrompt, "locale" | "intent" | "attachments" | "question" | "screenContext">) {
   return {
     language: prompt.locale ?? "en",
+    ...assistantModelScreenFields(prompt),
     intent: prompt.intent,
     attachments: prompt.attachments.map(({ kind, title, text }) => ({ kind, title, text })),
     question: prompt.question,

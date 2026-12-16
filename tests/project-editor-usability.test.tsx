@@ -136,7 +136,9 @@ it.each(["config", "profile"] as const)(
     fireEvent.click(screen.getByRole("button", { name: "Открыть редактор" }));
     await ready();
     fireEvent.click(
-      screen.getByRole("button", { name: "Скрыть без сохранения" }),
+      screen.getByRole("button", {
+        name: kind === "profile" ? "Закрыть файл synthetic.yml" : "Скрыть без сохранения",
+      }),
     );
     await act(async () => {});
     expect(editor()).toBeNull();
@@ -264,7 +266,7 @@ it("fails once without retry loops across renders/navigation/remount and retries
   expect(api.readProjectDocument).toHaveBeenCalledTimes(2);
 });
 it.each(targets)(
-  "Project $kind Cancel resets locally, leaves editor open and retains original version for conflict detection",
+  "Project $kind reset after a conflict adopts the saved source/version without overwriting it",
   async (target) => {
     const source = project(target);
     render(pane(source));
@@ -276,22 +278,45 @@ it.each(targets)(
     fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
     await screen.findByRole("alert");
     const saveCount = api.saveProjectDocument.mock.calls.length;
+    const external = "external: B\n";
+    api.readProjectDocument.mockResolvedValue({ text: external, version: "v2", exists: true });
     fireEvent.click(screen.getByRole("button", { name: "Отменить изменения" }));
+    fireEvent.click(screen.getByRole("button", { name: "Сбросить изменения" }));
     expect(editor()).toBe(view);
-    expect(view.state.doc.toString()).toBe(text);
-    expect(store.get(source).document?.version).toBe("original-version");
-    expect(api.readProjectDocument).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(view.state.doc.toString()).toBe(external));
+    expect(store.get(source).document?.version).toBe("v2");
+    expect(api.readProjectDocument).toHaveBeenCalledTimes(2);
     expect(api.saveProjectDocument).toHaveBeenCalledTimes(saveCount);
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Сохранить" }).disabled).toBe(true);
+    edit();
     fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
     await waitFor(() =>
       expect(api.saveProjectDocument).toHaveBeenLastCalledWith(
         "p",
         target,
-        text,
-        "original-version",
+        "# dirty\r\n" + external,
+        "v2",
       ),
     );
+  },
+);
+it.each(["missing", "failed read"])(
+  "keeps the editor, dirty text and original version when reset cannot read the saved file: %s",
+  async reason => {
+    const source = project();
+    render(pane(source));
+    const view = await ready();
+    edit();
+    if (reason === "missing") api.readProjectDocument.mockResolvedValue({ text: "", exists: false, version: "missing" });
+    else api.readProjectDocument.mockRejectedValue(Error("denied"));
+    fireEvent.click(screen.getByRole("button", { name: "Отменить изменения" }));
+    fireEvent.click(screen.getByRole("button", { name: "Сбросить изменения" }));
+    await screen.findByRole("alert");
+    expect(editor()).toBe(view);
+    expect(store.get(source).document?.version).toBe("original-version");
+    expect(view.state.doc.toString()).toBe("# dirty\r\n" + text);
+    expect(api.saveProjectDocument).not.toHaveBeenCalled();
   },
 );
 it.each(targets.slice(1, 5))(
@@ -302,7 +327,8 @@ it.each(targets.slice(1, 5))(
     await ready();
     const deletion = screen.getByRole("button", { name: "Удалить" });
     const cancel = screen.getByRole("button", { name: "Отменить изменения" });
-    expect(deletion.closest(".savebar")).toBe(cancel.closest(".savebar"));
+    expect(deletion.closest(".savebar")).not.toBeNull();
+    expect(cancel.closest(".editor-heading")).not.toBeNull();
     expect(deletion.parentElement).not.toBe(cancel.parentElement);
     expect(deletion.closest(".editor-heading")).toBeNull();
     expect(
@@ -417,6 +443,7 @@ it.each(["profile", "workflow", "pipeline"] as const)(
     const original = view.state.doc.toString();
     edit();
     fireEvent.click(screen.getByRole("button", { name: "Отменить изменения" }));
+    fireEvent.click(screen.getByRole("button", { name: "Сбросить изменения" }));
     expect(editor()).toBe(view);
     expect(view.state.doc.toString()).toBe(original);
     expect(store.get(source)).toMatchObject({

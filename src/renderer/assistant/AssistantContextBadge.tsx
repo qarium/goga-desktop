@@ -1,4 +1,5 @@
-import { processCatalogs, catalogSkillIds } from "../../shared/assistant-process-catalogs";
+import { assistantScreenMetadata, assistantScreenPlace, type AssistantScreenContext } from "../../shared/assistant-screen";
+import { processCatalogs, suggestedSourceSkills } from "../../shared/assistant-process-catalogs";
 import {
   CircleAlert,
   FileCode,
@@ -6,6 +7,7 @@ import {
   GitCommitHorizontal,
   GitMerge,
   Paperclip,
+  PanelsTopLeft,
   SquareTerminal,
   TextQuote,
   X,
@@ -21,6 +23,7 @@ import {
 import { isOverviewPath } from "../../shared/project-overview";
 import { useLocale } from "../useLocale";
 import type { Evidence } from "./compose";
+import { wholeFileCapture } from "./document-context";
 
 type BadgeItem =
   | AssistantNativeContextItem
@@ -37,6 +40,26 @@ const documentKinds = new Set([
   "tool",
   "file",
 ]);
+
+/** The inspector takes only public source identifiers; never the attachment body. */
+function fileBadgeMetadata(kind: string | undefined, locator: string | undefined,
+  snapshot: ReturnType<typeof wholeFileCapture>) {
+  if (!kind) return;
+  const catalog = processCatalogs.find(row => row.kind === kind ||
+    (row.path === locator && row.kind === kind + "-catalog"));
+  if (catalog) return {kind:catalog.kind, path:catalog.path, capture:"path-only",
+    suggestedSkills:suggestedSourceSkills(catalog.kind)};
+  if (snapshot) return {kind, path:snapshot.path,
+    capture:/^\.goga\/profiles\/[^/]+\.ya?ml$/i.test(snapshot.path) ? "profile-shape" : "editor-snapshot",
+    range:snapshot.range, suggestedSkills:[]};
+  if (kind !== "workspace-file" && kind !== "pipeline-file" && !documentKinds.has(kind)) return;
+  const folder = (kind === "pipeline" || kind === "workflow") && locator?.endsWith("/");
+  const path = isOverviewPath(folder ? locator?.slice(0, -1) : locator) ? locator : undefined;
+  const pathOnly = folder || kind === "workspace-file" || kind === "pipeline-file" || kind === "pipeline.path";
+  const skillSource = !folder && (kind === "pipeline" || kind === "pipeline.path") ? "pipeline-file" : kind;
+  return {kind, ...(path && {path}), capture:pathOnly ? "path-only" : kind === "profile" ? "profile-shape" : "editor-snapshot",
+    suggestedSkills:suggestedSourceSkills(skillSource)};
+}
 
 function GitPreview({ item }: { item: AssistantGitContextItem }) {
   return (
@@ -138,6 +161,36 @@ function GitPreview({ item }: { item: AssistantGitContextItem }) {
   );
 }
 
+/** Inspect public navigation only. Reading the badge never captures evidence or starts a turn. */
+export function AssistantScreenBadge({ context }: { context: AssistantScreenContext }) {
+  useLocale();
+  const id = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const place = assistantScreenPlace(context,t);
+  const label = t("assistant.screen") + ": " + place;
+  const preview = t("assistant.contextPreview",{name:place});
+  return (
+    <div className="assistant-screen-badge-item" role="group" aria-label={label}
+      onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setExpanded(false); }}
+      onKeyDown={e => {
+        if (e.key !== "Escape" || !expanded) return;
+        e.preventDefault(); e.stopPropagation();
+        setExpanded(false); trigger.current?.focus({preventScroll:true});
+      }}>
+      <button type="button" ref={trigger} className="assistant-context-badge assistant-context-screen"
+        aria-label={preview} title={preview} aria-expanded={expanded} aria-controls={id}
+        onClick={e => { e.currentTarget.focus({preventScroll:true}); setExpanded(open => !open); }}>
+        <PanelsTopLeft className="assistant-context-badge-icon" size={14} aria-hidden="true" />
+        <span className="assistant-context-badge-name">{place}</span>
+      </button>
+      <section id={id} className="assistant-context-badge-preview" aria-label={preview} hidden={!expanded}>
+        {expanded && <pre tabIndex={0}>{JSON.stringify(assistantScreenMetadata(context),null,2)}</pre>}
+      </section>
+    </div>
+  );
+}
+
 export function AssistantContextBadge({
   item,
   onRemove,
@@ -156,19 +209,24 @@ export function AssistantContextBadge({
   const terminal = item.kind === "terminal-output";
   const attachment =
     item.kind === "composer-attachment" ? item.attachment : undefined;
+  const excerpt = fragment ? item : attachment?.kind === "fragment" ? attachment : undefined;
+  const snapshot = excerpt && wholeFileCapture(excerpt.title);
+  const snapshotPath = snapshot?.path;
+  const selection = !!excerpt && !snapshotPath;
   const folder =
     (attachment?.kind === "pipeline" || attachment?.kind === "workflow") &&
-    attachment.title === attachment.text &&
     attachment.title.endsWith("/") &&
     isOverviewPath(attachment.title.slice(0, -1));
   const attachmentFile =
     attachment?.kind !== undefined &&
     documentKinds.has(attachment.kind) &&
     isOverviewPath(attachment.title);
+  const metadata = expanded ? fileBadgeMetadata(item.kind === "composer-attachment" ? attachment?.kind : item.kind,
+    "path" in item ? item.path : attachment?.title, snapshot) : undefined;
   const file =
     item.kind === "pipeline-file" ||
     item.kind === "workspace-file" ||
-    attachmentFile;
+    attachmentFile || !!snapshotPath;
   const running = terminal && item.running === true;
   const runningLabel = running
     ? t("assistant.contextTerminalRunning")
@@ -180,7 +238,7 @@ export function AssistantContextBadge({
       ? item.path
       : folder || attachmentFile
         ? attachment?.title
-        : undefined;
+        : snapshotPath;
   const type = t(
     git
       ? git.kind === "git-commit"
@@ -190,7 +248,7 @@ export function AssistantContextBadge({
         ? "assistantErrors.detailsBadge"
         : catalog || folder
           ? "assistant.contextFolder"
-          : fragment || attachment?.kind === "fragment"
+          : selection
             ? "assistant.contextFragment"
             : terminal || attachment?.kind === "terminal"
               ? "assistant.contextTerminal"
@@ -226,7 +284,7 @@ export function AssistantContextBadge({
       ? CircleAlert
       : catalog || folder
         ? Folder
-        : fragment || attachment?.kind === "fragment"
+        : selection
           ? TextQuote
           : terminal || attachment?.kind === "terminal"
             ? SquareTerminal
@@ -359,13 +417,8 @@ export function AssistantContextBadge({
                 )}
               </p>
             )
-          ) : catalog ? (
-            <>
-              <code>{catalog.path}</code>
-              <p>{t("assistant.contextFolderNote")}</p>
-              <p>{t("assistant.processRelatedSkills")}</p>
-              <ul>{catalogSkillIds(catalog.kind).map(id => <li key={id}><code>{id}</code></li>)}</ul>
-            </>
+          ) : metadata ? (
+            <pre tabIndex={0}>{JSON.stringify(metadata, null, 2)}</pre>
           ) : item.kind === "composer-attachment" ? (
             item.attachment.text ? (
               <pre tabIndex={0}>{item.attachment.text}</pre>

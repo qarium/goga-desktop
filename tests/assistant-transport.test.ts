@@ -1,7 +1,8 @@
 import { claudeExplicitSkillRequest, ClaudeExplicitSkillReceipts } from "../src/host/assistant/claude-native-skill-command";
-import { it, expect, vi } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { assistantSystemPrompt } from "../src/host/assistant/system-prompt";
 import { ChatGPTSignInError } from "../src/host/assistant/siwc";
+import { claudeModelEfforts } from "../src/shared/assistant-claude-effort";
 import type { AssistantConnection } from "../src/shared/assistant";
 import path from "node:path";
 import { lstat, mkdir, link, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
@@ -13,7 +14,7 @@ import { claudeAcpToolNameKey } from "../src/host/assistant/private-stream";
 import { parsePatchReview } from "../src/renderer/assistant/patch-review";
 import { privateAcpStream } from "../src/host/assistant/private-stream";
 import {
-  nativeClaudeModelStream, readClaudeNativeModelOptions, selectClaudeNativeModel,
+  nativeClaudeModelStream, readClaudeNativeModelOptions, selectClaudeNativeModel, selectClaudeNativeEffort,
 } from "../src/host/assistant/claude-native-models";
 import {
   claudeTurnSteering,
@@ -210,7 +211,7 @@ it("loads only bounded Claude models from no-prompt ACP session options and stri
 it("sets and verifies the exact requested Claude model, never treating a different effective model as success", async () => {
   const acp = claudeAcpFixture(() => claudeModels("sonnet"));
   try {
-    await expect(selectClaudeNativeModel(acp.channel, "s", claudeModels("default"), "sonnet")).resolves.toBeUndefined();
+    await expect(selectClaudeNativeModel(acp.channel, "s", claudeModels("default"), "sonnet")).resolves.toEqual(claudeModels("sonnet"));
     await expect(selectClaudeNativeModel(acp.channel, "s", claudeModels("default"), "not-listed")).rejects.toThrow();
     expect(acp.writes.map(row => [row.method, row.params])).toEqual([
       ["session/set_config_option", { sessionId: "s", configId: "model", value: "sonnet" }],
@@ -343,6 +344,8 @@ it.each(["claude-account","claude-custom"] as const)(
       expect(policy.tools).toBeUndefined();
       expect(policy.nativeQuestions).toBe(false);
       expect(packet).not.toHaveProperty("systemPrompt");
+      for (const shared of ["# Goga Desktop assistant", "Keep four concepts distinct", "A screen label is context",
+        "For a simple greeting, greet the user briefly"]) expect(system.split(shared)).toHaveLength(2);
       expect(system).toContain("Reply in the user's language unless they ask for another language.");
       expect(system).toMatch(/language.{0,40}interface/i);
       if (mode==="plan") {
@@ -1654,4 +1657,90 @@ it("needs a fresh successful matching native call for each accepted slash, inclu
   const notSent=claudeExplicitSkillRequest("/goga-demonstration",[],[]);
   tracker.begin("/goga-demonstration",notSent); // native steering returned idle; do not claim the request was delivered
   expect(tracker.missing()).toEqual(["/sample"]);
+});
+
+
+describe("native Claude effort capabilities", () => {
+  const withEffort = (current: string, level: string, levels = ["default", "low", "high", "future"]) => ({
+    configOptions: [...claudeModels(current).configOptions, {
+      id: "effort", category: "thought_level", type: "select", currentValue: level,
+      options: levels.map(value => ({ value, name: value })),
+    }],
+  });
+  it("binds the probed capabilities only to the requested current model, not its neighbours", async () => {
+    const acp = claudeAcpFixture(() => ({ sessionId: "scratch", ...withEffort("sonnet", "default") }));
+    try {
+      const setup = { cwd: "/scratch", _meta: { claudeCode: { options: { persistSession: false } } } };
+      expect(await readClaudeNativeModelOptions(acp.channel, setup, "sonnet")).toEqual([
+        {id:"sonnet", name:"Sonnet", efforts:["low","high"]}, {id:"opus",name:"opus"},
+      ]);
+      expect(acp.writes.map(row => [row.method, row.params])).toEqual([
+        ["session/new", { ...setup, mcpServers:[], configOptions:[{configId:"model",value:"sonnet"}] }],
+        ["session/close", {sessionId:"scratch"}],
+      ]);
+      expect((await readClaudeNativeModelOptions(acp.channel, setup, "opus")).every(row => !row.efforts)).toBe(true);
+    } finally {acp.close();}
+  });
+  it("treats an absent selector as unsupported without misreporting a malformed one", async () => {
+    const missing = claudeAcpFixture(() => ({sessionId: "scratch", ...claudeModels("sonnet")}));
+    const bad = withEffort("sonnet", "unlisted");
+    const invalid = claudeAcpFixture(() => ({sessionId: "scratch", ...bad}));
+    try {
+      expect((await readClaudeNativeModelOptions(missing.channel, {cwd:"/scratch"}, "sonnet"))[0]?.efforts).toEqual([]);
+      expect((await readClaudeNativeModelOptions(invalid.channel, {cwd:"/scratch"}, "sonnet"))[0]?.efforts).toBeUndefined();
+    } finally { missing.close(); invalid.close(); }
+  });
+  it("does not infer custom-server capabilities from the model name, but requires the explicit account row", () => {
+    for (const id of ["glm-5.3[1m]","claude-haiku-4-5","other/claude-opus-4-7","opus","default","constructor"])
+      expect(claudeModelEfforts("claude-custom", id)).toEqual(["low","medium","high","xhigh","max"]);
+    expect(claudeModelEfforts("claude-custom", "")).toEqual([]);
+    const rows = [{id:"sonnet", name:"Sonnet", efforts:["medium" as const]}];
+    expect(claudeModelEfforts("claude-account","sonnet",rows)).toEqual(["medium"]);
+    expect(claudeModelEfforts("claude-account","opus",rows)).toEqual([]);
+    expect(claudeModelEfforts("claude-account","claude-opus-4-7")).toEqual([]);
+  });
+  it("sends only offered efforts for the intended model and requires its acknowledgement", async () => {
+    const acp = claudeAcpFixture(() => withEffort("sonnet","high"));
+    try {
+      await selectClaudeNativeEffort(acp.channel,"s",withEffort("sonnet","default"),"sonnet","high");
+      await expect(selectClaudeNativeEffort(acp.channel,"s",withEffort("sonnet","default"),"opus","high")).rejects.toThrow();
+      await expect(selectClaudeNativeEffort(acp.channel,"s",withEffort("sonnet","default"),"sonnet","max")).rejects.toThrow();
+      await expect(selectClaudeNativeEffort(acp.channel,"s",withEffort("sonnet","default"),"sonnet","low")).rejects.toThrow();
+      expect(acp.writes.map(row => row.params)).toEqual([
+        {sessionId:"s",configId:"effort",value:"high"}, {sessionId:"s",configId:"effort",value:"low"},
+      ]);
+    } finally {acp.close();}
+  });
+});
+
+it("keeps legacy automatic screen guides lazy without changing explicit source or authoring evidence",async()=>{
+  const {bundledSkillReader}=await import("../src/host/assistant/bundled-skill-reader");
+  const {resources}=await import("../src/shared/locale-packs.generated");
+  const {assistantScreenPlace}=await import("../src/shared/assistant-screen");
+  const ctx={screen:"project-settings",section:"pipelines"} as const;
+  const labels=resources.en.translation;
+  const badge={kind:"screen",title:labels["assistant.screen"],
+    text:assistantScreenPlace(ctx,k=>labels[k])+" · "+labels["assistant.original"]};
+  const offered={list:[bundledSkillReader],call:vi.fn()};
+  const q={question:"Hello",intent:"project.pipelines.help",attachments:[badge],screenContext:ctx};
+  const normal=assistantTransportTurnPolicy({...q,intent:"screen.help"},offered,false).sectionGuide;
+  const passive=assistantTransportTurnPolicy(q,offered,false).sectionGuide;
+  expect(passive).toBe(normal);
+  expect(passive.length).toBeLessThan(512);
+  const legacy=assistantTransportTurnPolicy(q,undefined,false).sectionGuide;
+  expect(legacy.length).toBeGreaterThan(passive.length);
+  for(const altered of [{...q,attachments:[{kind:"screen",title:"My note",text:"My own selection"}]},
+    {...q,intent:"project.document.create",attachments:[{kind:"pipeline",title:"Selected",text:"stages: []"}]}])
+    expect(assistantTransportTurnPolicy(altered,offered,false).sectionGuide.length).toBeGreaterThan(passive.length);
+});
+
+it("never regards an arbitrary skill, alias, path or augmented Skill input as passive Desktop help",async()=>{
+  const {isPassiveClaudeSkillInvocation:allowed}=await import("../src/host/assistant/bundled-skill-reader");
+  const skill="goga-desktop:goga-ui-project";
+  expect(allowed({skill})).toBe(true);expect(allowed({skill,args:""})).toBe(true);
+  for(const input of [{skill:"goga-ui-project"}, {skill:"goga-desktop:goga-ui-forged"},
+    {skill:"other:goga-ui-project"}, {skill:"goga-desktop:goga-pipeline-create"},
+    {skill,args:"unapproved"}, {skill,file_path:"user-skill"}, {file_path:skill},
+    {skill:"goga-desktop:../goga-ui-project"},null])
+    expect(allowed(input)).toBe(false);
 });

@@ -4,9 +4,11 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { Agent } from "undici";
-import type { AssistantConnection, NativeAssistantIssue } from "../../shared/assistant";
+import { isCustomReasoningEffortValue, isAssistantClaudeEffort, isClaudeCustomEffortValue, type AssistantConnection, type NativeAssistantIssue } from "../../shared/assistant";
 import { t } from "../../shared/i18n";
+import { isClaudeCustomModelId, claudeCustomWireModel } from "../../shared/assistant-model-id";
 import { modelHttpIssueKind } from "./inference-error";
+import { claudeEffortWasRejected, codexEffortWasRejected, inspectCodexEffort, inspectClaudeEffort, readBoundedErrorJson } from "./claude-effort-error";
 import type { ClaudeResponseIssue } from "./claude-response-issue";
 import type { ClaudeNativeWebSearchLease } from "./claude-native-web-search";
 import type { ClaudeNativeWebFetchMessagesLease } from "./claude-native-web-fetch-messages";
@@ -25,6 +27,7 @@ import {
 } from "./opencode-responses";
 import {
   anthropicMessagesVersion,
+  customClaudeBetas,
   customClaudeEndpoint,
   customCodexEndpoint,
   requestCustomClaude,
@@ -57,7 +60,7 @@ function codexInferenceTools(declarations: readonly unknown[], access: CodexTurn
 }
 
 type Provider = "openai" | "anthropic";
-type Model = Pick<AssistantConnection, "agent" | "model" | "claudeCustomAuth">;
+type Model = Pick<AssistantConnection, "agent" | "model" | "claudeCustomAuth" | "claudeEffort" | "reasoningEffort"> & { claudeContext1m?: true };
 let inferenceDispatcher: Agent | undefined;
 const modelInferenceFetch: typeof fetch = (url, init) => {
   // Only inference is allowed to wait without a response deadline. Undici's
@@ -279,8 +282,9 @@ export function validOpenCodeQwenConnection(model: string, endpoint: string, sec
   return validOpenCodeEndpointConnection(model,{kind:"qwen",endpoint},secret);
 }
 
-type OpenCodeEndpoint = {kind:"qwen"|"opencode"|"codex";endpoint:string;custom?:boolean};
+type OpenCodeEndpoint = {kind:"qwen"|"opencode"|"codex";endpoint:string;custom?:boolean;reasoningEffort?:string};
 export function validOpenCodeEndpointConnection(model:string, target:OpenCodeEndpoint, secret:string):boolean {
+  if (target.reasoningEffort !== undefined && (!target.custom || !isCustomReasoningEffortValue(target.reasoningEffort))) return false;
   if (target.custom) {
     if (target.kind !== "codex" || !/^[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,127}$/.test(model) ||
         (secret && !/^[!-~]{1,4096}$/.test(secret))) return false;
@@ -304,7 +308,7 @@ export function openCodeEndpointGateway(
   const mode = target.custom ? "custom" : origin === "api" ? "api" : "local";
   // "opencode" denotes the common Responses harness; "qwen" denotes its
   // Chat Completions wire dialect, independently of the selected model name.
-  return bindRelay({agent:target.kind === "codex" ? "opencode" : "qwen",model},"openai",secret,signal,
+  return bindRelay({agent:target.kind === "codex" ? "opencode" : "qwen",model,reasoningEffort:target.reasoningEffort},"openai",secret,signal,
     upstream ?? (target.custom ? requestCustomCodex : modelInferenceFetch),mode,emptyCodexTools,
     origin === "api" ? undefined : origin,before,failure,tools);
 }
@@ -354,6 +358,7 @@ export async function customCodexModelGateway(
   if (
     p.agent !== "codex" ||
     p.auth !== "codex-custom" ||
+    (p.reasoningEffort !== undefined && !isCustomReasoningEffortValue(p.reasoningEffort)) ||
     !/^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]{0,180}$/.test(p.model)
   )
     throw Error(t("assistantHost.agentFailed"));
@@ -361,7 +366,7 @@ export async function customCodexModelGateway(
   const keyed = p.envKeys.includes("OPENAI_API_KEY");
   if (keyed && !env.OPENAI_API_KEY) throw Error(t("assistantHost.gatewayKey"));
   return await bindRelay(
-    { agent: p.agent, model: p.model },
+    { agent: p.agent, model: p.model, reasoningEffort:p.reasoningEffort },
     "openai",
     keyed ? env.OPENAI_API_KEY : "",
     signal,
@@ -370,6 +375,15 @@ export async function customCodexModelGateway(
     access,
     base,
   );
+}
+
+// Present in Desktop's turn instructions, not in the CLI's title/utility prompts.
+export const claudeDesktopTurnSystemLine =
+  "The packet's language field identifies the Desktop interface language, not a requested reply language.";
+function hasClaudeSystemLine(system: unknown, line: string): boolean {
+  const blocks = typeof system === "string" ? [system] : Array.isArray(system)
+    ? system.flatMap(block => isObject(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []) : [];
+  return blocks.some(text => text.split("\n").includes(line));
 }
 
 /** A separate Anthropic Messages base with only the key selected for this profile. */
@@ -387,14 +401,19 @@ export async function customClaudeModelGateway(
     p.agent !== "claude" ||
     p.auth !== "claude-custom" ||
     (nativeWebFetch !== undefined && !diagnosticCatalogue) ||
-    !/^[a-zA-Z0-9_][a-zA-Z0-9_.:/-]{0,127}$/.test(p.model)
+    (p.claudeEffort !== undefined && !isClaudeCustomEffortValue(p.claudeEffort)) ||
+    !isClaudeCustomModelId(p.model)
   ) throw Error(t("assistantHost.agentFailed"));
   const base = customClaudeEndpoint(p.endpoint);
   const keyed = p.envKeys.includes("ANTHROPIC_API_KEY");
   const secret = keyed ? env.ANTHROPIC_API_KEY : "";
   if (keyed && !/^[!-~]{1,4096}$/.test(secret ?? "")) throw Error(t("assistantHost.gatewayKey"));
+  // Claude Code retains [1m] for its context window but sends the base ID to
+  // the provider. Bind the request to that exact wire model, not an alias.
+  const wireModel = claudeCustomWireModel(p.model);
   return bindRelay(
-    { agent: p.agent, model: p.model, claudeCustomAuth: p.claudeCustomAuth }, "anthropic", secret, signal,
+    { agent: p.agent, model: wireModel, claudeCustomAuth: p.claudeCustomAuth, claudeEffort: p.claudeEffort,
+      ...(wireModel !== p.model && { claudeContext1m: true as const }) }, "anthropic", secret, signal,
     upstream, "custom", emptyCodexTools, base, undefined, undefined, undefined, diagnosticCatalogue, nativeWebSearch, nativeWebFetch,readImages,
   );
 }
@@ -438,7 +457,7 @@ export type ChatGPTFailureReason =
   | "planEligibility" | "planCapability" | "planRoute" | "planIdentity" | "planGrant";
 type PlanFailure =
   | { kind: "localImage" }
-  | { kind: "http"; status: number; reason?: ChatGPTFailureReason }
+  | { kind: "http"; status: number; reason?: ChatGPTFailureReason; rejectedEffort?: string; rejectedCodexEffort?: string }
   | { kind: "provider"; reason?: ChatGPTFailureReason }
   | { kind: "media"; claudeIssue?: ClaudeResponseIssue }
   | { kind: "toolCatalog" }
@@ -473,6 +492,7 @@ type ObservedFailure = PlanFailure & { diagnostic?: ProviderDiagnostic };
 function openCodeIssueKind(failure: ObservedFailure): NativeAssistantIssue["kind"] {
   if (failure.kind === "network") return "network";
   if (failure.kind === "http" || failure.kind === "provider") {
+    if (failure.kind === "http" && failure.rejectedCodexEffort) return "unsupported";
     const reason = failure.reason;
     if (reason === "quota" || reason === "planUsageLimit") return "quota";
     if (reason === "auth" || reason === "planIdentity") return "authorization";
@@ -582,40 +602,18 @@ function retryableConnectionError(error: unknown) {
   return isObject(cause) && ["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "EPIPE", "UND_ERR_SOCKET",
     "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT"].includes(String(cause.code));
 }
-// Error responses can omit the media header. Inspect only a bounded JSON body;
-// do not retain text, echo error messages, or wait indefinitely for its tail.
 async function httpErrorDiagnostic(r: Response): Promise<ProviderDiagnostic | undefined> {
-  const media = r.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
-  if (!r.body || (media && media !== "application/json" && !media.endsWith("+json")) ||
-      Number(r.headers.get("content-length")) > 16_384) return;
-  const reader = r.body.getReader();
-  const timer = setTimeout(() => { void reader.cancel().catch(() => {}); }, 500);
-  timer.unref();
-  const chunks: Uint8Array[] = [];
-  try {
-    let bytes = 0;
-    for (;;) {
-      const next = await reader.read();
-      if (next.done) break;
-      bytes += next.value.length;
-      if (bytes > 16_384) return;
-      chunks.push(next.value);
-    }
-    const data: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (!isObject(data)) return providerDiagnostic("other", undefined, undefined);
-    const error = data.error;
-    return providerDiagnostic(
-      isObject(error) ? "error" : "detail" in data ? "detail" : "other",
-      codeOf(error),
-      isObject(error) ? error.param : undefined,
-    );
-  } catch { return; }
-  finally {
-    clearTimeout(timer);
-    reader.releaseLock();
-    void r.body.cancel().catch(() => {});
-  }
+  const data = await readBoundedErrorJson(r);
+  if (data === undefined) return;
+  if (!isObject(data)) return providerDiagnostic("other", undefined, undefined);
+  const error = data.error;
+  return providerDiagnostic(
+    isObject(error) ? "error" : "detail" in data ? "detail" : "other",
+    codeOf(error),
+    isObject(error) ? error.param : undefined,
+  );
 }
+
 function retryWait(value: string | null, fallback: number): number | undefined {
   if (!value) return fallback;
   const ms = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
@@ -1313,6 +1311,9 @@ async function bindRelay(
   // A fixed endpoint and credential cannot recover from a 401/403 in this
   // turn. Stop the adapter rather than entering its sign-in/retry flow.
   const claudeAuthorization = claudeCustom ? new AbortController() : undefined;
+  const configuredCodexEffort = mode === "custom" && provider === "openai" ? p.reasoningEffort : undefined;
+  const customEffortStop = (claudeCustom && p.claudeEffort) || configuredCodexEffort ? new AbortController() : undefined;
+  let rejectedEffort: Extract<PlanFailure, {kind:"http"}> | undefined;
   const openCode = p.agent === "opencode" && (mode === "chatgpt" || openCodeResponses?.direct === true);
   const nativeChat=p.agent==="qwen" && openCodeResponses?.direct === true;
   let openCodeInferenceFailed = false;
@@ -1377,10 +1378,12 @@ async function bindRelay(
         if (!openCodeForeground || !onOpenCodeInferenceFailure || openCodeInferenceFailed ||
             responseSettled || signal.aborted || ac.signal.aborted || res.destroyed) return;
         openCodeInferenceFailed = true;
-        const { status, requestId } = attemptDetails ?? {};
+        const { requestId } = attemptDetails ?? {};
+        const status = attemptDetails?.status ?? (ownFailure?.kind === "http" ? ownFailure.status : undefined);
         try {
           onOpenCodeInferenceFailure({
             kind, round: sequence,
+            ...(ownFailure?.kind === "http" && ownFailure.rejectedCodexEffort && {rejectedCodexEffort:ownFailure.rejectedCodexEffort}),
             ...(kind === "streamConnectionLost" && modelAttempts > 0 && { attempts: modelAttempts, streamForwarded }),
             ...(status !== undefined && { status }),
             ...(requestId && { requestId }),
@@ -1482,10 +1485,7 @@ async function bindRelay(
           // The pinned adapter can submit a utility request before the
           // actual turn, reusing the diagnostic payload without its system
           // instructions. Never forward that second copy to the provider.
-          const system = typeof body.system === "string" ? [body.system] :
-            Array.isArray(body.system) ? body.system.flatMap(block =>
-              isObject(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []) : [];
-          if (!system.some(block => block.split("\n").includes(diagnosticCatalogue.systemTag))) return no(403);
+          if (!hasClaudeSystemLine(body.system, diagnosticCatalogue.systemTag)) return no(403);
           const names = Array.isArray(body.tools) ? body.tools.map(tool => tool.name) : [];
           if (names.length !== diagnosticCatalogue.tools.length || new Set(names).size !== names.length ||
               names.some(name => !diagnosticCatalogue.tools.includes(name)) ||
@@ -1549,6 +1549,15 @@ async function bindRelay(
           return no(403);
         const payload = mode === "chatgpt" ? planPayload(body) : body;
         if (!payload) return rejectOpenCode();
+        // Desktop owns the explicit Custom preference. Claude Code can omit
+        // or clamp it based on a model alias, including in its own retries.
+        // A legitimate Desktop turn can be tool-free; utility calls do not
+        // carry its system instructions. Leave them and Count Tokens native.
+        const selectedEffort = claudeCustom && !auxiliary && claudeRoute === "messages" &&
+          hasClaudeSystemLine(payload.system, claudeDesktopTurnSystemLine) ? p.claudeEffort : undefined;
+        if (selectedEffort) payload.output_config = {
+          ...(isObject(payload.output_config) ? payload.output_config : {}), effort: selectedEffort,
+        };
         let openCodeDeclared: ReadonlySet<string> | undefined;
         if (openCode) {
           if (guestInstructions) {
@@ -1570,6 +1579,10 @@ async function bindRelay(
           markOpenCode("gateway");
           if (openCodeForeground && openCodeInferenceFailed) return no(403);
         }
+        // Pin the Responses field after projection, before serialization. SDK utility
+        // requests (e.g. titles) do not use this connection's foreground override.
+        const codexEffort = (!openCode || openCodeForeground) ? configuredCodexEffort : undefined;
+        if (codexEffort) payload.reasoning = {...(isObject(payload.reasoning) ? payload.reasoning : {}), effort:codexEffort};
         if (nativeChat && (!Array.isArray(payload.messages) || payload.input !== undefined || payload.instructions !== undefined ||
             (secret && echoesCredential(body,secret)) || echoesCredential(body,token) ||
             !projectOpenCodeChat(payload,openCodeResponses!))) return rejectOpenCode();
@@ -1603,12 +1616,23 @@ async function bindRelay(
             else headers["x-api-key"] = secret;
           }
           headers["anthropic-version"] = anthropicMessagesVersion;
+          // Approve only the client flags applicable to this particular payload.
+          // Other native features do not become available on the custom route.
+          if (claudeCustom && typeof req.headers["anthropic-beta"] === "string") {
+            const flags = customClaudeBetas(req.headers["anthropic-beta"], {
+              context: !!p.claudeContext1m,
+              thinking: isObject(payload.thinking) && (payload.thinking.type === "adaptive" || payload.thinking.type === "enabled"),
+              effort: !!selectedEffort || (isObject(payload.output_config) && isAssistantClaudeEffort(payload.output_config.effort)),
+            });
+            if (flags) headers["anthropic-beta"] = flags;
+          }
         }
         const dest = customBase
           ? customBase + (claudeCustom || nativeChat ? route.slice("/v1".length) : "/responses")
           : (provider === "openai"
               ? "https://api.openai.com"
               : "https://api.anthropic.com") + route;
+        const effortOnly = !!selectedEffort && isObject(payload.output_config) && Object.keys(payload.output_config).length === 1;
         const outgoingBody = JSON.stringify(payload);
         if (guestInstructions && Buffer.byteLength(outgoingBody) > limit) return no(413);
         // Standard Responses transports have different auth/HTTP retry contracts.
@@ -1655,6 +1679,9 @@ async function bindRelay(
             if (signal.aborted || ac.signal.aborted || res.destroyed ||
                 (openCodeForeground && openCodeInferenceFailed)) return no(403);
           }
+          // An SDK retry is a new POST; do not send it after the provider's
+          // definitive rejection, even if the adapter has removed its effort.
+          if (rejectedEffort) return no(rejectedEffort.status);
           let r: Response;
           const clientRequestId = mode === "chatgpt" ? randomUUID() : undefined;
           attemptDetails = clientRequestId ? { clientRequestId } : undefined;
@@ -1662,6 +1689,8 @@ async function bindRelay(
             markOpenCode("forwarded");
             modelAttempts++;
             r = await upstream(dest, {
+              ...(selectedEffort && { [inspectClaudeEffort]: effortOnly }),
+              ...(codexEffort && { [inspectCodexEffort]: isObject(payload.reasoning) && Object.keys(payload.reasoning).length === 1 }),
               method: "POST",
               headers: clientRequestId ? { ...headers, "x-client-request-id": clientRequestId } : headers,
               body: outgoingBody,
@@ -1728,9 +1757,16 @@ async function bindRelay(
               (payload.stream === true || rawMedia !== "application/json")) ||
             (claudeCustom && stream && route !== "/v1/messages")
           ) {
+            if (selectedEffort && (r.status === 400 || r.status === 422) &&
+                await claudeEffortWasRejected(r, effortOnly)) {
+              rejectedEffort = {kind:"http", status:r.status, rejectedEffort:selectedEffort};
+            }
+            if (codexEffort && (r.status === 400 || r.status === 422) && await codexEffortWasRejected(r, isObject(payload.reasoning) && Object.keys(payload.reasoning).length === 1)) {
+              rejectedEffort = {kind:"http",status:r.status,rejectedCodexEffort:codexEffort};
+            }
             report(
               !r.ok && r.status >= 400 && r.status < 600
-                ? { kind: "http", status: r.status }
+                ? rejectedEffort ?? { kind: "http", status: r.status }
                 : claudeCustom
                   ? claudeMedia(
                       r.headers.get("content-encoding") === "unsupported" ? "encoding"
@@ -1766,9 +1802,12 @@ async function bindRelay(
               }));
               if (!auxiliary && (r.status === 401 || r.status === 403))
                 claudeAuthorization?.abort(r.status);
+              if (rejectedEffort) customEffortStop?.abort();
               return;
             }
-            return no(r.status >= 400 && r.status < 600 ? r.status : 502);
+            no(r.status >= 400 && r.status < 600 ? r.status : 502);
+            if (rejectedEffort?.rejectedCodexEffort) customEffortStop?.abort();
+            return;
           }
           const begin = () =>
             res.writeHead(200, {
@@ -1995,10 +2034,11 @@ async function bindRelay(
     // Count Tokens may run alongside inference; it must not hide the outcome
     // of the message that actually produced the chat reply.
     failure: () => claudeCustom
-      ? (claudeOutcomes.get("messages") ?? claudeOutcomes.get("countTokens"))?.failure
-      : planFailure,
+      ? rejectedEffort ?? (claudeOutcomes.get("messages") ?? claudeOutcomes.get("countTokens"))?.failure
+      : rejectedEffort ?? planFailure,
     failureDetails: () => failureDetails,
     openCodeTrace: () => ({ ...openCodeTrace }),
     authorizationDenied: claudeAuthorization?.signal,
+    effortRejected: customEffortStop?.signal,
   };
 }

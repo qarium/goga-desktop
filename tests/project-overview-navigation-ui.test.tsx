@@ -168,17 +168,17 @@ it.each(["py", "js", "ts", "go", "kt", "swift"])(
     const toolbar = go.closest(".ov-file-actions")!;
     expect(toolbar).toBe(back.closest(".ov-file-actions"));
     expect(
-      [...toolbar.querySelectorAll("button")]
-        .slice(0, 4)
-        .map((node) => node.getAttribute("aria-label")),
-    ).toEqual([backName, goName, "Найти в файле", "Заменить в файле"]);
-    expect(document.querySelectorAll(".ov-file-actions")).toHaveLength(1);
-    for (const name of [
+      [...toolbar.querySelectorAll("button")].map((node) => node.getAttribute("aria-label")),
+    ).toEqual([
       "Сохранить",
-      "Закрыть без сохранения",
+      backName,
+      goName,
+      "Найти в файле",
+      "Заменить в файле",
       "Обновить файл с диска",
-    ])
-      expect(button(name)).not.toBeNull();
+      "Закрыть файл",
+    ]);
+    expect(document.querySelectorAll(".ov-file-actions")).toHaveLength(1);
   },
 );
 
@@ -264,7 +264,7 @@ it("retains local navigation without a project navigation bridge, preserving foo
   fireEvent.click(button("Сохранить"));
   await waitFor(() => expect(api.saveOverviewFile).toHaveBeenCalledTimes(1));
   await waitFor(() => expect(button("Сохранить").disabled).toBe(true));
-  fireEvent.click(button("Закрыть без сохранения"));
+  fireEvent.click(button("Закрыть файл"));
   expect(document.querySelector(".yaml-code-editor")).toBeNull();
 });
 

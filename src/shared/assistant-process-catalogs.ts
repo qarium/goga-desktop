@@ -14,3 +14,8 @@ export function isProcessCatalogKind(kind: string): kind is ProcessCatalogKind {
 export function catalogSkillIds(kind: ProcessCatalogKind) {
   return registry.skills.filter(row => row.relatedSources?.includes(kind)).map(row => row.id);
 }
+
+/** Display the bundled registry's actual source associations, not a claim that a skill was loaded. */
+export function suggestedSourceSkills(kind: string) {
+  return registry.skills.filter(row => row.relatedSources?.includes(kind)).map(({id, when}) => ({id, when}));
+}

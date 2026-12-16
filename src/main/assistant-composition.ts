@@ -83,5 +83,6 @@ export async function createDesktopAssistant(deps: DesktopAssistantDependencies)
       demo: deps.demoAccess ?? (async () => undefined) },
     true, // The shared SDK owns Qwen chat. Never execute it via the legacy ACP domain.
     deps.skillLibrary,
+    deps.customUpstream,
   );
 }

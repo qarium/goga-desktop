@@ -22,6 +22,12 @@ export const useTerminalDock = () => useContext(DockContext);
 export function TerminalPinButton() {
   useLocale();
   const dock = useTerminalDock();
+  if (dock?.mode === "pinned") return (
+    <button type="button" className="terminal-icon-button terminal-dock-action terminal-dock-unpin"
+      title={t("general.unpinTerminal")} aria-label={t("general.unpinTerminal")} onClick={dock.onUnpin}>
+      <PinOff size={16} aria-hidden="true"/>
+    </button>
+  );
   if (dock?.mode !== "section") return null;
   const label = t(dock.pinned ? "general.unpinTerminal" : "general.pinTerminalToBottom");
   const Icon = dock.pinned ? PinOff : Pin;
@@ -31,23 +37,19 @@ export function TerminalPinButton() {
   </HintButton>;
 }
 
-export function DockActions() {
+export function TerminalDockToggle() {
   useLocale();
   const dock = useTerminalDock();
   if (dock?.mode !== "pinned") return null;
   const foldedBar = dock.collapsed;
   const label = t(foldedBar ? "general.expandTerminalPanel" : "general.collapseTerminalPanel");
   const Arrow = foldedBar ? ChevronUp : ChevronDown;
-  return <div className="terminal-dock-actions">
-    <button type="button" className="terminal-icon-button terminal-dock-action terminal-dock-unpin"
-      title={t("general.unpinTerminal")} aria-label={t("general.unpinTerminal")} onClick={dock.onUnpin}>
-      <PinOff size={16} aria-hidden="true"/>
-    </button>
+  return (
     <button type="button" data-terminal-dock-toggle className="terminal-icon-button terminal-dock-action"
       title={label} aria-label={label} aria-expanded={!foldedBar} aria-controls={dock.bodyId} onClick={dock.onToggleCollapsed}>
       <Arrow size={16} aria-hidden="true"/>
     </button>
-  </div>;
+  );
 }
 
 const MIN = 18, MAX = 65, INITIAL = 36;

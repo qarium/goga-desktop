@@ -33,6 +33,21 @@ const open = () =>
       <ProjectSpecifications project={project} />
     </main>,
   );
+it("keeps folder actions in order and explains compact icons on keyboard focus", async () => {
+  open();
+  await screen.findByRole("heading", { name: "Спецификации" });
+  const expand = screen.getByRole("button", { name: "Раскрыть все папки" });
+  expect(expand.nextElementSibling).toBe(screen.getByRole("button", { name: "Свернуть все папки" }));
+  fireEvent.click(screen.getByRole("button", { name: "Нет файла" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Найти спецификацию" }), { target: { value: "api" } });
+  for (const name of ["Раскрыть все папки", "Свернуть все папки", "Очистить поиск", "Закрыть сообщение"]) {
+    const button = screen.getByRole("button", { name });
+    fireEvent.focus(button);
+    expect(screen.getByRole("tooltip").textContent).toBe(name);
+    expect(button.querySelector('svg[aria-hidden="true"]')).toBeTruthy();
+    fireEvent.blur(button);
+  }
+});
 it("opens root README read-only using the History reader", async () => {
   open();
   await screen.findByRole("heading", { name: "Спецификации" });

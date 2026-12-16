@@ -1,6 +1,8 @@
 import { navDocumentSchema, navPointSchema, navLeaseSchema } from "../shared/overview-navigation";
 import { ProjectSettingsVersionConflict } from "../host/desktop-state";
 import { t } from "../shared/i18n";
+import { isClaudeNativeModelId } from "../shared/assistant";
+import { claudeCustomEffortQuerySchema } from "../shared/assistant-claude-effort";
 import { projectRemovalRequestSchema } from "../shared/project-registration";
 import { clearRunHistoryRequestSchema } from "../shared/run-history";
 import { projectCreationRequestSchema, projectCreationIdSchema } from "../shared/project-creation";
@@ -377,12 +379,21 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
     noArgs.parse(args);
     return d.nativeClaudeAccount?.list() ?? [];
   });
-  const claudeModelArgs = z.tuple([claudeId]);
+  const customEffortArgs = z.tuple([claudeCustomEffortQuerySchema]);
+  handle("assistant-custom-claude-effort", (...args: unknown[]) => {
+    const parsed = customEffortArgs.safeParse(args);
+    if (!parsed.success) throw Error(t("assistantHost.invalid"));
+    const api = assistant();
+    return api.getClaudeCustomEffortCapabilities
+      ? api.getClaudeCustomEffortCapabilities(parsed.data[0])
+      : {status:"failed", reason:"unavailable"} as const;
+  });
+  const claudeModelArgs = z.union([z.tuple([claudeId]), z.tuple([claudeId, z.string().refine(isClaudeNativeModelId)])]);
   handle("assistant-native-claude-models", (...args: unknown[]) => {
-    const [accountId] = claudeModelArgs.parse(args);
+    const [accountId, model] = claudeModelArgs.parse(args);
     const api = assistant();
     if (!api.listClaudeNativeModels) throw Error(t("assistantHost.unsupported"));
-    return api.listClaudeNativeModels(accountId);
+    return model === undefined ? api.listClaudeNativeModels(accountId) : api.listClaudeNativeModels(accountId, model);
   });
   handle("assistant-native-claude-sign-in", (...args: unknown[]) => {
     const parsed = claudeSignInArgs.parse(args);

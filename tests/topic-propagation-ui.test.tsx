@@ -200,7 +200,46 @@ it("does not publish when ownership is unknown or the target is remote", () => {
     true,
   );
   expect(api.runRepositoryAction).not.toHaveBeenCalled();
+  expect(api.readProjectBranches).not.toHaveBeenCalled();
 });
+it("warms both branch pickers with one display-only read and shows pending state for an early open", async () => {
+  let finish!: () => void;
+  api.readProjectBranches.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = () =>
+          resolve({
+            projectId: project.id,
+            branches: board.branches,
+            localBranches: board.localBranches,
+          });
+      }),
+  );
+  mount();
+  expect(api.readProjectBranches).toHaveBeenCalledExactlyOnceWith("p");
+  await screen.findByText("Task");
+  expect(screen.queryByText("Загружаем…")).toBeNull();
+  fireEvent.click(screen.getByRole("combobox", { name: "Из ветки" }));
+  expect(screen.getByRole("status").textContent).toContain("Загружаем…");
+  await act(async () => finish());
+  expect(screen.getByRole("option", { name: "main" })).toBeTruthy();
+  fireEvent.keyDown(screen.getByRole("searchbox"), { key: "Escape" });
+  await chooseDestination();
+  expect(api.readProjectBranches).toHaveBeenCalledTimes(1);
+  expect(api.readTopicBoard).not.toHaveBeenCalled();
+  expect(api.prepareTopicOperation).not.toHaveBeenCalled();
+});
+
+it("keeps a background branch failure out of Task and retries when the picker opens", async () => {
+  api.readProjectBranches.mockRejectedValueOnce(Error("Branches failed"));
+  mount();
+  await screen.findByText("Task");
+  expect(api.readProjectBranches).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("alert")).toBeNull();
+  await chooseDestination();
+  expect(api.readProjectBranches).toHaveBeenCalledTimes(2);
+});
+
 it("settles a branch load error and allows reopening to retry", async () => {
   api.readProjectBranches.mockRejectedValueOnce(Error("Branches failed"));
   mount();

@@ -1,3 +1,4 @@
+import { ToolbarActions } from "../ToolbarActions";
 import { t as trAssist } from "../../shared/i18n";
 import { FailureHelp } from "../assistant/FailureHelp";
 import { HintButton } from "../ActionHint";
@@ -395,70 +396,76 @@ export function DemoPanel({
       {tabs}
       {location}
       <div className="demo-actions">
-        <HintButton
-          className="demo-tool"
-          aria-label={t("general.reloadPage")}
-          hint={t("general.reloadPageUnsavedInputMayBeLost")}
-          disabled={disabled || noPage}
-          onClick={() => void act({ action: "reload", showId })}
-        >
-          <RefreshCw size={14} aria-hidden />
-        </HintButton>
-        {!owned && (
-          <HintButton
-            className="demo-tool"
-            aria-label={
-              owner ? t("general.switchPortHere") : t("general.connectThePortToThisDemonstration")
-            }
-            hint={
-              owner ? t("general.switchPortHere") : t("general.connectThePortToThisDemonstration")
-            }
-            disabled={disabled || (!!snap.access.owner && !owner)}
-            onClick={switchPort}
-          >
-            <Cable size={14} aria-hidden />
-          </HintButton>
-        )}
-        {phase === "connected" && (
-          <HintButton
-            className="demo-tool"
-            aria-label={t("general.transferControl")}
-            hint={t("general.transferControl")}
-            disabled={disabled || !snap.access.connectionId}
-            onClick={() => {
-              if (snap.access.connectionId)
-                setQ({
-                  cmd: {
-                    action: "handoff",
-                    showId,
-                    connectionId: snap.access.connectionId,
-                  },
-                  action: "handoff",
-                  title: t("general.transferControlToAnotherAgent"),
-                  detail:
-                    t("general.theCurrentAgentWillDisconnectTheNextClientOn"),
-                  submit: t("general.disconnectAndWaitForAnotherAgent"),
-                });
-            }}
-          >
-            <UserRoundPlus size={14} aria-hidden />
-          </HintButton>
-        )}
-        <HintButton
-          className="demo-tool"
-          data-testid={expanded ? "demo-collapse" : undefined}
-          aria-label={expanded ? t("general.collapseDemonstration") : t("general.expandDemonstration")}
-          hint={expanded ? t("general.collapseDemonstration") : t("general.expandDemonstration")}
-          aria-expanded={expanded}
-          aria-controls="cdp-demo-section"
-          onClick={() => setExpanded((value) => !value)}
-        >
-          {expanded ? (
-            <Minimize2 size={14} aria-hidden />
-          ) : (
-            <Maximize2 size={14} aria-hidden />
+        <ToolbarActions
+          refresh={
+            <HintButton
+              className="demo-tool"
+              aria-label={t("general.reloadPage")}
+              hint={t("general.reloadPageUnsavedInputMayBeLost")}
+              disabled={disabled || noPage}
+              onClick={() => void act({ action: "reload", showId })}
+            >
+              <RefreshCw size={14} aria-hidden />
+            </HintButton>
+          }
+          connect={!owned && (
+            <HintButton
+              className="demo-tool"
+              aria-label={
+                owner ? t("general.switchPortHere") : t("general.connectThePortToThisDemonstration")
+              }
+              hint={
+                owner ? t("general.switchPortHere") : t("general.connectThePortToThisDemonstration")
+              }
+              disabled={disabled || (!!snap.access.owner && !owner)}
+              onClick={switchPort}
+            >
+              <Cable size={14} aria-hidden />
+            </HintButton>
           )}
-        </HintButton>
+          handoff={phase === "connected" && (
+            <HintButton
+              className="demo-tool"
+              aria-label={t("general.transferControl")}
+              hint={t("general.transferControl")}
+              disabled={disabled || !snap.access.connectionId}
+              onClick={() => {
+                if (snap.access.connectionId)
+                  setQ({
+                    cmd: {
+                      action: "handoff",
+                      showId,
+                      connectionId: snap.access.connectionId,
+                    },
+                    action: "handoff",
+                    title: t("general.transferControlToAnotherAgent"),
+                    detail:
+                      t("general.theCurrentAgentWillDisconnectTheNextClientOn"),
+                    submit: t("general.disconnectAndWaitForAnotherAgent"),
+                  });
+              }}
+            >
+              <UserRoundPlus size={14} aria-hidden />
+            </HintButton>
+          )}
+          expand={
+            <HintButton
+              className="demo-tool"
+              data-testid={expanded ? "demo-collapse" : undefined}
+              aria-label={expanded ? t("general.collapseDemonstration") : t("general.expandDemonstration")}
+              hint={expanded ? t("general.collapseDemonstration") : t("general.expandDemonstration")}
+              aria-expanded={expanded}
+              aria-controls="cdp-demo-section"
+              onClick={() => setExpanded((value) => !value)}
+            >
+              {expanded ? (
+                <Minimize2 size={14} aria-hidden />
+              ) : (
+                <Maximize2 size={14} aria-hidden />
+              )}
+            </HintButton>
+          }
+        />
       </div>
     </header>
   );

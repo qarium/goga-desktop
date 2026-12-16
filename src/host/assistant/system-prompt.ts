@@ -1,10 +1,16 @@
+import guides from "../../../resources/assistant/guidance.json";
 import rules from "../../../resources/assistant/system-prompt.json";
 import { codexToolNamespace, flatAssistantToolName } from "./tool-names";
 import type { AssistantAgent } from "../../shared/assistant";
 import type { ToolInvocation } from "./tool-server";
 
 export const commitAuthorshipInstructions = "Do not add the assistant or model as a co-author of Git commits. Keep Git's configured author and any human co-authors explicitly supplied by the user.";
-const base = [rules.role, rules.task, rules.tools, [commitAuthorshipInstructions]].map(section => section.join("\n")).join("\n\n");
+// Host-owned operating rules and reference, independent of the model or its
+// tool names. No screen values, attachments, credentials or capability grants.
+export const assistantDesktopInstructions = [
+  ...[rules.role, rules.task, rules.tools].map(section => section.join("\n")),
+  commitAuthorshipInstructions, guides.base, guides["screen.help"],
+].join("\n\n");
 
 /** Build from host-owned tool definitions only, never from attachments or model text.
  * The same filtered definitions (including schema variants) go to the actual tool server. */
@@ -15,7 +21,7 @@ export function assistantSystemPrompt(
   const entries = list.map(tool => `- ${tool.name}: ${tool.description}`);
   if (nativeQuestions)
     entries.push("- request_user_input: Ask an ordinary non-secret clarification; not an operation approval.");
-  return base + "\n\nAvailable tools for this turn:\n" + (entries.join("\n") || "(none)");
+  return assistantDesktopInstructions + "\n\nAvailable tools for this turn:\n" + (entries.join("\n") || "(none)");
 }
 
 /** The MCP server takes logical IDs, but the bundled adapters expose different

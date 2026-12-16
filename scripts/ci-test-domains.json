@@ -96,6 +96,9 @@
   ],
   "git-safety": [
     "tests/assistant-conversation-memory.test.ts",
+    "tests/assistant-screen-skills.test.ts",
+    "tests/assistant-claude-screen-reader.test.ts",
+    "tests/assistant-custom-effort-contract.test.ts",
     "tests/assistant-domain.test.ts",
     "tests/assistant-skill-library.test.ts",
     "tests/assistant-domain-deferred.test.ts",
@@ -480,6 +483,7 @@
     "tests/yaml-editor.test.tsx"
   ],
   "shell": [
+    "tests/toolbar-actions.test.tsx",
     "tests/afm-stage-navigation.test.ts",
     "tests/app-icon.test.ts",
     "tests/assistant-compose.test.ts",

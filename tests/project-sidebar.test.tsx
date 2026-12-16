@@ -194,18 +194,42 @@ it("insets project and group menus without moving drag handles or compact icons"
     style.remove();
   }
 });
-it("makes groups inline; menu operations move and dissolve but never remove projects", async () => {
+it("keeps the project menu independent of group count and retains Ungrouped for members", async () => {
+  localStorage.setItem(organizationKey, JSON.stringify({
+    schemaVersion: 1,
+    groups: Array.from({ length: 12 }, (_, i) => ({
+      id: "g" + i, name: "Group " + i, collapsed: false, projectIds: i ? [] : ["a"],
+    })),
+    ungroupedProjectIds: ["b"],
+  }));
+  render(<Sidebar />);
+  for (const name of ["Alpha", "Beta"]) {
+    fireEvent.contextMenu(screen.getByRole("button", { name }));
+    const menu = await screen.findByRole("menu");
+    expect(within(menu).queryAllByRole("menuitem", { name: /Group / })).toHaveLength(0);
+    expect(!!within(menu).queryByRole("menuitem", { name: "Вне групп" })).toBe(name === "Alpha");
+    fireEvent.keyDown(menu, {key: "Escape"});
+  }
+});
+it("drags a project into a new group; dissolving the group never removes projects", async () => {
   render(<Sidebar />);
   fireEvent.click(screen.getByRole("button", { name: "Создать группу" }));
   fireEvent.change(screen.getByRole("textbox"), {
     target: { value: "Работа" },
   });
   fireEvent.click(screen.getByRole("button", { name: "Создать" }));
-  fireEvent.contextMenu(screen.getByRole("button", { name: "Alpha" }));
-  fireEvent.click(
-    await screen.findByRole("menuitem", { name: "В группу «Работа»" }),
-  );
   const group = await screen.findByRole("group", { name: "Работа" });
+  const hit = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => group.querySelector(".ps-group-heading") });
+  try {
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Перетащить проект Alpha" }),
+      { pointerId: 1, button: 0, clientX: 10, clientY: 80 });
+    fireEvent.pointerMove(document, { pointerId: 1, clientX: 10, clientY: 20 });
+    fireEvent.pointerUp(document, { pointerId: 1, clientX: 10, clientY: 20 });
+  } finally {
+    if (hit) Object.defineProperty(document, "elementFromPoint", hit);
+    else Reflect.deleteProperty(document, "elementFromPoint");
+  }
   await within(group).findByRole("button", { name: "Alpha" });
   fireEvent.click(
     within(group).getByRole("button", { name: "Действия группы Работа" }),

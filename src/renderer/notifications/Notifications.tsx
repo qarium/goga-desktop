@@ -1,3 +1,4 @@
+import { ToolbarActions } from "../ToolbarActions";
 import { t as trAssist } from "../../shared/i18n";
 import { FailureHelp } from "../assistant/FailureHelp";
 import { HintButton } from "../ActionHint";
@@ -134,37 +135,43 @@ export function NotificationBell({
                 </p>
               </div>
               <div className="notifications-heading-actions">
-                <HintButton
-                  type="button"
-                  className="notification-icon"
-                  aria-label={t("general.markAllAsRead")}
-                  hint={t("general.markAllAsRead")}
-                  disabled={c.busy || !s.unreadCount}
-                  onClick={() => void c.readAll()}
-                >
-                  <CheckCheck size={17} />
-                </HintButton>
-                {c.canClear && (
-                  <HintButton
-                    type="button"
-                    className="notification-icon"
-                    aria-label={t("general.clearNotificationHistory")}
-                    hint={t("general.clearNotificationHistory")}
-                    disabled={c.busy || !s.throughSequence}
-                    onClick={() => void c.clear()}
-                  >
-                    <Trash2 size={17} />
-                  </HintButton>
-                )}
-                <HintButton
-                  type="button"
-                  className="notification-icon"
-                  aria-label={t("general.closeNotifications")}
-                  hint={t("general.closeNotifications")}
-                  onClick={close}
-                >
-                  <X size={17} />
-                </HintButton>
+                <ToolbarActions
+                  markRead={
+                    <HintButton
+                      type="button"
+                      className="notification-icon"
+                      aria-label={t("general.markAllAsRead")}
+                      hint={t("general.markAllAsRead")}
+                      disabled={c.busy || !s.unreadCount}
+                      onClick={() => void c.readAll()}
+                    >
+                      <CheckCheck size={17} />
+                    </HintButton>
+                  }
+                  remove={c.canClear && (
+                    <HintButton
+                      type="button"
+                      className="notification-icon"
+                      aria-label={t("general.clearNotificationHistory")}
+                      hint={t("general.clearNotificationHistory")}
+                      disabled={c.busy || !s.throughSequence}
+                      onClick={() => void c.clear()}
+                    >
+                      <Trash2 size={17} />
+                    </HintButton>
+                  )}
+                  close={
+                    <HintButton
+                      type="button"
+                      className="notification-icon"
+                      aria-label={t("general.closeNotifications")}
+                      hint={t("general.closeNotifications")}
+                      onClick={close}
+                    >
+                      <X size={17} />
+                    </HintButton>
+                  }
+                />
               </div>
             </header>
             {c.error && (

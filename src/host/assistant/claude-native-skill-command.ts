@@ -1,4 +1,5 @@
 import installed from "../../../resources/assistant/bundled-skills.generated.json";
+import { isAssistantScreenSkillId } from "../../shared/assistant-screen-skill-ids";
 import { resolveSkillSlash } from "../../shared/assistant-skill-command";
 import { maskAssistantSecrets } from "./env-secret-values";
 
@@ -27,7 +28,7 @@ export function claudeExplicitSkillRequest(question: string, slots: readonly Slo
   return {
     status: "selected" as const, id: maskAssistantSecrets(result.id,secrets), args,
     call: slot ? {name: "Read", input: {file_path: slot.file_path}} :
-      {name: "Skill", input: {skill: "goga-desktop:" + result.id, ...(args && {args})}},
+      {name: "Skill", input: {skill: "goga-desktop:" + result.id, ...(args && !isAssistantScreenSkillId(result.id) && {args})}},
     instruction: "The user explicitly invoked this skill for the current request. First issue this exact native tool call, then use the returned instructions for the user's task. Do not claim it ran without the tool result. If denied or unavailable, say so; do not retry or substitute another tool.",
   };
 }

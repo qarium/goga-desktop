@@ -198,13 +198,14 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
   }
   const listeners = new Set<() => void>();
   const selections = new Map<string, WorkflowSelection>();
-  const revisions = new Map<string, { value: number; lastNonSave: number }>();
-  function advanceRevision(id: string, reason: "save" | "other") {
+  const revisions = new Map<string, { value: number; lastNonSave: number; config: number }>();
+  function advanceRevision(id: string, reason: "save" | "other", configChanged = false) {
     const previous = revisions.get(id);
     const value = (previous?.value ?? 0) + 1;
     revisions.set(id, {
       value,
       lastNonSave: reason === "other" ? value : (previous?.lastNonSave ?? 0),
+      config: configChanged ? value : (previous?.config ?? 0),
     });
   }
   const toolSelections = new Map<string, WorkflowSelection>();
@@ -235,6 +236,7 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
       advanceRevision(
         documentScopeId(source.context ?? source.projectId),
         reason,
+        source.target.kind === "config",
       );
   }
   function remove(source: DocumentSource) {
@@ -556,7 +558,7 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
         if (
           !entry?.document ||
           (!entry.processDraft && !selected.has(key)) ||
-          (!entry.memoryOnly && entry.text === entry.document.text)
+          (entry.text === entry.document.text && (!entry.memoryOnly || entry.processDraft === false))
         )
           continue;
         keys.add(key);
@@ -591,6 +593,42 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
         previous = next;
       return previous;
     };
+  }
+  type DiscardRows = readonly { target: ProcessTarget; entry: DocumentDraft }[];
+  function checkedProcessDiscard(scope: ScopeRef, rows: DiscardRows) {
+    if (!rows.length) return null;
+    const batch = rows.map(({target, entry}) => {
+      const source = processSource(scope, target), key = documentKey(source);
+      return {source, entry, key, group: linkedGroups.get(key)};
+    });
+    const keys = new Set(batch.map(({key}) => key));
+    // Revalidate all buffers before mutating any. A linked structural edit must stay whole.
+    for (const {source, entry, key, group} of batch) {
+      if (entries.get(key) !== entry || !entry.document || entry.text === entry.document.text ||
+          entry.busy || entry.deletion || isPublicationLocked(source)) return null;
+      for (const member of group ?? []) {
+        const other = entries.get(member), owner = sources.get(member);
+        if (!owner || !other?.document || other.busy || other.deletion || isPublicationLocked(owner) ||
+            (!keys.has(member) && other.text !== other.document.text)) return null;
+      }
+    }
+    return batch;
+  }
+  /** Drop exactly the edits the user reviewed. Never publish or delete a disk file. */
+  function discardProcessDrafts(scope: ScopeRef, rows: DiscardRows) {
+    const batch = checkedProcessDiscard(scope, rows);
+    if (!batch) return false;
+    for (const {entry, key, group} of batch) {
+      // A never-saved document returns to its initial text. It stays open and
+      // eligible for an explicit first Save, just like a draft in Settings.
+      // Do not create this blank buffer incidentally on the next workspace Save.
+      // A fresh edit opts it back in; its own Save can still create it explicitly.
+      entries.set(key, {...empty, document: entry.document, text: entry.document!.text,
+        ...(entry.memoryOnly && {memoryOnly: true, processDraft: false})});
+      for (const member of group ?? []) linkedGroups.delete(member);
+    }
+    listeners.forEach(fn => fn());
+    return true;
   }
   async function saveProcessGroup(scope: ScopeRef, changes: ProcessChange[]) {
     if (!changes.length) return false;
@@ -697,7 +735,8 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
       };
     },
     get,
-    linkProcessGroup, saveProcessGroup, processSaveReader,
+    linkProcessGroup, saveProcessGroup, processSaveReader, discardProcessDrafts,
+    canDiscardProcessDrafts: (scope: ScopeRef, rows: DiscardRows) => !!checkedProcessDiscard(scope, rows),
     processGroupTargets(source:DocumentSource):ProcessTarget[]{
       return [...(linkedGroups.get(documentKey(source))??[])].flatMap(k=>{
         const s=sources.get(k);return s?.scope==="project" && (s.target.kind==="pipeline"||s.target.kind==="workflow"||s.target.kind==="profile")?[s.target]:[];
@@ -924,7 +963,7 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
     /** A checkout invalidates disk snapshots, never editor drafts or hidden files. */
     async refreshProject(scope: ScopeRef): Promise<void> {
       const id = documentScopeId(scope);
-      advanceRevision(id, "other");
+      advanceRevision(id, "other", true);
       const reloads: Promise<void>[] = [];
       for (const [key, source] of sources) {
         if (
@@ -976,6 +1015,10 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
     },
     projectRevision: (projectId: ScopeRef) =>
       projectId ? (revisions.get(documentScopeId(projectId))?.value ?? 0) : 0,
+    // Background settings reads follow config saves and checkouts, not every
+    // tool or workflow edit. Foreground save guards still use projectRevision.
+    projectConfigRevision: (scope: ScopeRef) =>
+      revisions.get(documentScopeId(scope))?.config ?? 0,
     // Only cosmetic: never relax action freshness while a saved document refreshes
     // its lists. A checkout or deletion anywhere since the last successful result
     // keeps the normal disabled appearance even if a later save overlaps it.
@@ -1355,6 +1398,19 @@ export function createSettingsDocuments(opencode?: EditorMutationGate) {
         invalidate(source);
         listeners.forEach((fn) => fn());
       }
+    },
+    async discardFileEdits(source: DocumentSource, confirmed: DocumentDraft) {
+      const before = get(source);
+      if (before !== confirmed || before.busy || before.deletion || !before.document ||
+          before.text === before.document.text || isPublicationLocked(source)) return;
+      if (before.memoryOnly || before.document.exists === false) {
+        // A new document has no saved file. Keep the draft open at its initial text.
+        this.reset(source);
+        return;
+      }
+      // The snapshot may predate an external edit (including a failed versioned save).
+      // A missing/unreadable file or an edit racing the read must never lose the draft.
+      await readIntoEditor(source, before);
     },
     async reload(source: DocumentSource, confirmed?: DocumentDraft) {
       const before = get(source);

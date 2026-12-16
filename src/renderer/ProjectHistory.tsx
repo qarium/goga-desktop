@@ -1,6 +1,7 @@
+import { ToolbarActions } from "./ToolbarActions";
 import { ReaderHelp } from "./assistant/ReaderHelp";
 import { FailureHelp } from "./assistant/FailureHelp";
-import { RefreshCw } from "lucide-react";
+import { RefreshCw, Trash2 } from "lucide-react";
 import { HintButton } from "./ActionHint";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
@@ -15,6 +16,7 @@ import type { TopicTarget } from "../shared/topics";
 import type { TopicContextRef } from "../shared/worktrees";
 import { contextKey, contextRef } from "./topic-context";
 import { useReadScope } from "./read-request";
+import type { FirstRead } from "./project-settings-preload";
 import { useViewActive } from "./RetainedViews";
 import { LoadingBoundary } from "./LoadingBoundary";
 import { HistoryMarkdown } from "./HistoryMarkdown";
@@ -37,6 +39,7 @@ function useHistoryRead<M extends Method>(
   args: Parameters<DesktopAPI[M]>,
   active: boolean,
   refreshKey?: number,
+  firstRead?: FirstRead<Awaited<ReturnType<DesktopAPI[M]>>>,
 ) {
   type Result = Awaited<ReturnType<DesktopAPI[M]>>;
   const [attempt, setAttempt] = useState(0);
@@ -53,7 +56,12 @@ function useHistoryRead<M extends Method>(
       return;
     }
     let live = true;
-    read(method, ...args).then(
+    const initial = firstRead?.();
+    if (initial?.value) {
+      setState({ request: read, data: initial.value });
+      return;
+    }
+    (initial?.request ?? read(method, ...args)).then(
       (data) => {
         if (live) setState({ request: read, data });
       },
@@ -80,20 +88,27 @@ function useHistoryRead<M extends Method>(
 export function ProjectHistory({
   project,
   owner,
+  firstYears,
+  refreshRevision = 0,
 }: {
   project: Project;
   owner?: TopicContextRef;
+  firstYears?: FirstRead<string[]>;
+  refreshRevision?: number;
 }) {
   useLocale();
   const active = useViewActive();
   const scope = owner ? contextRef(owner) : project.id;
   const scopeKey = typeof scope === "string" ? scope : contextKey(scope);
-  const [refresh, setRefresh] = useState(0);
+  const [manualRefresh, setRefresh] = useState(0);
+  // Both counters are monotonic for this working copy. A checkout can change
+  // entries and artifacts even when the folder for the selected year remains.
+  const refresh = manualRefresh + refreshRevision;
   const [revealArtifact,setRevealArtifact]=useState<{scopeKey:string;year:string;entry:string;path:string}>();
   const [prune, setPrune] = useState<{ scopeKey: string; year: string } | null>(
     null,
   );
-  const years = useHistoryRead("listHistoryYears", [scope], active, refresh);
+  const years = useHistoryRead("listHistoryYears", [scope], active, refresh, firstYears);
   const [choices, setChoices] = useState<Record<string, string>>({});
   const availableYears = years.data ?? [];
   const year = availableYears.includes(choices[scopeKey]!)
@@ -170,34 +185,42 @@ export function ProjectHistory({
                 setChoices((old) => ({ ...old, [entryKey]: value }))
               }
             />
-            {!owner && (
-              <button
-                type="button"
-                className="history-prune-trigger"
-                disabled={entries.pending || !!entries.error || !active}
-                onClick={() => {
-                  setPrune({ scopeKey, year });
-                }}
-              >{msg("project.clearHistory2")}</button>
-            )}
           </>
         )}
-        <div className="history-toolbar-actions">
+        <div className="history-toolbar-actions document-heading-tools">
           <span className="history-readonly">{msg("project.readOnly")}</span>
-          <ReaderHelp className="quiet history-refresh" owner={scope} kind="history" year={year} entry={entry} entries={availableEntries} enabled={active&&availableEntries.length>0&&!entries.pending&&!years.pending} current={JSON.stringify([scopeKey,year,entry,refresh])}
-           reveal={id=>{const prefix=".goga/history/"+year+"/";if(!id.startsWith(prefix))return false;
-             const [target,...parts]=id.slice(prefix.length).split("/");if(!availableEntries.includes(target)||!parts.length)return false;
-             setChoices(old=>({...old,[entryKey]:target}));setRevealArtifact({scopeKey,year,entry:target,path:parts.join("/")});return true;}}/>
-          <HintButton
-            type="button"
-            className="quiet history-refresh"
-            aria-label={msg("project.refresh")}
-            hint={msg("project.refresh")}
-            disabled={!active || years.pending || entries.pending}
-            onClick={refreshCatalog}
-          >
-            <RefreshCw size={16} aria-hidden="true" />
-          </HintButton>
+          <ToolbarActions
+            assistant={
+              <ReaderHelp className="quiet document-heading-icon" owner={scope} kind="history" year={year} entry={entry} entries={availableEntries} enabled={active&&availableEntries.length>0&&!entries.pending&&!years.pending} current={JSON.stringify([scopeKey,year,entry,refresh])}
+               reveal={id=>{const prefix=".goga/history/"+year+"/";if(!id.startsWith(prefix))return false;
+                 const [target,...parts]=id.slice(prefix.length).split("/");if(!availableEntries.includes(target)||!parts.length)return false;
+                 setChoices(old=>({...old,[entryKey]:target}));setRevealArtifact({scopeKey,year,entry:target,path:parts.join("/")});return true;}}/>
+            }
+            refresh={
+              <HintButton
+                type="button"
+                className="document-heading-icon"
+                aria-label={msg("project.refresh")}
+                hint={msg("project.refresh")}
+                disabled={!active || years.pending || entries.pending}
+                onClick={refreshCatalog}
+              >
+                <RefreshCw size={16} aria-hidden="true" />
+              </HintButton>
+            }
+            remove={availableYears.length > 0 && !owner && (
+              <HintButton
+                type="button"
+                className="document-heading-icon"
+                aria-label={msg("project.clearHistory2")}
+                hint={msg("project.clearHistory2")}
+                disabled={entries.pending || !!entries.error || !active}
+                onClick={() => setPrune({ scopeKey, year })}
+              >
+                <Trash2 size={16} aria-hidden />
+              </HintButton>
+            )}
+          />
         </div>
       </div>
       <LoadingBoundary
@@ -270,6 +293,7 @@ export function HistoryArtifacts({
   entry,
   target,
   active: enabled = true,
+  preloadTree = false,
   refreshKey,
   requested,
 }: {
@@ -278,11 +302,13 @@ export function HistoryArtifacts({
   entry: string;
   target?: TopicTarget;
   active?: boolean;
+  preloadTree?: boolean;
   refreshKey?: number;
   requested?: {path:string};
 }) {
   useLocale();
-  const active = useViewActive() && enabled;
+  const viewActive = useViewActive();
+  const active = viewActive && enabled;
   const key = JSON.stringify([
     typeof scope === "string" ? scope : contextKey(scope),
     year,
@@ -292,7 +318,7 @@ export function HistoryArtifacts({
   const tree = useHistoryRead(
     "listHistoryArtifacts",
     [scope, year, entry, target],
-    active,
+    viewActive && (enabled || preloadTree),
     refreshKey,
   );
   const [selection, setSelection] = useState<Record<string, string>>({});
@@ -333,12 +359,21 @@ export function HistoryArtifacts({
   useEffect(()=>{if(!active||!tree.data||!requested||opened.current===requested)return;opened.current=requested;
     if(files.some(f=>f.kind==="file"&&f.readable&&f.path===requested.path))choose(requested.path);
   },[active,tree.data,requested,choose]);
+  // Keep a user-opened preview through tab switches, but never fetch it
+  // for a new or refreshed tree until the user visits Artifacts again.
+  const [visitedTree, setVisitedTree] = useState(false);
+  useEffect(() => {
+    if (!preloadTree || !tree.data) setVisitedTree(false);
+    else if (active) setVisitedTree(true);
+  }, [active, preloadTree, tree.data]);
   const doc = useHistoryRead(
     "readHistoryArtifact",
     [scope, year, entry, file?.path ?? "", target],
-    active && !!tree.data && !!file?.readable,
+    (active || visitedTree) && !!tree.data && !!file?.readable,
     refreshKey,
   );
+  // Prefetch the listing, not a potentially large hidden file tree.
+  if (preloadTree && !active && !visitedTree) return null;
   const relative = `.goga/history/${year}/${entry}/${file?.path ?? ""}`;
   const mismatch =
     doc.data && doc.data.relativePath !== relative

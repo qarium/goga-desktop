@@ -59,7 +59,6 @@ it("uses an icon-only primary send button and shows separate Stop and queue acti
   const common = {
     canSend: true,
     prepare: false,
-    descriptionId: "share-hint",
     onSend,
     onStop,
   };
@@ -74,7 +73,7 @@ it("uses an icon-only primary send button and shows separate Stop and queue acti
   const send = screen.getByRole("button", { name: "Send" });
   expect(send.textContent).toBe("");
   expect(send.classList.contains("primary")).toBe(true);
-  expect(send.getAttribute("aria-describedby")).toBe("share-hint");
+  expect(send.getAttribute("aria-describedby")).toBeNull();
   expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   fireEvent.click(send);
   rerender(

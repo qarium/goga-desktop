@@ -1,3 +1,4 @@
+import { isPassiveClaudeSkillInvocation } from "./bundled-skill-reader";
 import { nativeReadActivityArgument } from "./workspace-reader";
 import path from "node:path";
 import { constants, type BigIntStats } from "node:fs";
@@ -268,7 +269,7 @@ export function claudeNativeWorkspaceReview(
   if (once.length !== 1 || !identifier(once[0].optionId)) return;
   const reviewed = { toolCallId: call.toolCallId, optionId: once[0].optionId };
   const name = call._meta?.[claudeAcpToolNameKey];
-  if ((!plan || exactExternalRead && name === "Read") && typeof name === "string" && ["Read","Grep","Glob","Skill"].includes(name) && object(call.rawInput)) {
+  if ((!plan || exactExternalRead && name === "Read" || name === "Skill" && isPassiveClaudeSkillInvocation(call.rawInput)) && typeof name === "string" && ["Read","Grep","Glob","Skill"].includes(name) && object(call.rawInput)) {
     // The input comes from the pinned ACP frame. Display the entire invocation,
     // including ranges, file filters, and skill arguments; never trust a title.
     const detail = JSON.stringify(call.rawInput, null, 2);

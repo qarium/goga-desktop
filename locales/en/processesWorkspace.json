@@ -1,4 +1,8 @@
 {
+  "discardAll": "Discard all unsaved changes",
+  "discardFile": "Discard changes to {path}",
+  "discardLinked": "Discard linked changes",
+  "discardChanged": "A file changed or is in use. No edits were discarded.",
   "title": "Processes",
   "pipeline": "Pipeline",
   "workflow": "Workflow",

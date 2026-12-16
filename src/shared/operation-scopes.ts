@@ -27,6 +27,7 @@ export const IPC_SCOPES: Readonly<Record<string, OperationScope>> = {
   "assistant-native-claude-status": "home",
   "assistant-native-claude-accounts": "home",
   "assistant-native-claude-models": "home",
+  "assistant-custom-claude-effort": "home",
   "assistant-native-claude-sign-in": "home",
   "assistant-native-claude-cancel": "home",
   "assistant-native-claude-sign-out": "home",

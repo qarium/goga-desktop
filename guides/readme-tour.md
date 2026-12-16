@@ -16,7 +16,7 @@ Use `PYTHON` to specify a Python interpreter if needed. The command captures a f
 
 1. Start on Home. Show the Projects list with Atlas and Orbit.
 2. Open **+** beside Projects so **Open existing** and **Create new** can be read. Choose **Open existing** to add Field Notes.
-3. Open the **…** menu on Field Notes. Show the destination **Studio**, choose it, then show Field Notes inside the group.
+3. Drag Field Notes by its grip to the **Studio** heading. Show the highlighted drop target, then show Field Notes inside the group.
 4. Open the **Project** tab, then the **Topics** tab.
 5. Open **Launch**. Hold on the expanded menu showing **Pipeline**, **Build**, and **Start demonstration** together.
 6. Choose **Pipeline**, select **refinement**, and show its four stages: define, discover, specify, review.

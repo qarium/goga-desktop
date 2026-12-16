@@ -305,6 +305,7 @@ it("resets a draft to its blank baseline and deletes only the memory source with
   await create();
   act(() => store.edit(source(), "draft: true\n"));
   click("Отменить изменения");
+  click("Сбросить изменения");
   expect(editor()!.state.doc.toString()).toBe("");
   click("Удалить черновик");
   fireEvent.click(

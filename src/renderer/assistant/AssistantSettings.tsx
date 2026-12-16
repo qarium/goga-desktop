@@ -1,3 +1,4 @@
+import { useAssistantScreenView } from "./active-screen-view";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import {
   isAssistantApiCredentialName,
@@ -5,11 +6,15 @@ import {
 } from "../../shared/assistant-environment";
 import {
   LEGACY_CLAUDE_ACCOUNT_ID,
+  isClaudeCustomEffortValue, isCustomReasoningEffortValue, isAssistantCodexReasoningEffort,
+  isAssistantClaudeEffort,
   type AssistantAgent,
   type AssistantChatGPTAccount,
+  type AssistantClaudeNativeModel,
   type AssistantConnection,
   type AssistantConnectionInput,
 } from "../../shared/assistant";
+import { claudeModelEfforts } from "../../shared/assistant-claude-effort";
 import { ArrowLeft, Plus } from "lucide-react";
 import { LoadingState } from "../LoadingBoundary";
 import { TopicModal } from "../TopicsCommon";
@@ -35,6 +40,7 @@ import {
   existingMode,
   modeLabel,
   chatGPTSelectedModel,
+  connectionModelError,
   claudeNativeAccountDisplayName,
   claudeNativeModelAvailable,
   modelReasoningEfforts,
@@ -44,6 +50,7 @@ import {
   type Mode,
   type Variable,
 } from "./connection-form-model";
+import { useClaudeCustomEfforts } from "./use-claude-custom-efforts";
 import { ConnectionFields } from "./AssistantConnectionFields";
 import { ChatGPTAccounts } from "./ChatGPTAccounts";
 import {
@@ -118,6 +125,8 @@ export function AssistantSettings() {
   const [busy, setBusy] = useState(false);
   const [info, setInfo] = useState("");
   const [formError, setFormError] = useState("");
+  const [showModelError, setShowModelError] = useState(false);
+  const modelError = form && connectionModelError(form);
   const live = useRef(true),
     lock = useRef(false),
     pendingLink = useRef(false),
@@ -153,6 +162,43 @@ export function AssistantSettings() {
           claudeModelCatalogResult.attempt === claudeModelCatalogAttempt
         ? claudeModelCatalogResult.catalog
         : { state: "loading" };
+  // Query session options only for a specifically selected Account model.
+  // A failed capability probe must not discard the usable model catalogue.
+  const catalogRows =
+    claudeModelCatalog?.state === "ready" ? claudeModelCatalog.models : undefined;
+  const selectedRow = catalogRows?.find((row) => row.id === form?.model);
+  const probeModel = selectedRow && !selectedRow.efforts ? selectedRow.id : "";
+  const [effortProbe, setEffortProbe] = useState<{
+    account: string;
+    model: string;
+    catalog: readonly AssistantClaudeNativeModel[];
+    rows?: readonly AssistantClaudeNativeModel[];
+  }>();
+  useEffect(() => {
+    if (!api?.listClaudeNativeModels || !claudeModelAccountId || !catalogRows || !probeModel)
+      return;
+    let current = true;
+    const update = (rows?: readonly AssistantClaudeNativeModel[]) => {
+      if (current)
+        setEffortProbe({ account: claudeModelAccountId, model: probeModel, catalog: catalogRows, rows });
+    };
+    void api.listClaudeNativeModels(claudeModelAccountId, probeModel).then(update, () => update());
+    return () => { current = false; };
+  }, [api, claudeModelAccountId, probeModel, catalogRows]);
+  const effortRows = selectedRow?.efforts
+    ? catalogRows
+    : effortProbe?.account === claudeModelAccountId &&
+        effortProbe.model === probeModel &&
+        effortProbe.catalog === catalogRows
+      ? effortProbe.rows
+      : undefined;
+  const customEffort = useClaudeCustomEfforts(
+    api?.getClaudeCustomEffortCapabilities, form, source, vars, draftGeneration.current,
+  );
+  const claudeEfforts = form?.mode === "claude-account" ? claudeModelEfforts(form.mode, form.model.trim(), effortRows) : [];
+  const manualEffort = form?.mode === "claude-custom" ? form.claudeEffort
+    : form?.mode === "codex-custom" ? form.reasoningEffort : undefined;
+  const customEffortInvalid = !!manualEffort && !isCustomReasoningEffortValue(manualEffort);
   const claudeOptionsReady =
     nativeClaude &&
     (!form?.model ||
@@ -184,7 +230,7 @@ export function AssistantSettings() {
     !!modelAccountId &&
     !!selectedModel &&
     (!form?.reasoningEffort ||
-      modelReasoningEfforts(selectedModel).includes(form.reasoningEffort));
+      modelReasoningEfforts(selectedModel).some(level => level === form.reasoningEffort));
   const row = (name = "", stored = false, secret = stored): Variable => ({
     id: ++nextRow.current,
     name,
@@ -333,7 +379,7 @@ export function AssistantSettings() {
         setForm((current) =>
           current?.mode === "claude-account" &&
           current.claudeNativeAccountId !== accountId
-            ? { ...current, claudeNativeAccountId: accountId, model: "" }
+            ? { ...current, claudeNativeAccountId: accountId, model: "", claudeEffort: undefined }
             : current,
         );
         setDirty(true);
@@ -342,9 +388,12 @@ export function AssistantSettings() {
     setClaudeBinding(undefined);
   }, [claudeBinding, claudeAccountsReady, claudeAccount.accounts]);
 
+  const publicPage = page !== "archive" && (page !== "skills" || api?.assistantSkillFolders) ? page : undefined;
+  useAssistantScreenView("settings", api ? publicPage : undefined);
   if (!api) return null;
   function chooseMode(next: AssistantAgent, mode: Mode) {
     if (!form) return;
+    setShowModelError(false);
     ++draftGeneration.current;
     setClaudeBinding(undefined);
     const base =
@@ -368,7 +417,8 @@ export function AssistantSettings() {
         mode === "claude-account" && base
           ? (base.claudeNativeAccountId ?? LEGACY_CLAUDE_ACCOUNT_ID)
           : "",
-      reasoningEffort: mode === "chatgpt" ? base?.reasoningEffort : undefined,
+      reasoningEffort: mode === "chatgpt" || mode === "codex-custom" ? base?.reasoningEffort : undefined,
+      claudeEffort: mode === "claude-account" || mode === "claude-custom" ? base?.claudeEffort : undefined,
       claudeCustomAuth:
         mode === "claude-custom" ? base?.claudeCustomAuth : undefined,
       model:
@@ -409,6 +459,7 @@ export function AssistantSettings() {
     setForm({ ...form, endpoint });
   }
   function begin(c?: AssistantConnection) {
+    setShowModelError(false);
     ++draftGeneration.current;
     setDirty(false);
     setPage("connections");
@@ -434,7 +485,8 @@ export function AssistantSettings() {
         mode === "claude-account" && c
           ? (c.claudeNativeAccountId ?? LEGACY_CLAUDE_ACCOUNT_ID)
           : "",
-      reasoningEffort: mode === "chatgpt" ? c?.reasoningEffort : undefined,
+      reasoningEffort: mode === "chatgpt" || mode === "codex-custom" ? c?.reasoningEffort : undefined,
+      claudeEffort: mode === "claude-account" || mode === "claude-custom" ? c?.claudeEffort : undefined,
       claudeCustomAuth:
         mode === "claude-custom" ? c?.claudeCustomAuth : undefined,
       model: c?.model ?? "",
@@ -611,7 +663,20 @@ export function AssistantSettings() {
   }
 
   function input(f: Form): AssistantConnectionInput {
+    // When the Account capability probe is unavailable, preserve an untouched
+    // existing selection rather than silently writing a default during rename.
+    const unverifiedOriginal =
+      f.mode === "claude-account" &&
+      !effortRows?.find((row) => row.id === f.model)?.efforts &&
+      source?.auth === f.mode &&
+      originalClaudeAccountId === selectedClaudeAccountId &&
+      source.model === f.model &&
+      source.claudeEffort === f.claudeEffort;
     const common = {
+      ...(f.mode === "claude-custom" && isClaudeCustomEffortValue(f.claudeEffort)
+        || f.mode === "claude-account" && isAssistantClaudeEffort(f.claudeEffort) &&
+          (claudeEfforts.includes(f.claudeEffort) || unverifiedOriginal)
+        ? { claudeEffort: f.claudeEffort } : {}),
       ...(id ? { id } : {}),
       ...(JSON.stringify(f.skillExclusions ?? {}) !== JSON.stringify(source?.skillExclusions ?? {}) ? { skillExclusions: f.skillExclusions ?? {} } : {}),
       ...(f.systemPrompt !== (source?.systemPrompt ?? "") ? { systemPrompt: f.systemPrompt } : {}),
@@ -662,13 +727,15 @@ export function AssistantSettings() {
         ? {
             auth: "chatgpt" as const,
             chatGPTAccountId: f.chatGPTAccountId,
-            ...(f.reasoningEffort
+            ...(isAssistantCodexReasoningEffort(f.reasoningEffort)
               ? { reasoningEffort: f.reasoningEffort }
               : {}),
           }
         : isCustomServerMode(f.mode)
           ? {
               auth: f.mode,
+              ...(f.mode === "codex-custom" && isCustomReasoningEffortValue(f.reasoningEffort)
+                ? { reasoningEffort: f.reasoningEffort } : {}),
               ...(f.mode === "claude-custom" && f.claudeCustomAuth
                 ? { claudeCustomAuth: f.claudeCustomAuth }
                 : {}),
@@ -684,11 +751,18 @@ export function AssistantSettings() {
       !api ||
       !form ||
       form.agent === "cursor" ||
+      customEffortInvalid ||
       (form.mode === "claude-account" && !claudeOptionsReady) ||
       (form.mode === "chatgpt" && (!browser || !chatGPTOptionsReady))
     )
       return;
     setFormError("");
+    if (modelError) {
+      setShowModelError(true);
+      const field = e.currentTarget.elements.namedItem("model");
+      if (field instanceof HTMLInputElement) field.focus();
+      return;
+    }
     void perform(async () => {
       const request = input(form);
       const saved = await api.saveConnection(request);
@@ -701,6 +775,7 @@ export function AssistantSettings() {
           request.chatGPTAccountId !== source.chatGPTAccountId ||
           request.model !== source.model ||
           request.reasoningEffort !== source.reasoningEffort ||
+          request.claudeEffort !== source.claudeEffort ||
           !!request.envPatch);
       if (id && providerChanged) {
         setStatuses((old) => {
@@ -991,6 +1066,8 @@ export function AssistantSettings() {
           <h3>{id ? t("assistant.editConnection") : t("assistant.add")}</h3>
           <ConnectionFields
             form={form}
+            modelError={showModelError ? modelError : undefined}
+            onModelInvalid={() => { setFormError(""); setShowModelError(true); }}
             vars={vars}
             busy={busy}
             browser={browser}
@@ -1024,6 +1101,9 @@ export function AssistantSettings() {
             selectedClaudeAccountId={selectedClaudeAccountId}
             originalClaudeAccountId={originalClaudeAccountId}
             claudeModelCatalog={claudeModelCatalog}
+            claudeEfforts={claudeEfforts}
+            customEffortCheck={customEffort}
+            customEffortInvalid={customEffortInvalid}
             retryClaudeModels={() => setClaudeModelCatalogAttempt((n) => n + 1)}
             accounts={accounts}
             accountLinked={!!modelAccountId}
@@ -1131,7 +1211,7 @@ export function AssistantSettings() {
               <button
                 className="primary"
                 disabled={
-                  busy ||
+                  busy || customEffortInvalid ||
                   (form.mode === "claude-account" && !claudeOptionsReady) ||
                   (form.mode === "chatgpt" &&
                     (!browser || !chatGPTOptionsReady))
@@ -1165,11 +1245,13 @@ export function AssistantSettings() {
       )}
       {leaveFor && (
         <TopicModal
+          className="assistant-discard-dialog"
           title={t("assistant.discardConnectionTitle")}
+          closeLabel={t("general.closeConfirmation")}
           onClose={() => setLeaveFor(undefined)}
         >
           <p>{t("assistant.discardConnectionHint")}</p>
-          <footer>
+          <footer className="form-actions">
             <button type="button" onClick={() => setLeaveFor(undefined)}>
               {t("assistant.cancel")}
             </button>

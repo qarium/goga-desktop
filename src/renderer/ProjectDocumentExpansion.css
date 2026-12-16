@@ -4,7 +4,7 @@
 .project-page:has(.project-document-expanded) > :is(.tabs, .run-context),
 .project-settings-panel:has(.project-document-expanded)
   :is(
-    .section-heading,
+    .section-heading:not(dialog *),
     .section-tabs,
     .workspace-section-tabs,
     .memory-note,
@@ -86,7 +86,8 @@
   padding: 0;
   white-space: nowrap;
 }
-.project-document-heading .document-heading-icon,
+.document-heading-tools .document-heading-icon,
+.specifications-view .document-heading-icon,
 .history-scroll-toolbar .document-heading-icon {
   display: inline-grid;
   place-items: center;
@@ -99,7 +100,8 @@
   color: #93aac1;
   border-radius: 5px;
 }
-.project-document-heading .document-heading-icon:hover:enabled,
+.document-heading-tools .document-heading-icon:hover:enabled,
+.specifications-view .document-heading-icon:hover:enabled,
 .history-scroll-toolbar .document-heading-icon:hover:enabled {
   color: #61e0cb;
   background: #203449;
@@ -161,29 +163,6 @@
   border-width: 2px;
 }
 
-/* Only an expanded narrow header needs a second row for the active badge;
-   compact panes keep format and expand beside the ellipsized file path. */
-@container (max-width: 480px) {
-  .project-document-expanded .editor-heading.project-document-heading {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  /* A draft becoming a file must not collapse two action rows into one.
-     Keep deletion separate in all narrow deletable-document panes. */
-  .document-save-actions:has(> .danger) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 12px;
-  }
-  .document-save-actions > .danger {
-    grid-row: 1;
-    justify-self: start;
-  }
-  .document-save-actions > .document-save-primary-actions {
-    grid-row: 2;
-    justify-self: end;
-  }
-}
-
 /* The suffix wraps the input, so the shared label > input margin cannot apply.
    Own the gaps here, including space for the unchanged keyboard focus outline. */
 .document-rename-dialog > form {
@@ -218,8 +197,8 @@
 .document-rename-name input { flex: 1; min-width: 0; }
 .document-rename-name code { color: var(--muted); flex: none; }
 
-
-@container (max-width: 360px) {
+/* The status and tools need their own row when the paths and actions no longer fit. */
+@container (max-width: 520px) {
   .project-document-pane .editor-heading.project-document-heading {
     grid-template-columns: minmax(0, 1fr);
   }

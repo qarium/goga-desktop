@@ -744,8 +744,7 @@ small {
   background: #101b2c;
 }
 .document-reveal-actions,
-.document-save-actions,
-.document-save-primary-actions {
+.document-save-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -760,9 +759,6 @@ small {
   gap: 16px 28px;
   padding-top: 16px;
   border-top: 1px solid var(--line);
-}
-.document-save-primary-actions {
-  margin-left: auto;
 }
 .privacy-note button {
   justify-self: start;
@@ -1278,6 +1274,39 @@ code {
   border-color: #22494d;
   color: #66dece;
 }
+.personal-profile-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 5px;
+}
+.item-list .personal-profile-row button {
+  min-width: 0;
+  margin: 0;
+}
+.item-list button.personal-profile-delete {
+  width: 28px;
+  height: 28px;
+  padding: 4px;
+  justify-content: center;
+  color: var(--muted);
+}
+.item-list button.personal-profile-delete:is(:hover, :focus-visible):enabled {
+  color: #ffb4bd;
+  background: #442a31;
+}
+.personal-profile-row .error {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+}
+.personal-profile-pane .editor-heading .document-heading-tools {
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+}
+.personal-profile-pane .editor-heading h3 {
+  overflow-wrap: anywhere;
+}
 .item-list button small {
   display: block;
   font-size: 10px;
@@ -1359,14 +1388,6 @@ code {
  * only spacing between the tool controls and the file list/editor. */
 .tool-files-detail {
   margin-top: 24px;
-}
-/* Tool files alone: fit Delete + Cancel/Save at the 920px minimum window.
- * Shared flat documents and personal settings keep their existing action gaps. */
-.tool-files-detail .document-save-actions {
-  gap: 8px;
-}
-.tool-files-detail .document-save-primary-actions {
-  gap: 12px;
 }
 .tree-pane {
   padding-right: 12px;

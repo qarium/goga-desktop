@@ -2,7 +2,7 @@ import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { useViewActive } from "./RetainedViews";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import type { Project } from "../shared/types";
 import type { TopicContextRef } from "../shared/worktrees";
 import type { ProjectDockerfile as Metadata } from "../shared/project-documents";
@@ -15,14 +15,17 @@ import {
 import { useReadScope } from "./read-request";
 import { LoadingBoundary } from "./LoadingBoundary";
 import { SettingsDocument } from "./SettingsDocument";
+import type { FirstRead } from "./project-settings-preload";
 export function ProjectDockerfile({
   project,
   owner,
   store,
+  firstPath,
 }: {
   project: Project;
   owner?: TopicContextRef;
   store: SettingsDocuments;
+  firstPath?: FirstRead<Metadata>;
 }) {
   useLocale();
   const viewActive = useViewActive();
@@ -60,32 +63,16 @@ export function ProjectDockerfile({
     let current = true;
     setPending(true);
     setError("");
-    read("resolveProjectDockerfile", scope).then(
-      (metadata) => {
-        if (!current) return;
-        setLatest({ loadKey, revision, key, value: metadata });
-        setSettled(loadKey);
-        setPending(false);
-        const old = store.dockerfile(scope),
-          draft = old ? store.get(sourceFor(old)) : undefined;
-        if (
-          !old ||
-          (!draft?.busy &&
-            (!draft?.document || draft.text === draft.document.text))
-        ) {
-          if (
-            old &&
-            (old.relativePath !== metadata.relativePath ||
-              old.configured !== metadata.configured)
-          ) {
-            store.discard(sourceFor(old));
-            // A deliberate metadata change starts a fresh read even if only
-            // configured changed and the exact document key stayed the same.
-            void store.open(sourceFor(metadata));
-          }
-          store.selectDockerfile(scope, metadata);
-        }
-      },
+    const apply = (metadata: Metadata) => {
+      if (!current) return;
+      setLatest({ loadKey, revision, key, value: metadata });
+      setSettled(loadKey);
+      setPending(false);
+    };
+    const initial = firstPath?.();
+    if (initial?.value) apply(initial.value);
+    else (initial?.request ?? read("resolveProjectDockerfile", scope)).then(
+      apply,
       (error) => {
         if (current) {
           setPending(false);
@@ -114,9 +101,25 @@ export function ProjectDockerfile({
   const draft = useSyncExternalStore(store.subscribe, () =>
     active ? store.get(sourceFor(active)) : undefined,
   );
+  // A config save can overtake a background read of the old path. Revisit
+  // selection when that read drains, never turning a clean snapshot into a
+  // draft conflict or discarding an edit that arrived in the meantime.
+  useLayoutEffect(() => {
+    if (!viewActive || !latest || refreshing || error || (active && !stale)) return;
+    if (active) {
+      const old = sourceFor(active);
+      const previous = store.get(old);
+      if (previous.busy || (previous.document && previous.text !== previous.document.text)) return;
+      store.discard(old);
+      // The fingerprint may change even when the configured path is identical.
+      void store.open(sourceFor(latest));
+    }
+    store.selectDockerfile(scope, latest);
+  }, [viewActive, latest, refreshing, error, active, stale, draft?.busy, store, key]);
+  const waitingForOldRead = stale && !!draft?.busy && !draft.document && !error;
   return (
     <LoadingBoundary
-      pending={refreshing && !metadataLoaded}
+      pending={(refreshing && !metadataLoaded) || waitingForOldRead}
       label={msg("project.checkingDockerfilePath")}
     >
       {error && (
@@ -125,7 +128,7 @@ export function ProjectDockerfile({
           <button onClick={() => setAttempt((value) => value + 1)}>{msg("project.retryLoading")}</button>
         </>
       )}
-      {stale && (
+      {stale && !waitingForOldRead && (
         <div role="alert">
           <p>{msg("project.theDockerfileConfigurationChangedYourOldDraftWasKeptAnd")}</p>
           <button

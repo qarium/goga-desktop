@@ -313,17 +313,64 @@ it("hides the current-slice graph icon for a plain folder even inside a schema c
     }),
   ).toBeNull();
 });
+function actionLabels(selector: string) {
+  return [...document.querySelectorAll(selector + " button[aria-label]")].map(
+    (button) => button.getAttribute("aria-label"),
+  );
+}
+it("orders tree and map actions before their panel controls", async () => {
+  setup();
+  await screen.findByRole("button", { name: "Контракт узла" });
+  expect(actionLabels(".ov-tree-tools")).toEqual([
+    "Создать файл",
+    "Создать папку",
+    "Развернуть дерево файлов",
+    "Свернуть дерево файлов",
+    "Закрыть все открытые файлы",
+  ]);
+  expect(actionLabels(".ov-map-actions")).toEqual([
+    "Показать контракт текущей папки",
+    "Обновить обзор",
+    "Развернуть схему",
+    "Свернуть схему",
+  ]);
+});
+it("orders contract actions in the compact header and in the source toolbar", async () => {
+  setup();
+  fireEvent.click(await screen.findByRole("button", { name: "Контракт узла" }));
+  await screen.findByText("(raw: T) -> R");
+  expect(actionLabels(".ov-inline-tabs")).toEqual(["Обновить обзор", "Закрыть контракт"]);
+  expect(actionLabels(".ov-contract-toolbar")).toEqual([
+    "Предыдущий контракт",
+    "Следующий контракт",
+    "Открыть CODEMANIFEST в редакторе",
+    "Обновить контракт",
+  ]);
+});
 it("opens source, exposes per-file refresh and protects closing dirty files", async () => {
   const api = setup();
   fireEvent.click(screen.getByText("main.go"));
   await screen.findByRole("button", { name: "Обновить файл с диска" });
   expect(
-    screen.getByRole("button", { name: "Закрыть без сохранения" }),
+    screen.getByRole("button", { name: "Закрыть файл" }),
   ).toBeTruthy();
   fireEvent.click(
     screen.getByRole("button", { name: "Обновить файл с диска" }),
   );
   await waitFor(() => expect(api.readOverviewFile).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(overviewEditor()?.state.readOnly).toBe(false));
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: "Сохранить" });
+  expect(save.disabled).toBe(true);
+  act(() => overviewEditor()!.dispatch({ changes: { from: 0, insert: "// draft\n" } }));
+  expect(save.disabled).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Закрыть файл" }));
+  const dialog = await screen.findByRole("dialog");
+  for (const name of ["Сохранить и закрыть", "Закрыть без сохранения"]) {
+    expect(within(dialog).getByRole("button", { name }).textContent).toBe(name);
+  }
+  fireEvent.click(within(dialog).getByRole("button", { name: "Отмена" }));
+  expect(overviewEditor()?.state.doc.toString()).toContain("// draft");
+  expect(api.saveOverviewFile).not.toHaveBeenCalled();
 });
 it("shows full contract text separately without replacing file and closes it", async () => {
   setup();
@@ -415,12 +462,20 @@ it("keeps all source actions in one nonwrapping file toolbar with a truncating p
     fireEvent.click(screen.getByText("main.go"));
     await waitFor(() => expect(overviewEditor()?.state.readOnly).toBe(false));
     const toolbar = document.querySelector<HTMLElement>(".ov-file-toolbar")!;
+    for (const [name, icon] of [
+      ["Сохранить", "save"],
+      ["Закрыть файл", "x"],
+    ]) {
+      const button = within(toolbar).getByRole("button", { name });
+      expect(button.textContent).toBe("");
+      expect(button.querySelector("svg.lucide-" + icon)).not.toBeNull();
+    }
     for (const name of [
+      "Сохранить",
       "Найти в файле",
       "Заменить в файле",
       "Обновить файл с диска",
-      "Закрыть без сохранения",
-      "Сохранить",
+      "Закрыть файл",
     ]) {
       const button = within(toolbar).getByRole("button", { name });
       expect(button.closest(".ov-file-toolbar")).toBe(toolbar);

@@ -1,3 +1,4 @@
+import { ToolbarActions } from "../ToolbarActions";
 import { AssistantIcon } from "../assistant/AssistantContext";
 import { captureRanges, captureMarkdown } from "../assistant/document-context";
 import { OverviewTreeHelp } from "../assistant/OverviewTreeHelp";
@@ -728,55 +729,69 @@ export function ProjectOverview({
             <header className="ov-heading">
               <strong>{msg("overview.files")}</strong>
               <div className="ov-tree-tools">
-                <OverviewTreeHelp owner={scope} directory={treeScope} store={store} api={api}
-                  selected={treeSelection} enabled={assistantReady&&!fileActionBusy}
-                  entries={()=>{
-                    const dirs=contractsOnly ? directories : store.getSnapshot().directories;
-                    const displayed=[treeScope,...expanded.filter(p=>p!==treeScope&&(!treeScope||p.startsWith(treeScope+"/")))];
-                    const data=displayed.flatMap(p=>dirs[p]?.entries??[]);
-                    return {rows:search.trim()?results??[]:data,partial:true};
-                  }}
-                  openFile={p=>{
-                    changeFileFilter("",[p]);select(p);
-                    const parents=p.split("/").slice(0,-1).map((_,i)=>p.split("/").slice(0,i+1).join("/"));
-                    setExpanded(prev=>[...new Set([...prev,...parents])]);for(const parent of parents)void store.loadDirectory(parent);
-                    void store.open(p);
-                  }}
-                  changed={ops=>{const next=(p:string)=>{const op=ops.find(o=>o.path===p);return op?op.destination??"":p;};
-                    setSelectedPaths(old=>old.map(next).filter(Boolean));setSelection(old=>old?next(old)||null:null);}}
+                <ToolbarActions
+                  assistant={
+                    <OverviewTreeHelp owner={scope} directory={treeScope} store={store} api={api}
+                      selected={treeSelection} enabled={assistantReady&&!fileActionBusy}
+                      entries={()=>{
+                        const dirs=contractsOnly ? directories : store.getSnapshot().directories;
+                        const displayed=[treeScope,...expanded.filter(p=>p!==treeScope&&(!treeScope||p.startsWith(treeScope+"/")))];
+                        const data=displayed.flatMap(p=>dirs[p]?.entries??[]);
+                        return {rows:search.trim()?results??[]:data,partial:true};
+                      }}
+                      openFile={p=>{
+                        changeFileFilter("",[p]);select(p);
+                        const parents=p.split("/").slice(0,-1).map((_,i)=>p.split("/").slice(0,i+1).join("/"));
+                        setExpanded(prev=>[...new Set([...prev,...parents])]);for(const parent of parents)void store.loadDirectory(parent);
+                        void store.open(p);
+                      }}
+                      changed={ops=>{const next=(p:string)=>{const op=ops.find(o=>o.path===p);return op?op.destination??"":p;};
+                        setSelectedPaths(old=>old.map(next).filter(Boolean));setSelection(old=>old?next(old)||null:null);}}
+                    />
+                  }
+                  newFile={
+                    <IconButton
+                      label={msg("overview.createFile")}
+                      onClick={() => startCreate("file")}
+                    >
+                      <FilePlus2 size={15} />
+                    </IconButton>
+                  }
+                  newFolder={
+                    <IconButton
+                      label={msg("overview.createFolder")}
+                      onClick={() => startCreate("directory")}
+                    >
+                      <FolderPlus size={15} />
+                    </IconButton>
+                  }
+                  expand={
+                    <IconButton
+                      label={msg("overview.expandFileTree")}
+                      disabled={contractsOnly && contractTree.loading}
+                      onClick={() => void expandAll()}
+                    >
+                      <ChevronsUpDown size={15} />
+                    </IconButton>
+                  }
+                  collapse={
+                    <IconButton
+                      label={msg("overview.collapseFileTree")}
+                      onClick={() => setExpanded([])}
+                    >
+                      <ChevronsDownUp size={15} />
+                    </IconButton>
+                  }
+                  close={
+                    <IconButton
+                      label={msg("overview.closeAllOpenFiles")}
+                      disabled={!state.order.length || busy}
+                      onClick={() => close(state.order)}
+                    >
+                      <CopyX size={15} />
+                    </IconButton>
+                  }
                 />
-                <IconButton
-                  label={msg("overview.createFile")}
-                  onClick={() => startCreate("file")}
-                >
-                  <FilePlus2 size={15} />
-                </IconButton>
-                <IconButton
-                  label={msg("overview.createFolder")}
-                  onClick={() => startCreate("directory")}
-                >
-                  <FolderPlus size={15} />
-                </IconButton>
-                <IconButton
-                  label={msg("overview.collapseFileTree")}
-                  onClick={() => setExpanded([])}
-                >
-                  <ChevronsDownUp size={15} />
-                </IconButton>
-                <IconButton
-                  label={msg("overview.expandFileTree")}
-                  disabled={contractsOnly && contractTree.loading}
-                  onClick={() => void expandAll()}
-                >
-                  <ChevronsUpDown size={15} />
-                </IconButton>
-                <IconButton
-                  label={msg("overview.closeAllOpenFiles")}
-                  disabled={!state.order.length || busy}
-                  onClick={() => close(state.order)}
-                >
-                  <CopyX size={15} />
-                </IconButton>
               </div>
             </header>
             <div className="ov-search text-field-shell">
@@ -1034,59 +1049,71 @@ export function ProjectOverview({
               </div>
             )}
             <div className="ov-map-actions">
-              <AssistantIcon owner={scope} intent="overview.architecture" label={msg("assistantPlaces.map")}
-                disabled={!assistantReady||!state.schema?.length||graphCollapsed||mapHidden} prepare={()=>{
-                  if(JSON.stringify(scope)!==JSON.stringify(store.sessionScope())||graphCollapsed||mapHidden)throw Error(msg("assistantPlaces.scopeError"));
-                  const graph=graphSnapshot.current?.();
-                  if(!graph||!graph.cells.length)throw Error(msg("assistantPlaces.scopeError"));
-                  const cells=graph.cells.map(id=>({id,description:index.cells[id]?.description?.slice(0,140)??""}));
-                  const text=JSON.stringify({...graph,cells,scope:graphScope,selected:graph.cells.includes(selection??"")?selection:null,stale:!!(state.stale||state.schemaError||state.refreshing)});
-                  if(text.length>16_000)throw Error(msg("assistantPlaces.tooMany"));
-                  return {title:msg("assistantPlaces.map"),text,suggestion:msg("assistantPlaces.mapHint")};
-                }}/>
-              <IconButton
-                label={msg("overview.showContractForCurrentFolder")}
-                disabled={!Object.hasOwn(index.cells, graphScope)}
-                onClick={() => showContract(graphScope)}
-              >
-                <Braces size={16} />
-              </IconButton>
-              <IconButton
-                label={full === "graph" ? msg("overview.restoreGraphSize") : msg("overview.expandGraph")}
-                onClick={() => {
-                  setGraphCollapseChoice(false);
-                  setFull(full === "graph" ? null : "graph");
-                }}
-              >
-                {full === "graph" ? (
-                  <Minimize2 size={16} />
-                ) : (
-                  <Maximize2 size={16} />
-                )}
-              </IconButton>
-              <IconButton
-                label={graphCollapsed ? msg("overview.showGraph") : msg("overview.collapseGraph")}
-                onClick={() => {
-                  setFull(null);
-                  setGraphCollapseChoice(!graphCollapsed);
-                }}
-              >
-                {graphCollapsed ? (
-                  <ChevronDown size={16} />
-                ) : (
-                  <ChevronUp size={16} />
-                )}
-              </IconButton>
-              <IconButton
-                label={msg("overview.refreshOverview")}
-                disabled={state.refreshing}
-                onClick={refreshOverview}
-              >
-                <RefreshCw
-                  size={16}
-                  className={state.refreshing ? "ov-spin" : ""}
-                />
-              </IconButton>
+              <ToolbarActions
+                assistant={
+                  <AssistantIcon owner={scope} intent="overview.architecture" label={msg("assistantPlaces.map")}
+                    disabled={!assistantReady||!state.schema?.length||graphCollapsed||mapHidden} prepare={()=>{
+                      if(JSON.stringify(scope)!==JSON.stringify(store.sessionScope())||graphCollapsed||mapHidden)throw Error(msg("assistantPlaces.scopeError"));
+                      const graph=graphSnapshot.current?.();
+                      if(!graph||!graph.cells.length)throw Error(msg("assistantPlaces.scopeError"));
+                      const cells=graph.cells.map(id=>({id,description:index.cells[id]?.description?.slice(0,140)??""}));
+                      const text=JSON.stringify({...graph,cells,scope:graphScope,selected:graph.cells.includes(selection??"")?selection:null,stale:!!(state.stale||state.schemaError||state.refreshing)});
+                      if(text.length>16_000)throw Error(msg("assistantPlaces.tooMany"));
+                      return {title:msg("assistantPlaces.map"),text,suggestion:msg("assistantPlaces.mapHint")};
+                    }}/>
+                }
+                open={
+                  <IconButton
+                    label={msg("overview.showContractForCurrentFolder")}
+                    disabled={!Object.hasOwn(index.cells, graphScope)}
+                    onClick={() => showContract(graphScope)}
+                  >
+                    <Braces size={16} />
+                  </IconButton>
+                }
+                refresh={
+                  <IconButton
+                    label={msg("overview.refreshOverview")}
+                    disabled={state.refreshing}
+                    onClick={refreshOverview}
+                  >
+                    <RefreshCw
+                      size={16}
+                      className={state.refreshing ? "ov-spin" : ""}
+                    />
+                  </IconButton>
+                }
+                expand={
+                  <IconButton
+                    label={full === "graph" ? msg("overview.restoreGraphSize") : msg("overview.expandGraph")}
+                    onClick={() => {
+                      setGraphCollapseChoice(false);
+                      setFull(full === "graph" ? null : "graph");
+                    }}
+                  >
+                    {full === "graph" ? (
+                      <Minimize2 size={16} />
+                    ) : (
+                      <Maximize2 size={16} />
+                    )}
+                  </IconButton>
+                }
+                collapse={
+                  <IconButton
+                    label={graphCollapsed ? msg("overview.showGraph") : msg("overview.collapseGraph")}
+                    onClick={() => {
+                      setFull(null);
+                      setGraphCollapseChoice(!graphCollapsed);
+                    }}
+                  >
+                    {graphCollapsed ? (
+                      <ChevronDown size={16} />
+                    ) : (
+                      <ChevronUp size={16} />
+                    )}
+                  </IconButton>
+                }
+              />
             </div>
           </header>
           <div className="ov-map-body" hidden={graphCollapsed}>
@@ -1158,23 +1185,29 @@ export function ProjectOverview({
             <div className="ov-inline-tabs">
               <button onClick={() => setCompactTab("graph")}>{msg("overview.graph")}</button>
               <strong>{msg("overview.contract")}</strong>
-              <IconButton
-                label={msg("overview.closeContract")}
-                onClick={() => {
-                  transport.cancel("contract");
-                  store.closeContract();
-                  setCompactTab("graph");
-                }}
-              >
-                <X size={16} />
-              </IconButton>
-              <IconButton
-                label={msg("overview.refreshOverview")}
-                disabled={state.refreshing}
-                onClick={refreshOverview}
-              >
-                <RefreshCw size={16} />
-              </IconButton>
+              <ToolbarActions
+                refresh={
+                  <IconButton
+                    label={msg("overview.refreshOverview")}
+                    disabled={state.refreshing}
+                    onClick={refreshOverview}
+                  >
+                    <RefreshCw size={16} />
+                  </IconButton>
+                }
+                close={
+                  <IconButton
+                    label={msg("overview.closeContract")}
+                    onClick={() => {
+                      transport.cancel("contract");
+                      store.closeContract();
+                      setCompactTab("graph");
+                    }}
+                  >
+                    <X size={16} />
+                  </IconButton>
+                }
+              />
             </div>
             {contractPane}
           </div>
@@ -1225,37 +1258,41 @@ export function ProjectOverview({
                     </div>
                   ))}
                 </div>
-                {isMarkdown && (
-                  <IconButton
-                    label={
-                      preview
-                        ? msg("overview.showMarkdownSource")
-                        : msg("overview.markdownPreview")
-                    }
-                    onClick={() =>
-                      setPreviews((current) => {
-                        const next = new Set(current);
-                        if (next.has(state.active!)) next.delete(state.active!);
-                        else next.add(state.active!);
-                        return next;
-                      })
-                    }
-                  >
-                    {preview ? <FileCode2 size={16} /> : <Eye size={16} />}
-                  </IconButton>
-                )}
-                <IconButton
-                  label={
-                    full === "file" ? msg("overview.restoreDocumentSize") : msg("overview.expandDocument")
-                  }
-                  onClick={() => setFull(full === "file" ? null : "file")}
-                >
-                  {full === "file" ? (
-                    <Minimize2 size={16} />
-                  ) : (
-                    <Maximize2 size={16} />
+                <ToolbarActions
+                  preview={isMarkdown && (
+                    <IconButton
+                      label={
+                        preview
+                          ? msg("overview.showMarkdownSource")
+                          : msg("overview.markdownPreview")
+                      }
+                      onClick={() =>
+                        setPreviews((current) => {
+                          const next = new Set(current);
+                          if (next.has(state.active!)) next.delete(state.active!);
+                          else next.add(state.active!);
+                          return next;
+                        })
+                      }
+                    >
+                      {preview ? <FileCode2 size={16} /> : <Eye size={16} />}
+                    </IconButton>
                   )}
-                </IconButton>
+                  expand={
+                    <IconButton
+                      label={
+                        full === "file" ? msg("overview.restoreDocumentSize") : msg("overview.expandDocument")
+                      }
+                      onClick={() => setFull(full === "file" ? null : "file")}
+                    >
+                      {full === "file" ? (
+                        <Minimize2 size={16} />
+                      ) : (
+                        <Maximize2 size={16} />
+                      )}
+                    </IconButton>
+                  }
+                />
               </header>
               <div className="ov-file-toolbar">
                 <button
@@ -1278,30 +1315,45 @@ export function ProjectOverview({
                   <span>{state.active}</span>
                 </button>
                 <div className="ov-file-actions">
-                  {state.active && <AssistantIcon owner={scope} intent="editor.fragments" label={msg("assistantPlaces.file")}
-                    disabled={!assistantReady||!!file.busy||!file.exists} prepare={({stockContext})=>{
-                      const snap=store.getSnapshot(),path=state.active!;
-                      if(JSON.stringify(scope)!==JSON.stringify(store.sessionScope())||snap.active!==path||!snap.files[path])throw Error(msg("assistantPlaces.scopeError"));
-                      let fragments, selected = false;
-                      if(preview){
-                        const selection=window.getSelection(),root=host.current?.querySelector(".ov-markdown-preview");
-                        if(!root)throw Error(msg("assistantPlaces.scopeError"));
-                        const quote=selection?.toString()??"";
-                        if(quote&&(!root.contains(selection?.anchorNode??null)||!root.contains(selection?.focusNode??null)))throw Error(msg("assistantPlaces.ambiguous"));
-                        selected=!!quote.trim();
-                        if(selected||(!stockContext&&snap.files[path].text.length>0&&snap.files[path].text.length<=16_000))
-                          fragments=captureMarkdown(path,snap.files[path].text,quote);
-                      }else if (!file.paged) {
-                        const editor=editorCommands.current?.readAssistantState();
-                        selected=!!editor?.selection.ranges.some(range=>!range.empty);
-                        if(selected||(!stockContext&&editor&&editor.doc.length>0&&editor.doc.length<=16_000))
-                          fragments=captureRanges(path,editor);
-                      }
-                      return {title:path,text:"",fragments,nativeSource:{kind:"workspace-file",path},
-                        ...(selected&&{shareFragments:true as const}),suggestion:msg("assistantPlaces.fileHint")};
-                    }}/>}
-                  {(navigationSupported || navigation?.canBack) && (
-                    <>
+                  <ToolbarActions
+                    save={
+                      <IconButton
+                        label={msg("overview.save")}
+                        disabled={
+                          file.busy || file.readOnly ||
+                          !file.exists ||
+                          !dirty.includes(state.active!)
+                        }
+                        onClick={() => void store.save(state.active!)}
+                      >
+                        <Save size={15} aria-hidden="true" />
+                      </IconButton>
+                    }
+                    assistant={state.active && (
+                      <AssistantIcon owner={scope} intent="editor.fragments" label={msg("assistantPlaces.file")}
+                        disabled={!assistantReady||!!file.busy||!file.exists} prepare={({stockContext})=>{
+                          const snap=store.getSnapshot(),path=state.active!;
+                          if(JSON.stringify(scope)!==JSON.stringify(store.sessionScope())||snap.active!==path||!snap.files[path])throw Error(msg("assistantPlaces.scopeError"));
+                          let fragments, selected = false;
+                          if(preview){
+                            const selection=window.getSelection(),root=host.current?.querySelector(".ov-markdown-preview");
+                            if(!root)throw Error(msg("assistantPlaces.scopeError"));
+                            const quote=selection?.toString()??"";
+                            if(quote&&(!root.contains(selection?.anchorNode??null)||!root.contains(selection?.focusNode??null)))throw Error(msg("assistantPlaces.ambiguous"));
+                            selected=!!quote.trim();
+                            if(selected||(!stockContext&&snap.files[path].text.length>0&&snap.files[path].text.length<=16_000))
+                              fragments=captureMarkdown(path,snap.files[path].text,quote);
+                          }else if (!file.paged) {
+                            const editor=editorCommands.current?.readAssistantState();
+                            selected=!!editor?.selection.ranges.some(range=>!range.empty);
+                            if(selected||(!stockContext&&editor&&editor.doc.length>0&&editor.doc.length<=16_000))
+                              fragments=captureRanges(path,editor);
+                          }
+                          return {title:path,text:"",fragments,nativeSource:{kind:"workspace-file",path},
+                            ...(selected&&{shareFragments:true as const}),suggestion:msg("assistantPlaces.fileHint")};
+                        }}/>
+                    )}
+                    back={(navigationSupported || navigation?.canBack) && (
                       <IconButton
                         label={msg("overview.backToPreviousLocation")}
                         hint={msg("overview.backToPreviousLocationAfterF12ClickCtrlClick")}
@@ -1310,61 +1362,56 @@ export function ProjectOverview({
                       >
                         <ArrowLeft size={15} />
                       </IconButton>
-                      {navigationSupported && <IconButton
+                    )}
+                    definition={navigationSupported && (
+                      <IconButton
                         label={msg("overview.goToDefinition")}
                         hint={msg("overview.goToDefinitionF12ClickCtrlClick")}
                         disabled={!active || !navigation?.ready}
                         onClick={() => editorCommands.current?.goToDefinition()}
                       >
                         <CornerDownRight size={15} />
-                      </IconButton>}
-                    </>
-                  )}
-                  <IconButton
-                    label={msg("overview.findInFile")}
-                    hint={msg("overview.findInFileCtrlFF")}
-                    disabled={!active || preview || file.busy}
-                    onClick={() => (file.paged ? pagedCommands : editorCommands).current?.find()}
-                  >
-                    <Search size={15} />
-                  </IconButton>
-                  <IconButton
-                    label={msg("overview.replaceInFile")}
-                    hint={msg("overview.replaceInFileCtrlRF")}
-                    disabled={!active || preview || file.busy || file.readOnly}
-                    onClick={() => editorCommands.current?.replace()}
-                  >
-                    <Replace size={15} />
-                  </IconButton>
-                  <IconButton
-                    label={msg("overview.reloadFileFromDisk")}
-                    disabled={file.busy}
-                    onClick={() => void refreshOne(state.active!)}
-                  >
-                    <RefreshCw size={15} />
-                  </IconButton>
-                  <IconButton
-                    className="ov-close-without-save ov-labeled-action"
-                    label={msg("overview.closeWithoutSaving")}
-                    disabled={file.busy}
-                    onClick={() => close([state.active!])}
-                  >
-                    <X size={15} />
-                    <span>{msg("overview.closeWithoutSaving")}</span>
-                  </IconButton>
-                  <IconButton
-                    className="ov-labeled-action"
-                    label={msg("overview.save")}
-                    disabled={
-                      file.busy || file.readOnly ||
-                      !file.exists ||
-                      !dirty.includes(state.active!)
+                      </IconButton>
+                    )}
+                    search={
+                      <IconButton
+                        label={msg("overview.findInFile")}
+                        hint={msg("overview.findInFileCtrlFF")}
+                        disabled={!active || preview || file.busy}
+                        onClick={() => (file.paged ? pagedCommands : editorCommands).current?.find()}
+                      >
+                        <Search size={15} />
+                      </IconButton>
                     }
-                    onClick={() => void store.save(state.active!)}
-                  >
-                    <Save size={14} />
-                    <span>{msg("overview.save")}</span>
-                  </IconButton>
+                    replace={
+                      <IconButton
+                        label={msg("overview.replaceInFile")}
+                        hint={msg("overview.replaceInFileCtrlRF")}
+                        disabled={!active || preview || file.busy || file.readOnly}
+                        onClick={() => editorCommands.current?.replace()}
+                      >
+                        <Replace size={15} />
+                      </IconButton>
+                    }
+                    refresh={
+                      <IconButton
+                        label={msg("overview.reloadFileFromDisk")}
+                        disabled={file.busy}
+                        onClick={() => void refreshOne(state.active!)}
+                      >
+                        <RefreshCw size={15} />
+                      </IconButton>
+                    }
+                    close={
+                      <IconButton
+                        label={msg("git.closeFile3")}
+                        disabled={file.busy}
+                        onClick={() => close([state.active!])}
+                      >
+                        <X size={15} aria-hidden="true" />
+                      </IconButton>
+                    }
+                  />
                 </div>
               </div>
               {file.error && (

@@ -268,7 +268,7 @@ export function composeOpenCodeAssistant(legacy: AssistantAPI, input: OpenCodeCo
           owner,
           model: provider.model,
           ...(systemPrompt && {systemPrompt}),
-          ...(provider.auth !== "chatgpt" && {provider:{kind:provider.agent, endpoint:provider.endpoint, ...(provider.auth === "codex-custom" && {custom:true as const})}}),
+          ...(provider.auth !== "chatgpt" && {provider:{kind:provider.agent, endpoint:provider.endpoint, ...(provider.auth === "codex-custom" && {custom:true as const, ...(current.reasoningEffort && {reasoningEffort:current.reasoningEffort})})}}),
           ...(contextWindowTokens !== undefined && { contextWindowTokens }),
           token,
           ...(!appDiagnostics && turnOptions?.questions && { questions: true as const }),

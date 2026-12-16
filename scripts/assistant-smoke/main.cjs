@@ -26,7 +26,15 @@ ipcMain.handle("fixture:surface", (event, kind, bounds) => {
   if (
     !row ||
     event.senderFrame !== event.sender.mainFrame ||
-    !["terminal", "dashboard"].includes(kind) ||
+    !["terminal", "dashboard"].includes(kind)
+  )
+    throw Error("Invalid synthetic surface");
+  if (kind === "terminal" && bounds === null) {
+    if (row.kind === kind) row.view.setVisible(false);
+    return;
+  }
+  if (
+    !bounds ||
     !["x", "y", "width", "height"].every(
       (k) =>
         Number.isSafeInteger(bounds[k]) && bounds[k] >= 0 && bounds[k] < 32768,
@@ -66,7 +74,7 @@ async function exercise(win, locale) {
       css.backgroundColor!=="rgba(0, 0, 0, 0)" && !!a.querySelector("svg");
   })()`);
   await click('document.querySelector("[data-error]")');
-  await click(btn("assistantErrors.ask"));
+  await click(btn("assistantErrors.diagnose"));
   await until(
     'Boolean(document.querySelector(".assistant-owner-layer")) && !document.querySelector("dialog").open',
   );
@@ -74,44 +82,46 @@ async function exercise(win, locale) {
   await until(
     'document.querySelector("dialog").open && !document.querySelector(".assistant-dock")',
   );
-  await click(btn("assistantErrors.ask"));
+  await click(btn("assistantErrors.diagnose"));
+  if ((await j("fixtureWrites.length")) !== 0)
+    throw Error("Unexpected send before confirming the workspace switch");
   await click(btn("assistant.switch"));
   await until(
-    'document.querySelector(".assistant-meta span")?.textContent==="a" && document.querySelector("summary")?.textContent==="Update A"',
+    'document.querySelector(".cm-content")?.textContent.includes("visible-a") && fixtureWrites.length===1 && document.querySelector(".assistant-message.assistant")?.innerText.includes("Synthetic response")',
   );
-  await click('document.querySelector("summary")');
-  await until(
-    'document.querySelector(".assistant-dock pre")?.textContent.includes("Simulated conflict")&&!document.querySelector(".assistant-dock pre").textContent.includes("do-not-send")',
-  );
-  if ((await j("fixtureWrites.length")) !== 0)
-    throw Error("Unexpected send on open");
+  if (!await j(`(() => {
+    const prompt = JSON.parse(fixtureWrites[0]);
+    return prompt.diagnosticRef === fixtureDiagnosticRef &&
+      prompt.question === fixtureI18n("assistantErrors.diagnosePrompt") &&
+      !/do-not-send|Simulated conflict|Update A/.test(fixtureWrites[0]);
+  })()`)) throw Error("Expected only the verified diagnostic reference, not local error data");
   await click(btn("assistant.details"));
   await until('document.querySelector("dialog").open');
   await click(
     '[...document.querySelectorAll("button")].find(b=>b.innerText==="Dismiss fixture")',
   );
   await click(btn("assistantPlaces.pipelineCatalogAssistant"));
-  await until('document.querySelector(".assistant-pipeline-hint-title")?.textContent===fixtureI18n("assistantPlaces.pipelineCatalogTitle")');
+  await until('document.querySelector(".assistant-transcript > .assistant-help-message:last-child .assistant-pipeline-hint-title")?.textContent===fixtureI18n("assistantPlaces.pipelineCatalogTitle")');
   await click(btn("assistantPlaces.document"));
-  await until('document.querySelector(".assistant-pipeline-hint-title")?.textContent==="development.yml"');
+  await until('document.querySelector(".assistant-transcript > .assistant-help-message:last-child .assistant-pipeline-hint-title")?.textContent==="development.yml"');
   await until(
     'document.querySelector(".assistant-attachments")?.innerText.includes(".goga/pipelines/development.yml:1")',
   );
   await click(
-    '[...document.querySelectorAll(".assistant-attachments summary")].find(s=>s.textContent.includes("development.yml"))',
+    '[...document.querySelectorAll(".assistant-attachments .assistant-context-badge-open")].find(s=>s.textContent.includes("development.yml"))',
   );
   await until(
     'document.querySelector(".assistant-attachments")?.innerText.includes("visible-a") && !document.querySelector(".assistant-attachments").innerText.includes("private-other-line")',
   );
   await click('document.querySelector("[data-workspace=b]")');
   await until(
-    "document.querySelector('.assistant-meta span')?.textContent==='b'&&!document.querySelector('.assistant-attachments summary')",
+    "document.querySelector('.cm-content')?.textContent.includes('visible-b') && !!document.querySelector('.assistant-dock') && !document.querySelector('.assistant-attachments .assistant-context-badge-open')",
   );
   await click('document.querySelector("[data-workspace=a]")');
   await until(
-    'document.querySelector(".assistant-attachments")?.innerText.includes("development.yml")',
+    'document.querySelector(".cm-content")?.textContent.includes("visible-a") && document.querySelector(".assistant-attachments")?.innerText.includes("development.yml")',
   );
-  if ((await j("fixtureWrites.length")) !== 0) throw Error("A passive hint sent a prompt");
+  if ((await j("fixtureWrites.length")) !== 1) throw Error("A passive hint sent a prompt");
   const typeQuestion = (value) => j(`(() => {
     const field = document.querySelector(".assistant-dock textarea");
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(field,${JSON.stringify(value)});
@@ -119,9 +129,9 @@ async function exercise(win, locale) {
   })()`);
   await typeQuestion("Remember this synthetic discussion");
   await click(btn("assistant.send"));
-  await until('document.querySelector(".assistant-message.assistant")?.innerText.includes("Synthetic response")');
+  await until('document.querySelectorAll(".assistant-message.assistant").length === 2 && fixtureWrites.length === 2 && fixtureWrites[1].includes("visible-a") && !fixtureWrites[1].includes("private-other-line")');
   await click(btn("assistantPlaces.pipelineCatalogAssistant"));
-  await until('!!document.querySelector(".assistant-pipeline-hint-title")');
+  await until('!!document.querySelector(".assistant-transcript > .assistant-help-message:last-child .assistant-pipeline-hint-title")');
   await typeQuestion("Decline a synthetic pipeline");
   await click(btn("assistant.send"));
   await until(btn("project.createFile"));
@@ -134,7 +144,7 @@ async function exercise(win, locale) {
       await j("fixtureWrites.length") !== questionsBeforeReject) throw Error("Reject did not just retire the proposal");
   await click(btn("assistantPlaces.pipelineCatalogAssistant"));
   await typeQuestion("Unsent follow-up");
-  const hint = 'document.querySelector(".assistant-pipeline-hint")';
+  const hint = 'document.querySelector(".assistant-transcript > .assistant-help-message:last-child .assistant-pipeline-hint")';
   const hintButton = hint + '?.querySelector(".assistant-history-reset button")';
   const headerButton = key =>
     '[...document.querySelectorAll(".assistant-heading button")].find(b=>b.getAttribute("aria-label")===fixtureI18n(' + JSON.stringify(key) + '))';
@@ -167,7 +177,7 @@ async function exercise(win, locale) {
 
   // A send dismisses the file hint, not the ticket: header Undo keeps both conversations.
   await click(btn("assistantPlaces.document"));
-  await until('document.querySelector(".assistant-pipeline-hint-title")?.textContent==="development.yml"');
+  await until('document.querySelector(".assistant-transcript > .assistant-help-message:last-child .assistant-pipeline-hint-title")?.textContent==="development.yml"');
   await rememberAndClear();
   await until(hintCountdown(5));
   await typeQuestion("First question after reset");
@@ -187,12 +197,12 @@ async function exercise(win, locale) {
   await until(containsMessage("Temporary file history"));
   await click(btn("assistant.close"));
   await click(btn("assistantPlaces.document"));
-  await until('document.querySelector(".assistant-pipeline-hint-title")?.textContent==="development.yml"');
+  await until('document.querySelector(".assistant-transcript > .assistant-help-message:last-child .assistant-pipeline-hint-title")?.textContent==="development.yml"');
   await typeQuestion("Unsent follow-up");
   await rememberAndClear();
   for (const seconds of [5, 4, 3, 2, 1]) await until(hintCountdown(seconds));
   await until(`(${sameHint}) && !(${hintButton}) && !(${undoHeader}) &&
-    !document.querySelector(".assistant-message") && document.querySelector(".assistant-dock textarea")?.value==="Unsent follow-up"`);
+    !document.querySelector(".assistant-message:not(.assistant-help-message)") && document.querySelector(".assistant-dock textarea")?.value==="Unsent follow-up"`);
   // UI time only: an in-memory deterministic reply excludes model, process and network latency.
   const times = await j(`(async () => {
     const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
@@ -231,10 +241,10 @@ async function exercise(win, locale) {
     await click(btn("assistant.close"));
     await until('!document.querySelector(".assistant-dock")');
     await click('document.querySelector("[data-mode=' + mode + ']")');
-    const bounds = async (test) => {
+    const bounds = async (test, visible = true) => {
       for (let i = 0; i < 80; i++) {
         const r = native.view.getBounds();
-        if (native.kind === mode && test(r)) return r;
+        if (native.kind === mode && native.view.getVisible() === visible && test(r)) return r;
         await sleep(35);
       }
       throw Error(
@@ -259,19 +269,22 @@ async function exercise(win, locale) {
     await click(btn("assistant.close"));
     await click('document.querySelector("[data-workspace=b]")');
     await click('document.querySelector("[data-error]")');
-    await click(btn("assistantErrors.ask"));
+    await click(btn("assistantErrors.diagnose"));
     await until(
       'Boolean(document.querySelector(".assistant-owner-layer section"))',
     );
     const ownerButtons = await j(
       "Math.min(...[...document.querySelectorAll('.assistant-owner-layer button')].map(e=>e.getBoundingClientRect().left))",
     );
-    await bounds((b) => b.x + b.width <= ownerButtons && b.width < wide.width);
+    // A modal hides the terminal surface, while the dashboard resizes around it.
+    if (mode === "terminal") await bounds(() => true, false);
+    else await bounds((b) => b.x + b.width <= ownerButtons && b.width < wide.width);
     await click(btn("assistant.cancel"));
     await until('document.querySelector("dialog").open');
     await click(
       '[...document.querySelectorAll("button")].find(b=>b.innerText==="Dismiss fixture")',
     );
+    if (mode === "terminal") await bounds((b) => b.width === wide.width);
     await click('document.querySelector(".assistant-header")');
     await until('Boolean(document.querySelector(".assistant-dock"))');
   }

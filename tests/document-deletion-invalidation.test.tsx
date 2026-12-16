@@ -62,8 +62,8 @@ const click = (name: string) =>
       ? executionButton()
       : screen.getByRole("button", { name }),
   );
-async function remove() {
-  fireEvent.click(await screen.findByRole("button", { name: "Удалить" }));
+async function remove(name = "Удалить") {
+  fireEvent.click(await screen.findByRole("button", { name }));
   await screen.findByRole("dialog");
   click("Переместить в корзину");
   await waitFor(() => expect(api.deleteDocument).toHaveBeenCalled());
@@ -217,14 +217,71 @@ it("profiles refresh after success without selecting another profile or dropping
   click("Профили");
   await waitFor(() => expect(api.listSettings).toHaveBeenCalled());
   api.listSettings.mockResolvedValue({ profiles: ["other"] });
-  await remove();
+  await remove("Удалить профиль «personal»");
   await waitFor(() => expect(api.listSettings).toHaveBeenCalledTimes(2));
   expect(screen.queryByRole("button", { name: "personal" })).toBeNull();
   expect(screen.getByRole("button", { name: "draft" })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Удалить" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Удалить профиль «personal»" })).toBeNull();
   expect(
     screen.getByRole("button", { name: "other" }).getAttribute("aria-pressed"),
   ).toBe("false");
+});
+it("deletes an unopened neighbouring profile from its row without revealing it or replacing the selected draft", async () => {
+  const sibling = { ...profile, name: "other" };
+  await store.open(profile);
+  store.edit(profile, "# unsaved\nsecret: private\n");
+  render(<Settings selectedTab="profiles" documents={store} />);
+  const other = await screen.findByRole("button", { name: "other" });
+  const trash = screen.getByRole("button", { name: "Удалить профиль «other»" });
+  expect(trash.parentElement).toBe(other.parentElement);
+  expect(trash.querySelector("svg")).not.toBeNull();
+  const view = editor()!;
+  api.prepareDocumentDeletion.mockResolvedValue({
+    token: "other-ticket", name: "other", relativePath: "~/.goga/profiles/other.yml",
+  });
+  api.listSettings.mockResolvedValue({ profiles: ["personal"] });
+  fireEvent.click(trash);
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog.textContent).toContain("other.yml");
+  expect(dialog.textContent).not.toContain("Несохранённые изменения");
+  expect(api.prepareDocumentDeletion).toHaveBeenCalledExactlyOnceWith(sibling, undefined);
+  expect(api.readSettings).toHaveBeenCalledTimes(1);
+  click("Переместить в корзину");
+  await waitFor(() => expect(screen.queryByRole("button", { name: "other" })).toBeNull());
+  expect(api.deleteDocument).toHaveBeenCalledExactlyOnceWith("other-ticket");
+  expect(screen.getByRole("button", { name: "personal" }).getAttribute("aria-pressed")).toBe("true");
+  expect(editor()).toBe(view);
+  expect(view.state.doc.toString()).toBe("# unsaved\nsecret: private\n");
+});
+it("warns about the targeted draft and keeps both profiles after an uncertain deletion", async () => {
+  const other = { ...profile, name: "other" };
+  await store.open(other);
+  store.edit(other, "# local\n");
+  api.deleteDocument.mockResolvedValue({ status: "uncertain", message: "Could not confirm" });
+  render(<Settings selectedTab="profiles" documents={store} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Удалить профиль «other»" }));
+  expect((await screen.findByRole("dialog")).textContent).toContain("Несохранённые изменения");
+  expect(api.prepareDocumentDeletion).toHaveBeenCalledExactlyOnceWith(other, "a".repeat(64));
+  click("Переместить в корзину");
+  expect((await screen.findByRole("alert")).textContent).toContain("Could not confirm");
+  expect(store.get(other).text).toBe("# local\n");
+  expect(screen.getByRole("button", { name: "personal" }).getAttribute("aria-pressed")).toBe("true");
+  expect(editor()).toBeNull();
+});
+it("invalidates a pending row deletion when the user changes profile before the preview arrives", async () => {
+  const pending = deferred<any>();
+  api.prepareDocumentDeletion.mockReturnValueOnce(pending.promise);
+  render(<Settings selectedTab="profiles" documents={store} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Удалить профиль «personal»" }));
+  expect(api.prepareDocumentDeletion).toHaveBeenCalledTimes(1);
+  click("other");
+  await act(async () => pending.resolve({
+    token: "stale", name: "personal", relativePath: "~/.goga/profiles/personal.yml",
+  }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(store.get(profile).busy).toBe(false);
+  expect(store.get(profile).deletion).toBeUndefined();
+  expect(api.deleteDocument).not.toHaveBeenCalled();
 });
 it("old profile-list responses cannot revive a deleted memory profile", async () => {
   const old = deferred<any>();
@@ -436,7 +493,7 @@ it.each(["profile", "pipeline", "workflow"] as const)(
       );
     }
     vi.clearAllMocks();
-    click("Удалить черновик");
+    click(kind === "profile" ? "Удалить черновик «new»" : "Удалить черновик");
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(dialog.querySelector("button[data-confirm-delete]")!);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -545,7 +602,7 @@ it("App preserves explicit profile through global settings deletion with the lau
   discovery = { ...discovery, profiles: [] };
   api.preview.mockClear();
   const readsBeforeDeletion = api.discover.mock.calls.length;
-  await remove();
+  await remove("Удалить профиль «personal»");
   expect(api.discover).toHaveBeenCalledTimes(readsBeforeDeletion);
   if (screen.queryByRole("button", { name: "← Назад" }))
     fireEvent.click(screen.getByRole("button", { name: "← Назад" }));
@@ -562,7 +619,7 @@ it("fresh profile catalog can expose an externally restored profile for explicit
   render(<Settings documents={store} />);
   click("Профили");
   await waitFor(() => expect(api.listSettings).toHaveBeenCalled());
-  await remove();
+  await remove("Удалить профиль «personal»");
   await waitFor(() => expect(api.listSettings).toHaveBeenCalledTimes(2));
   const restored = await screen.findByRole("button", { name: "personal" });
   expect(restored.getAttribute("aria-pressed")).toBe("false");

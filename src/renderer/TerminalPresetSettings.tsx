@@ -1,3 +1,4 @@
+import { ToolbarActions } from "./ToolbarActions";
 import { HintButton } from "./ActionHint";
 import { t } from "../shared/i18n";
 import { useLocale } from "./useLocale";
@@ -254,30 +255,36 @@ export function TerminalPresetSettings() {
                 <code>{p.command}</code>
                 <small>{t("general.variables")} {p.envCount}</small>
               </div>
-              <HintButton
-                type="button"
-                className="icon-button"
-                disabled={locked}
-                aria-label={t("general.editPresetNamed",{name:p.name})}
-                hint={t("general.edit2")}
-                onClick={() => edit(p.id)}
-              >
-                <Pencil size={16} />
-              </HintButton>
-              <HintButton
-                type="button"
-                className="icon-button"
-                disabled={locked}
-                aria-label={t("general.deletePresetNamed",{name:p.name})}
-                hint={t("general.delete")}
-                onClick={() => {
-                  reset();
-                  setMsg("");
-                  setRemove(p);
-                }}
-              >
-                <Trash2 size={16} />
-              </HintButton>
+              <ToolbarActions
+                edit={
+                  <HintButton
+                    type="button"
+                    className="icon-button"
+                    disabled={locked}
+                    aria-label={t("general.editPresetNamed",{name:p.name})}
+                    hint={t("general.edit2")}
+                    onClick={() => edit(p.id)}
+                  >
+                    <Pencil size={16} />
+                  </HintButton>
+                }
+                remove={
+                  <HintButton
+                    type="button"
+                    className="icon-button"
+                    disabled={locked}
+                    aria-label={t("general.deletePresetNamed",{name:p.name})}
+                    hint={t("general.delete")}
+                    onClick={() => {
+                      reset();
+                      setMsg("");
+                      setRemove(p);
+                    }}
+                  >
+                    <Trash2 size={16} />
+                  </HintButton>
+                }
+              />
             </li>
           ))}
         </ul>

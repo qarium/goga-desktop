@@ -3,6 +3,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { Sparkles } from "lucide-react";
 import { build } from "esbuild";
 import { chromium } from "playwright-core";
 
@@ -30,8 +33,6 @@ const fields = [
   ["plain", "<input>"],
   ...["text", "search", "email", "password", "url", "tel", "number"]
     .map(type => [type, `<input type="${type}">`]),
-  ["chat draft", '<div class="assistant-writing"><textarea></textarea></div>'],
-  ["question answer", '<div class="assistant-user-question"><textarea></textarea></div>'],
   ["connection settings", '<div class="assistant-connection-form"><input type="password"></div>'],
   ["project creation", '<div class="creation-field"><input></div>'],
   ["invalid project name", '<div class="creation-field"><input aria-invalid="true"></div>'],
@@ -41,6 +42,10 @@ const fields = [
   ["paged file search", await searchShell("overview/PagedOverviewFile.tsx", "ov-paged-find"), ".ov-paged-find"],
   ["specifications search", await searchShell("ProjectSpecifications.tsx", "spec-search", "specifications-view"), ".spec-search"],
   ["process picker search", await searchShell("processes/ProcessesWorkspacePicker.tsx", "pw-picker-search"), ".pw-picker-search"],
+];
+const chatFields = [
+  ["chat draft", '<div class="assistant-writing"><div class="assistant-skill-command-input"><textarea></textarea></div></div>'],
+  ["question answer", '<div class="assistant-user-question"><div class="assistant-question-custom"><textarea></textarea></div></div>'],
 ];
 const browser = await chromium.launch();
 try {
@@ -62,6 +67,208 @@ try {
     });
   }
   const errors = [];
+  // The selected connection can be longer than the whole dock. Its menu and
+  // all actions stay reachable without pushing the close button off-screen.
+  const longName = "Claude · " + "Internal assistant connection ".repeat(8);
+  const connectionIcon = renderToStaticMarkup(createElement(Sparkles, {size: 16, "aria-hidden": true}));
+  const headingFixture = await build({
+    absWorkingDir: root, bundle: true, write: false, jsx: "automatic", loader: { ".css": "empty" }, logLevel: "silent",
+    define: { "process.env.NODE_ENV": '"production"' },
+    stdin: { resolveDir: root, loader: "tsx", contents: `
+      import { createRoot } from "react-dom/client";
+      import { AssistantHeader, AssistantProvider } from "./src/renderer/assistant/AssistantContext";
+      import { setLocale } from "./src/shared/i18n";
+      setLocale("en");
+      window.goga = {assistant: {
+        listConnections: async () => [["first",${JSON.stringify(longName)}],["next","Codex"],["long-alt","Very wide WWW ".repeat(24)]]
+          .map(([id,name]) => ({id,name,agent:"codex",envKeys:[]})),
+        open: async (_owner,id) => ({handle:id,generation:0,messages:[]}),
+        permissions: async () => [], saveComposer: async () => {},
+      }};
+      const view = createRoot(document.querySelector("[data-heading-fixture]"));
+      view.render(<AssistantProvider owner={null} label="Home" screen="home" settings={()=>{}} navigate={(_a,_b,decline)=>decline()}>
+        <AssistantHeader />
+      </AssistantProvider>);
+      window.unmountHeading = () => { view.unmount(); delete window.goga; };
+    ` },
+  });
+  await install('<div data-heading-fixture></div>');
+  await page.addScriptTag({content: headingFixture.outputFiles[0].text});
+  await main.locator("button.assistant-header").click();
+  const picker = main.getByRole("combobox", {name: "Connection"});
+  await picker.getByRole("option", {name:"Codex"}).waitFor({state:"attached"});
+  for (const width of [300, 380]) {
+    await main.locator(".assistant-dock").evaluate((dock, w) => { dock.style.width = w + "px"; }, width);
+    await picker.selectOption("first");
+    const fits = await picker.evaluate(select => {
+      const header = select.closest("header"), items = [select, ...header.querySelectorAll(":scope > button")];
+      return items.every((el, i) => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.left >= header.getBoundingClientRect().left &&
+          rect.right <= (items[i + 1] || header).getBoundingClientRect()[i + 1 < items.length ? "left" : "right"];
+      });
+    });
+    assert.ok(fits, "long connection name overlaps an action at " + width);
+    const longBox = await picker.boundingBox();
+    // A base-select's anonymous label can paint outside its own bounding
+    // box. Changing only that label may not change ANY pixel to the right
+    // of its text area (the arrow, separator and adjacent header buttons).
+    const header = main.locator(".assistant-heading"), headBox = await header.boundingBox();
+    const rightPadding = await picker.evaluate(el => parseFloat(getComputedStyle(el).paddingRight));
+    const stripeX = Math.ceil(longBox.x + longBox.width - rightPadding);
+    // Ignore antialiasing of the rounded outline itself: measure through the
+    // text line, not the top/bottom corners.
+    const clip = {x: stripeX, y: Math.floor(longBox.y) + 4,
+      width: Math.floor(headBox.x + headBox.width) - stripeX, height: Math.floor(longBox.height) - 8};
+    const stripe = async () => {
+      await tick();
+      const png = await page.screenshot({clip, scale: "css", animations: "disabled"});
+      return page.evaluate(async data => {
+        const img = new Image(); img.src = "data:image/png;base64," + data;
+        await img.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = img.width; canvas.height = img.height;
+        const ctx = canvas.getContext("2d"); ctx.drawImage(img, 0, 0);
+        return Array.from(ctx.getImageData(0, 0, img.width, img.height).data);
+      }, png.toString("base64"));
+    };
+    await page.mouse.move(0, 0);
+    const previous = await stripe();
+    await picker.selectOption("long-alt");
+    assert.equal((await picker.boundingBox()).width, longBox.width, "both long names should hit the width limit");
+    const alternate = await stripe();
+    assert.ok(previous.every((c, i) => Math.abs(c - alternate[i]) < 12),
+      "connection name paints over the arrow or adjacent actions at " + width + "px");
+    await picker.selectOption("first");
+    await picker.click({position: {x: 38, y: longBox.height / 2}});
+    const choice = main.getByRole("option", {name: "Codex"});
+    await choice.click();
+    assert.equal(await picker.inputValue(), "next", "the label should open the connection menu");
+    const shortBox = await picker.boundingBox();
+    await picker.click({position: {x: shortBox.width - 14, y: shortBox.height / 2}});
+    await choice.waitFor({state: "visible"});
+    await page.keyboard.press("Escape");
+    assert.equal(await picker.inputValue(), "next", "dismissal from the arrow area changed connection");
+    await picker.focus();
+    await page.keyboard.press("Tab");
+    assert.ok(await header.locator(":scope > button").first().evaluate(button => document.activeElement === button),
+      "the arrow area inserted a second tab stop before the header actions");
+    await picker.press("Space");
+    await choice.waitFor({state: "visible"});
+    await page.keyboard.press("Home");
+    await page.keyboard.press("Enter");
+    assert.equal(await picker.inputValue(), "first", "keyboard selection did not change the connection");
+    await picker.selectOption("next");
+    await picker.evaluate(select => select.blur());
+    await page.mouse.move(0, 0);
+    await tick();
+    // With base-select, the native anonymous label can be top-aligned inside
+    // a perfectly centered element. Bounding boxes alone miss this regression.
+    const png = await picker.screenshot({scale: "css"});
+    const { offsets, outlined, divider, arrows } = await picker.evaluate(async (select, data) => {
+      const image = new Image();
+      image.src = "data:image/png;base64," + data;
+      await image.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width; canvas.height = image.height;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(image, 0, 0);
+      const {data: pixels} = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const colors = (x, y) => pixels.subarray((y * canvas.width + x) * 4, (y * canvas.width + x) * 4 + 3);
+      const background = colors(Math.floor(canvas.width / 2), 2);
+      function inkCenter(start, end) {
+        let top = Infinity, bottom = -1;
+        for (let y = 2; y < canvas.height - 2; y++) for (let x = start; x < end; x++) {
+          if (colors(x, y).some((value, i) => Math.abs(value - background[i]) > 64)) {
+            top = Math.min(top, y); bottom = Math.max(bottom, y);
+          }
+        }
+        return bottom === -1 ? null : (top + bottom + 1) / 2;
+      }
+      const css = getComputedStyle(select), rect = select.getBoundingClientRect();
+      const left = Math.round(parseFloat(css.paddingLeft)), right = canvas.width - Math.round(parseFloat(css.paddingRight));
+      const action = select.closest("header").querySelector(":scope > button").getBoundingClientRect();
+      const axis = action.y + action.height / 2 - rect.y;
+      const offsets = [inkCenter(2, left), inkCenter(left, right), inkCenter(right, canvas.width - 2)]
+        .map(center => center === null ? null : center - axis);
+      // Sample the resting frame and divider as painted (not just whether
+      // a selector declares a border). Exclude the rounded corners and text.
+      const w = canvas.width, h = canvas.height;
+      const distinct = (a, b) => a.some((v, i) => Math.abs(v - b[i]) >= 8);
+      const cx = Math.floor(w / 2), cy = Math.floor(h / 2);
+      const outlined = [
+        [[cx, 0], [cx, 3]], [[cx, h - 1], [cx, h - 4]],
+        [[0, cy], [3, cy]], [[w - 1, cy], [w - 4, cy]],
+      ].every(([[x, y], [ix, iy]]) => distinct(colors(x, y), colors(ix, iy)));
+      let divider = -1;
+      for (let x = Math.max(right - 3, cx); x < w - 14; x++) {
+        let stroke = 0;
+        for (let y = 3; y < h - 3; y++)
+          if (distinct(colors(x,y), colors(x-2,y)) && distinct(colors(x,y), colors(x+2,y))) stroke++;
+        if (stroke >= h / 2) { divider = x; break; }
+      }
+      // One chevron gives one continuous span of ink, not a second native
+      // arrow alongside it. Ignore the frame and the separator itself.
+      let arrows = 0, lastInk = false;
+      for (let x = Math.max(right, divider + 2); x < w - 3; x++) {
+        const ink = inkCenter(x, x + 1) !== null;
+        if (ink && !lastInk) arrows++;
+        lastInk = ink;
+      }
+      return { offsets, outlined, divider, arrows };
+    }, png.toString("base64"));
+    assert.ok(outlined, "connection picker has no visible idle frame at " + width + "px");
+    assert.ok(divider > 0, "the arrow area is not visually separated from the connection name at " + width + "px");
+    assert.equal(arrows, 1, "the connection picker should show exactly one arrow at " + width + "px");
+    for (const [i, mark] of ["sparkle", "Codex", "chevron"].entries())
+      assert.ok(offsets[i] !== null && Math.abs(offsets[i]) <= 1.5,
+        mark + " is missing or off the header row by " + offsets[i] + " CSS px at " + width + "px");
+  }
+  await page.evaluate(() => window.unmountHeading());
+  // Transcript padding scrolls away. General chat's label must clear the
+  // nearest *visible text*, even when history opens scrolled to the latest reply.
+  for (const general of [true, false]) for (const count of [1, 60]) {
+    const context = general ? '<div class="assistant-general-context"><svg width="13" height="13" aria-hidden="true"></svg>General chat</div>' : "";
+    const messages = '<article class="assistant-message"><header class="assistant-message-heading"><small>Assistant</small></header><p>Synthetic reply</p></article>'.repeat(count);
+    await install(`<aside class="assistant-dock" style="width:325px;height:370px"><header class="assistant-heading"><div class="assistant-heading-picker">${connectionIcon}<select><option>Claude</option></select></div></header>${context}<section class="assistant-transcript">${messages}</section><div class="assistant-compose-shell"><div class="assistant-writing"><textarea rows="2"></textarea></div></div></aside>`);
+    for (const atEnd of [false, true]) {
+      const m = await main.locator(".assistant-transcript").evaluate((pane, follow) => {
+        pane.scrollTop = follow ? pane.scrollHeight : 0;
+        const rect = pane.getBoundingClientRect();
+        const textBounds = node => {
+          const range = document.createRange(); range.selectNodeContents(node);
+          return range.getBoundingClientRect();
+        };
+        const context = pane.parentElement.querySelector(".assistant-general-context");
+        const labelBottom = context && Math.max(textBounds(context.lastChild).bottom, context.querySelector("svg").getBoundingClientRect().bottom);
+        const lines = [...pane.querySelectorAll("small,p")].map(el => textBounds(el.firstChild));
+        const visible = lines.filter(r => r.bottom > rect.top && r.top < rect.bottom);
+        return {
+          gap: context && Math.max(rect.top, visible[0].top) - labelBottom,
+          headerEnd: pane.parentElement.querySelector("header").getBoundingClientRect().bottom,
+          paneTop: rect.top, paneEnd: rect.bottom,
+          firstLine: lines[0].top, lastLine: lines.at(-1).bottom, scrollTop: pane.scrollTop,
+        };
+      }, atEnd);
+      if (general) assert.ok(m.gap >= 6, "general label almost touches history: " + m.gap + "px");
+      else assert.equal(m.paneTop, m.headerEnd, "project or topic chat reserves an empty context row");
+      if (!atEnd) assert.ok(m.firstLine >= m.paneTop, "first history row clipped at the start");
+      if (atEnd) assert.ok(m.lastLine <= m.paneEnd, "latest reply clipped at the end");
+      if (atEnd && count > 1) assert.ok(m.scrollTop > 0, "fixture did not exercise scrolled history");
+    }
+  }
+  for (const [label, markup] of chatFields) {
+    await install(markup);
+    const field = main.locator("textarea"), idle = await style(field);
+    for (const method of ["keyboard", "pointer"]) {
+      if (method === "keyboard") await page.keyboard.press("Tab"); else await field.click();
+      assert.ok(await field.evaluate(e => e === document.activeElement), label + " cannot be focused");
+      assert.deepEqual(await style(field), idle, label + " should keep its background and border");
+      await page.keyboard.type("a");
+      await field.evaluate(e => e.blur());
+    }
+    assert.equal(await field.inputValue(), "aa", label + " should remain editable");
+  }
   for (const [label, markup, wrapper] of fields) {
     try {
       await install(markup);
@@ -157,6 +364,8 @@ try {
       import { flushSync } from "react-dom";
       import { createRoot } from "react-dom/client";
       import { SearchablePicker } from "./src/renderer/SearchablePicker";
+      import { InterfaceLanguageSettings } from "./src/renderer/InterfaceLanguageSettings";
+      import { setLocale } from "./src/shared/i18n";
       let root;
       function Picker({ disabled, className }) {
         const [value, setValue] = useState("One");
@@ -169,9 +378,48 @@ try {
         flushSync(() => root.render(<Picker disabled={disabled} className={className} />));
       };
       window.unmountPicker = () => root?.unmount();
+      window.renderLanguage = () => {
+        setLocale("en");
+        window.savedLanguages = [];
+        window.goga = {setInterfaceLanguage: async tag => {window.savedLanguages.push(tag); return tag;}};
+        root = createRoot(document.querySelector("[data-picker]"));
+        flushSync(() => root.render(<InterfaceLanguageSettings />));
+      };
     ` },
   });
   await page.addScriptTag({ content: pickerFixture.outputFiles[0].text });
+  for (const width of [1000, 280]) {
+    await install(`<section class="settings-panel" style="width:${width}px; padding:0"><div data-picker></div><div class="searchable-menu" hidden></div></section>`);
+    await page.evaluate(() => window.renderLanguage());
+    const picker = main.getByRole("combobox", { name: "Language" });
+    assert.equal(await picker.evaluate(e => getComputedStyle(e).appearance), "base-select",
+      "Language opens a Desktop picker rather than the macOS option menu");
+    assert.ok((await picker.boundingBox()).width <= Math.min(width, 380));
+    await picker.click();
+    const russian = main.getByRole("option", { name: "Русский" });
+    await russian.waitFor({state:"visible"});
+    const themed = await picker.evaluate(e => {
+      const popup = getComputedStyle(e, "::picker(select)");
+      const reference = getComputedStyle(document.querySelector(".searchable-menu"));
+      return ["backgroundColor", "color", "borderTopColor", "borderRadius", "boxShadow"]
+        .every(key => popup[key] === reference[key]);
+    });
+    assert.ok(themed, "Open language picker shares the Desktop menu surface");
+    await russian.click();
+    const translated = main.getByRole("combobox", {name:"Язык"});
+    await translated.waitFor();
+    await translated.press("Space");
+    await main.getByRole("option", {name:"English"}).waitFor({state:"visible"});
+    await page.keyboard.press("Home");
+    await page.keyboard.press("Escape");
+    assert.equal(await translated.inputValue(), "ru", "Escape does not save a highlighted option");
+    await translated.press("Space");
+    await page.keyboard.press("Home");
+    await page.keyboard.press("Enter");
+    await picker.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.savedLanguages), ["ru", "en"]);
+    await page.evaluate(() => window.unmountPicker());
+  }
   const app = "settings-panel structured-settings", project = "project-settings-panel";
   const selectors = [
     ["language", app, "interface-language-settings"],
@@ -218,8 +466,19 @@ try {
       const rest = await selectorPaint(control), idle = await style(control);
       const invalid = await style(alert);
       assert.ok(rest.arrow, label + " missing idle arrow");
+      let mouseDown = false;
       if (method === "keyboard") await page.keyboard.press("Tab");
-      else await page.mouse.down(); // Inspect pointer focus before mouseup opens the picker.
+      else {
+        await page.mouse.down();
+        mouseDown = true;
+        // A base-select moves focus to its selected option on pointerdown.
+        // Check its closed trigger after native dismissal restores focus.
+        if (await control.evaluate(e => getComputedStyle(e).appearance === "base-select" && e.matches(":open"))) {
+          await page.mouse.up();
+          mouseDown = false;
+          await page.keyboard.press("Escape");
+        }
+      }
       try {
         assert.ok(await control.evaluate(e => e === document.activeElement), label + " not focused by " + method);
         const focused = await style(control), active = await selectorPaint(control);
@@ -235,7 +494,7 @@ try {
         assert.ok(await alert.isVisible(), label + " hid the validation message");
         assert.deepEqual(await style(alert), invalid, label + " repainted the validation message");
       } finally {
-        if (method === "pointer") await page.mouse.up();
+        if (mouseDown) await page.mouse.up();
       }
       if (method === "keyboard") {
         await page.keyboard.press("ArrowDown");
@@ -243,6 +502,10 @@ try {
           await main.getByRole("searchbox").waitFor();
           await page.keyboard.press("ArrowDown");
           await page.keyboard.press("ArrowDown");
+          await page.keyboard.press("Enter");
+        } else if (await control.evaluate(e => getComputedStyle(e).appearance === "base-select")) {
+          if (!await control.evaluate(e => e.matches(":open"))) await control.press("Space");
+          await page.keyboard.press("End");
           await page.keyboard.press("Enter");
         } else if (await control.evaluate(e => e.matches(":open"))) {
           // macOS delegates arrows to a system popup outside the page. Verify
@@ -274,6 +537,11 @@ try {
   await install("<textarea></textarea>");
   await page.keyboard.press("Tab");
   assert.ok((await style(main.locator("textarea"))).outline, "system high-contrast focus disappeared");
+  for (const [label, markup] of chatFields) {
+    await install(markup);
+    await page.keyboard.press("Tab");
+    assert.ok((await style(main.locator("textarea"))).outline, label + " lost its high-contrast focus");
+  }
   for (const fixture of selectors) {
     const control = await settingsSelector(fixture);
     await page.keyboard.press("Tab");

@@ -1,3 +1,4 @@
+import { ToolbarActions } from "./ToolbarActions";
 import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg, getLocale } from "../shared/i18n";
 import { useLocale } from "./useLocale";
@@ -256,28 +257,34 @@ function HistoryOwner({
             </span>
             {page?.tip && <code>{page.tip.slice(0, 8)}</code>}
           </span>
-          <TooltipButton
-            label={msg("git.refreshCommitHistory")}
-            busy={false}
-            tooltipLabel={msg("git.refreshHistory")}
-            description={msg("git.rereadLocalHistoryWithoutFetchingOrSwitchingBranches")}
-            disabled={disabled || !!pending.list}
-            onClick={() => loadPage()}
-          >
-            <span aria-hidden="true" className="git-history-refresh-icon">
-              ↻
-            </span>
-          </TooltipButton>
-          <TooltipButton
-            label={msg("git.closeCommitHistory")}
-            disabled={false}
-            busy={false}
-            tooltipLabel={msg("git.closeHistory")}
-            description={msg("git.returnToThePreviousSectionAndKeepTheSelectedCommit")}
-            onClick={onClose}
-          >
-            ×
-          </TooltipButton>
+          <ToolbarActions
+            refresh={
+              <TooltipButton
+                label={msg("git.refreshCommitHistory")}
+                busy={false}
+                tooltipLabel={msg("git.refreshHistory")}
+                description={msg("git.rereadLocalHistoryWithoutFetchingOrSwitchingBranches")}
+                disabled={disabled || !!pending.list}
+                onClick={() => loadPage()}
+              >
+                <span aria-hidden="true" className="git-history-refresh-icon">
+                  ↻
+                </span>
+              </TooltipButton>
+            }
+            close={
+              <TooltipButton
+                label={msg("git.closeCommitHistory")}
+                disabled={false}
+                busy={false}
+                tooltipLabel={msg("git.closeHistory")}
+                description={msg("git.returnToThePreviousSectionAndKeepTheSelectedCommit")}
+                onClick={onClose}
+              >
+                ×
+              </TooltipButton>
+            }
+          />
         </div>
       </header>
       {stale && (

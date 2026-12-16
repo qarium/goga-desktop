@@ -1,5 +1,5 @@
 import { claudeFailureMessages } from "../../shared/claude-turn-failure";
-import type { ClaudeTurnFailureReason, NativeAssistantIssue } from "../../shared/assistant";
+import { isClaudeCustomEffortValue, type ClaudeTurnFailureReason, type NativeAssistantIssue } from "../../shared/assistant";
 import type {StopReason} from "@agentclientprotocol/sdk";
 import { t } from "../../shared/i18n";
 
@@ -34,12 +34,15 @@ export function modelHttpIssueKind(status: number): NativeAssistantIssue["kind"]
   return "provider";
 }
 
-/** Only the host model gateway may report a measured HTTP failure here. */
+/** Only the gateway supplies the measured status and, on explicit rejection, the validated connection effort. */
 export class ClaudeModelHttpError extends Error {
   readonly issue: NativeAssistantIssue;
-  constructor(status: number) {
-    super(t("assistantHost.customHttp", { status }));
-    this.issue = { kind: modelHttpIssueKind(status), status };
+  constructor(status: number, selected?: string) {
+    const rejectedEffort = isClaudeCustomEffortValue(selected) ? selected : undefined;
+    super(rejectedEffort ? t("assistantHost.claudeCustomEffortRejected", { effort:rejectedEffort, status })
+      : t("assistantHost.customHttp", { status }));
+    this.issue = { kind: rejectedEffort ? "unsupported" : modelHttpIssueKind(status), status,
+      ...(rejectedEffort && {rejectedClaudeEffort:rejectedEffort}) };
   }
 }
 

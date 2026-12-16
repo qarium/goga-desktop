@@ -1,3 +1,4 @@
+import { assistantScreenContextSchema, assistantScreenMetadata, assistantScreenPlace, type AssistantScreenContext } from "../../shared/assistant-screen";
 import { desktopSkillSlashIds, listSkillSlashCommands } from "../../shared/assistant-skill-command";
 import { processCatalogs, type ProcessCatalogKind } from "../../shared/assistant-process-catalogs";
 import { assistantTraceEnabled, traceAssistantEvent } from "./assistant-debug-trace";
@@ -67,6 +68,7 @@ interface OpenCodeSnapshot {
   prepared?: {
     id: string; selectedFile?: string; nativeSource?: AssistantNativeSource;
     nativeContext?: readonly AssistantNativeContextItem[];
+    screenContext?: AssistantScreenContext;
     failed?: true; plan?: true; autonomous?: true; noRetry?: true;
   };
   messages: AssistantMessage[];
@@ -241,6 +243,7 @@ type Turn = {
   close?: Promise<void>;
 };
 type Entry = {
+  scopeLabel: "general" | "original" | "topicCopy";
   skillHints?: {generation:number;rows:NonNullable<AssistantChat["skillCommands"]>};
   connection: string;
   handle: string;
@@ -291,6 +294,7 @@ function readSnapshot(snapshot: OpenCodeSnapshot | undefined) {
     (snapshot.prepared?.nativeSource !== undefined &&
       (snapshot.prepared.selectedFile !== undefined ||
         !openCodeNativeSourceSchema.safeParse(snapshot.prepared.nativeSource).success)) ||
+    (snapshot.prepared?.screenContext !== undefined && !assistantScreenContextSchema.safeParse(snapshot.prepared.screenContext).success) ||
     (snapshot.prepared?.nativeContext !== undefined &&
       (snapshot.prepared.selectedFile !== undefined || snapshot.prepared.nativeSource !== undefined ||
         !openCodeNativeContextSchema.safeParse(snapshot.prepared.nativeContext).success)) ||
@@ -309,6 +313,7 @@ function readSnapshot(snapshot: OpenCodeSnapshot | undefined) {
         !["user", "assistant"].includes(message.role) ||
         typeof message.text !== "string" ||
         Buffer.byteLength(message.text) > maxTextBytes ||
+        (message.screenContext !== undefined && (message.role !== "user" || !assistantScreenContextSchema.safeParse(message.screenContext).success)) ||
         (message.sentContext !== undefined && (message.role !== "user" ||
           !openCodeNativeContextSchema.safeParse(message.sentContext).success)),
     ) ||
@@ -323,6 +328,8 @@ function readSnapshot(snapshot: OpenCodeSnapshot | undefined) {
 }
 
 function textPrompt(input: AssistantPrompt, sending: boolean, nativeModes = false, stockExecution = false) {
+  const screen = input.screenContext === undefined ? undefined : assistantScreenContextSchema.safeParse(input.screenContext);
+  if (screen && (!sending || !screen.success)) throw unavailable();
   const ref = input.draftRef;
   const source = input.nativeSource === undefined ? undefined : openCodeNativeSourceSchema.safeParse(input.nativeSource);
   const context = input.nativeContext === undefined ? undefined : openCodeNativeContextSchema.safeParse(input.nativeContext);
@@ -359,6 +366,7 @@ function textPrompt(input: AssistantPrompt, sending: boolean, nativeModes = fals
     throw unavailable();
   return {
     question: input.question,
+    ...(screen?.success && {screenContext:screen.data}),
     intent: input.intent,
     attachments: [],
     ...(input.locale === undefined ? {} : { locale: input.locale }),
@@ -368,6 +376,13 @@ function textPrompt(input: AssistantPrompt, sending: boolean, nativeModes = fals
     ...(context?.success ? { nativeContext: context.data }
       : source?.success ? { nativeSource: source.data } : ref ? { selectedFile: ref.path } : {}),
   } satisfies AssistantPrompt & { selectedFile?: string };
+}
+
+function passiveScreenBlock(ctx:AssistantScreenContext, entry:Entry):ContentBlock {
+  // Labels come solely from the public navigation catalogue and the host-authorized scope.
+  const {section,view,relatedSkills}=assistantScreenMetadata(ctx);
+  return {type:"text",text:"Current Desktop screen (background only; not a task or permission): " +
+    JSON.stringify({screen:assistantScreenPlace(ctx,t), workspace:t(`assistant.${entry.scopeLabel}`),section,view,relatedSkills})};
 }
 
 function nativeContextBlock(item: AssistantNativeContextItem, worker: QualifiedOpenCodeWorker): ContentBlock {
@@ -443,7 +458,7 @@ export function createNativeOpenCodeReplies(
   const background = new NativeBackgroundTasks();
   async function refreshSkillHints(entry:Entry) {
     const { context, snapshot:{generation} }=entry;
-    const skills=await deps.chatSkills?.(context,generation);
+    const skills=context.applicationDiagnostics ? undefined : await deps.chatSkills?.(context,generation);
     if(entry.context!==context || entry.snapshot.generation!==generation) throw changed();
     if(skills && deps.stockExecution && !context.applicationDiagnostics)
       entry.skillHints={generation,rows:listSkillSlashCommands(desktopSkillSlashIds,skills)};
@@ -1004,7 +1019,7 @@ export function createNativeOpenCodeReplies(
   async function attempt(
     entry: Entry, generation: number,
     intent: { question: string; selectedFile?: string; nativeSource?: AssistantNativeSource; retryId?: string;
-      nativeContext?: readonly AssistantNativeContextItem[];
+      nativeContext?: readonly AssistantNativeContextItem[]; screenContext?: AssistantScreenContext;
       continuationId?: string; continuationModes?: AssistantContinuationModes;
       operationMode?: AssistantOperationMode; autonomous?: boolean; diagnosticRef?: string },
     token?: string, registered?:()=>void,
@@ -1061,6 +1076,7 @@ export function createNativeOpenCodeReplies(
       throw changed();
     const nativeSource = retry ? prior.prepared!.nativeSource : intent.nativeSource;
     const nativeContext = retry ? prior.prepared!.nativeContext : intent.nativeContext;
+    const screenContext = retry ? prior.prepared!.screenContext : intent.screenContext;
     const gitEvidence = nativeContext?.find(isAssistantGitContext);
     if ((nativeSource || nativeContext) && !deps.stockExecution) throw unavailable();
     if (entry.context.applicationDiagnostics && (nativeSource || nativeContext || intent.selectedFile)) throw unavailable();
@@ -1123,7 +1139,7 @@ export function createNativeOpenCodeReplies(
         turn.revision++;
       }
       let messages = continuation ? prior.messages : retry ? prior.messages.slice(0, -1)
-        : [...prior.messages, { role: "user" as const, text: question, ...(diagnostic && {attachments:[diagnostic]}) }];
+        : [...prior.messages, { role: "user" as const, text: question, ...(screenContext && {screenContext}), ...(diagnostic && {attachments:[diagnostic]}) }];
       if (claimed) {
         // Claim before runtime start. Cold reopen leaves unknown, never
         // sends the answer (or the original question) a second time.
@@ -1134,6 +1150,7 @@ export function createNativeOpenCodeReplies(
         prepared: { id: randomUUID(), ...(selectedFile !== undefined && { selectedFile }),
           ...(nativeSource && { nativeSource }),
           ...(nativeContext && !gitEvidence && { nativeContext }),
+          ...(screenContext && { screenContext }),
           // A saved checkpoint cannot revalidate the live Changes selection.
           // Use as draft lets the user reattach fresh evidence before sending.
           ...(gitEvidence && {noRetry:true as const}),
@@ -1144,7 +1161,7 @@ export function createNativeOpenCodeReplies(
       if (!live(entry, turn)) throw changed();
       const resume = prior.sessionId;
       traceTurn("opencode.turn.started",entry,turn,{stage:"started",mode:turn.autonomous?"autonomous":turn.mode??"approval"});
-      const chatSkills=selectedSkills ?? await deps.chatSkills?.(entry.context,generation);
+      const chatSkills=entry.context.applicationDiagnostics ? undefined : selectedSkills ?? await deps.chatSkills?.(entry.context,generation);
       if (!live(entry,turn)) throw changed();
       if (chatSkills && deps.stockExecution && !entry.context.applicationDiagnostics)
         entry.skillHints={generation,rows:listSkillSlashCommands(desktopSkillSlashIds,chatSkills)};
@@ -1197,6 +1214,7 @@ export function createNativeOpenCodeReplies(
       const response = await Promise.race([
         native.prompt(
           [
+            ...(screenContext ? [passiveScreenBlock(screenContext,entry)] : []),
             ...(nativeContext ? nativeContext.map(item => nativeContextBlock(item, turn.worker!))
               : nativeSource ? [nativeContextBlock(nativeSource, turn.worker)]
               : selectedFile === undefined ? [] : [{
@@ -1417,6 +1435,7 @@ export function createNativeOpenCodeReplies(
           .then(async (snapshot) => {
             const entry = {
               connection, handle: randomUUID(),
+              scopeLabel: scope === null ? "general" as const : typeof scope === "string" ? "original" as const : "topicCopy" as const,
               key,
               context,
               snapshot: readSnapshot(snapshot),
@@ -1471,6 +1490,7 @@ export function createNativeOpenCodeReplies(
         }
         const context=prompt.nativeContext??(prompt.nativeSource && [prompt.nativeSource]);
         const blocks:ContentBlock[]=context?.map(item=>nativeContextBlock(item,worker))??[];
+        if (prompt.screenContext) blocks.unshift(passiveScreenBlock(prompt.screenContext,entry));
         if(context?.some(item=>isAssistantGitContext(item)&&worker.acceptsGitEvidence?.(item)===false)) throw unavailable();
         if(prompt.selectedFile) blocks.push({type:"text",text:"Selected saved project file: "+JSON.stringify(prompt.selectedFile)});
         const attachment=prompt.diagnosticRef && entry.context.nativeDiagnostics &&
@@ -1480,7 +1500,7 @@ export function createNativeOpenCodeReplies(
         blocks.push({type:"text",text:prompt.question});
         await revalidate(entry);
         if(turn.closing||!live(entry,turn)) return "idle";
-        const row:AssistantFollowUp={id:messageId,text:prompt.question,...(context&&{sentContext:context}),...(attachment&&{attachments:[attachment]})};
+        const row:AssistantFollowUp={id:messageId,text:prompt.question,...(prompt.screenContext&&{screenContext:prompt.screenContext}),...(context&&{sentContext:context}),...(attachment&&{attachments:[attachment]})};
         // Journal receipts in wire order. A confirmed admission releases the
         // composer FIFO; only confirmed delivery is presented as consumed.
         const record=(delivery?:AssistantFollowUp["delivery"])=>{

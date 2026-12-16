@@ -135,4 +135,50 @@ describe("Processes sources and preview capabilities", () => {
     expect(r.status).toBe("unavailable");
     expect(r.diagnostic?.message).toContain("9.9.9");
   });
+  it("allows a verified compiler-equivalent development revision, not its version family or a similar SHA", async () => {
+    const prefix = path.join(temp, "install");
+    const bin = path.join(prefix, "bin/goga");
+    const site = path.join(prefix, "lib/python3.13/site-packages");
+    const ctx = { root, home, gogaBin: bin };
+    const request = { pipeline: "missing", workflow: null, profile: null };
+    await mkdir(path.dirname(bin), { recursive: true });
+    await writeFile(
+      bin,
+      "#!" + path.join(prefix, "bin/python") + "\nfrom goga.cli import app\n",
+    );
+    const candidate = async (version: string) => {
+      const meta = path.join(site, "goga-" + version + ".dist-info");
+      await mkdir(meta, { recursive: true });
+      await writeFile(
+        path.join(meta, "METADATA"),
+        "Name: goga\nVersion: " + version + "\n",
+      );
+      try {
+        return await runProcessPreview(ctx, request);
+      } finally {
+        await rm(meta, { recursive: true, force: true });
+      }
+    };
+    // An accepted installation proceeds to source resolution; the fixture has no pipeline.
+    for (const version of [
+      "2.1.6",
+      "2.1.5.dev24+gc2dd9814e",
+      "2.1.5.dev24+gc2dd9814e91dd25b2e74317448f966a3429fe788",
+    ])
+      expect((await candidate(version)).diagnostic?.phase, version).toBe(
+        "source",
+      );
+    for (const version of [
+      "2.1.5",
+      "2.1.7",
+      "2.1.5.dev24+gc2dd9814",
+      "2.1.5.dev24+gc2dd9814f",
+      "2.1.5.dev24+gc2dd9814e91dd25b2e74317448f966a3429fe789",
+      "2.1.5.dev25+gc2dd9814e",
+      "2.1.5.dev24+gc2dd9814e.d20261215",
+    ])
+      expect((await candidate(version)).diagnostic?.phase, version).toBe(
+        "runtime",
+      );
+  });
 });

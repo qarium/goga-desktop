@@ -13,6 +13,7 @@ import { EditorView } from "@codemirror/view";
 import { ContextDocuments } from "../src/renderer/ContextDocuments";
 import { ProjectSettings } from "../src/renderer/ProjectSettings";
 import { ProjectDocuments } from "../src/renderer/ProjectDocuments";
+import { RetainedViews } from "../src/renderer/RetainedViews";
 import {
   createSettingsDocuments,
   documentKey,
@@ -27,6 +28,15 @@ const view = () => {
 };
 beforeEach(() => {
   api = {
+    readProjectSettings: vi.fn(async () => ({
+      version: "s",
+      profiles: [],
+      value: { executable: "goga", profile: "", env: [] },
+    })),
+    listHistoryYears: vi.fn(async () => ["2026"]),
+    listHistoryEntries: vi.fn(async () => []),
+    listProjectTools: vi.fn(async () => []),
+    listProjectSpecifications: vi.fn(async () => ({ exists: false, paths: [] })),
     resolveProjectDockerfile: vi.fn(async () => ({
       relativePath: ".goga/Dockerfile",
       configured: false,
@@ -49,6 +59,209 @@ beforeEach(() => {
   window.goga = api;
 });
 afterEach(cleanup);
+const settings = (store: ReturnType<typeof createSettingsDocuments>, selectedTab?: string) => (
+  <ProjectSettings
+    project={project}
+    documents={store}
+    selectedTab={selectedTab}
+    guard={{ current: null }}
+    onBack={vi.fn()}
+    onSaved={vi.fn()}
+    onBusy={vi.fn()}
+  />
+);
+const imageTarget = { kind: "dockerfile", path: ".goga/Dockerfile" } as const;
+const tab = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+
+it("warms the project files and history years without opening editors or scanning other catalogs", async () => {
+  const store = createSettingsDocuments();
+  render(settings(store));
+  await screen.findByLabelText("Исполняемый файл");
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledExactlyOnceWith("p");
+  expect(api.readProjectDocument).toHaveBeenCalledWith("p", { kind: "config" });
+  expect(api.readProjectDocument).toHaveBeenCalledWith("p", imageTarget);
+  expect(api.listHistoryYears).toHaveBeenCalledExactlyOnceWith("p");
+  expect(api.listHistoryEntries).not.toHaveBeenCalled();
+  expect(api.listProjectTools).not.toHaveBeenCalled();
+  expect(api.listProjectSpecifications).not.toHaveBeenCalled();
+  expect(view()).toBeNull();
+  tab("Образ");
+  expect(screen.queryByRole("status", { name: /путь Dockerfile/i })).toBeNull();
+  await waitFor(() => expect(view()).not.toBeNull());
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(1);
+  tab("Конфигурация");
+  await waitFor(() => expect(view()).not.toBeNull());
+  expect(api.readProjectDocument).toHaveBeenCalledTimes(2);
+  tab("История");
+  await waitFor(() => expect(api.listHistoryEntries).toHaveBeenCalledWith("p", "2026"));
+  expect(api.listHistoryYears).toHaveBeenCalledTimes(1);
+  tab("Обновить");
+  await waitFor(() => expect(api.listHistoryYears).toHaveBeenCalledTimes(2));
+  tab("Образ");
+  await waitFor(() => expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(2));
+  expect(api.saveProjectDocument).not.toHaveBeenCalled();
+});
+
+it("joins pending image metadata and source reads and keeps each loading indicator until settled", async () => {
+  let finishPath!: (metadata: unknown) => void;
+  let finishFile!: (file: unknown) => void;
+  api.resolveProjectDockerfile.mockImplementationOnce(() => new Promise(resolve => { finishPath = resolve; }));
+  api.readProjectDocument.mockImplementation((_id: string, target: { kind: string }) =>
+    target.kind === "dockerfile"
+      ? new Promise(resolve => { finishFile = resolve; })
+      : Promise.resolve({ text: "", version: "config", exists: true }),
+  );
+  render(settings(createSettingsDocuments()));
+  await screen.findByLabelText("Исполняемый файл");
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(1);
+  tab("Образ");
+  expect(screen.getByRole("status", { name: /путь Dockerfile/i })).toBeTruthy();
+  await act(async () => finishPath({ relativePath: imageTarget.path, configured: false }));
+  expect(document.querySelector(".loading-state")).toBeTruthy();
+  expect(view()).toBeNull();
+  await act(async () => finishFile({ text: "FROM alpine", exists: true, version: "d" }));
+  await waitFor(() => expect(view()?.state.doc.toString()).toBe("FROM alpine"));
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(1);
+  expect(api.readProjectDocument).toHaveBeenCalledTimes(2);
+  expect(document.querySelector(".loading-state")).toBeNull();
+});
+
+it("keeps a failed warm read local to Image and retries only on request", async () => {
+  api.resolveProjectDockerfile.mockRejectedValueOnce(Error("Path unavailable"));
+  render(settings(createSettingsDocuments()));
+  await screen.findByLabelText("Исполняемый файл");
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("alert")).toBeNull();
+  tab("Образ");
+  await screen.findByText("Path unavailable");
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(1);
+  tab("Повторить загрузку");
+  await waitFor(() => expect(view()).not.toBeNull());
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(2);
+});
+
+it("drops a pending warm path even if the image tab joined it before checkout", async () => {
+  let resolve!: (metadata: unknown) => void;
+  api.resolveProjectDockerfile.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  const store = createSettingsDocuments();
+  render(settings(store));
+  await screen.findByLabelText("Исполняемый файл");
+  tab("Образ");
+  await act(async () => store.refreshProject("p"));
+  await waitFor(() => expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(2));
+  await act(async () => resolve({ relativePath: "old/Dockerfile", configured: true }));
+  await waitFor(() => expect(view()).not.toBeNull());
+  expect(api.readProjectDocument).not.toHaveBeenCalledWith("p", { kind: "dockerfile", path: "old/Dockerfile" });
+  expect(api.readProjectDocument).toHaveBeenCalledWith("p", imageTarget);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("keeps an in-flight image check when an unrelated tool file is saved", async () => {
+  let finish!: (metadata: unknown) => void;
+  api.resolveProjectDockerfile.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const store = createSettingsDocuments();
+  render(settings(store));
+  await screen.findByLabelText("Исполняемый файл");
+  const tool = {
+    scope: "project",
+    projectId: "p",
+    target: { kind: "tool", tool: "fixture", path: "sample.yml" },
+  } as const;
+  await act(async () => {
+    await store.open(tool);
+    store.edit(tool, "name: sample");
+    await store.save(tool);
+  });
+  expect(store.projectRevision("p")).toBe(1);
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(1);
+  await act(async () => finish({ relativePath: "current/Dockerfile", configured: true }));
+  expect(api.readProjectDocument).toHaveBeenCalledWith("p", { kind: "dockerfile", path: "current/Dockerfile" });
+  tab("Образ");
+  await screen.findByText("current/Dockerfile");
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(1);
+  expect(api.listHistoryYears).toHaveBeenCalledTimes(1);
+  expect(api.readProjectDocument).toHaveBeenCalledTimes(3);
+});
+
+it("invalidates warm history years when the same working copy switches branches", async () => {
+  const store = createSettingsDocuments();
+  render(settings(store));
+  await screen.findByLabelText("Исполняемый файл");
+  expect(api.listHistoryYears).toHaveBeenCalledExactlyOnceWith("p");
+  api.listHistoryYears.mockResolvedValue(["2027"]);
+  await act(async () => store.refreshProject("p"));
+  tab("История");
+  await waitFor(() => expect(api.listHistoryEntries).toHaveBeenCalledExactlyOnceWith("p", "2027"));
+  expect(api.listHistoryYears).toHaveBeenCalledTimes(2);
+  // A second checkout can keep the year but change its entries.
+  await act(async () => store.refreshProject("p"));
+  await waitFor(() => expect(api.listHistoryEntries).toHaveBeenCalledTimes(2));
+  expect(api.listHistoryEntries).toHaveBeenLastCalledWith("p", "2027");
+  expect(api.listHistoryYears).toHaveBeenCalledTimes(3);
+});
+
+it("replaces a pending first Dockerfile read when a config save selects a new file, without offering draft discard", async () => {
+  let finish!: (file: unknown) => void;
+  api.readProjectDocument.mockImplementation((_id: string, target: { path?: string }) =>
+    target.path === imageTarget.path
+      ? new Promise(resolve => { finish = resolve; })
+      : Promise.resolve({ text: target.path ? "FROM current" : "", version: "v", exists: true }),
+  );
+  const store = createSettingsDocuments();
+  render(settings(store));
+  await screen.findByLabelText("Исполняемый файл");
+  expect(api.readProjectDocument).toHaveBeenCalledWith("p", imageTarget);
+  api.resolveProjectDockerfile.mockResolvedValue({ relativePath: "next/Dockerfile", configured: true });
+  const config = { scope: "project", projectId: "p", target: { kind: "config" } } as const;
+  await act(async () => {
+    store.edit(config, "dockerfile: next/Dockerfile");
+    await store.save(config);
+  });
+  tab("Образ");
+  expect(screen.queryByRole("alert")).toBeNull();
+  await act(async () => finish({ text: "FROM obsolete", version: "old", exists: true }));
+  await waitFor(() => expect(view()?.state.doc.toString()).toBe("FROM current"));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(store.dockerfile("p")?.relativePath).toBe("next/Dockerfile");
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(2);
+  expect(api.readProjectDocument).toHaveBeenCalledTimes(3);
+});
+
+it("rechecks a warmed fallback made explicit at the same path before the first Image visit", async () => {
+  const store = createSettingsDocuments();
+  render(settings(store));
+  await screen.findByLabelText("Исполняемый файл");
+  expect(api.readProjectDocument).toHaveBeenCalledWith("p", imageTarget);
+  api.resolveProjectDockerfile.mockResolvedValue({ relativePath: imageTarget.path, configured: true });
+  api.readProjectDocument.mockResolvedValue({ text: "FROM configured", version: "new", exists: true });
+  const config = { scope: "project", projectId: "p", target: { kind: "config" } } as const;
+  await act(async () => {
+    store.edit(config, "dockerfile: .goga/Dockerfile");
+    await store.save(config);
+  });
+  tab("Образ");
+  await waitFor(() => expect(view()?.state.doc.toString()).toBe("FROM configured"));
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(2);
+});
+
+it("drops a late path when settings are hidden and starts no new reads there", async () => {
+  let resolve!: (metadata: unknown) => void;
+  api.resolveProjectDockerfile.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  const store = createSettingsDocuments();
+  const panel = (active: boolean) => (
+    <RetainedViews activeKey={active ? "project" : null}>{settings(store)}</RetainedViews>
+  );
+  const ui = render(panel(true));
+  await screen.findByLabelText("Исполняемый файл");
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(1);
+  ui.rerender(panel(false));
+  await act(async () => resolve({ relativePath: "obsolete", configured: true }));
+  expect(api.readProjectDocument).not.toHaveBeenCalledWith("p", { kind: "dockerfile", path: "obsolete" });
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(1);
+  ui.rerender(panel(true));
+  await waitFor(() => expect(api.readProjectDocument).toHaveBeenCalledWith("p", imageTarget));
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledTimes(2);
+});
 it("uses a styled loading error with a separate retry action in Image", async () => {
   api.resolveProjectDockerfile.mockRejectedValueOnce(Error("Metadata unavailable"));
   render(
@@ -223,7 +436,7 @@ it("places image immediately after configuration and before tools in both settin
   };
   render(<ContextDocuments project={project} store={store} owner={owner} />);
   check("Файлы топика");
-  expect(api.resolveProjectDockerfile).not.toHaveBeenCalled();
+  expect(api.resolveProjectDockerfile).toHaveBeenCalledExactlyOnceWith("p");
   fireEvent.click(screen.getByRole("button", { name: "Образ" }));
   await waitFor(() =>
     expect(api.resolveProjectDockerfile).toHaveBeenCalledWith(owner),
@@ -432,13 +645,15 @@ it("retains the image editor through metadata refresh after save without enablin
   const save = screen.getByRole("button", {
     name: "Сохранить",
   }) as HTMLButtonElement;
-  expect(save.hasAttribute("data-post-save-refresh")).toBe(true);
+  // A clean file has nothing to save; the muted icon is not a temporary loading guard.
+  expect(save.hasAttribute("data-post-save-refresh")).toBe(false);
   expect(save.disabled).toBe(true);
   expect(document.querySelector(".loading-state")).toBeNull();
   expect(view()).toBe(initial);
   act(() =>
     initial.dispatch({ changes: { from: 0, insert: "# new draft\n" } }),
   );
+  expect(save.hasAttribute("data-post-save-refresh")).toBe(true);
   await act(async () =>
     resolve({ relativePath: "new/Dockerfile", configured: true }),
   );

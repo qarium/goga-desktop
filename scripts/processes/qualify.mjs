@@ -206,6 +206,17 @@ extend:
   assert.equal(r.profileSource, "project");
   assert.equal(r.profileActivation, "workflow");
   assert.equal(r.appliedWorkflow, "sample");
+  // The verified dev revision must render the entire same graph, including
+  // the profile-fed workflow macro/loop, through the regular host entry point.
+  const versionedRequest = {pipeline: "sample", workflow: null, profile: null};
+  assert.deepEqual(r.stages.map(stage => stage.id), ["collect", "check_api", "check_ui"]);
+  await rm(meta, { recursive: true });
+  const devVersion = "2.1.5.dev24+gc2dd9814e";
+  const devMeta = path.join(path.dirname(meta), "goga-" + devVersion + ".dist-info");
+  await mkdir(devMeta);
+  await writeFile(path.join(devMeta, "METADATA"), "Name: goga\nVersion: " + devVersion + "\n");
+  assert.deepEqual(await runProcessPreview(ctx, versionedRequest), r);
+  // Keep testing this actual selection for the other host scenarios below.
   // Selecting a differently named workflow compiles exactly that overlay (not
   // the namesake and not the bare pipeline); clearing it selects neither.
   const selectedText = "extend:\n  manual_review: {title: Review, prompt: Review manually., after: [collect]}\n";

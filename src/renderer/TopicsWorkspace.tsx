@@ -1,14 +1,16 @@
+import { useAssistantScreenView } from "./assistant/active-screen-view";
 import { t as trAssist } from "../shared/i18n";
 import { FailureHelp } from "./assistant/FailureHelp";
 import { HintButton } from "./ActionHint";
+import { ToolbarActions } from "./ToolbarActions";
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { topicNameError } from "../shared/topic-name";
 import { applyTopicNameInput } from "./topic-name-input";
-import { Trash2 } from "lucide-react";
+import { LayoutGrid, List, RefreshCw, Trash2 } from "lucide-react";
 import { TopicsRemovalDialog } from "./TopicsRemovalDialog";
-import { LayoutGrid, List } from "lucide-react";
-import { TopicsBoard } from "./TopicsBoard";
+import { WorkspaceViewSwitch } from "./WorkspaceViewToolbar";
+import { TopicListToolbar, TopicsBoard } from "./TopicsBoard";
 import { useTopicsBoard } from "./useTopicsBoard";
 import { TopicTableCache } from "./topic-table-cache";
 import { useTopicTableYear } from "./use-topic-table-cache";
@@ -24,9 +26,7 @@ import { TooltipButton } from "./RepositoryActions";
 import "./ProjectContent.css";
 import { useReadScope } from "./read-request";
 import { LoadingBoundary } from "./LoadingBoundary";
-import { ActionReason } from "./ActionReason";
 import {
-  Fragment,
   memo,
   type ReactNode,
   useCallback,
@@ -219,6 +219,7 @@ export function TopicsWorkspace({
     [board, filters, current, exactRow],
   );
   const boardUI = useTopicsBoard(project.id, year, board);
+  useAssistantScreenView("topics", boardUI.preferences.view);
   // Reuse a bounded, already displayed native table for live text filtering.
   // No extra rows are mounted on first paint (including a restored filter).
   // Hidden text/controls leave find, Tab order and the accessibility tree.
@@ -398,7 +399,6 @@ export function TopicsWorkspace({
   const pendingDeletions = knownContexts.filter(
     (owner) => owner.projectId === project.id && owner.deletedAt,
   );
-  const reasonId = useId();
   const createReasons = pending
     ? []
     : [
@@ -412,6 +412,8 @@ export function TopicsWorkspace({
         ...(!error && board?.active ? [tr("topics.aRunIsActiveInTheProject")] : []),
         ...(createBusy ? [tr("topics.topicOperationInProgress")] : []),
       ];
+  const addColumnRef = useRef<(() => void) | null>(null);
+  const clearLabel = tr("topics.clearTopics2").trim();
   const options = !picker
     ? []
     : picker === "topics"
@@ -421,7 +423,7 @@ export function TopicsWorkspace({
         : (board?.entries.flatMap((r) => r.statuses) ?? []);
   return (
     <section
-      className="topics-workspace project-content"
+      className="topics-workspace topics-catalog"
       data-retain-layout={
         boardUI.preferences.view === "table" &&
         tableRows.length >= LARGE_TABLE_ROWS &&
@@ -436,87 +438,69 @@ export function TopicsWorkspace({
       aria-label={tr("topics.projectTopics")}
       aria-busy={pending}
     >
-      <div className="topics-heading">
-        <div>
-          <h2>{tr("topics.topics")}</h2>
-          <p className="hint">{tr("topics.tasksAndTheirStatus")}</p>
+      <h2 className="sr-only">{tr("topics.topics")}</h2>
+      <div className="topics-heading wv-toolbar">
+        <div className="topic-search-row">
+          <label>{tr("topics.year")}<input
+              aria-label={tr("topics.year")}
+              inputMode="numeric"
+              maxLength={4}
+              value={year}
+              onChange={(e) => store.setYear(project.id, e.target.value)}
+            />
+          </label>
+          <label>{tr("topics.searchTopics")}<input
+              type="search"
+              placeholder={tr("topics.partOfTopicName")}
+              value={filters.query}
+              onChange={(e) => update({ query: e.target.value })}
+            />
+          </label>
         </div>
-        <div className="topic-actions">
-          <div
+        <div className="topic-actions wv-toolbar-actions">
+          <WorkspaceViewSwitch
             className="topic-view-switch"
-            role="group"
-            aria-label={tr("topics.topicView")}
-          >
-            <button
-              type="button"
-              aria-pressed={boardUI.preferences.view === "table"}
-              onClick={() =>
-                boardUI.onPreferences({ ...boardUI.preferences, view: "table" })
-              }
-            >
-              <List />{tr("topics.table")}</button>
-            <button
-              type="button"
-              aria-pressed={boardUI.preferences.view === "board"}
-              onClick={() =>
-                boardUI.onPreferences({ ...boardUI.preferences, view: "board" })
-              }
-            >
-              <LayoutGrid />{tr("topics.board")}</button>
-          </div>
-          {createReasons.length > 0 && (
-            <ActionReason id={reasonId} className="topic-create-reason">
-              {createReasons.map((text, i) => (
-                <Fragment key={text}>
-                  {i > 0 && "; "}
-                  <span>{text}</span>
-                </Fragment>
-              ))}
-            </ActionReason>
-          )}
-          <div className="topic-create-action">
-            <HintButton
-              type="button"
-              className="topic-refresh-button"
-              aria-label={tr("topics.refreshList")}
-              hint={tr("topics.refreshList")}
-              disabled={!validYear || cold || loading || createBusy}
-              onClick={refreshTable}
-            >
-              {loading && board ? (
-                <span role="status" aria-label={tr("topics.refreshingTopics")}>
-                  <span className="loading-spinner" aria-hidden="true" />
-                </span>
-              ) : (
-                <span aria-hidden="true">↻</span>
-              )}
-            </HintButton>
-            <button
-              type="button"
-              className="primary"
-              disabled={pending || createReasons.length > 0}
-              aria-describedby={createReasons.length ? reasonId : undefined}
-              onClick={() => setCreate(true)}
-            >{tr("topics.createTopic")}</button>
-          </div>
+            label={tr("topics.topicView")}
+            value={boardUI.preferences.view}
+            options={[
+              { value: "board", label: tr("topics.board"), icon: LayoutGrid },
+              { value: "table", label: tr("topics.table"), icon: List },
+            ]}
+            onChange={(view) => boardUI.onPreferences({ ...boardUI.preferences, view })}
+          />
+          <ToolbarActions
+            refresh={
+              <HintButton
+                type="button"
+                className="topic-refresh-button wv-toolbar-icon"
+                aria-label={tr("topics.refreshList")}
+                hint={tr("topics.refreshList")}
+                disabled={!validYear || cold || loading || createBusy}
+                onClick={refreshTable}
+              >
+                {loading && board ? (
+                  <span role="status" aria-label={tr("topics.refreshingTopics")}>
+                    <span className="loading-spinner" aria-hidden="true" />
+                  </span>
+                ) : (
+                  <RefreshCw size={16} aria-hidden="true" />
+                )}
+              </HintButton>
+            }
+            remove={
+              <HintButton
+                type="button"
+                className="wv-toolbar-icon"
+                aria-label={clearLabel}
+                hint={clearLabel}
+                disabled={pending || createBusy || !board || ownerReadState !== "confirmed"}
+                onClick={() => setRemoving({ action: "clear", topics: [] })}
+              >
+                <Trash2 size={16} aria-hidden="true" />
+              </HintButton>
+            }
+          />
         </div>
-      </div>
-      <div className="topic-search-row">
-        <label>{tr("topics.year")}<input
-            aria-label={tr("topics.year")}
-            inputMode="numeric"
-            maxLength={4}
-            value={year}
-            onChange={(e) => store.setYear(project.id, e.target.value)}
-          />
-        </label>
-        <label>{tr("topics.searchTopics")}<input
-            type="search"
-            placeholder={tr("topics.partOfTopicName")}
-            value={filters.query}
-            onChange={(e) => update({ query: e.target.value })}
-          />
-        </label>
       </div>
       <div className="topic-filter-row">
         {(
@@ -551,16 +535,6 @@ export function TopicsWorkspace({
             })
           }
         >{tr("topics.resetFilters")}</button>
-        <div className="topic-filter-clear">
-          <button
-            type="button"
-            disabled={
-              pending || createBusy || !board || ownerReadState !== "confirmed"
-            }
-            onClick={() => setRemoving({ action: "clear", topics: [] })}
-          >
-            <Trash2 size={14} />{tr("topics.clearTopics2")}</button>
-        </div>
       </div>
       {boardUI.error && (
         <p role="alert" className="error">
@@ -591,6 +565,14 @@ export function TopicsWorkspace({
             <Trash2 />{tr("topics.deleteSelectedTopics")}</button>
         </div>
       )}
+      <TopicListToolbar
+        creation={{ pending, reasons: createReasons, onCreate: () => setCreate(true) }}
+        addColumn={
+          board && boardUI.preferences.view === "board"
+            ? { count: boardUI.preferences.columns.length, onClick: () => addColumnRef.current?.() }
+            : undefined
+        }
+      />
       <LoadingBoundary
         pending={cold}
         background={!!board && !!error}
@@ -614,6 +596,7 @@ export function TopicsWorkspace({
             year={year}
             rows={rows}
             allRows={board?.entries ?? []}
+            addColumnRef={addColumnRef}
             preferences={boardUI.preferences}
             onPreferences={boardUI.onPreferences}
             selected={boardUI.selected}

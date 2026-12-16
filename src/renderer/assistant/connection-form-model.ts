@@ -4,12 +4,12 @@ import {
   type AssistantAgent,
   type AssistantChatGPTAccount,
   type AssistantChatGPTModel,
-  type AssistantCodexReasoningEffort,
   type AssistantClaudeNativeModel,
   type AssistantConnection,
   type AssistantSkillExclusions,
 } from "../../shared/assistant";
 import { t } from "../../shared/i18n";
+import { isClaudeCustomModelId, isStandardAssistantModelId } from "../../shared/assistant-model-id";
 import { cleanEvidence } from "./compose";
 type CustomServerMode = "codex-custom" | "claude-custom";
 export type Mode =
@@ -26,7 +26,8 @@ export type Form = {
   mode: Mode;
   chatGPTAccountId: string;
   claudeNativeAccountId: string;
-  reasoningEffort?: AssistantCodexReasoningEffort;
+  reasoningEffort?: string;
+  claudeEffort?: string;
   claudeCustomAuth?: "bearer";
 };
 export type ChatGPTCatalog =
@@ -133,6 +134,20 @@ export const modeLabel = (a: AssistantAgent, mode: Mode) =>
           : t("assistant.providerApi", {
               provider: a === "claude" ? "Anthropic" : "OpenAI",
             });
+
+/** Only free-text models have a syntax error here; account choices come from their catalog. */
+export function connectionModelError({ agent, mode, model }: Form): string | undefined {
+  if (agent === "cursor" || mode === "chatgpt" || mode === "claude-account") return;
+  const id = model.trim(); // Same normalization as the request submitted by the editor.
+  if (!id) return t("assistant.modelRequired");
+  const limit = isCustomServerMode(mode) ? 128 : 181;
+  if (id.length > limit) return t("assistant.modelTooLong", { limit });
+  if (mode === "claude-custom") {
+    if (!isClaudeCustomModelId(id)) return t("assistant.claudeCustomModelFormat");
+  } else if (!isStandardAssistantModelId(id)) {
+    return t("assistant.modelFormat");
+  }
+}
 
 // Renderer checks syntax only. The host controls the network destination.
 export function isCustomServerUrl(value: string): boolean {

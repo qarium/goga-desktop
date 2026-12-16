@@ -1,3 +1,4 @@
+import { ToolbarActions } from "./ToolbarActions";
 import { ReaderHelp } from "./assistant/ReaderHelp";
 import { HintButton } from "./ActionHint";
 import { FailureHelp } from "./assistant/FailureHelp";
@@ -332,20 +333,26 @@ export function ProjectSpecifications({
           <code>.goga/usages/</code>
           <span>{msg("project.usagesForTheSelectedWorkspace")}</span>
         </div>
-        <div>
+        <div className="document-heading-tools">
           <span className="spec-readonly">{msg("project.readOnly")}</span>
-          <ReaderHelp className="quiet spec-icon" owner={scope} kind="usages" paths={catalog?.paths??[]} enabled={catalogReady&&!!catalog?.paths.length} current={authority+":"+catalogKey}
-            reveal={id=>{const prefix=".goga/usages/";if(!id.startsWith(prefix))return false;const p=id.slice(prefix.length);if(tree.nodes.get(p)?.kind!=="file")return false;choose(p);return true;}}/>
-          <HintButton
-            type="button"
-            className="quiet spec-icon"
-            disabled={catalogPending || documentPending}
-            aria-label={msg("project.refreshUsages")}
-            hint={msg("project.refreshUsages")}
-            onClick={() => setAttempt((value) => value + 1)}
-          >
-            <RefreshCw size={16} aria-hidden="true" />
-          </HintButton>
+          <ToolbarActions
+            assistant={
+              <ReaderHelp className="quiet document-heading-icon" owner={scope} kind="usages" paths={catalog?.paths??[]} enabled={catalogReady&&!!catalog?.paths.length} current={authority+":"+catalogKey}
+                reveal={id=>{const prefix=".goga/usages/";if(!id.startsWith(prefix))return false;const p=id.slice(prefix.length);if(tree.nodes.get(p)?.kind!=="file")return false;choose(p);return true;}}/>
+            }
+            refresh={
+              <HintButton
+                type="button"
+                className="document-heading-icon"
+                disabled={catalogPending || documentPending}
+                aria-label={msg("project.refreshUsages")}
+                hint={msg("project.refreshUsages")}
+                onClick={() => setAttempt((value) => value + 1)}
+              >
+                <RefreshCw size={16} aria-hidden="true" />
+              </HintButton>
+            }
+          />
         </div>
       </div>
       <LoadingBoundary
@@ -401,34 +408,42 @@ export function ProjectSpecifications({
             <div className="item-list tree-pane spec-tree">
               <div className="spec-tree-heading">
                 <span className="eyebrow">{msg("project.files2")}</span>
-                <div>
-                  <button
-                    type="button"
-                    className="quiet spec-icon"
-                    aria-label={msg("project.expandAllFolders")}
-                    onClick={() =>
-                      update((state) => ({
-                        ...state,
-                        expanded: new Set(
-                          [...tree.nodes.values()]
-                            .filter((row) => row.kind === "directory")
-                            .map((row) => row.path),
-                        ),
-                      }))
+                <div className="document-heading-tools">
+                  <ToolbarActions
+                    expand={
+                      <HintButton
+                        type="button"
+                        className="document-heading-icon"
+                        aria-label={msg("project.expandAllFolders")}
+                        hint={msg("project.expandAllFolders")}
+                        onClick={() =>
+                          update((state) => ({
+                            ...state,
+                            expanded: new Set(
+                              [...tree.nodes.values()]
+                                .filter((row) => row.kind === "directory")
+                                .map((row) => row.path),
+                            ),
+                          }))
+                        }
+                      >
+                        <ChevronsUpDown size={16} aria-hidden />
+                      </HintButton>
                     }
-                  >
-                    <ChevronsUpDown size={15} />
-                  </button>
-                  <button
-                    type="button"
-                    className="quiet spec-icon"
-                    aria-label={msg("project.collapseAllFolders")}
-                    onClick={() =>
-                      update((state) => ({ ...state, expanded: new Set() }))
+                    collapse={
+                      <HintButton
+                        type="button"
+                        className="document-heading-icon"
+                        aria-label={msg("project.collapseAllFolders")}
+                        hint={msg("project.collapseAllFolders")}
+                        onClick={() =>
+                          update((state) => ({ ...state, expanded: new Set() }))
+                        }
+                      >
+                        <ChevronsDownUp size={16} aria-hidden />
+                      </HintButton>
                     }
-                  >
-                    <ChevronsDownUp size={15} />
-                  </button>
+                  />
                 </div>
               </div>
               <div className="spec-search text-field-shell">
@@ -442,17 +457,18 @@ export function ProjectSpecifications({
                   }
                 />
                 {view.query && (
-                  <button
+                  <HintButton
                     type="button"
-                    className="quiet spec-icon"
+                    className="document-heading-icon"
                     aria-label={msg("project.clearSearch")}
+                    hint={msg("project.clearSearch")}
                     onClick={() => {
                       reveal.current = true;
                       update((state) => ({ ...state, query: "" }));
                     }}
                   >
-                    <X size={14} />
-                  </button>
+                    <X size={14} aria-hidden />
+                  </HintButton>
                 )}
               </div>
               <div
@@ -580,14 +596,15 @@ export function ProjectSpecifications({
                 {linkError && (
                   <div className="spec-link-error" role="alert">
                     <span>{linkError}</span><FailureHelp owner={scope} diagnosticOperation="project.usages.link" action={selected} error={linkError}/>
-                    <button
+                    <HintButton
                       type="button"
-                      className="quiet spec-icon"
+                      className="document-heading-icon"
                       aria-label={msg("project.dismissMessage")}
+                      hint={msg("project.dismissMessage")}
                       onClick={() => setLinkError("")}
                     >
-                      <X size={14} />
-                    </button>
+                      <X size={16} aria-hidden />
+                    </HintButton>
                   </div>
                 )}
                 <LoadingBoundary

@@ -290,15 +290,28 @@ it("keeps one icon-only workspace Save and places YAML expansion in the shared t
   await screen.findByTestId("schema");
   const save = screen.getByRole("button", { name: "Save" });
   const toolbar = save.closest(".pw-toolbar")!;
+  expect(toolbar.classList.contains("wv-toolbar")).toBe(true);
+  const modes = within(toolbar as HTMLElement).getByRole("group", { name: "Process view" });
+  const [schema, yaml] = within(modes).getAllByRole("button");
+  expect(modes.classList.contains("wv-switch")).toBe(true);
+  expect([schema.textContent, yaml.textContent]).toEqual(["Schema", "YAML"]);
+  expect(schema.getAttribute("aria-pressed")).toBe("true");
+  expect(yaml.getAttribute("aria-pressed")).toBe("false");
+  expect(save.classList.contains("wv-toolbar-icon")).toBe(true);
   expect(save.textContent).toBe("");
   expect(save.querySelector("svg")).not.toBeNull();
   expect(within(toolbar as HTMLElement).queryByRole("button", { name: "Expand all" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "YAML" }));
+  fireEvent.click(yaml);
   const expand = await within(toolbar as HTMLElement).findByRole("button", { name: "Expand all" });
+  expect(expand.classList.contains("wv-toolbar-icon")).toBe(true);
+  expect(yaml.getAttribute("aria-pressed")).toBe("true");
+  expect(schema.getAttribute("aria-pressed")).toBe("false");
   fireEvent.click(expand);
   expect(within(toolbar as HTMLElement).getByRole("button", { name: "Restore" })).toBe(expand);
   expect(screen.getByRole("button", { name: "Save" })).toBe(save);
-  expect(save.parentElement?.lastElementChild?.getAttribute("aria-label")).toBe("Refresh");
+  const buttons = within(toolbar as HTMLElement).getAllByRole("button");
+  expect(buttons.at(-2)?.getAttribute("aria-label")).toBe("Refresh");
+  expect(buttons.at(-1)).toBe(expand);
 });
 it("opens a namespaced pipeline by id, edits the real source, expands three files; no write until Save", async () => {
   render(show());
@@ -1142,6 +1155,157 @@ it("never publishes a read-only library source while saving an edited local work
   expect(api.saveProjectDocument).not.toHaveBeenCalled();
 });
 
+it("discards only confirmed process drafts in Schema and YAML, including hidden files but never another scope", async () => {
+  render(show());
+  const discardAll = () => screen.getByRole<HTMLButtonElement>("button", {name: "Discard all unsaved changes"});
+  const confirm = () => fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", {name: "Discard changes"}));
+  const fileButton = (f: ProcessSource) => screen.getByRole<HTMLButtonElement>("button", {name: "Discard changes to " + f.path});
+  const source = (f: ProcessSource) => sourceOf("fixture", f.kind, f.name);
+  await screen.findByTestId("schema");
+  expect(discardAll().disabled).toBe(true);
+  await openYaml();
+  const input = (f: ProcessSource) => screen.findByRole<HTMLTextAreaElement>("textbox", {name: new RegExp(f.path + "$")});
+  const p = await input(pipe), w = await input(wf), r = await input(pf);
+  expect(fileButton(pipe).disabled).toBe(true);
+  const initial = p.value;
+  fireEvent.change(p, {target:{value: "keep workflow only"}});
+  fireEvent.change(w, {target:{value: "wf draft"}});
+  fireEvent.click(fileButton(pipe));
+  expect(screen.getByRole("dialog").textContent).toContain(pipe.path);
+  expect(screen.getByRole("dialog").textContent).not.toContain(wf.path);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", {name: "Cancel"}));
+  expect(p.value).toBe("keep workflow only");
+  fireEvent.click(fileButton(pipe));
+  confirm();
+  expect(p.isConnected).toBe(true);
+  expect(p.value).toBe(initial);
+  expect(w.value).toBe("wf draft");
+  fireEvent.change(r, {target:{value:"profile draft"}});
+  const other = sourceOf(topic, "workflow", wf.name);
+  await act(async () => { await store.open(other); store.editProcess(other, "other topic"); });
+  fireEvent.click(within(screen.getByRole("region", {name:"Profile"})).getByRole("button", {name:/Close/}));
+  fireEvent.click(screen.getByRole("button", {name:"Schema"}));
+  fireEvent.click(discardAll());
+  const dialog = screen.getByRole("dialog");
+  expect(dialog.textContent).toContain(wf.path);
+  expect(dialog.textContent).toContain(pf.path);
+  expect(dialog.textContent).not.toContain(pipe.path);
+  confirm();
+  expect(discardAll().disabled).toBe(true);
+  expect(store.get(source(wf)).text).toBe(disk.get(fileKey("fixture","workflow",wf.name))!.text);
+  expect(store.get(source(pf)).text).toBe(disk.get(fileKey("fixture","profile",pf.name))!.text);
+  expect(store.get(other).text).toBe("other topic");
+  fireEvent.click(screen.getByRole("button", {name:"YAML"}));
+  expect(discardAll().disabled).toBe(true);
+  expect(api.saveProcessGroup).not.toHaveBeenCalled();
+  expect(api.saveProjectDocument).not.toHaveBeenCalled();
+});
+
+it("discards a linked graph edit as a group and invalidates stale confirmations without touching newer edits", async () => {
+  render(show());
+  await openYaml();
+  const source = (f: ProcessSource) => sourceOf("fixture",f.kind,f.name);
+  act(() => {
+    for (const f of [pipe, wf, pf]) store.editProcess(source(f), f.kind+" edit");
+    store.linkProcessGroup("fixture", [pipe,wf]);
+  });
+  const button = screen.getByRole<HTMLButtonElement>("button", { name:"Discard changes to "+pipe.path });
+  fireEvent.click(button);
+  const d = screen.getByRole("dialog");
+  expect(d.textContent).toContain(wf.path);
+  expect(d.textContent).not.toContain(pf.path);
+  act(() => store.editProcess(source(wf), "newer input"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(store.get(source(wf)).text).toBe("newer input");
+  expect(store.get(source(pipe)).text).toBe("pipeline edit");
+  fireEvent.click(button);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", {name:"Discard changes"}));
+  expect(store.processGroupTargets(source(pipe))).toHaveLength(0);
+  expect(store.get(source(wf)).text).toBe(store.get(source(wf)).document!.text);
+  expect(store.get(source(pf)).text).toBe("profile edit");
+  expect(api.saveProjectDocument).not.toHaveBeenCalled();
+  expect(api.saveProcessGroup).not.toHaveBeenCalled();
+});
+
+it("discarding a conflicted buffer picks up the newer saved file without writing to it", async () => {
+  render(show());
+  await openYaml();
+  const p = await screen.findByRole<HTMLTextAreaElement>("textbox", {name:"Pipeline: "+pipe.path});
+  fireEvent.change(p, {target:{value:"unsaved buffer"}});
+  const key = fileKey("fixture", pipe.kind, pipe.name);
+  disk.set(key, {...disk.get(key)!, text:"changed on disk", version:"v2"});
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"Save "+pipe.path}).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", {name:"Discard changes to "+pipe.path}));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", {name:"Discard changes"}));
+  await waitFor(() => expect(p.value).toBe("changed on disk"));
+  expect(api.saveProcessGroup).not.toHaveBeenCalled();
+  expect(api.saveProjectDocument).not.toHaveBeenCalled();
+});
+
+it("restores a never-saved file to its initial text without closing or creating it", async () => {
+  const file = first("profile","new-profile");
+  store.createProjectProfile("fixture",file.name,[]);
+  const src = sourceOf("fixture",file.kind,file.name);
+  store.editProcess(src,"unpublished draft");
+  render(<ProcessesWorkspace project={prj} store={store} initialDocument={{kind:file.kind,name:file.name}} />);
+  const editor = await screen.findByRole<HTMLTextAreaElement>("textbox",{name:"Profile: "+file.path});
+  const discard = screen.getByRole<HTMLButtonElement>("button", {name:"Discard changes to "+file.path});
+  fireEvent.click(discard);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", {name:"Discard changes"}));
+  expect(editor.isConnected).toBe(true);
+  expect(editor.value).toBe("");
+  expect(discard.disabled).toBe(true);
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"Save "+file.path}).disabled).toBe(false);
+  expect(store.get(src).memoryOnly).toBe(true);
+  expect(api.saveProcessGroup).not.toHaveBeenCalled();
+  expect(api.saveProjectDocument).not.toHaveBeenCalled();
+  const save = screen.getByRole<HTMLButtonElement>("button", {name:"Save"});
+  expect(save.disabled).toBe(true);
+  fireEvent.click(within(screen.getByRole("region", {name:"Profile"})).getByRole("button", {name:/Close/}));
+  const p = await screen.findByRole<HTMLTextAreaElement>("textbox", {name:"Pipeline: "+pipe.path});
+  fireEvent.change(p, {target:{value:"other edit"}});
+  fireEvent.click(save);
+  await waitFor(() => expect(save.disabled).toBe(true));
+  expect(api.saveProcessGroup.mock.calls[0][1].map((row: {target: {kind:string}}) => row.target.kind)).toEqual(["pipeline"]);
+  expect(disk.has(fileKey("fixture",file.kind,file.name))).toBe(false);
+  fireEvent.click(screen.getByRole("combobox",{name:"Profile"}));
+  fireEvent.click(screen.getByRole("option",{name:/new-profile/}));
+  const reopened = await screen.findByRole<HTMLTextAreaElement>("textbox",{name:"Profile: "+file.path});
+  fireEvent.change(reopened, {target:{value:"new edit"}});
+  fireEvent.click(save);
+  await waitFor(() => expect(disk.get(fileKey("fixture",file.kind,file.name))?.text).toBe("new edit"));
+});
+
+it("rechecks the clean member of a structurally linked draft if another operation locks or reloads it", async () => {
+  let lock = false;
+  store = createSettingsDocuments({isLocked:(_scope,path) => lock && path === wf.path, beginEditorMutation:() => () => {}});
+  render(show(topic));
+  await openYaml();
+  const p = sourceOf(topic,pipe.kind,pipe.name), w = sourceOf(topic,wf.kind,wf.name);
+  act(() => {
+    store.editProcess(p,"unsaved pipeline");
+    store.linkProcessGroup(topic,[pipe,wf]); // The workflow still has its baseline text.
+  });
+  const button = screen.getByRole<HTMLButtonElement>("button", {name: "Discard changes to "+pipe.path});
+  fireEvent.click(button);
+  lock = true; // Native lease changed before the next renderer notification.
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", {name:"Discard changes"}));
+  expect(screen.getByRole("alert").textContent).toContain("No edits were discarded");
+  expect(store.get(p).text).toBe("unsaved pipeline");
+  expect(button.disabled).toBe(true);
+  lock = false;
+  const diskRead = deferred<ProjectDocument>();
+  api.readProjectDocument.mockReturnValueOnce(diskRead.promise);
+  let updating: Promise<void>;
+  act(() => { updating = store.reload(w); });
+  expect(button.disabled).toBe(true);
+  await act(async () => {diskRead.resolve(disk.get(fileKey(topic,wf.kind,wf.name))!); await updating;});
+  expect(button.disabled).toBe(false);
+  expect(store.get(p).text).toBe("unsaved pipeline");
+  expect(api.saveProcessGroup).not.toHaveBeenCalled();
+});
+
 it("releases the structural group when every linked draft is undone instead of requiring a no-op save", async () => {
   render(show());
   await screen.findByTestId("schema");
@@ -1212,6 +1376,19 @@ it("saves only the YAML pane's file in its current working copy, leaving every o
   );
 });
 
+it("keeps reload after file actions and before delete, resize and close in every YAML pane", async () => {
+  render(show());
+  await openYaml();
+  for (const file of [pipe, wf, pf]) {
+    const header = (await screen.findByRole("button", {name: "Save " + file.path})).closest("header")!;
+    await within(header).findByRole("button", {name: "Rename file"});
+    expect(within(header).getAllByRole("button").map(button => button.getAttribute("aria-label"))).toEqual([
+      "Save " + file.path, "Discard changes to " + file.path, "Rename file",
+      "Reload from disk", "Delete", "Expand document", "Close file " + file.path,
+    ]);
+  }
+});
+
 it("keeps the per-file save disabled on a library source, before its local copy action", async () => {
   render(show());
   await openYaml();
@@ -1227,6 +1404,11 @@ it("keeps the per-file save disabled on a library source, before its local copy 
     button,
   );
   expect(button.disabled).toBe(true);
+  const controls = within(button.closest("header")!).getAllByRole("button");
+  expect(controls.map(control => control.getAttribute("aria-label"))).toEqual([
+    "Save " + ext.path, "Discard changes to " + ext.path, "Make a copy",
+    "Reload from disk", "Expand document", "Close file " + ext.path,
+  ]);
   fireEvent.click(button);
   expect(api.saveProjectDocument).not.toHaveBeenCalled();
   expect(api.saveProcessGroup).not.toHaveBeenCalled();

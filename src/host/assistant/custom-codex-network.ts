@@ -6,12 +6,32 @@ import { BlockList, isIP } from "node:net";
 import { Readable } from "node:stream";
 import { checkServerIdentity } from "node:tls";
 import { t } from "../../shared/i18n";
+import { inspectClaudeEffort, inspectCodexEffort, redactPinnedEffortError, type ClaudeEffortRequestInit } from "./claude-effort-error";
+import { isClaudeCustomModelId } from "../../shared/assistant-model-id";
 
 const fail = () => Error(t("assistantHost.agentFailed"));
+// Metadata diagnostics retain the status, never the redirect target, header or body.
+export class ClaudeModelMetadataRedirect extends Error {
+  constructor(readonly status: number) { super("Model metadata redirect refused"); }
+}
 const connectionTimeoutMs = 10_000;
 const codexMethods = ["/responses"] as const;
 const claudeMethods = ["/messages/count_tokens", "/messages"] as const;
 export const anthropicMessagesVersion = "2023-06-01";
+export const anthropicContext1mBeta = "context-1m-2025-08-07";
+const customClaudeFlags = {
+  context: anthropicContext1mBeta,
+  thinking: "interleaved-thinking-2025-05-14",
+  effort: "effort-2025-11-24",
+} as const;
+export function customClaudeBetas(raw: string | null | undefined,
+  allow?: Readonly<{context: boolean; thinking: boolean; effort: boolean}>): string {
+  if (!raw) return "";
+  const requested = new Set(raw.split(",").map(s => s.trim()));
+  return (Object.keys(customClaudeFlags) as (keyof typeof customClaudeFlags)[])
+    .filter(key => (!allow || allow[key]) && requested.has(customClaudeFlags[key]))
+    .map(key => customClaudeFlags[key]).join(",");
+}
 
 function customEndpoint(endpoint: string, methods: readonly string[]): string {
   // Check the original text before URL normalizes dot segments, backslashes,
@@ -135,27 +155,36 @@ async function resolveUntilAborted(
 }
 
 function createCustomRequest(
-  provider: "codex" | "claude",
+  provider: "codex" | "claude" | "claude-model",
   resolve: Resolver = (hostname) => lookup(hostname, { all: true }),
   send: Send = httpsRequest,
 ): typeof fetch {
   return async (input, init) => {
-    if (
-      typeof input !== "string" ||
-      init?.method !== "POST" ||
-      init.redirect !== "error" ||
-      typeof init.body !== "string"
-    )
-      throw fail();
-    const suffix = (provider === "claude" ? claudeMethods : codexMethods)
-      .find((method) => input.endsWith(method));
-    if (!suffix) throw fail();
-    const base = input.slice(0, -suffix.length);
-    const dest = new URL((provider === "claude" ? customClaudeEndpoint(base) : customCodexEndpoint(base)) + suffix);
+    const metadata = provider === "claude-model", claude = provider !== "codex";
+    if (typeof input !== "string" || init?.redirect !== "error") throw fail();
+    const body = init.body;
+    let dest: URL;
+    if (metadata) {
+      if (init.method !== "GET" || body != null) throw fail();
+      // This host-only transport admits exactly one metadata route. It cannot
+      // be used for arbitrary GETs, and the Messages relay stays POST-only.
+      const route = /^(.*\/v1)\/models\/([^/?#]+)$/.exec(input);
+      if (!route) throw fail();
+      const model = decodeURIComponent(route[2]);
+      if (!isClaudeCustomModelId(model) || model.includes("[") || encodeURIComponent(model) !== route[2] ||
+        model.split("/").some(s => s === "" || s === "." || s === "..")) throw fail();
+      dest = new URL(customClaudeEndpoint(route[1]) + "/models/" + route[2]);
+    } else {
+      if (init.method !== "POST" || typeof body !== "string") throw fail();
+      const suffix = (claude ? claudeMethods : codexMethods).find(method => input.endsWith(method));
+      if (!suffix) throw fail();
+      const base = input.slice(0, -suffix.length);
+      dest = new URL((claude ? customClaudeEndpoint(base) : customCodexEndpoint(base)) + suffix);
+    }
     const supplied = new Headers(init.headers);
     const key = supplied.get("x-api-key");
     const authorization = supplied.get("authorization");
-    if (provider === "claude" && (
+    if (claude && (
       (authorization !== null && (key !== null || !/^Bearer [!-~]{1,4096}$/.test(authorization))) ||
       (key !== null && !/^[!-~]{1,4096}$/.test(key))
     )) throw fail();
@@ -177,13 +206,14 @@ function createCustomRequest(
 
       const headers: Record<string, string> = {
         host: dest.host,
-        "content-type": "application/json",
-        accept: "text/event-stream, application/json",
+        accept: metadata ? "application/json" : "text/event-stream, application/json",
         "accept-encoding": "identity",
-        "content-length": String(Buffer.byteLength(init.body)),
+        ...(typeof body === "string" && { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)) }),
       };
-      if (provider === "claude") {
+      if (claude) {
         headers["anthropic-version"] = anthropicMessagesVersion;
+        const beta = customClaudeBetas(supplied.get("anthropic-beta"));
+        if (!metadata && beta) headers["anthropic-beta"] = beta;
         if (authorization) headers.authorization = authorization;
         else if (key) headers["x-api-key"] = key;
       } else if (authorization) headers.authorization = authorization;
@@ -201,7 +231,7 @@ function createCustomRequest(
             checkServerIdentity: (_host, cert) =>
               checkServerIdentity(dest.hostname, cert),
             path: dest.pathname,
-            method: "POST",
+            method: metadata ? "GET" : "POST",
             headers,
             signal: connectionSignal,
           },
@@ -210,23 +240,37 @@ function createCustomRequest(
             const status = r.statusCode ?? 0;
             if (status < 200 || (status >= 300 && status < 400) || status > 599) {
               r.destroy();
-              reject(fail());
+              reject(metadata && status >= 300 && status < 400 ? new ClaudeModelMetadataRedirect(status) : fail());
               return;
             }
             // Do not forward error bodies, redirect headers, cookies, etc.
             const contentType = r.headers["content-type"];
             const contentEncoding = r.headers["content-encoding"];
+            const inspect = provider === "codex" && dest.pathname.endsWith("/v1/responses")
+              ? (init as ClaudeEffortRequestInit)[inspectCodexEffort]
+              : provider === "claude" && dest.pathname.endsWith("/v1/messages")
+                ? (init as ClaudeEffortRequestInit)[inspectClaudeEffort] : undefined;
+            if (
+                typeof inspect === "boolean" && (status === 400 || status === 422) &&
+                (!contentEncoding || contentEncoding.toLowerCase() === "identity")) {
+              const errorHeaders = new Headers();
+              if (contentType) errorHeaders.set("content-type", contentType);
+              if (r.headers["content-length"]) errorHeaders.set("content-length", r.headers["content-length"]);
+              const error = new Response(Readable.toWeb(r) as ReadableStream<Uint8Array>, {status,headers:errorHeaders});
+              resolveResponse(redactPinnedEffortError(error, inspect, provider === "codex" ? "responses" : "messages").finally(() => r.destroy()));
+              return;
+            }
             if (
               status >= 400 ||
               status === 204 ||
               status === 205 ||
-              (contentEncoding && (provider === "claude"
+              (contentEncoding && (claude
                 ? contentEncoding.toLowerCase() !== "identity" : contentEncoding !== "identity"))
             ) {
               r.destroy();
               resolveResponse(new Response(null, {
                 status,
-                ...(provider === "claude" && status < 400 && contentEncoding &&
+                ...(claude && status < 400 && contentEncoding &&
                   contentEncoding.toLowerCase() !== "identity" && {
                   // Only provide a fixed indicator to Main; the raw header is not needed.
                   headers: { "content-encoding": "unsupported" },
@@ -244,7 +288,7 @@ function createCustomRequest(
         );
         request.once("socket", (socket) => socket.once("secureConnect", connectionReady));
         request.once("error", () => reject(fail()));
-        request.end(init.body);
+        request.end(typeof body === "string" ? body : undefined);
       });
     } finally {
       connectionReady();
@@ -262,3 +306,8 @@ export function createCustomClaudeRequest(resolve?: Resolver, send?: Send): type
 
 export const requestCustomCodex = createCustomCodexRequest();
 export const requestCustomClaude = createCustomClaudeRequest();
+
+export function createCustomClaudeModelRequest(resolve?: Resolver, send?: Send): typeof fetch {
+  return createCustomRequest("claude-model", resolve, send);
+}
+export const requestCustomClaudeModel = createCustomClaudeModelRequest();

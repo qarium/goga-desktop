@@ -938,7 +938,7 @@ it("settles only the exact confirmed background Bash in its saved generation wit
 it("seals only an appended delivered user clarification on the active flight and recovers it without replay",async()=>home(async dir=>{
   const vault=createOpenCodeVault(dir,crypto);
   await vault.save(key,first);
-  const correction={id:"steer-one",text:"Check only the test fixture",sentContext:[{kind:"pipeline-catalog" as const}]};
+  const correction={id:"steer-one",text:"Check only the test fixture",screenContext:{screen:"processes",view:"yaml"} as const,sentContext:[{kind:"pipeline-catalog" as const}]};
   const updated:Snapshot={...first,messages:[{...first.messages[0]!,followUps:[correction]}]};
   await vault.save(key,updated);
   const flight={sessionId:sid,generation:0,messageCount:1};
@@ -966,4 +966,16 @@ it("settles only the delivery status of a waiting follow-up; restart makes remai
     {role:"assistant",text:"interrupted",nativeInterruption:"interrupted"});
   expect(chat.messages[0]?.followUps).toEqual([delivered,{...second,delivery:"unknown"}]);
   expect((await createOpenCodeVault(dir,crypto).load(key))?.messages).toEqual(chat.messages);
+}));
+
+it("keeps the captured public screen in the encrypted user row, rejects mismatched or forged screen metadata",async()=>home(async dir=>{
+  const vault=createOpenCodeVault(dir,crypto);
+  const screenContext={screen:"settings",section:"assistants",view:"skills"} as const;
+  const draft={...preparedFirst,prepared:{...preparedFirst.prepared!,screenContext},
+    messages:[{...preparedFirst.messages[0]!,screenContext}]};
+  await expect(vault.save(key,{...draft,messages:[{...draft.messages[0],screenContext:{screen:"home"}}]})).rejects.toThrow();
+  const spoof={...screenContext,relatedSkills:["user-spoof"]};
+  await expect(vault.save(key,{...draft,messages:[{...draft.messages[0],screenContext:spoof}]})).rejects.toThrow();
+  await vault.save(key,draft);
+  expect((await createOpenCodeVault(dir,crypto).load(key))?.messages[0]).toEqual(draft.messages[0]);
 }));

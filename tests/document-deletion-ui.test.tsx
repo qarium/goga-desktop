@@ -8,10 +8,12 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { EditorView } from "@codemirror/view";
 import { undoDepth } from "@codemirror/commands";
 import { SettingsDocument } from "../src/renderer/SettingsDocument";
+import { PersonalProfileList } from "../src/renderer/PersonalProfileList";
 import {
   createSettingsDocuments,
   type DocumentSource,
@@ -59,16 +61,27 @@ const ticket = {
 };
 const mount = (source = sources[0]) =>
   render(
-    <SettingsDocument
-      store={store}
-      source={source}
-      path=".goga/test.yml"
-      title="Document"
-      description="Description"
-    />,
+    <>
+      {source.scope === "home" && source.kind === "profile" && source.name && (
+        <PersonalProfileList
+          store={store}
+          names={[source.name]}
+          selected={source.name}
+          onSelect={vi.fn()}
+        />
+      )}
+      <SettingsDocument
+        store={store}
+        source={source}
+        path=".goga/test.yml"
+        title="Document"
+        description="Description"
+      />
+    </>,
   );
+const deleteName = /^Удалить(?: профиль «(?:personal|new)»)?$/;
 async function prepare() {
-  fireEvent.click(await screen.findByRole("button", { name: "Удалить" }));
+  fireEvent.click(await screen.findByRole("button", { name: deleteName }));
   await screen.findByRole("dialog");
 }
 async function confirm() {
@@ -99,35 +112,36 @@ afterEach(cleanup);
 describe.each(sources.map((source, i) => ({ source, label: String(i) })))(
   "shared deletion $label",
   ({ source }) => {
-    it("places one destructive action in HOME privacy or the Project bottom bar", async () => {
+    it("places one destructive action in the HOME profile list or the Project bottom bar", async () => {
       mount(source);
-      const deletion = await screen.findByRole("button", { name: "Удалить" });
+      const deletion = await screen.findByRole("button", { name: deleteName });
       if (source.scope === "home") {
-        const reveal = screen.getByRole("button", { name: "Открыть редактор" });
-        expect(deletion.closest(".privacy-note")).not.toBeNull();
-        expect(deletion.parentElement).toBe(reveal.parentElement);
+        expect(screen.getByRole("button", { name: "Открыть редактор" })).toBeTruthy();
+        expect(deletion.closest(".item-list")).not.toBeNull();
+        expect(deletion.parentElement).toBe(screen.getByRole("button", { name: "personal" }).parentElement);
+        expect(deletion.querySelector("svg")).not.toBeNull();
         expect(api.readSettings).not.toHaveBeenCalled();
       } else {
         expect(deletion.closest(".savebar")).not.toBeNull();
+        expect(deletion.classList.contains("danger")).toBe(true);
         expect(
           screen.queryByRole("button", { name: "Открыть редактор" }),
         ).toBeNull();
         expect(api.readProjectDocument).toHaveBeenCalledTimes(1);
       }
-      expect(deletion.classList.contains("danger")).toBe(true);
-      expect(screen.getAllByRole("button", { name: "Удалить" })).toHaveLength(
+      expect(screen.getAllByRole("button", { name: deleteName })).toHaveLength(
         1,
       );
     });
-    it("places one destructive action in the bottom savebar apart from save", async () => {
+    it("keeps exactly one deletion action apart from save when the editor is open", async () => {
       await store.open(source);
       mount(source);
-      const deletion = screen.getByRole("button", { name: "Удалить" });
+      const deletion = screen.getByRole("button", { name: deleteName });
       const save = screen.getByRole("button", { name: "Сохранить" });
-      expect(deletion.closest(".savebar")).not.toBeNull();
+      expect(deletion.closest(source.scope === "home" ? ".item-list" : ".savebar")).not.toBeNull();
       expect(deletion.parentElement).not.toBe(save.parentElement);
-      expect(deletion.classList.contains("danger")).toBe(true);
-      expect(screen.getAllByRole("button", { name: "Удалить" })).toHaveLength(
+      if (source.scope === "project") expect(deletion.classList.contains("danger")).toBe(true);
+      expect(screen.getAllByRole("button", { name: deleteName })).toHaveLength(
         1,
       );
       expect(document.querySelector(".editor-pane > .form-actions")).toBeNull();
@@ -256,9 +270,8 @@ it.each(["profile", "pipeline", "workflow"] as const)(
     else store.createWorkflow("p", "new", []);
     mount(source);
     if (source.scope === "home") {
-      fireEvent.click(
-        screen.getByRole("button", { name: "Скрыть без сохранения" }),
-      );
+      fireEvent.click(screen.getByRole("button", { name: "Закрыть файл .goga/test.yml" }));
+      fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Отменить изменения" }));
       fireEvent.click(screen.getByRole("button", { name: "Открыть редактор" }));
     } else {
       fireEvent.click(
@@ -268,7 +281,9 @@ it.each(["profile", "pipeline", "workflow"] as const)(
     await waitFor(() => expect(editor()).not.toBeNull());
     expect(api.readSettings).not.toHaveBeenCalled();
     expect(api.readProjectDocument).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Удалить черновик" }));
+    fireEvent.click(screen.getByRole("button", {
+      name: source.scope === "home" ? "Удалить черновик «new»" : "Удалить черновик",
+    }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(dialog.querySelector("button[data-confirm-delete]")!);
     await waitFor(() => expect(store.get(source).document).toBeUndefined());
@@ -280,7 +295,7 @@ it("preparation locks edit/open/save and late ticket after source change is disc
   const pending = deferred<any>();
   api.prepareDocumentDeletion.mockReturnValue(pending.promise);
   const ui = mount(sources[0]);
-  fireEvent.click(screen.getByRole("button", { name: "Удалить" }));
+  fireEvent.click(screen.getByRole("button", { name: "Удалить профиль «personal»" }));
   await act(async () => {
     await store.open(sources[0]);
     await store.save(sources[0]);
@@ -332,7 +347,7 @@ it("preparation conflict preserves editor without catalog invalidation", async (
   mount();
   const view = editor();
   api.prepareDocumentDeletion.mockRejectedValue(Error("Changed externally"));
-  fireEvent.click(screen.getByRole("button", { name: "Удалить" }));
+  fireEvent.click(screen.getByRole("button", { name: "Удалить профиль «personal»" }));
   await screen.findByText("Changed externally");
   expect(editor()).toBe(view);
   expect(store.homeRevision()).toBe(0);
@@ -343,7 +358,7 @@ it("pending reads and saves cannot prepare deletion", async () => {
   api.readSettings.mockReturnValue(pending.promise);
   const opening = store.open(sources[0]);
   mount();
-  expect(screen.queryByRole("button", { name: "Удалить" })).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: deleteName }).disabled).toBe(true);
   await store.prepareDeletion(sources[0]);
   expect(api.prepareDocumentDeletion).not.toHaveBeenCalled();
   await act(async () => {
@@ -357,7 +372,7 @@ it("pending reads and saves cannot prepare deletion", async () => {
     operation = store.save(sources[0]);
   });
   expect(
-    screen.getByRole("button", { name: "Удалить" }).hasAttribute("disabled"),
+    screen.getByRole("button", { name: deleteName }).hasAttribute("disabled"),
   ).toBe(true);
   await act(async () => {
     saving.resolve(documentValue);
@@ -408,7 +423,7 @@ it("unmount invalidates pending metadata without losing loaded draft", async () 
   const pending = deferred<any>();
   api.prepareDocumentDeletion.mockReturnValue(pending.promise);
   const ui = mount();
-  fireEvent.click(screen.getByRole("button", { name: "Удалить" }));
+  fireEvent.click(screen.getByRole("button", { name: "Удалить профиль «personal»" }));
   ui.unmount();
   await act(async () => pending.resolve(ticket));
   expect(store.get(sources[0]).deletion).toBeUndefined();
@@ -455,11 +470,11 @@ it("saved memory draft becomes disk-backed, including after hiding", async () =>
   await store.save(source);
   mount(source);
   fireEvent.click(
-    screen.getByRole("button", { name: "Скрыть без сохранения" }),
+    screen.getByRole("button", { name: "Закрыть файл .goga/test.yml" }),
   );
   await prepare();
   expect(api.prepareDocumentDeletion).toHaveBeenCalledWith(source, undefined);
-  expect(screen.queryByRole("button", { name: "Удалить черновик" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Удалить черновик «new»" })).toBeNull();
 });
 it("loaded existing flat document is never mistaken for memory-only draft after Project Cancel", async () => {
   await store.open(sources[1]);
@@ -479,7 +494,7 @@ it("stale canceled prepare cannot replace a newer confirmation for the same sour
     .mockReturnValueOnce(old.promise)
     .mockResolvedValueOnce({ ...ticket, token: "new" });
   const ui = mount();
-  fireEvent.click(screen.getByRole("button", { name: "Удалить" }));
+  fireEvent.click(screen.getByRole("button", { name: "Удалить профиль «personal»" }));
   ui.unmount();
   mount();
   await prepare();

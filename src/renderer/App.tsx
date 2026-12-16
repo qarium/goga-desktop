@@ -1,3 +1,4 @@
+import { ToolbarActions } from "./ToolbarActions";
 import { projectWorkflowAliasKey as fileAliasKey } from "../shared/project-documents";
 import type { ScopeRef as AssistantOwner } from "../shared/context";
 import type { DesktopDiagnosticOperation } from "../shared/desktop-diagnostics";
@@ -224,22 +225,8 @@ function gitOwnerFlag(
   return next;
 }
 
-type WorkspacePage =
-  | "home"
-  | "overview"
-  | "project"
-  | "launch"
-  | "settings"
-  | "project-settings"
-  | "processes"
-  | "topics"
-  | "terminal"
-  | "build"
-  | "context-runs"
-  | "context-preparation"
-  | "demonstration"
-  | "changes"
-  | "commits";
+// A new route must also receive a public screen article in the shared navigation map.
+type WorkspacePage = import("../shared/assistant-screen").AssistantScreenContext["screen"];
 
 export function App() {
   useLocale();
@@ -2996,67 +2983,69 @@ export function App() {
                         : msg(statusKeys[run.status])}
                     </span>
                   )}
-                  {visibleRun===run.id&&window.goga.refreshDashboard&&<PanelRefreshButton busy={refreshingIds.includes(run.id)} onClick={()=>refreshAction.current(run.id)}/>}
-                  {run.recovery && (
-                    <RunActionButton
-                      label={reconcilingRun === run.id ? msg("shell.checkingProcessStatus") : msg("shell.checkProcessStatus")}
-                      aria-busy={reconcilingRun === run.id}
-                      disabled={
-                        !!reconcilingRun ||
-                        typeof window.goga.reconcileRun !== "function"
-                      }
-                      onClick={() => void reconcileRun(run)}
-                    >
-                      <Activity size={15} aria-hidden="true" />
-                    </RunActionButton>
-                  )}
-                  {run.kind !== "build" && run.pipelineRepeat &&
-                    ["exited", "failed", "stopped"].includes(run.status) &&
-                    run.recovery !== "unverified" &&
-                    typeof window.goga.repeatPipeline === "function" && (
-                      <RunActionButton label={msg("shell.repeatRun")}
-                        disabled={repeatingPipelines.has(run.id) || !!contextUnavailable || !!workspaceLaunchBlockReason(runs, run.projectId, run.context ?? null, "pipeline")}
-                        title={msg("shell.runAgainWithTheSameParameters", { value1: String(run.pipelineRepeat.clean ? msg("shell.resettingState") : ""), value2: String(run.pipelineRepeat.update ? msg("shell.withRebuild") : "") })}
-                        onClick={() => void repeatPipeline(run)}
-                      ><RotateCcw size={15} aria-hidden="true" /></RunActionButton>
-                    )}
-                  {run.kind === "build" &&
-                    !(
-                      run.status === "starting" || run.status === "running"
-                    ) && (
-                      <RunActionButton label={msg("shell.repeatBuild2")}
+                  <ToolbarActions
+                    refresh={visibleRun===run.id&&window.goga.refreshDashboard&&<PanelRefreshButton busy={refreshingIds.includes(run.id)} onClick={()=>refreshAction.current(run.id)}/>}
+                    checkStatus={run.recovery && (
+                      <RunActionButton
+                        label={reconcilingRun === run.id ? msg("shell.checkingProcessStatus") : msg("shell.checkProcessStatus")}
+                        aria-busy={reconcilingRun === run.id}
                         disabled={
-                          repeatBusy ||
-                          !!contextUnavailable ||
-                          !!workspaceLaunchBlockReason(
-                            runs,
-                            run.projectId,
-                            run.context ?? null,
-                            "build",
-                          )
+                          !!reconcilingRun ||
+                          typeof window.goga.reconcileRun !== "function"
                         }
-                        onClick={() => void repeatBuild(run)}
+                        onClick={() => void reconcileRun(run)}
                       >
-                        <RotateCcw size={15} aria-hidden="true" />
+                        <Activity size={15} aria-hidden="true" />
                       </RunActionButton>
                     )}
-                  {(run.status === "starting" || run.status === "running") && (
-                    <RunActionButton label={msg("shell.stop")}
-                      onClick={stop}
-                      className="stop-button"
-                      disabled={
-                        run.recovery === "unverified" ||
-                        reconcilingRun === run.id
-                      }
-                      title={
-                        run.recovery === "unverified"
-                          ? msg("shell.cannotSafelyStopTheProcessWithoutVerifyingOwnershipAfterRestart")
-                          : undefined
-                      }
-                    >
-                      <Square size={15} aria-hidden="true" />
-                    </RunActionButton>
-                  )}
+                    repeatPipeline={run.kind !== "build" && run.pipelineRepeat &&
+                      ["exited", "failed", "stopped"].includes(run.status) &&
+                      run.recovery !== "unverified" &&
+                      typeof window.goga.repeatPipeline === "function" && (
+                        <RunActionButton label={msg("shell.repeatRun")}
+                          disabled={repeatingPipelines.has(run.id) || !!contextUnavailable || !!workspaceLaunchBlockReason(runs, run.projectId, run.context ?? null, "pipeline")}
+                          title={msg("shell.runAgainWithTheSameParameters", { value1: String(run.pipelineRepeat.clean ? msg("shell.resettingState") : ""), value2: String(run.pipelineRepeat.update ? msg("shell.withRebuild") : "") })}
+                          onClick={() => void repeatPipeline(run)}
+                        ><RotateCcw size={15} aria-hidden="true" /></RunActionButton>
+                      )}
+                    repeatBuild={run.kind === "build" &&
+                      !(
+                        run.status === "starting" || run.status === "running"
+                      ) && (
+                        <RunActionButton label={msg("shell.repeatBuild2")}
+                          disabled={
+                            repeatBusy ||
+                            !!contextUnavailable ||
+                            !!workspaceLaunchBlockReason(
+                              runs,
+                              run.projectId,
+                              run.context ?? null,
+                              "build",
+                            )
+                          }
+                          onClick={() => void repeatBuild(run)}
+                        >
+                          <RotateCcw size={15} aria-hidden="true" />
+                        </RunActionButton>
+                      )}
+                    stop={(run.status === "starting" || run.status === "running") && (
+                      <RunActionButton label={msg("shell.stop")}
+                        onClick={stop}
+                        className="stop-button"
+                        disabled={
+                          run.recovery === "unverified" ||
+                          reconcilingRun === run.id
+                        }
+                        title={
+                          run.recovery === "unverified"
+                            ? msg("shell.cannotSafelyStopTheProcessWithoutVerifyingOwnershipAfterRestart")
+                            : undefined
+                        }
+                      >
+                        <Square size={15} aria-hidden="true" />
+                      </RunActionButton>
+                    )}
+                  />
                 </div>
               </>
             ) : page === "context-runs" &&
@@ -4013,7 +4002,8 @@ export function App() {
         <NativeTopicPopupProvider value={(!!visibleRun && !viewErrors[visibleRun]) || terminalPresented}>
           <AssistantProvider owner={projectPageVisible && project ? activePanelScope : null}
             label={projectPageVisible && project ? project.name + " · " + headerTopic : msg("assistant.general")}
-            screen={page} section={page==="project-settings"?(projectSettingsTabs[projectId]??"launch"):undefined}
+            screen={page} section={page === "settings" ? globalSettingsTab
+              : page === "project-settings" && project && !contextUnavailable ? projectSettingsTabs[projectId] ?? "launch" : undefined}
             overviewDirty={(scope,path)=>getOverviewLeaveFiles(sessionStore,scope).some(f=>fileAliasKey(f.path)===fileAliasKey(path))}
             dirty={assistantFileDirty}
             workspaceDirty={assistantWorkspaceDirty}

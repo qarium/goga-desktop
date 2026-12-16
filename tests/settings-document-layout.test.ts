@@ -40,15 +40,9 @@ it("allows document headings and long paths to shrink and wrap", () => {
   expect(rule(".editor-heading > div")).toMatch(/min-width: 0/);
   expect(rule(".context-path")).toMatch(/overflow-wrap: anywhere/);
 });
-it("keeps Tool Delete/Cancel/Save on one 412px row without changing shared settings action spacing", () => {
-  expect(rule(".tool-files-detail .document-save-actions")).toMatch(
-    /gap:\s*8px/,
-  );
-  expect(rule(".tool-files-detail .document-save-primary-actions")).toMatch(
-    /gap:\s*12px/,
-  );
-  expect(rule(".document-save-actions")).toMatch(/gap:\s*16px 28px/);
-  expect(rule(".document-save-primary-actions")).toMatch(/gap:\s*12px/);
+it("keeps the footer actions separated from the source and uses a flexible row", () => {
+  expect(rule(".document-reveal-actions,\n.document-save-actions")).toMatch(/flex-wrap:\s*wrap/);
+  expect(css).toMatch(/\.document-save-actions\s*\{[^}]*gap:\s*16px 28px/);
 });
 
 it("reserves feedback width and preserves the leading icon when space is tight", () => {
@@ -113,14 +107,15 @@ it("does not repaint temporarily guarded actions, without disguising real unavai
   }
 });
 
-it("only wraps the expanded document heading in narrow panes", () => {
+it("gives the file toolbar its own wrapping row in narrow document panes", () => {
   const css = readFileSync("src/renderer/ProjectDocumentExpansion.css", "utf8");
   expect(css).toMatch(
     /\.editor-heading\.project-document-heading\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\) auto/s,
   );
   expect(css).toMatch(
-    /@container[^{}]+\{\s*\.project-document-expanded \.editor-heading\.project-document-heading\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/s,
+    /@container[^{}]+\{\s*\.project-document-pane \.editor-heading\.project-document-heading\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/s,
   );
+  expect(css).toMatch(/\.project-document-heading \.document-heading-tools\s*\{[^}]*flex-wrap:\s*wrap/);
 });
 
 it("shows distinct success and dirty colors, with neutral progress", () => {
@@ -133,16 +128,6 @@ it("shows distinct success and dirty colors, with neutral progress", () => {
   );
   expect(css).toMatch(
     /\.document-save-feedback\s*\{[^}]*color:\s*var\(--muted\)/s,
-  );
-});
-
-it("uses stable action rows in narrow panes regardless of the new-file deletion label", () => {
-  const css = readFileSync("src/renderer/ProjectDocumentExpansion.css", "utf8");
-  expect(css).toMatch(
-    /@container[^]*\.document-save-actions:has\(> \.danger\)\s*\{[^}]*display:\s*grid/s,
-  );
-  expect(css).toMatch(
-    /\.document-save-actions > \.document-save-primary-actions\s*\{[^}]*grid-row:\s*2/s,
   );
 });
 

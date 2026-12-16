@@ -75,23 +75,54 @@ afterEach(() => {
 it("reserves measured hint/actions space within the enclosing viewport for a long document", () => {
   render(<div className="scroll-area">{content()}</div>);
   const pane = screen.getByRole("region", { name: "development.yml" });
-  expect(pane.style.getPropertyValue("--settings-editor-height")).toBe("192px");
+  expect(pane.style.getPropertyValue("--settings-editor-height")).toBe("210px");
   expect(
     pane
-      .querySelector(".document-editor-footer")
+      .querySelector(".editor-heading")
       ?.contains(screen.getByRole("button", { name: "Сохранить" })),
   ).toBe(true);
 });
+it.each(["settings-panel", "project-settings-panel"])(
+  "reserves the actual trailing note, margins and responsive padding in %s",
+  (panelClass) => {
+    const original = vi
+      .mocked(HTMLElement.prototype.getBoundingClientRect)
+      .getMockImplementation()!;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        const box = original.call(this);
+        if (this.classList.contains(panelClass))
+          return { ...box, bottom: 810 } as DOMRect;
+        if (this.classList.contains("editor-pane"))
+          return { ...box, bottom: 728 } as DOMRect;
+        return box;
+      },
+    );
+    const view = render(
+      <div className="scroll-area">
+        <section className={panelClass}>
+          {content()}
+          <p className="memory-note">Drafts are local</p>
+        </section>
+      </div>,
+    );
+    expect(
+      view.container
+        .querySelector<HTMLElement>(".editor-pane")!
+        .style.getPropertyValue("--settings-editor-height"),
+    ).toBe("128px"); // viewport bottom 700 − editor top 350 − footer 140 − panel tail 82
+  },
+);
 it("recomputes when controls wrap and does not grow the editor while the parent scrolls", () => {
   render(<div className="scroll-area">{content()}</div>);
   const pane = screen.getByRole("region", { name: "development.yml" });
   footer = 190;
   act(() => window.dispatchEvent(new Event("resize")));
-  expect(pane.style.getPropertyValue("--settings-editor-height")).toBe("142px");
+  expect(pane.style.getPropertyValue("--settings-editor-height")).toBe("160px");
   top = 300;
   scroll = 50;
   act(() => window.dispatchEvent(new Event("resize")));
-  expect(pane.style.getPropertyValue("--settings-editor-height")).toBe("142px");
+  expect(pane.style.getPropertyValue("--settings-editor-height")).toBe("160px");
 });
 it("measures again after a retained view is reactivated", () => {
   const v = render(
@@ -116,7 +147,7 @@ it("measures again after a retained view is reactivated", () => {
     screen
       .getByRole("region", { name: "development.yml" })
       .style.getPropertyValue("--settings-editor-height"),
-  ).toBe("242px");
+  ).toBe("260px");
 });
 it("reserves additional footer space when ResizeObserver reports an error or wrapped actions", () => {
   let resized: () => void = () => {};
@@ -141,7 +172,7 @@ it("reserves additional footer space when ResizeObserver reports an error or wra
     footer = 220;
     act(() => resized());
     expect(pane.style.getPropertyValue("--settings-editor-height")).toBe(
-      "112px",
+      "130px",
     );
     view.unmount();
     expect(disconnect).toHaveBeenCalled();

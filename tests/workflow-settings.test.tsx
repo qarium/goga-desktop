@@ -306,12 +306,13 @@ it("lists real workflow files, protects unsupported files and automatically open
     screen.getByTitle(/Goga проверяет рабочий процесс после рендеринга/),
   ).toBeTruthy();
   await screen.findByRole("button", { name: "Сохранить" });
+  replace(raw + "# saved\n");
   click("Сохранить");
   await waitFor(() =>
     expect(api.saveProjectDocument).toHaveBeenCalledWith(
       "p",
       { kind: "workflow", name: "existing" },
-      raw,
+      raw + "# saved\n",
       "v-existing",
     ),
   );

@@ -8,6 +8,6 @@ import { AssistantIcon } from "./AssistantContext";
 export function ProcessesHelp({owner, disabled}: {owner: ScopeRef; disabled?: boolean}) {
   useLocale();
   return <AssistantIcon owner={owner} disabled={disabled} intent="screen.help" pipelineHint="processes"
-    label={t("assistant.processesAssistant")} className="quiet"
+    label={t("assistant.processesAssistant")} className="quiet wv-toolbar-icon"
     prepare={() => ({title: t("shell.processes"), text: "", processCatalogs: true})} />;
 }

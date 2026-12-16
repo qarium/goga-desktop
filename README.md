@@ -48,7 +48,7 @@ Click **+** next to **Projects** in the sidebar:
 - **Already have a Goga project?** Choose **Open existing…** and select the project root. To start from a remote Git repository, choose **Create new… → From a Git repository** instead.
 - **Starting in an empty folder?** Choose **Create new… → From scratch**. Git initialization is on by default; turn it off if you don't need topics. In the new project's **Terminal** tab, run `goga init` and follow the prompts. This creates the Goga configuration; creating a folder or Git repository alone does not. Skip this step for an already configured project. See the [Goga quick start](https://github.com/qarium/goga#quick-start) for details.
 
-To keep related projects together, use the folder-with-plus button beside **Projects** to create a group. Open a project’s **…** menu and choose the group to move it there. Grouping changes the sidebar, not the folder on disk.
+To keep related projects together, use the folder-with-plus button beside **Projects** to create a group. Drag a project by its handle onto the group heading or between its members. To take it out of the group, choose **Ungrouped** in its **…** menu. Grouping changes the sidebar, not the folder on disk.
 
 In your project, open **Settings → Launch**. Under **Goga → Executable**, keep `goga` if it is on your path. If it works in Terminal but Desktop cannot find it, run `command -v goga` in Terminal and paste the absolute path to the executable into the field, without arguments. Leave **Default profile** on **Automatic** unless the project calls for a specific profile. Save any changes.
 

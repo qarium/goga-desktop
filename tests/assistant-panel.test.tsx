@@ -31,6 +31,7 @@ import type { ScopeRef } from "../src/shared/context";
 import type {
   AssistantAPI,
   AssistantChat,
+  AssistantConnection,
   AssistantPrompt,
   AssistantPermission,
   AssistantUserQuestion,
@@ -235,7 +236,106 @@ afterEach(() => {
 });
 const click = (label: string) =>
   fireEvent.click(screen.getByRole("button", { name: label }));
+
+it("keeps connection actions in the header and shows the general context only outside a workspace", async () => {
+  const { api } = fixture(), settings = vi.fn();
+  const frame = (scope: ScopeRef | null, page: string) =>
+    <AssistantProvider owner={scope} label="Fixture workspace label" screen={page}
+      settings={settings} navigate={() => {}}><AssistantHeader /></AssistantProvider>;
+  const ui = render(frame(null, "home"));
+  click("Assistant");
+  const dock = within(screen.getByRole("complementary", { name: "Assistant" }));
+  const header = within(dock.getByRole("button", { name: "Close assistant" }).closest(".assistant-heading")!);
+  const connection = header.getByRole("combobox", { name: "Connection" });
+  await waitFor(() => expect(api.open).toHaveBeenCalledWith(null, "first"));
+  expect(header.getAllByRole("button").map(b => b.getAttribute("aria-label"))).toEqual([
+    t("assistant.configure"), t("assistant.clear"), t("assistant.close"),
+  ]);
+  expect(header.queryByText("Assistant")).toBeNull();
+  expect(dock.getByText("General chat")).toBeTruthy();
+  fireEvent.change(connection, { target: { value: "second" } });
+  await waitFor(() => expect(api.open).toHaveBeenCalledWith(null, "second"));
+  for (const [scope, page] of [["primary", "overview"], [owner("a"), "project"], [null, "settings"]] as const) {
+    ui.rerender(frame(scope, page));
+    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith(scope, "second"));
+    expect(!!dock.queryByText("General chat")).toBe(scope === null);
+    expect(dock.queryByText("Fixture workspace label")).toBeNull();
+  }
+  fireEvent.click(header.getByRole("button", { name: t("assistant.configure") }));
+  expect(settings).toHaveBeenCalledTimes(1);
+  expect(api.clear).not.toHaveBeenCalled();
+  expect(api.send).not.toHaveBeenCalled();
+});
+
 const pipelineHintTitle = "How can I help with pipelines?";
+const connectionFrame = (scope: ScopeRef | null) =>
+  <AssistantProvider owner={scope} label="Workspace" screen="project" settings={() => {}} navigate={() => {}}>
+    <AssistantHeader />
+  </AssistantProvider>;
+const connectionPicker = () => screen.getByRole("combobox", { name: "Connection" }) as HTMLSelectElement;
+
+it("restores the connection of each general, project and topic chat, including on a fresh mount", async () => {
+  const { api, store } = fixture();
+  const a = owner("p"), b = { ...a, contextId: "different", year: "2025" };
+  const scopes = [null, "p", "q", a, b] as const;
+  const choices = ["first", "second", "first", "second", "first"];
+  const ui = render(connectionFrame(null));
+  click("Assistant");
+  for (const [i, scope] of scopes.entries()) {
+    ui.rerender(connectionFrame(scope));
+    await waitFor(() => expect(vi.mocked(api.open).mock.lastCall?.[0]).toEqual(scope));
+    fireEvent.change(connectionPicker(), { target: { value: choices[i] } });
+    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith(scope, choices[i]));
+    const handle = scopeKey(scope) + choices[i];
+    store.get(handle)!.messages.push({ role: "user", text: "history " + i });
+  }
+  vi.mocked(api.open).mockClear();
+  for (const i of [3, 4, 3, 2, 1, 0]) {
+    ui.rerender(connectionFrame(scopes[i]));
+    expect(await screen.findByText("history " + i)).toBeTruthy();
+    expect(connectionPicker().value).toBe(choices[i]);
+  }
+  expect(vi.mocked(api.open).mock.calls).toEqual([3, 4, 3, 2, 1, 0].map(i => [scopes[i], choices[i]]));
+  ui.unmount();
+  const current = { ...a, revision: "refreshed" };
+  vi.mocked(api.open).mockClear();
+  render(connectionFrame(current));
+  click("Assistant");
+  expect(await screen.findByText("history 3")).toBeTruthy();
+  expect(vi.mocked(api.open).mock.calls).toEqual([[current, "second"]]);
+  expect(api.send).not.toHaveBeenCalled();
+});
+
+it("resolves a delayed connection list for the current workspace and survives missing connections", async () => {
+  const { api } = fixture(), list = vi.mocked(api.listConnections);
+  const rows = await api.listConnections();
+  const seed = render(connectionFrame("p"));
+  click("Assistant");
+  await waitFor(() => expect(api.open).toHaveBeenLastCalledWith("p", "first"));
+  fireEvent.change(connectionPicker(), { target: { value: "second" } });
+  await waitFor(() => expect(api.open).toHaveBeenLastCalledWith("p", "second"));
+  seed.unmount();
+  vi.mocked(api.open).mockClear();
+  let release!: () => void;
+  list.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(rows); }));
+  const ui = render(connectionFrame("q"));
+  click("Assistant");
+  ui.rerender(connectionFrame("p"));
+  await act(async () => release());
+  expect(vi.mocked(api.open).mock.calls).toEqual([["p", "second"]]);
+  const refresh = () => window.dispatchEvent(new Event("goga-assistant-connections"));
+  list.mockResolvedValueOnce([]);
+  await act(async () => { refresh(); });
+  expect(connectionPicker().value).toBe("");
+  expect(api.open).toHaveBeenCalledTimes(1);
+  await act(async () => { refresh(); });
+  expect(connectionPicker().value).toBe("second");
+  list.mockResolvedValue([rows[0]]);
+  await act(async () => { refresh(); });
+  expect(connectionPicker().value).toBe("first");
+  expect(api.open).toHaveBeenLastCalledWith("p", "first");
+  expect(api.send).not.toHaveBeenCalled();
+});
 const hintClear = (hint: HTMLElement) => within(hint).getByRole("button", { name: t("assistant.clear") });
 async function openPipelineHint() {
   click("Prepare pipeline catalog");
@@ -297,14 +397,12 @@ it("changing topic or account never attaches previous snippets or a late answer 
   );
   expect(screen.queryByText("secret from B")).toBeNull();
 });
-const automaticReadNotice =
-  "After you send, the assistant may read eligible files and Git data in this workspace and share them with the selected model.";
 const legacyToolFields = ["readWorkspace", "tools", "toolPaths"];
 
 it.each([
   { scope: owner("A"), label: "Topic" },
   { scope: "demo", label: "Primary project" },
-])("discloses automatic scoped reads next to Send in $label", async ({ scope, label }) => {
+])("sends from $label without extra workspace UI or legacy tool grants", async ({ scope, label }) => {
   const { api, reply } = fixture();
   render(
     <AssistantProvider
@@ -319,8 +417,7 @@ it.each([
   );
   click("Assistant");
   const send = await screen.findByRole("button", { name: "Send" });
-  const notice = screen.getByText(automaticReadNotice);
-  expect(send.getAttribute("aria-describedby")).toBe(notice.id);
+  expect(send.getAttribute("aria-describedby")).toBeNull();
   expect(screen.queryByText("File and Git tools")).toBeNull();
   expect(screen.queryByText("Allow reading workspace files")).toBeNull();
   expect(screen.queryByText("Request tools for this question")).toBeNull();
@@ -349,7 +446,6 @@ it("does not expose automatic workspace reads in a general conversation", async 
   );
   click("Assistant");
   await waitFor(() => expect(api.open).toHaveBeenCalledWith(null, "first"));
-  expect(screen.queryByText(automaticReadNotice)).toBeNull();
   expect(screen.getByRole("button", { name: "Send" }).getAttribute("aria-describedby")).toBeNull();
   await ask("general question");
   await waitFor(() => expect(api.send).toHaveBeenCalledTimes(1));
@@ -363,6 +459,31 @@ const switchConnection = (connection: string) =>
   fireEvent.change(screen.getByRole("combobox", { name: "Connection" }), {
     target: { value: connection },
   });
+
+it("keeps the slash menu closed for bundled-only chats and shows matching user skills even with a goga- name", async () => {
+  const { desktopSkillSlashIds, listSkillSlashCommands } = await import("../src/shared/assistant-skill-command");
+  const { api, store } = fixture();
+  for (const [connection, external] of [
+    ["first", []],
+    ["second", [{ name: "user-notes", skillName: "goga-notes", folderName: "Team" }]],
+  ] as const) {
+    const handle = scopeKey(owner("B")) + connection;
+    store.set(handle, { handle, generation: 0, messages: [], skillCommands: listSkillSlashCommands(desktopSkillSlashIds, external) });
+  }
+  render(<View />); click("Assistant");
+  const box = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Question for the assistant" });
+  await waitFor(() => expect(api.open).toHaveBeenCalledWith(owner("B"), "first"));
+  fireEvent.focus(box);
+  fireEvent.change(box, { target: { value: "/" } });
+  expect(screen.queryByRole("listbox", { name: "Skills in this chat" })).toBeNull();
+  switchConnection("second");
+  await waitFor(() => expect(api.open).toHaveBeenCalledWith(owner("B"), "second"));
+  fireEvent.focus(box); fireEvent.change(box, { target: { value: "/goga-" } });
+  const options = within(await screen.findByRole("listbox", { name: "Skills in this chat" })).getAllByRole("option");
+  expect(options).toHaveLength(1);
+  expect(options[0].textContent).toContain("/goga-notes");
+  expect(api.send).not.toHaveBeenCalled();
+});
 
 it("offers only the current chat’s skills and inserts a keyboard choice without sending it", async () => {
   const { api, store, reply } = fixture();
@@ -455,6 +576,50 @@ function NavigationView({ destination }: { destination: ScopeRef }) {
 
 const anotherTopic = { ...owner("B"), topic:"other", branch:"other", contextId:"ctx-B-other" };
 const originalHandle = scopeKey(owner("B")) + "first";
+describe("whole file snapshots in the attachment row", () => {
+  const whole = { kind: "fragment", title: "docs/README.md:1–149 [0:6166] · whole file", text: "saved editor snapshot" };
+  const range = (n: number) => ({kind:"fragment", title:`docs/README.md:${n}–${n} [8:12]`, text:"code"});
+  it("opens an old sent file badge as metadata, not the file body", async () => {
+    const {api,store}=fixture();
+    store.set(originalHandle,{handle:originalHandle,generation:0,messages:[
+      {role:"user",text:"Review README",attachments:[whole]}, {role:"assistant",text:"Reviewed"},
+    ]});
+    render(<View/>);
+    click("Assistant");
+    const sent=within((await screen.findByText("Review README")).closest("article")!);
+    const label=t("assistant.contextPreview",{name:"docs/README.md"});
+    fireEvent.click(sent.getByRole("button",{name:label}));
+    const preview=sent.getByRole("region",{name:label});
+    expect(preview.textContent).not.toContain(whole.text);
+    expect(JSON.parse(preview.querySelector("pre")!.textContent!)).toMatchObject({
+      path:"docs/README.md",capture:"editor-snapshot",suggestedSkills:[],
+    });
+    expect(sent.queryByRole("button",{name:t("assistant.remove",{name:"docs/README.md"})})).toBeNull();
+    expect(api.send).not.toHaveBeenCalled();
+  });
+  it.each([0, 1, 2])("only offers bulk removal for multiple actual selections (count: %i)", async count => {
+    const {api, store, reply} = fixture();
+    const selections = Array.from({length:count}, (_,i)=>range(2+i));
+    store.set(originalHandle,{handle:originalHandle,generation:0,messages:[],composer:{
+      question:"Review these sources",intent:"editor.fragments",attachments:[whole,...selections],
+    }});
+    render(<View />);
+    click("Assistant");
+    await screen.findByDisplayValue("Review these sources");
+    const bulk = screen.queryByRole("button",{name:t("assistant.removeAll")});
+    if (count > 1) {
+      expect(bulk).not.toBeNull();
+      fireEvent.click(bulk!);
+      expect(screen.queryByRole("button",{name:t("assistant.removeAll")})).toBeNull();
+    } else expect(bulk).toBeNull();
+    click("Send");
+    await waitFor(()=>expect(api.send).toHaveBeenCalledOnce());
+    // UI labels must not transform the snapshot into a disk read or change its contents.
+    expect(vi.mocked(api.send).mock.calls[0][2].attachments).toEqual(count>1 ? [whole] : [whole,...selections]);
+    await act(async()=>reply("ok"));
+  });
+});
+
 it("dispatches the already-submitted turn in its original chat if navigation beats the draft save", async () => {
   const { api, store, reply } = fixture();
   api.progress = vi.fn(async () => ({ revision: 1, text: "Still working in B", tools: [] }));
@@ -499,12 +664,21 @@ it.each([
   api.progress = vi.fn(async () => null);
   render(<NavigationView destination={destination} />);
   click("Assistant");
+  const destinationConnection = settleAway ? "first" : "second";
+  if (!settleAway) {
+    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith(owner("B"), "first"));
+    click("Visit workspace");
+    fireEvent.change(connectionPicker(), { target: { value: destinationConnection } });
+    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith(destination, destinationConnection));
+    click("Return to workspace");
+    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith(owner("B"), "first"));
+  }
   await ask("Original workspace question");
   await waitFor(() => expect(api.send).toHaveBeenCalledTimes(1));
   try {
     expect(screen.getByRole("button", { name:"Stop" })).toBeTruthy();
     click("Visit workspace");
-    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith(destination, "first"));
+    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith(destination, destinationConnection));
     expect(api.cancel).not.toHaveBeenCalled();
     expect(screen.queryByText("Original workspace question")).toBeNull();
     expect(screen.queryByRole("button", { name:"Stop" })).toBeNull();
@@ -2406,7 +2580,7 @@ it("paginates from the newest entries and attaches only the chosen historical ex
   expect(preview.textContent).not.toContain("not-selected-by-user");
   expect(api.send).not.toHaveBeenCalled();
   fireEvent.click(chips.getByRole("button", {name: t("assistant.remove", {name: title})}));
-  expect(document.querySelector(".assistant-attachments")).toBeNull();
+  expect(document.querySelector(".assistant-composer-context .assistant-context-badge-item")).toBeNull();
   fireEvent.click(
     article.querySelector("summary[aria-label='Attach to next question']")!,
   );
@@ -2433,7 +2607,7 @@ it("paginates from the newest entries and attaches only the chosen historical ex
   ).toBe(false);
   await act(async () => reply("ok"));
   await waitFor(() =>
-    expect(document.querySelector(".assistant-attachments")).toBeNull(),
+    expect(document.querySelector(".assistant-composer-context .assistant-context-badge-item")).toBeNull(),
   );
   expect(
     document.querySelectorAll(".assistant-transcript article"),
@@ -3319,7 +3493,7 @@ it("keeps history controls, excerpts and cursors fenced by workspace, account, a
   await waitFor(() =>
     expect(api.open).toHaveBeenCalledWith(owner("A"), "first"),
   );
-  expect(document.querySelector(".assistant-attachments")).toBeNull();
+  expect(document.querySelector(".assistant-composer-context .assistant-context-badge-item")).toBeNull();
   click("Workspace B");
   await within(document.querySelector<HTMLElement>(".assistant-transcript")!).findByText(
     "from B only",
@@ -3330,7 +3504,7 @@ it("keeps history controls, excerpts and cursors fenced by workspace, account, a
   await waitFor(() =>
     expect(api.open).toHaveBeenCalledWith(owner("B"), "second"),
   );
-  expect(document.querySelector(".assistant-attachments")).toBeNull();
+  expect(document.querySelector(".assistant-composer-context .assistant-context-badge-item")).toBeNull();
   fireEvent.change(screen.getByRole("combobox", { name: "Connection" }), {
     target: { value: "first" },
   });
@@ -3817,7 +3991,12 @@ it.each(directSteeringProfiles.flatMap(profile => (["accepted", "idle"] as const
   const step = new Promise<void>(resolve => { finish = resolve; });
   const prompt: import("../src/host/assistant/opencode-runtime").OpenCodeRuntimeWorker["session"]["prompt"] = async (_blocks, cb) => {
     cb?.onSteerReady?.((id, blocks, admit) => new Promise(resolve => {
-      inbox.push({ id, text: blocks.map(b => b.type === "text" ? b.text : "").join(""), deliver: resolve });
+      // Screen metadata is part of the model input, not text the user typed.
+      const question = blocks.at(-1);
+      expect(question?.type).toBe("text");
+      const context = blocks.slice(0, -1);
+      expect(context).toEqual([{ type: "text", text: expect.stringContaining('"screen":"Project"') }]);
+      inbox.push({ id, text: question?.type === "text" ? question.text : "", deliver: resolve });
       admit?.();
     }));
     ready = true;
@@ -4944,7 +5123,7 @@ it("keeps the live pipeline catalog Create file button through two interview ans
   await answer(questions[0]);
   await screen.findByRole("region", { name: questions[1].prompt });
   click("Attach workflow catalog");
-  await screen.findByText(".goga/workflows/");
+  await screen.findByRole("button", { name: previewBadge(".goga/workflows/") });
   await answer(questions[1]);
   const message = await screen.findByText("Report pipeline draft");
   expect(create).not.toHaveBeenCalled();
@@ -5772,8 +5951,12 @@ it("keeps a Claude file badge as a read-only preview beside the recorded message
   await screen.findByText("Recorded Explain attached excerpt");
   let row = messageRow("Explain attached excerpt");
   fireEvent.click(row.getByRole("button", { name: previewBadge(sentBadgePath) }));
-  expect(within(row.getByRole("region", { name: previewBadge(sentBadgePath) }))
-    .getByText("Original saved file excerpt")).toBeTruthy();
+  const inspector = row.getByRole("region", { name: previewBadge(sentBadgePath) });
+  expect(JSON.parse(inspector.textContent!)).toMatchObject({kind: "file", path: sentBadgePath, capture: "editor-snapshot"});
+  expect(inspector.textContent).not.toContain("Original saved file excerpt");
+  expect(vi.mocked(api.send).mock.calls[0][2].attachments).toContainEqual(expect.objectContaining({
+    title: sentBadgePath, text: "Original saved file excerpt",
+  }));
   expect(screen.queryByRole("button", { name: removeBadge(sentBadgePath) })).toBeNull();
 
   click(t("assistant.close"));
@@ -5824,6 +6007,21 @@ it("keeps unrelated OpenCode badges and draft pinned when sending from a Desktop
   const row = messageRow("Check this exact failure");
   fireEvent.click(row.getByRole("button", { name: previewBadge(t("assistantErrors.detailsBadge")) }));
   expect(row.getByText("Exact failure details")).toBeTruthy();
+});
+
+it.each(["xhigh", "Deep-v2.1"])("shows the server's effort rejection in the Claude chat without treating it as an assistant reply (%s)", async (effort) => {
+  const {store, native, api} = sdkAssistantFixture();
+  vi.mocked(api.listConnections).mockResolvedValue([{id:"first",name:"Custom",agent:"claude",auth:"claude-custom",
+    endpoint:"https://models.example.org/v1",model:"custom-alias",envKeys:[]}]);
+  const handle = scopeKey(owner("B")) + "first";
+  store.set(handle,native({handle,generation:0,messages:[
+    {role:"user",text:"Hi"}, {role:"assistant",text:"",assistantTurnOutcome:{execution:"unconfirmed",history:"notSaved"},
+      nativeIssue:{kind:"unsupported",status:422,rejectedClaudeEffort:effort}},
+  ]}));
+  render(<View />); click("Assistant");
+  const notice = await screen.findByRole("alert");
+  expect(notice.textContent).toContain(t("assistantHost.claudeCustomEffortRejected",{effort,status:422}));
+  expect(notice.textContent?.match(/HTTP 422/g)).toHaveLength(1);
 });
 
 it.each(["qwen", "codex"] as const)("shows model attempts and a connection-specific authorization recovery for %s", async (agent) => {
@@ -5937,25 +6135,43 @@ it.each(["Auto", "Plan"] as const)("transmits SDK %s and keeps reviewed web perm
   await act(async () => reply("Done"));
 });
 
-it("omits the former SDK workspace notice and the Send button description that pointed to it", async () => {
-  sdkAssistantFixture();
-  render(<View />);
-  click("Assistant");
-  await screen.findByRole("button", { name: t("assistant.modeReview") });
-  expect(screen.queryByText(
-    "OpenCode can read eligible saved files in this workspace and share them with the model. Web access and Goga checks can still require approval.",
-  )).toBeNull();
-  expect(screen.getByRole("button", { name: t("assistant.send") }).getAttribute("aria-describedby")).toBeNull();
-});
+const composerConnections: {
+  name: string;
+  agent: AssistantConnection["agent"];
+  auth?: AssistantConnection["auth"];
+  chat: Partial<AssistantChat>;
+}[] = [
+  { name: "Claude Account", agent: "claude", auth: "claude-account", chat: {} },
+  { name: "Claude Custom", agent: "claude", auth: "claude-custom", chat: {} },
+  ...directSteeringProfiles.map(profile => ({
+    ...profile,
+    chat: { backend: "opencode-native-exa" as const, nativeWorkspaceTools: true as const, nativeModes: true as const },
+  })),
+  { name: "OpenCode (workspace only)", agent: "opencode", chat: { backend: "opencode-native-exa", nativeWorkspaceTools: true } },
+  { name: "OpenCode (selected file)", agent: "opencode", chat: { backend: "opencode-native-exa", nativeSelectedFile: true } },
+  { name: "OpenCode (no workspace tools)", agent: "opencode", chat: { backend: "opencode-native-exa" } },
+  { name: "Other adapter", agent: "cursor", chat: {} },
+];
 
-it("renders only the Review label for the Docker-style native route without SDK capabilities", async () => {
-  const { api } = sdkAssistantFixture(false);
+it.each(composerConnections)("shows only controls below the input for $name", async ({name, agent, auth, chat}) => {
+  const { api } = fixture();
+  vi.mocked(api.listConnections).mockResolvedValue([{id: "fixture", name, agent, auth, model: "test", endpoint: "", envKeys: []}]);
+  vi.mocked(api.open).mockResolvedValue({
+    handle: "fixture", generation: 0, messages: [{role: "user", text: "Fixture history loaded"}], ...chat,
+  });
   render(<View />);
   click("Assistant");
-  await screen.findByText("OpenCode · With approval");
-  const notice = screen.getByText(t("assistant.nativeWorkspaceNotice"));
-  expect(screen.getByRole("button", { name: t("assistant.send") }).getAttribute("aria-describedby")).toBe(notice.id);
-  expect(screen.queryByRole("button", { name: /^With approval$/ })).toBeNull();
+  // Wait for the host-selected route, not its connecting state.
+  await screen.findByText("Fixture history loaded");
+  const send = screen.getByRole("button", {name: t("assistant.send")});
+  expect(send.getAttribute("aria-describedby")).toBeNull();
+  const shell = send.closest(".assistant-compose-shell")!;
+  expect(shell.querySelector(".assistant-writing")?.textContent?.trim()).toBe("");
+  const footer = shell.querySelector(".assistant-footer")!.cloneNode(true) as HTMLElement;
+  footer.querySelectorAll("button").forEach(button => button.remove());
+  expect(footer.textContent?.trim()).toBe("");
+  const mode = within(shell as HTMLElement).queryByRole("button", {name: t("assistant.modeReview")});
+  expect(Boolean(mode)).toBe(!chat.backend || !!chat.nativeModes);
   expect(api.send).not.toHaveBeenCalled();
 });
 
@@ -6728,7 +6944,7 @@ it.each([
   click("Diagnose fixture");
   await screen.findByText("Finished examining fixture");
   expect(api.send).toHaveBeenCalledExactlyOnceWith(h, 0, {
-    question: "Investigate the recorded error", intent: "screen.help",
+    question: "Investigate the recorded error", intent: "screen.help", screenContext: {screen: "overview"},
     attachments: [{kind:"screen",title:"Current screen",text:"Project · Topic working copy"}], diagnosticRef: ref,
     locale: "en", ...(expectedMode && {operationMode: expectedMode}), autonomous: true,
   });
@@ -6745,6 +6961,32 @@ it("renders the saved Claude turn failure in its own history row with Tools", as
   expect(alert.textContent).toBe("Local gateway did not send the image.");
   expect(alert.parentElement?.textContent).toMatch(/Tools.*1/);
   expect(screen.getAllByText(alert.textContent!)).toHaveLength(1);
+  expect(api.send).not.toHaveBeenCalled();
+});
+
+it.each([
+  { name: "Claude Account", agent: "claude", auth: "claude-account" },
+  { name: "Claude Custom", agent: "claude", auth: "claude-custom" },
+  ...directSteeringProfiles,
+  { name: "OpenCode", agent: "opencode", endpoint: "" },
+] as const)("keeps a completed and saved $name reply quiet without hiding Tools", async connection => {
+  const claude = connection.agent === "claude";
+  const { api, store } = claude ? liveClaudeFixture(true, connection.auth) : sdkAssistantFixture(true, true);
+  if (!claude) vi.mocked(api.listConnections).mockResolvedValue([
+    { ...connection, id: "first", model: "fixture", envKeys: [] },
+  ]);
+  const handle = scopeKey(owner("B")) + "first";
+  store.set(handle, { handle, generation: 0, messages: [
+    { role: "user", text: "Commit this change" },
+    { role: "assistant", text: "Recorded commit.", assistantTurnOutcome: { execution: "succeeded", history: "saved" },
+      toolActivity: [{ id: 1, name: "bash", state: "completed" }] },
+  ] });
+  render(<View />);
+  click("Assistant");
+  const row = within((await screen.findByText("Recorded commit.")).closest("article")!);
+  expect(row.getByText("Tools · 1")).toBeDefined();
+  expect(row.queryByRole("status")).toBeNull();
+  expect(row.queryByRole("alert")).toBeNull();
   expect(api.send).not.toHaveBeenCalled();
 });
 
@@ -6766,7 +7008,6 @@ describe.each(["claude-account","claude-custom"] as const)("Claude turn outcome 
     expect(api.decide).not.toHaveBeenCalled();
   });
   it.each([
-    ["succeeded","saved","Reply complete · Session saved"],
     ["succeeded","notSaved","Claude Code finished the reply. Desktop could not save the session for continuation."],
     ["unconfirmed","notSaved","Claude Code did not confirm that the turn finished."],
   ] as const)("keeps the command separate from %s/%s", async (execution, history, label) => {
@@ -6799,4 +7040,20 @@ it.each(["claude-account","claude-custom"] as const)("shows an explicit Stop, no
   expect(status.getAttribute("role")).toBe("status");
   expect(within(status.closest("article")!).getByText(/Tools · 1/)).toBeDefined();
   expect(api.send).not.toHaveBeenCalled();
+});
+
+it("shows the safe Codex Custom effort rejection after reopening without duplicating its status", async () => {
+  const {store,native,api} = sdkAssistantFixture();
+  vi.mocked(api.listConnections).mockResolvedValue([{id:"first",name:"Codex Custom",agent:"codex",auth:"codex-custom",
+    endpoint:"https://models.example.org/v1",model:"custom-model",envKeys:[]}]);
+  const handle = scopeKey(owner("B"))+"first";
+  store.set(handle,native({handle,generation:0,messages:[
+    {role:"user",text:"Hi"},{role:"assistant",text:"",assistantTurnOutcome:{execution:"unconfirmed",history:"notSaved"},
+      nativeIssue:{kind:"unsupported",status:422,rejectedCodexEffort:"Deep_2.V-1"}},
+  ]}));
+  render(<View/>); click("Assistant");
+  const notice = await screen.findByRole("alert");
+  expect(notice.textContent).toContain("Deep_2.V-1");
+  expect(notice.textContent).toContain(t("assistantHost.codexCustomEffortRejected",{effort:"Deep_2.V-1",status:422}));
+  expect(notice.textContent?.match(/HTTP 422/g)).toHaveLength(1);
 });

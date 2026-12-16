@@ -9,6 +9,7 @@ export type ClaudeSessionBinding = Readonly<{
   generation: number;
   workspaceIdentity: string | null;
   model: string;
+  claudeEffort?: string;
 }>;
 export type ClaudeSessionAddress = Readonly<{ ownerKey: string; cwd: string }>;
 export type ClaudeSessionCheckpoint = Readonly<{ ownerKey: string; sessionId: string }>;
@@ -73,6 +74,7 @@ export function claudeSessionAddress(privateCwdRoot: string, owner: ClaudeSessio
   const ownerKey = createHash("sha256").update(JSON.stringify([
     "goga-native-claude-session-v1", privateCwdRoot, owner.accountId.toLowerCase(), owner.connectionId,
     owner.conversationId, owner.generation, owner.workspaceIdentity, owner.model,
+    ...(owner.claudeEffort ? [owner.claudeEffort] : []),
   ])).digest("hex");
   const cwd = path.join(privateCwdRoot, ownerKey);
   if (!absolute(cwd)) throw unusable();

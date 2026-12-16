@@ -23,6 +23,28 @@ export interface ProcessPreviewContext extends ProcessWorkspaceRoots {
   searchPath?: string;
 }
 const ENGINE = "2.1.6";
+// Only verified preview-equivalent revisions, tied to a specific bundled engine.
+// See scripts/processes/README.md for the source parity check.
+const compilerEquivalents = [
+  {
+    engine: "2.1.6",
+    version: "2.1.5.dev24",
+    commit: "c2dd9814e91dd25b2e74317448f966a3429fe788",
+  },
+];
+function supportsPreview(version: string | null): boolean {
+  if (version === ENGINE) return true;
+  const match = version?.match(/^([^+]+)\+g([0-9a-f]{9,40})$/);
+  return (
+    !!match &&
+    compilerEquivalents.some(
+      (entry) =>
+        entry.engine === ENGINE &&
+        entry.version === match[1] &&
+        entry.commit.startsWith(match[2]),
+    )
+  );
+}
 function base(
   status: ProcessPreviewResult["status"],
   phase: string,
@@ -264,7 +286,7 @@ export async function runProcessPreview(
   try {
     ctx.signal?.throwIfAborted();
     const version = await processEngineVersion(ctx);
-    if (version !== ENGINE)
+    if (!supportsPreview(version))
       return base(
         "unavailable",
         "runtime",

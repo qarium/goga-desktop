@@ -475,3 +475,22 @@ test("the current installed SDK copy exclusively controls replacement, reinstall
       assert.equal(await readFile(path.join(profile,"user-data.txt"),"utf8"),"existing user data");
     },{...files,"skills/registry.json":modifiedRegistry,"skills/fixture-skill/SKILL.md":modifiedContent});
   },{...files,...bundledSkillFiles}));
+
+test("loads the complete sealed screen and workflow registries, retaining every digest", async () => {
+  const base = new URL("../resources/assistant/skills/",import.meta.url);
+  const registry = await readFile(new URL("registry.json",base),"utf8");
+  const rows: {id:string}[] = JSON.parse(registry).skills;
+  const assets: Record<string,string> = {"skills/registry.json":registry};
+  for(const {id} of rows) assets["skills/"+id+"/SKILL.md"] = await readFile(new URL(id+"/SKILL.md",base),"utf8");
+  const ui = rows.filter(({id}) => id.startsWith("goga-ui-"));
+  assert.equal(ui.filter(({id}) => id !== "goga-ui-project-navigation").length, 30);
+  assert.equal(ui.filter(({id}) => id === "goga-ui-project-navigation").length, 1);
+  await fixture(async f=>{
+    const runtime=await stage(f);
+    try {
+      const lease=await runtime.prepare(new AbortController().signal);
+      try { assert.deepEqual(lease.skills?.map(s=>[s.id,s.sha256]),rows.map(({id})=>[id,sha(assets["skills/"+id+"/SKILL.md"])])); }
+      finally {await lease.close();}
+    } finally {await runtime.close();}
+  },{...files,...assets});
+});

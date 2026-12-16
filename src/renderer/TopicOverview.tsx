@@ -9,6 +9,7 @@ import { TopicDivergence } from "./TopicDivergence";
 import { useEffect, useId, useRef, useState } from "react";
 import type { Project } from "../shared/types";
 import type {
+  ProjectBranches,
   TopicBoardSnapshot,
   TopicDetails,
   TopicTarget,
@@ -96,15 +97,15 @@ function TopicOverviewView({
   const [task, setTask] = useState<TopicDetails | null>(null),
     [taskError, setTaskError] = useState("");
   const [taskLoading, setTaskLoading] = useState(true),
-    [attempt, setAttempt] = useState(0);
+    [attempt, setAttempt] = useState(0),
+    [taskRetry, setTaskRetry] = useState(0);
   const [board, setBoard] = useState<TopicBoardSnapshot | null>(null),
     [boardError, setBoardError] = useState("");
   const [displayBoard, setDisplayBoard] = useState<TopicBoardSnapshot | null>(
     null,
   );
   const [displayError, setDisplayError] = useState("");
-  const [destination, setDestination] = useState("");
-  const [localBranches, setLocalBranches] = useState<string[]>([]);
+  const [selectedDestination, setDestination] = useState("");
   const publication = useRepositoryActionController();
   const publicationScope = {
     projectId: project.id,
@@ -113,12 +114,15 @@ function TopicOverviewView({
   const publicationBusy = publication.busy.has(
     repositoryActionKey(publicationScope),
   );
-  const [branches, setBranches] = useState<string[] | null>(null),
-    [branchesLoading, setBranchesLoading] = useState(false),
-    [branchesError, setBranchesError] = useState("");
-  const branchesFlight = useRef<Promise<void> | null>(null);
+  const [branchesOpened, setBranchesOpened] = useState(false),
+    [branchRetry, setBranchRetry] = useState(0);
+  const [branchResult, setBranchResult] = useState<{
+    request: typeof read;
+    data?: ProjectBranches;
+    error?: string;
+  }>();
   const [boardLoading, setBoardLoading] = useState(false),
-    [base, setBase] = useState("");
+    [selectedBase, setBase] = useState("");
   const [deleting, setDeleting] = useState(false),
     [preparing, setPreparing] = useState(false),
     [actionError, setActionError] = useState("");
@@ -147,6 +151,7 @@ function TopicOverviewView({
     setAttempt((n) => n + 1);
     setBoard(null);
     setDisplayBoard(null);
+    setBranchesOpened(false);
     onChanged();
   };
   const operation = useTopicOperation(key, changed);
@@ -187,7 +192,7 @@ function TopicOverviewView({
     return () => {
       alive = false;
     };
-  }, [read, key, attempt, ownershipError, waitingOwner]);
+  }, [read, key, attempt, taskRetry, ownershipError, waitingOwner]);
   async function loadBoard(force = false, showPlacementFailure = true) {
     if (!force && board) return board;
     if (boardFlight.current) return boardFlight.current;
@@ -214,31 +219,6 @@ function TopicOverviewView({
     if (tab === "placements" && !ownershipError && !waitingOwner && !board)
       void loadBoard().catch(() => {});
   }, [tab, ownershipError, waitingOwner, attempt]);
-  async function loadBranches() {
-    if (branches || branchesFlight.current) return;
-    setBranchesLoading(true);
-    setBranchesError("");
-    // Update captures its base from the original repository, not the clone's
-    // stale local/remote branch inventory. This read is display-only.
-    const flight = read("readProjectBranches", project.id)
-      .then((value) => {
-        if (value.projectId !== project.id)
-          throw Error(tr("topics.theBranchListBelongsToAnotherProject"));
-        if (mounted.current) {
-          setBranches(value.branches);
-          setLocalBranches(value.localBranches);
-        }
-      })
-      .catch((e) => {
-        if (mounted.current) setBranchesError(topicError(e));
-      })
-      .finally(() => {
-        branchesFlight.current = null;
-        if (mounted.current) setBranchesLoading(false);
-      });
-    branchesFlight.current = flight;
-    await flight;
-  }
   const unavailable =
     ownershipError ||
     (waitingOwner
@@ -246,6 +226,44 @@ function TopicOverviewView({
       : target.remote
         ? tr("topics.switchToTheRemoteTopicBeforeEditingIt")
         : "");
+  // Both pickers use the same inexpensive inventory from the original
+  // project. The full board and its mutation proof stay demand-only.
+  const canReadBranches = !unavailable;
+  const readBranches = useReadScope(
+    JSON.stringify([key, canReadBranches, attempt, branchRetry]),
+  );
+  useEffect(() => {
+    if (!canReadBranches) return;
+    let live = true;
+    readBranches("readProjectBranches", project.id)
+      .then((data) => {
+        if (!live) return;
+        if (data.projectId !== project.id)
+          throw Error(tr("topics.theBranchListBelongsToAnotherProject"));
+        setBranchResult({ request: readBranches, data });
+      })
+      .catch((e) => {
+        if (live)
+          setBranchResult({ request: readBranches, error: topicError(e) });
+      });
+    return () => {
+      live = false;
+    };
+  }, [readBranches, project.id, canReadBranches]);
+  const inventory =
+    branchResult?.request === readBranches ? branchResult : undefined;
+  const branches = inventory?.data?.branches ?? [];
+  const localBranches = inventory?.data?.localBranches ?? [];
+  const base = branches.includes(selectedBase) ? selectedBase : "";
+  const destination = localBranches.includes(selectedDestination)
+    ? selectedDestination
+    : "";
+  const branchesLoading = branchesOpened && canReadBranches && !inventory;
+  const branchesError = branchesOpened && inventory?.error;
+  function openBranches() {
+    setBranchesOpened(true);
+    if (inventory?.error) setBranchRetry((n) => n + 1);
+  }
   const displayRow = (value: TopicBoardSnapshot | null) =>
     value?.projectId === project.id && value.year === year
       ? [...value.entries, ...value.remoteEntries].find(
@@ -405,9 +423,7 @@ function TopicOverviewView({
           role="tabpanel"
           aria-labelledby={`${id}-${tab}`}
         >
-          {operation.plan ? (
-            <TopicConfirmation operation={operation} />
-          ) : tab === "task" ? (
+          <div hidden={tab !== "task" || !!operation.plan}>
             <LoadingBoundary
               pending={taskLoading || waitingOwner}
               label={tr("topics.loadingTask")}
@@ -415,7 +431,7 @@ function TopicOverviewView({
               failureSource={!ownershipError ? { owner: scope, diagnosticOperation: "topic.overview.task",
                 action: tr("topics.loadingTask") } : undefined}
               onRetry={() => {
-                setAttempt((n) => n + 1);
+                setTaskRetry((n) => n + 1);
                 if (ownershipError) onChanged();
               }}
             >
@@ -425,6 +441,9 @@ function TopicOverviewView({
                 <p className="topic-empty">{tr("topics.noTaskSpecified")}</p>
               )}
             </LoadingBoundary>
+          </div>
+          {operation.plan ? (
+            <TopicConfirmation operation={operation} />
           ) : tab === "placements" ? (
             <LoadingBoundary
               pending={boardLoading}
@@ -481,6 +500,7 @@ function TopicOverviewView({
                   year={year}
                   entry={target.topic}
                   target={target}
+                  preloadTree={!waitingOwner && !ownershipError}
                   active={
                     tab === "artifacts" &&
                     !operation.plan &&
@@ -516,13 +536,13 @@ function TopicOverviewView({
                 searchLabel={tr("topics.findSourceBranchForUpdate")}
                 searchPlaceholder={tr("topics.branchName")}
                 listLabel={tr("topics.branchesForUpdate")}
-                entries={(branches ?? []).filter(
+                entries={branches.filter(
                   (branch) => branch !== target.branch,
                 )}
                 value={base}
                 disabled={busy || !!unavailable}
                 loading={branchesLoading}
-                onOpen={() => void loadBranches()}
+                onOpen={openBranches}
                 onChange={setBase}
               />
               <button
@@ -547,7 +567,7 @@ function TopicOverviewView({
                 value={destination}
                 disabled={busy || !!unavailable || !!operation.plan}
                 loading={branchesLoading}
-                onOpen={() => void loadBranches()}
+                onOpen={openBranches}
                 onChange={setDestination}
               />
               <button

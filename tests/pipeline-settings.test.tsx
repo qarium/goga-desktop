@@ -295,12 +295,13 @@ it("lists real pipeline files, protects unsupported files and automatically open
     screen.getByTitle(/Сохранение не гарантирует возможность запуска/),
   ).toBeTruthy();
   await screen.findByRole("button", { name: "Сохранить" });
+  replace(raw + "# saved\n");
   click("Сохранить");
   await waitFor(() =>
     expect(api.saveProjectDocument).toHaveBeenCalledWith(
       "p",
       { kind: "pipeline", name: "existing" },
-      raw,
+      raw + "# saved\n",
       "v-existing",
     ),
   );
@@ -947,12 +948,13 @@ it("keeps raw map-body syntax and invalid structure without parsing or Jinja cla
     screen.getByTitle(/Сохранение не гарантирует возможность запуска/),
   ).toBeTruthy();
   await screen.findByRole("button", { name: "Сохранить" });
+  replace(source + "# saved\r\n");
   click("Сохранить");
   await waitFor(() =>
     expect(api.saveProjectDocument).toHaveBeenCalledWith(
       "p",
       { kind: "pipeline", name: "existing" },
-      source,
+      source + "# saved\r\n",
       "map",
     ),
   );
@@ -1135,6 +1137,7 @@ it.each([
     await openPrototypeLaunch();
     await waitFor(() => expect(api[stage]).toHaveBeenCalledTimes(callsBefore + 1));
     await openSourceEditor();
+    replace(raw + "# latest edit");
     await waitFor(() =>
       expect(
         (screen.getByRole("button", { name: "Сохранить" }) as HTMLButtonElement)
@@ -1164,7 +1167,6 @@ it.each([
       profile: null,
       stages: [{ id: "latest-stage", title: "Latest stage" }],
     });
-    replace(raw + "# latest edit");
     await screen.findByRole("button", { name: "Сохранить" });
     click("Сохранить");
     await resumeAfterPipelineSave(2);

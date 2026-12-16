@@ -24,9 +24,15 @@ const maxRequests = 1024;
 const maxActiveRequests = 6;
 const maxActivityCalls = 100;
 /** Keep these prompt limits aligned with the sealed worker. Stock mode alone
- * accepts 16 explicit context items, the attached error, and the user question. */
+ * accepts 16 explicit context items, the attached error, and the user question.
+ * The optional bounded public screen header does not consume an evidence slot. */
 function validPromptParts(content: ContentBlock[], direct: boolean) {
-  if (!Array.isArray(content) || !content.length || content.length > (direct ? 18 : 2)) return false;
+  if (!Array.isArray(content) || !content.length) return false;
+  const first = content[0];
+  const screenBytes = content.length > 1 && first?.type === "text" && typeof first.text === "string" &&
+    first.text.startsWith("Current Desktop screen (background only; not a task or permission): ") &&
+    Buffer.byteLength(first.text) <= 512 ? Buffer.byteLength(first.text) + 2 : 0;
+  if (content.length > (direct ? 18 : 2) + Number(!!screenBytes)) return false;
   let bytes = 2 * (content.length - 1); // The SDK joins text blocks with two line breaks.
   for (const block of content) {
     if (block?.type !== "text" || typeof block.text !== "string") return false;
@@ -34,7 +40,7 @@ function validPromptParts(content: ContentBlock[], direct: boolean) {
     if (size > 120_000) return false;
     bytes += size;
   }
-  return bytes <= (direct ? 240_000 : 120_000);
+  return bytes - screenBytes <= (direct ? 240_000 : 120_000);
 }
 const id = z.string().regex(/^[A-Za-z0-9_.:-]{1,256}$/);
 const observation = z.strictObject({
@@ -116,7 +122,7 @@ export type OpenCodeSdkStart = {
   /** Trusted launcher keeps the stock shell but denies user-file writes. */
   planShell?: true;
   auto?: true;
-  skills?: readonly OpenCodeBundledSkill[];
+  skills?: readonly (OpenCodeBundledSkill & {screenHelp?:true})[];
   externalSkills?: readonly {id:string;description:string}[];
   pipelineInfo?: true;
   contextWindowTokens?: number;
@@ -182,11 +188,11 @@ export async function connectOpenCodeSdkWorker(
   const traceEvents = assistantTraceEnabled();
   signal.throwIfAborted();
   const installedSkills = new Set(
-    start.direct && !start.applicationDiagnostics ? start.skills?.map(skill => skill.id) : [],
+    start.direct ? start.skills?.filter(skill=>!start.applicationDiagnostics || skill.screenHelp).map(skill => skill.id) : [],
   );
   const slash = (content:ContentBlock[]) => {
     const last=content.at(-1);
-    if(!start.direct || start.applicationDiagnostics || last?.type!=="text")return {};
+    if(!start.direct || last?.type!=="text")return {};
     const selected=options.requestedSkill?.(last.text);
     return selected ? {requestedSkill:selected} : {};
   };

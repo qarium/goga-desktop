@@ -22,6 +22,30 @@ export const ASSISTANT_CODEX_REASONING_EFFORTS = [
 ] as const;
 export type AssistantCodexReasoningEffort =
   (typeof ASSISTANT_CODEX_REASONING_EFFORTS)[number];
+export const isAssistantCodexReasoningEffort = (value:unknown): value is AssistantCodexReasoningEffort =>
+  ASSISTANT_CODEX_REASONING_EFFORTS.some(level => level === value);
+export const ASSISTANT_CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type AssistantClaudeEffort = (typeof ASSISTANT_CLAUDE_EFFORTS)[number];
+export const isAssistantClaudeEffort = (value: unknown): value is AssistantClaudeEffort =>
+  ASSISTANT_CLAUDE_EFFORTS.some(level => level === value);
+/** A case-sensitive Custom server token, never a CLI argument or a local effort enum. */
+export const isCustomReasoningEffortValue = (value: unknown): value is string =>
+  typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value);
+export const isClaudeCustomEffortValue = isCustomReasoningEffortValue;
+export interface AssistantClaudeCustomEffortQuery {
+  endpoint: string;
+  model: string;
+  claudeCustomAuth?: "bearer";
+  connectionId?: string;
+  /** Omit to reuse the same saved endpoint's credential, null for unauthenticated. */
+  apiKey?: string | null;
+}
+export type AssistantClaudeCustomEffortCapabilities =
+  | {status: "not-reported"}
+  | {status: "failed"; reason: "http"; httpStatus: number}
+  | {status: "failed"; reason: "server-error"; providerCode?: number}
+  | {status: "failed"; reason: "timeout" | "network" | "invalid-response" | "too-large" | "invalid-request" | "unavailable" | "busy" | "cancelled"}
+  | {status: "known"; levels: readonly AssistantClaudeEffort[]};
 export type AssistantConnectionAuth = "chatgpt" | "codex-custom" | "claude-custom" | "claude-account";
 export const LEGACY_CLAUDE_ACCOUNT_ID = "00000000-0000-4000-8000-000000000001";
 export type AssistantSkillExclusions = Record<string, false | string[]>;
@@ -37,7 +61,10 @@ export interface AssistantConnection {
   claudeCustomAuth?: "bearer";
   claudeNativeAccountId?: string;
   chatGPTAccountId?: string;
-  reasoningEffort?: AssistantCodexReasoningEffort;
+  /** ChatGPT uses its model catalog; Codex Custom may use a case-sensitive server token. */
+  reasoningEffort?: string;
+  /** Omitted: native Claude Code default. Account uses its catalog; Custom accepts a validated server token. */
+  claudeEffort?: string;
   lifetime?: "session";
   chatGPTLinked?: boolean;
   id: string;
@@ -57,7 +84,10 @@ export interface AssistantConnectionInput {
   claudeCustomAuth?: "bearer";
   claudeNativeAccountId?: string;
   chatGPTAccountId?: string;
-  reasoningEffort?: AssistantCodexReasoningEffort;
+  /** ChatGPT uses its model catalog; Codex Custom may use a case-sensitive server token. */
+  reasoningEffort?: string;
+  /** Omitted: native Claude Code default. Account uses its catalog; Custom accepts a validated server token. */
+  claudeEffort?: string;
   lifetime?: "session";
   id?: string;
   name: string;
@@ -124,6 +154,8 @@ export type AssistantNativeContextItem = AssistantNativeSource
   | AssistantTerminalOutput
   | AssistantGitContextItem;
 export interface AssistantPrompt {
+  /** Passive navigation at submission; never a file or a tool permission. */
+  screenContext?: import("./assistant-screen").AssistantScreenContext;
   draftRef?: AssistantDraftRef;
   nativeSource?: AssistantNativeSource;
   nativeContext?: readonly AssistantNativeContextItem[];
@@ -216,6 +248,10 @@ export type OpenCodeExecutionOutcome = AssistantExecutionOutcome;
 export type OpenCodeOutcome = AssistantTurnOutcome;
 export const NATIVE_CONTINUATION_STAGES = ["settle", "capture", "store"] as const;
 export interface NativeAssistantIssue {
+  /** Present only for an upstream rejection of this explicit custom-model choice. */
+  rejectedClaudeEffort?: string;
+  /** Only a confirmed Responses API rejection of the configured Custom value. */
+  rejectedCodexEffort?: string;
   /** Last observed continuation step, independent of the model's HTTP status. */
   continuationStage?: (typeof NATIVE_CONTINUATION_STAGES)[number];
   kind: (typeof NATIVE_ASSISTANT_ISSUE_KINDS)[number];
@@ -269,6 +305,8 @@ export interface AssistantTurnProgress {
   tools: AssistantToolActivity[];
 }
 export interface AssistantFollowUp {
+  /** Captured at submission. Older rows may not have screen metadata. */
+  screenContext?: AssistantPrompt["screenContext"];
   id: string;
   text: string;
   /** Absent after confirmed delivery. None of these states permits a replay. */
@@ -279,6 +317,8 @@ export interface AssistantFollowUp {
 export type ClaudeTurnFailureReason = "localImage" | "accountAuth" | "endpointAuth" | "noAnswer"
   | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" | "runtimeClosed" | "runtimeLimit" | "runtimeStream";
 export interface AssistantMessage {
+  /** Captured at submission. Older rows may not have screen metadata. */
+  screenContext?: AssistantPrompt["screenContext"];
   /** Sanitized host observation about this failed native turn, not a retry grant. */
   claudeFailure?: ClaudeTurnFailureReason;
   /** User inputs actually accepted during this user row's native turn. Not replay instructions. */
@@ -427,7 +467,11 @@ export type ClaudeNativeAccountStatus = {
 export type AssistantClaudeNativeAccount = ClaudeNativeAccountStatus & {
   id: string;
 };
-export type AssistantClaudeNativeModel = { id: string; name: string };
+export type AssistantClaudeNativeModel = {
+  id: string; name: string;
+  /** Absent: unprobed or unverifiable. Empty: explicitly unsupported. */
+  efforts?: readonly AssistantClaudeEffort[];
+};
 export function isClaudeNativeModelId(value: unknown): value is string {
   return typeof value === "string" && value !== "default" && value.length <= 128 &&
     /^[\w][\w.:/-]*(?:\[1m\])?$/.test(value);
@@ -454,7 +498,8 @@ export interface AssistantAPI {
   cancelPrivateClaudeInstall?(): Promise<void>;
   claudeNativeAccountStatus?(): Promise<ClaudeNativeAccountStatus>;
   listClaudeNativeAccounts?(): Promise<AssistantClaudeNativeAccount[]>;
-  listClaudeNativeModels?(accountId: string): Promise<AssistantClaudeNativeModel[]>;
+  getClaudeCustomEffortCapabilities?(input: AssistantClaudeCustomEffortQuery): Promise<AssistantClaudeCustomEffortCapabilities>;
+  listClaudeNativeModels?(accountId: string, model?: string): Promise<AssistantClaudeNativeModel[]>;
   signInClaudeNativeAccount?(request?: ClaudeNativeSignInRequest): Promise<ClaudeNativeAccountStatus>;
   cancelClaudeNativeAccountSignIn?(accountId?: string): Promise<ClaudeNativeAccountStatus>;
   signOutClaudeNativeAccount?(accountId?: string): Promise<ClaudeNativeAccountStatus>;
@@ -547,6 +592,23 @@ export interface AssistantAPI {
 /** Claude local/API/custom differ in model transport, not in the scope's harness. */
 export const usesClaudeEndpoint = (row: { agent:string; auth?:string } | undefined) =>
   row?.agent === "claude" && (row.auth === undefined || row.auth === "claude-custom");
+
+/** Mirrors the authoritative saved account identity, never connection name or model. */
+export function isSavedLinkedChatGPTAccount(row: AssistantConnection | undefined) {
+  return row?.agent === "codex" && row.auth === "chatgpt" &&
+    row.chatGPTLinked === true && row.lifetime === undefined &&
+    typeof row.chatGPTAccountId === "string" && !!row.chatGPTAccountId;
+}
+
+/** ACP can carry the route alongside an explicit source on a real Claude or saved Codex Account chat. */
+export function usesLegacyScreenContext(row: AssistantConnection | undefined) {
+  return row?.agent === "claude" || isSavedLinkedChatGPTAccount(row);
+}
+
+/** Native routes that accept a passive public screen locator on an actual turn. */
+export function usesNativeScreenContext(row: Pick<AssistantConnection, "agent"> | undefined) {
+  return row?.agent === "codex" || row?.agent === "qwen";
+}
 
 export function usesOpenCodeEndpoint(row: Pick<AssistantConnection,"agent"|"auth"> | undefined) {
   return row !== undefined && (

@@ -1,6 +1,7 @@
 import { t as tr } from "../shared/i18n";
 import { useLocale } from "./useLocale";
-import { useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, useId, useImperativeHandle, useState, type CSSProperties, type ReactNode, type Ref } from "react";
+import { ActionReason } from "./ActionReason";
 import { DragDropProvider, useDraggable, useDroppable } from "@dnd-kit/react";
 import { isSortable, useSortable } from "@dnd-kit/react/sortable";
 import {
@@ -28,7 +29,63 @@ import {
   type TopicsBoardPreferences,
 } from "./topics-board-model";
 import "./TopicsBoard.css";
+type TopicCreation = {
+  pending: boolean;
+  reasons: string[];
+  onCreate: () => void;
+};
+
+export function TopicListToolbar({ creation, addColumn }: {
+  creation?: TopicCreation;
+  addColumn?: { count: number; onClick: () => void };
+}) {
+  const reasonId = useId();
+  const reasons = creation?.reasons ?? [];
+  return (
+    <div className="topic-list-toolbar">
+      {addColumn && <span className="topic-board-help">{tr("topics.dragStatusesBetweenColumnsDragAColumnBy")}</span>}
+      <div className="topic-list-actions">
+        {addColumn && (
+          <button
+            type="button"
+            className="topic-add-column"
+            disabled={addColumn.count >= 50}
+            onClick={addColumn.onClick}
+          >
+            <Plus size={15} aria-hidden="true" />{tr("topics.addColumn")}
+          </button>
+        )}
+        {creation && (
+          <button
+            type="button"
+            className="primary topic-create-action"
+            disabled={creation.pending || reasons.length > 0}
+            aria-describedby={reasons.length ? reasonId : undefined}
+            onClick={creation.onCreate}
+          >
+            <Plus size={15} aria-hidden="true" />{tr("topics.createTopic")}
+          </button>
+        )}
+      </div>
+      {reasons.length > 0 && (
+        <div className="topic-create-feedback">
+          <ActionReason id={reasonId} className="topic-create-reason">
+            {reasons.map((text, i) => (
+              <Fragment key={text}>
+                {i > 0 && "; "}
+                <span>{text}</span>
+              </Fragment>
+            ))}
+          </ActionReason>
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface Props {
+  /** When supplied, the catalog hosts the column action beside its own Create button. */
+  addColumnRef?: Ref<() => void>;
   projectId: string;
   year: string;
   rows: TopicBoardRecord[];
@@ -52,6 +109,12 @@ export function TopicsBoard(props: Props) {
     [message, setMessage] = useState("");
   const [undo, setUndo] = useState<TopicsBoardPreferences | null>(null),
     [dragEpoch, setDragEpoch] = useState(0);
+  function startColumn() {
+    setEditing("new");
+    setName("");
+    setError("");
+  }
+  useImperativeHandle(props.addColumnRef, () => startColumn);
   function apply(next: () => TopicsBoardPreferences, text: string) {
     try {
       const value = next();
@@ -220,19 +283,9 @@ export function TopicsBoard(props: Props) {
   };
   return (
     <div className="topics-board-workspace">
-      <div className="topic-board-help">
-        <span>{tr("topics.dragStatusesBetweenColumnsDragAColumnBy")}</span>
-        <button
-          type="button"
-          onClick={() => {
-            setEditing("new");
-            setName("");
-            setError("");
-          }}
-          disabled={prefs.columns.length >= 50}
-        >
-          <Plus />{tr("topics.addColumn")}</button>
-      </div>
+      {!props.addColumnRef && (
+        <TopicListToolbar addColumn={{ count: prefs.columns.length, onClick: startColumn }} />
+      )}
       {message && (
         <div className="topic-board-message">
           <span>{message}</span>

@@ -7,6 +7,8 @@ import type { AssistantWorkingDirectory } from "./domain";
 import type { ClaudeNativeAccountContext } from "./claude-native-account";
 import { assistantDemoEnvironment, type AssistantDemoAccess, type AssistantDemoUnavailable } from "./demo-access";
 import { isAssistantEnvironmentName } from "../../shared/assistant-environment";
+import { isAssistantScreenSkillId } from "../../shared/assistant-screen-skill-ids";
+import { readBundledSkill } from "./bundled-skill-reader";
 import installedSkills from "../../../resources/assistant/bundled-skills.generated.json";
 import { compileClaudeNativeOutputMask } from "./claude-native-output";
 import { claudeStockShellEnvironment, type ClaudeStockShellConfiguration } from "./claude-native-stock-shell";
@@ -129,11 +131,19 @@ async function stageClaudeSkills(root:string) {
   await mkdir(plugin,{mode:0o700});
   await Promise.all([mkdir(metadata,{mode:0o700}),mkdir(skills,{mode:0o700})]);
   await writePrivate(path.join(metadata,"plugin.json"),JSON.stringify({name,version:"1.0.0"}));
-  await Promise.all(installedSkills.map(async ({id,content}) => {
+  await Promise.all(installedSkills.map(async ({id}) => {
     if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) throw unavailable();
     const folder = path.join(skills,id);
     await mkdir(folder,{mode:0o700});
-    await writePrivate(path.join(folder,"SKILL.md"),content);
+    const {content} = readBundledSkill({id});
+    // Claude advertises plugin descriptions before ANY Skill invocation.
+    // Keep the verified article body byte-for-byte, but do not advertise
+    // thirty annotations in every unrelated turn. Only this disposable
+    // native plugin has a terse discovery header; the source is never edited.
+    const nativeContent = isAssistantScreenSkillId(id)
+      ? content.replace(/^(---\r?\nname: [a-z0-9-]+\r?\ndescription: )[^\r\n]+(?=\r?\n---\r?\n)/u,"$1UI")
+      : content;
+    await writePrivate(path.join(folder,"SKILL.md"),nativeContent);
   }));
   return {
     plugin,
@@ -185,7 +195,7 @@ export async function prepareClaudeNativeWorkspace(
     // It does not silently expose account files, the model relay or Keychain
     // by removing the SDK sandbox for a command authorized by the current mode.
     const bundle = host.executable.match(/^(.+?\.app)\/Contents\/MacOS\/[^/]+$/u)?.[1];
-    const immutable = [...(skillReadDirectory?[skillReadDirectory]:[]),...(taskOutputs?[taskOutputs]:[]),guard, prefix, host.runner, host.executable,
+    const immutable = [...(skillReadDirectory?[skillReadDirectory]:[]),...(taskOutputs?[taskOutputs]:[]),guard, prefix, path.join(root,"goga-desktop-skills"), host.runner, host.executable,
       ...(bundle ? [bundle] : [])];
     const policy = [
       "(version 1)", "(allow default)",

@@ -799,7 +799,36 @@ async function fixture() {
         }
         if (label.startsWith("topic-create-")) {
           const measured = await ev(
-            `(()=>{const root=[...document.querySelectorAll('.topics-workspace')].find(e=>e.getClientRects().length),button=[...root.querySelectorAll('button')].find(e=>e.textContent.trim()==='Создать топик'),reason=root.querySelector('.topic-create-reason'),heading=root.querySelector('.topics-heading'),table=root.querySelector('.topic-table-wrap'),rect=e=>{const r=e.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height}};return {reason:reason?.textContent.trim()??null,disabled:button.disabled,describedBy:button.getAttribute('aria-describedby'),reasonId:reason?.id??null,lock:!!reason?.querySelector('svg[aria-hidden="true"][focusable="false"]'),alert:reason?.getAttribute('role')==='alert',button:rect(button),warning:reason?rect(reason):null,heading:rect(heading),table:table?.getClientRects().length?rect(table):null,firstRowBottom:table?.getClientRects().length?table.querySelector('tbody tr')?.getBoundingClientRect().bottom??table.querySelector('thead').getBoundingClientRect().bottom:null,firstRowContentBottom:table?.getClientRects().length?Math.max(...[...table.querySelectorAll('tbody tr:first-child button,tbody tr:first-child p,tbody tr:first-child small,tbody tr:first-child span,tbody tr:first-child input,tbody tr:first-child summary')].filter(e=>e.getClientRects().length&&(!e.closest('details:not([open])')||e.tagName==='SUMMARY')).map(e=>e.getBoundingClientRect().bottom)):null,dialogOpen:!!document.querySelector('dialog[open]'),overflow:root.scrollWidth>root.clientWidth+1,boardLoading:root.getAttribute('aria-busy')==='true'}})()`,
+            `(() => {
+              const root = [...document.querySelectorAll('.topics-workspace')].find(e => e.getClientRects().length);
+              const toolbar = root.querySelector('.topic-list-toolbar');
+              const actions = toolbar.querySelector('.topic-list-actions');
+              const button = actions.querySelector('button.topic-create-action.primary');
+              const reason = toolbar.querySelector('.topic-create-feedback > .topic-create-reason');
+              const table = root.querySelector('.topic-table-wrap');
+              const visibleTable = !!table?.getClientRects().length;
+              const rect = e => {
+                const { left, right, top, bottom, width, height } = e.getBoundingClientRect();
+                return { left, right, top, bottom, width, height };
+              };
+              return {
+                reason: reason?.textContent.trim() ?? null, disabled: button.disabled,
+                actions: rect(actions), toolbar: rect(toolbar), button: rect(button),
+                plus: !!button.querySelector('svg.lucide-plus'), label: button.textContent.trim(),
+                filters: rect(root.querySelector('.topic-filter-row')), right: rect(root).right,
+                contentTop: rect(root.querySelector('.loading-boundary')).top,
+                rowGap: parseFloat(getComputedStyle(toolbar).rowGap),
+                describedBy: button.getAttribute('aria-describedby'), reasonId: reason?.id ?? null,
+                lock: !!reason?.querySelector('svg[aria-hidden="true"][focusable="false"]'),
+                alert: reason?.getAttribute('role') === 'alert', warning: reason ? rect(reason) : null,
+                table: visibleTable ? rect(table) : null,
+                firstRowBottom: visibleTable ? table.querySelector('tbody tr')?.getBoundingClientRect().bottom ?? table.querySelector('thead').getBoundingClientRect().bottom : null,
+                firstRowContentBottom: visibleTable ? Math.max(...[...table.querySelectorAll('tbody tr:first-child button,tbody tr:first-child p,tbody tr:first-child small,tbody tr:first-child span,tbody tr:first-child input,tbody tr:first-child summary')].filter(e => e.getClientRects().length && (!e.closest('details:not([open])') || e.tagName === 'SUMMARY')).map(e => e.getBoundingClientRect().bottom)) : null,
+                dialogOpen: !!document.querySelector('dialog[open]'),
+                overflow: root.scrollWidth > root.clientWidth + 1 || toolbar.scrollWidth > toolbar.clientWidth + 1,
+                boardLoading: root.getAttribute('aria-busy') === 'true',
+              };
+            })()`,
           );
           const expected = topicExpectations.get(label);
           assert(expected, "Unknown topic create expectation " + label);
@@ -813,19 +842,26 @@ async function fixture() {
               measured.button.top >= 0 &&
               measured.button.bottom <= height,
           );
+          assert.equal(measured.label, "Создать топик");
+          assert.equal(measured.plus, true);
+          assert(
+            measured.button.width > 0 && measured.button.height > 0 &&
+              measured.button.top >= measured.filters.bottom &&
+              measured.button.bottom <= measured.contentTop &&
+              Math.abs(measured.right - measured.button.right - 16) <= 1,
+            JSON.stringify(measured),
+          );
           if (expected.reason) {
             assert.equal(measured.describedBy, measured.reasonId);
             assert.equal(measured.lock, true);
             assert.equal(measured.alert, false);
             assert(
-              measured.warning.right <= measured.button.left - 8,
+              Math.abs(measured.warning.top - measured.actions.bottom - measured.rowGap) <= 1 &&
+                measured.warning.top >= measured.button.bottom &&
+                measured.warning.bottom <= measured.toolbar.bottom &&
+                measured.warning.left >= measured.toolbar.left &&
+                measured.warning.right <= measured.toolbar.right,
               JSON.stringify(measured),
-            );
-            assert(
-              Math.abs(
-                (measured.warning.top + measured.warning.bottom) / 2 -
-                  (measured.button.top + measured.button.bottom) / 2,
-              ) < 2,
             );
           } else assert.equal(measured.describedBy, null);
           if (measured.table) {
@@ -1446,7 +1482,7 @@ async function fixture() {
     board.dirty = false;
     board.active = false;
     report.checks.push(
-      "Create reason matches unchanged guard; all reasons combined; no stale reason while board loads; active/dirty/operation/missing board/invalid year and removal; same-row warning/button and table width in both sizes",
+      "Create reason matches unchanged guard; all reasons combined; no stale reason while board loads; active/dirty/operation/missing board/invalid year and removal; warning below list actions and table width in both sizes",
     );
     // Context UI only: deterministic IPC records; no Git worktree is created here.
     contextMode = true;

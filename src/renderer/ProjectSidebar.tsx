@@ -236,15 +236,6 @@ export function ProjectSidebar({
         owner?.projectIds ?? org.ungroupedProjectIds,
         "project",
       ),
-      ...org.groups
-        .filter((g) => g !== owner)
-        .map((g) => ({
-          key: "to:" + g.id,
-          label: msg("shell.moveIntoGroup", {group: g.name}),
-          disabled: reorderBlocked,
-          icon: <Folder size={16} />,
-          run: menuCommand({ type: "moveProject", id, groupId: g.id }),
-        })),
       ...(owner
         ? [
             {

@@ -6,7 +6,7 @@ import { lstat, open, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 
 export const openCodeSkillRegistryAsset = "skills/registry.json";
-export const openCodeSkillLimits = Object.freeze({ count:16, assetBytes:64 * 1024, bodyBytes:128 * 1024 });
+export const openCodeSkillLimits = Object.freeze({ count:16, screenCount:32, screenBodyBytes:1024 * 1024, assetBytes:64 * 1024, bodyBytes:128 * 1024 });
 const skillId = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 const skillFile = id => `skills/${id}/SKILL.md`;
 const invalid = reason => Error("Invalid bundled OpenCode skills: " + reason);
@@ -39,9 +39,10 @@ function parseRegistry(bytes) {
   try { registry = JSON.parse(decode(bytes)); }
   catch { throw invalid("expected a versioned registry"); }
   if (!exact(registry,["version","skills"]) || registry.version !== 1 ||
-      !Array.isArray(registry.skills) || registry.skills.length > openCodeSkillLimits.count)
+      !Array.isArray(registry.skills) || registry.skills.length > openCodeSkillLimits.count + openCodeSkillLimits.screenCount)
     throw invalid("unsupported registry shape");
   const ids = new Set();
+  let screens = 0;
   for (const skill of registry.skills) {
     if ((!exact(skill,entryFields) && !exact(skill,relatedEntryFields)) ||
         !isId(skill.id) || ids.has(skill.id) ||
@@ -54,7 +55,10 @@ function parseRegistry(bytes) {
         throw invalid("invalid related screen sources");
     }
     ids.add(skill.id);
+    if (skill.id.startsWith("goga-ui-")) screens++;
   }
+  if (screens > openCodeSkillLimits.screenCount || ids.size - screens > openCodeSkillLimits.count)
+    throw invalid("catalogue count exceeded");
   for (const skill of registry.skills) {
     const seen = new Set();
     for (const dependency of skill.dependencies) {
@@ -68,11 +72,12 @@ function parseRegistry(bytes) {
 
 function bindSkills(assets, registry) {
   if (assets.size !== registry.length + 1) throw invalid("registered asset set differs");
-  let total = 0;
+  let domainBytes = 0, screenBytes = 0;
   return Object.freeze(registry.map(({id,when,dependencies,relatedSources}) => {
     const bytes = assets.get(skillFile(id));
     const content = decode(bytes);
-    if ((total += bytes.length) > openCodeSkillLimits.bodyBytes) throw invalid("asset set too large");
+    if (id.startsWith("goga-ui-") ? (screenBytes += bytes.length) > openCodeSkillLimits.screenBodyBytes :
+        (domainBytes += bytes.length) > openCodeSkillLimits.bodyBytes) throw invalid("asset set too large");
     const header = /^---\r?\nname: ([a-z0-9-]+)\r?\ndescription: ([^\r\n]+)\r?\n---\r?\n/.exec(content);
     if (!header || header[1] !== id || !oneLine(header[2]) ||
         !content.slice(header[0].length).trim() || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(content))

@@ -2,7 +2,9 @@
 import React from "react";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { DiscardFileDraftsDialog } from "../src/renderer/DiscardFileDraftsDialog";
+import { setLocale } from "../src/shared/i18n";
 import { ReloadConfirmation } from "../src/renderer/TaskReloadConfirmation";
 import { PopupClose } from "../src/renderer/PopupClose";
 import { DocumentDeleteConfirmation } from "../src/renderer/DocumentDeleteConfirmation";
@@ -17,6 +19,38 @@ beforeEach(() => {
   };
 });
 afterEach(cleanup);
+
+it("lists full paths, focuses Cancel and never treats cancellation as a discard", () => {
+  setLocale("en");
+  const cancel = vi.fn(), confirm = vi.fn();
+  const paths = [".goga/pipelines/review.yml", ".goga/workflows/review.yml"];
+  render(<DiscardFileDraftsDialog paths={paths} onCancel={cancel} onConfirm={confirm} />);
+  const dialog = screen.getByRole("dialog", {name: "Discard unsaved changes?"});
+  expect(within(dialog).getAllByRole("listitem").map(item => item.textContent)).toEqual(paths);
+  expect(document.activeElement).toBe(within(dialog).getByRole("button", {name: "Cancel"}));
+  fireEvent(dialog, new Event("cancel", {cancelable: true}));
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect(confirm).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole("button", {name: "Discard changes"}));
+  expect(confirm).toHaveBeenCalledTimes(1);
+});
+
+it("returns keyboard focus to the same toolbar when discard becomes disabled", async () => {
+  function Editor() {
+    const [dirty, setDirty] = React.useState(true), [open, setOpen] = React.useState(false);
+    return <><header><button disabled={!dirty} onClick={() => setOpen(true)}>Reset</button>
+      <button>Reload</button></header>
+      {open && <DiscardFileDraftsDialog paths={["file.yml"]} onCancel={() => setOpen(false)}
+        onConfirm={() => { setDirty(false); setOpen(false); }} />}
+    </>;
+  }
+  setLocale("en");
+  render(<Editor/>);
+  const reset = screen.getByRole("button", {name: "Reset"});
+  reset.focus(); fireEvent.click(reset);
+  fireEvent.click(screen.getByRole("button", {name: "Discard changes"}));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", {name: "Reload"})));
+});
 
 it("gives the three-action settings confirmation its own wide layout while preserving order, focus and busy guards", () => {
   const onSave = vi.fn(),

@@ -101,7 +101,7 @@ describe("native Claude session checkpoints", () => {
       { accountId: "8b20c870-a308-4636-a074-98074e11fc34" }, { connectionId: "connection-two" },
       { conversationId: "different-opaque-key" }, { generation: 8 },
       { workspaceIdentity: "test-project/other-topic:revision-3" }, { workspaceIdentity: null },
-      { model: "test-model" },
+      { model: "test-model" }, { claudeEffort: "low" as const },
     ]) expect(claudeSessionAddress(root, { ...owner, ...changed }).cwd).not.toBe(address.cwd);
     expect(() => claudeSessionAddress("relative", owner)).toThrow();
     expect(() => claudeSessionAddress(root, { ...owner, generation: -1 })).toThrow();
@@ -747,17 +747,27 @@ it.skipIf(!process.env.GOGA_CLAUDE_MODEL_QUALIFICATION || process.platform !== "
         ...info("claude"), auth: "claude-account" as const, endpoint: "", model: candidate.id,
         claudeNativeAccountId: LEGACY_CLAUDE_ACCOUNT_ID,
       };
-      const cancelBeforePrompt = new AbortController();
-      const boundary = vi.fn(() => {
-        // This is reached after model selection, before the prompt is sent.
-        cancelBeforePrompt.abort();
-        return { recent:[], summary:[], matches:[], compacted:false };
-      });
-      await expect(runtime.ask(profile, {
-        question: "Must not leave Desktop", intent: "screen.help", attachments: [],
-      }, [], AbortSignal.any([cancelBeforePrompt.signal, AbortSignal.timeout(30_000)]),
-      undefined, undefined, undefined, undefined, undefined, boundary)).rejects.toThrow();
-      expect(boundary).toHaveBeenCalledOnce();
+      const rows = await runtime.listClaudeNativeModels(LEGACY_CLAUDE_ACCOUNT_ID, AbortSignal.timeout(30_000), candidate.id);
+      expect(rows.find(row => row.id === candidate.id)?.efforts).toContain("low");
+      for (const requested of [undefined, "low", "invalid"] as const) {
+        const cancelBeforePrompt = new AbortController();
+        const boundary = vi.fn(() => {
+          // Reached only after native model and requested effort are acknowledged.
+          cancelBeforePrompt.abort();
+          return { recent:[], summary:[], matches:[], compacted:false };
+        });
+        const result = runtime.ask({...profile, claudeEffort: requested as "low" | undefined}, {
+          question: "Must not leave Desktop", intent: "screen.help", attachments: [],
+        }, [], AbortSignal.any([cancelBeforePrompt.signal, AbortSignal.timeout(30_000)]),
+        undefined, undefined, undefined, undefined, undefined, boundary);
+        if (requested === "invalid") {
+          await expect(result).rejects.toThrow(t("assistantHost.claudeEffortUnavailable"));
+          expect(boundary).not.toHaveBeenCalled();
+        } else {
+          await expect(result).rejects.toThrow();
+          expect(boundary).toHaveBeenCalledOnce();
+        }
+      }
       expect(transportNetwork).not.toHaveBeenCalled();
     } finally { await rm(root, { recursive: true, force: true }); }
   }, 75_000,
@@ -858,6 +868,10 @@ it.skipIf(process.env.GOGA_ASSISTANT_SECONDARY_FIXTURE !== "1" ||
     let expectedKey: string | undefined;
     let auth: "bearer" | undefined;
     let rejectKey = false;
+    let model = "claude-sonnet-4-6";
+    let rejectEffort = false;
+    let requestedEffort: string | undefined;
+    const observations: { effort: unknown; thinking: unknown }[] = [];
     try {
       await stagedStandaloneClaude(privateRoot,from);
       await withAssistantModel([],async (port,visited) => {
@@ -868,10 +882,18 @@ it.skipIf(process.env.GOGA_ASSISTANT_SECONDARY_FIXTURE !== "1" ||
           const headers = new Headers(init?.headers);
           expect(headers.get("x-api-key")).toBe((auth !== "bearer" && expectedKey) || null);
           expect(headers.get("authorization")).toBe(auth === "bearer" && expectedKey ? "Bearer " + expectedKey : null);
-          expect(JSON.parse(String(init?.body)).model).toBe("fixture");
+          const body = JSON.parse(String(init?.body));
+          expect(body.model).toBe(model.replace(/\[1m\]$/, ""));
           if (url === endpoint + "/v1/messages/count_tokens")
             return Response.json({input_tokens:15});
           calls.push(headers.get("x-api-key") ?? headers.get("authorization"));
+          if (JSON.stringify(body.messages).includes("Reply to the Claude Messages fixture.") &&
+              JSON.stringify(body.system).includes("The packet's language field identifies")) {
+            observations.push({effort:body.output_config?.effort, thinking:body.thinking?.type});
+            if (rejectEffort) return Response.json({type:"error", error:{
+              type:"invalid_request_error", message:"This model does not support the effort parameter.",
+            }},{status:400});
+          }
           if (rejectKey) return new Response("PRIVATE PROVIDER ERROR",{status:401});
           return fetch("http://127.0.0.1:" + port + "/messages",init);
         };
@@ -880,11 +902,11 @@ it.skipIf(process.env.GOGA_ASSISTANT_SECONDARY_FIXTURE !== "1" ||
           app ? path.join(app,"Contents/MacOS/Goga Desktop") : source("node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"),
           privateRoot,undefined,false,undefined,undefined,upstream,
         );
-        const profile = {...info("claude"),auth:"claude-custom" as const,endpoint};
+        const profile = {...info("claude"),auth:"claude-custom" as const,endpoint,model:"claude-sonnet-4-6"};
         const ask = () => {
           const env: Record<string, string> = expectedKey ? {ANTHROPIC_API_KEY:expectedKey} : {};
           return runtime.ask(
-            {...profile,claudeCustomAuth:auth,envKeys:Object.keys(env),env},
+            {...profile,model,claudeCustomAuth:auth,claudeEffort:requestedEffort,envKeys:Object.keys(env),env},
             {question:"Reply to the Claude Messages fixture.",intent:"screen.help",locale:"en",attachments:[]},
             [],
             AbortSignal.timeout(30000),
@@ -894,12 +916,27 @@ it.skipIf(process.env.GOGA_ASSISTANT_SECONDARY_FIXTURE !== "1" ||
         expect(calls).toEqual([]);
         await expect(ask()).resolves.toContain("synthetic desktop reply");
         expect(calls).toContain(null);
+        expect(observations.at(-1)?.thinking).toBe("adaptive");
+        const nativeDefault = observations.at(-1)?.effort;
+        requestedEffort = "low";
         expectedKey = "synthetic-anthropic-server-key";
         await expect(ask()).resolves.toContain("synthetic desktop reply");
         expect(calls).toContain(expectedKey);
+        expect(observations.at(-1)).toEqual({effort:"low",thinking:"adaptive"});
+        requestedEffort = undefined;
         auth = "bearer";
         await expect(ask()).resolves.toContain("synthetic desktop reply");
         expect(calls).toContain("Bearer " + expectedKey);
+        expect(observations.at(-1)).toEqual({effort:nativeDefault,thinking:"adaptive"});
+        model = "vendor/arbitrary-v3[1m]";
+        requestedEffort = "Deep-v2.1";
+        await expect(ask()).resolves.toContain("synthetic desktop reply");
+        expect(observations.at(-1)?.effort).toBe("Deep-v2.1");
+        rejectEffort = true;
+        const beforeRejection = observations.length;
+        await expect(ask()).rejects.toThrow(t("assistantHost.claudeCustomEffortRejected", {effort:"Deep-v2.1",status:400}));
+        expect(observations.slice(beforeRejection).map(packet=>packet.effort)).toEqual(["Deep-v2.1"]);
+        rejectEffort = false;
         expect(visited.every(row=>row==="POST /messages")).toBe(true);
         rejectKey = true;
         const failedBefore = calls.length;
@@ -2646,15 +2683,21 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
       try {
         const ctx=await account.assertConnected();
         let last: (()=>Promise<void>) | undefined;
-        for (let n=0;n<2;n++) {
+        for (let n=0;n<3;n++) {
           const root=await mkdtemp(path.join(base,"turn-")),tmp=path.join(root,"tmp"),scratch=path.join(root,"workspace");
           const guidance = "Desktop instructions\n\n" + (n ? "Updated connection guidance" : "Initial connection guidance");
           const actual=await prepareNativeClaudeAccount(install,{root,tmp,scratch},ctx,guidance,signal);
           const custom=await prepareSecondary({agent:"claude",root,home:path.join(root,"home"),tmp,cwd:scratch,
             policy:path.join(root,"system.md"),bundle,executable,runtimeRoot:path.join(base,"no-bundled-fallback"),
-            importedClaudeRoot:install,port:17501,model:"fixture",env:{},guidance,tools:[]});
+            importedClaudeRoot:install,port:17501,model:"claude-sonnet-4-6",claudeCustom:true,
+            ...(n && {claudeEffort:n === 1 ? "low" : "Deep-v2.1"}),env:{},guidance,tools:[]});
+          expect(custom.env.CLAUDE_CODE_EFFORT_LEVEL).toBe(n === 1 ? "low" : undefined);
+          expect(JSON.stringify([custom.args,custom.env])).not.toContain("Deep-v2.1");
+          expect(actual.env.CLAUDE_CODE_EFFORT_LEVEL).toBeUndefined();
           for (const recipe of [actual, custom]) {
             expect(recipe.sessionOverrides?._meta?.systemPrompt).toBe(guidance);
+            expect(recipe.sessionOverrides?._meta?.claudeCode).not.toHaveProperty("options.thinking");
+            expect(recipe.env.MAX_THINKING_TOKENS).toBeUndefined();
             expect(JSON.stringify([recipe.args,recipe.env])).not.toContain(guidance);
           }
           expect([actual.executable,custom.executable]).toEqual([entry,entry]);

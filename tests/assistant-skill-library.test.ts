@@ -194,3 +194,25 @@ it("addresses only enabled skill names in command position and resolves duplicat
     expect(resolve(text, builtins, [])).toBeUndefined();
   }
 });
+
+it("suggests only enabled external skills, without changing how explicit builtin commands resolve", async () => {
+  const { desktopSkillSlashIds: bundled, listSkillSlashCommands: list, resolveSkillSlash: resolve } =
+    await import("../src/shared/assistant-skill-command");
+  const screen = "goga-ui-project";
+  const legacy = "goga-pipeline-yaml";
+  const installed = [...bundled, "plain-built-in"];
+  const external = [
+    { name: "user-one", skillName: screen, folderName: "goga-desktop" },
+    { name: "user-two", skillName: legacy, folderName: "Team" },
+    { name: "user-three", skillName: "goga-personal", folderName: "Team" },
+  ];
+  expect(list(installed, [])).toEqual([]);
+  const suggestions = list(installed, external);
+  expect(suggestions.map(r => r.command)).toEqual(["/goga-personal", "/skill-id:user-one", "/team:" + legacy]);
+  for (const { command } of suggestions)
+    expect(resolve(command, installed, external)).toMatchObject({ kind: "match", source: "external" });
+  for (const command of ["/" + screen, "/goga-desktop:" + screen, "/skill-id:" + screen])
+    expect(resolve(command, installed, external)).toMatchObject({ kind: "match", source: "builtin", id: screen });
+  for (const id of installed)
+    expect(resolve("/goga-desktop:" + id, installed, external)).toMatchObject({ kind: "match", source: "builtin", id });
+});
