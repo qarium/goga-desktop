@@ -34,8 +34,8 @@ if (!mode) {
   const markers=["Keep four concepts distinct","A screen label is context","For a simple greeting, greet the user briefly","Reply in the user's language"];
   // Neutral utterances: a correct screen cannot come from the user's text itself.
   const turns=[
-    {screenContext:{screen:"settings",section:"workspace"},question:"Привет",expected:"Settings / General"},
-    {screenContext:{screen:"home"},question:"А где я сейчас?",expected:"Home"},
+    {screenContext:{screen:"settings",section:"workspace"},question:"Привет",expected:"Settings / General",skill:"goga-ui-settings-general"},
+    {screenContext:{screen:"home"},question:"А где я сейчас?",expected:"Home",skill:"goga-ui-home"},
   ];
   const originalFetch=globalThis.fetch;
   const plain=part=>typeof part==="string"?part:Array.isArray(part)?part.map(p=>typeof p==="string"?p:p.text??"").join("\n"):"";
@@ -124,7 +124,11 @@ if (!mode) {
         const active=current.join("\n");check(active.includes(field.expected),provider+": missing current screen "+field.expected);
         const prefix="Current Desktop screen (background only; not a task or permission): ";
         check(active.split(prefix).length===2,provider+": expected exactly one separate screen notice");
-        check(active.includes(prefix+JSON.stringify({screen:field.expected,workspace:"General workspace"})),provider+": wrong screen details or extra data");
+        const expectedBadge = {
+          screen:field.expected, workspace:"General workspace",
+          section:field.screenContext.section, relatedSkills:[field.skill],
+        };
+        check(active.includes(prefix+JSON.stringify(expectedBadge)),provider+": wrong screen details or extra data");
         check(!active.includes("Settings / General") || !index,provider+": prior screen attached to the new turn");
         check(!active.includes(extra) && !active.includes(home) && !active.includes(authToken),provider+": disallowed screen contents");
       }
