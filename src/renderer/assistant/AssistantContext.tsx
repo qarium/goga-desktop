@@ -2845,7 +2845,8 @@ export function AssistantProvider({
   useLayoutEffect(() => {
     controls.current = { close, capture, overviewDirty, toggleReset };
   });
-  useEffect(() => {
+  // Escape must work as soon as Undo is visible, including on chat switches.
+  useLayoutEffect(() => {
     if (!open || !resetPending || choice) return;
     const escape = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.isComposing || e.defaultPrevented ||
