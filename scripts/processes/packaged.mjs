@@ -111,8 +111,8 @@ async function exercise(app, temp) {
     await writeFile(dest, text);
     return dest;
   };
-  // A non-executable-as-Goga fixture when run; only real install metadata is
-  // read for compatibility. The renderer and compiler come from the signed app.
+  // Reproduce a project CLI newer than the bundled compiler. Only the app’s
+  // own compiler should run, regardless of this launcher’s metadata.
   const binDir = path.join(home, ".local", "bin"),
     installation = path.join(temp, "engine");
   const bin = await put(
@@ -125,8 +125,8 @@ async function exercise(app, temp) {
   await symlink(bin, path.join(binDir, "goga"));
   await put(
     installation,
-    "lib/python3.14/site-packages/goga-2.1.6.dist-info/METADATA",
-    "Name: goga\nVersion: 2.1.6\n",
+    "lib/python3.14/site-packages/goga-2.1.7.dist-info/METADATA",
+    "Name: goga\nVersion: 2.1.7\n",
   );
   const p = await put(
     repo,

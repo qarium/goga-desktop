@@ -12,14 +12,7 @@ Build (on macOS, native target architecture):
 
 Both normal and release packaging stage the component under Resources/processes-runtime (outside ASAR). Only builds need network access or the prefilled digest-keyed GOGA_PROCESSES_DOWNLOAD_CACHE. No installer or Python dependency is added to the user's global environment. Pins in stage.py cover the official Goga wheel, Jinja, PyYAML, MarkupSafe and CPython standalone distribution for each native architecture. It copies source modules without pip, setup.py, native PyYAML extensions or startup hooks. The runtime retains the packages' license notices.
 
-The host identifies a compatible Python Goga launcher by reading its installation metadata, without executing it. It accepts the pinned release and explicitly verified compiler-equivalent builds only. Today `2.1.5.dev24+gc2dd9814e` has the same structural compiler as `2.1.6`: all 343 Python modules except the two CLI connection modules are byte-identical, and runtime dependency declarations match. A longer hash must match the full approved SHA to its entire supplied length. Other revisions, dirty suffixes and unknown wrappers have no verified structural preview; the source editors remain available.
-
-To reproduce this finding, stage the runtime and run (Python 3.11+):
-
-    python3 -I scripts/processes/verify-compiler-parity.py /path/to/goga c2dd9814e91dd25b2e74317448f966a3429fe788
-    npm run processes:qualify
-
-The first command compares the pinned wheel with immutable local Git objects, not an editable working tree. The second exercises the release and verified development version through the normal Desktop host with the same profile, macro, loop and workflow. For another revision, repeat the comparison with its full SHA, review any differences, qualify the candidate, and only then add its version and revision bound to the matching bundled engine. A matching minor version alone is not evidence of parity.
+Preview uses the packaged worker independently of the configured project CLI. It reads only the selected sources and profile setting, not the launcher's PATH, installation metadata or version. The worker manifest must match the host protocol and CPU architecture. The worker reports its own engine version as information, not as a condition on the project. The packaged UI test uses a project with Goga 2.1.7; the native qualification needs no project installation.
 
 Native compile output distinguishes flow-level prompt, stage prompt and workflow-supplied stage description; the UI must not treat their concatenation as a verified effective instruction.
 

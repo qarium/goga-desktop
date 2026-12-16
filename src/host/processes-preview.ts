@@ -1,6 +1,6 @@
 import { t } from "../shared/i18n";
 import path from "node:path";
-import { readFile, readdir, realpath, open } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { peekWorkflowProfile } from "./parsers";
 import {
@@ -16,35 +16,10 @@ import type {
 export { listProcessSources, readProcessSource } from "./processes-sources";
 
 export interface ProcessPreviewContext extends ProcessWorkspaceRoots {
-  /** Resolved by HostService using the launch settings (never from renderer). */
-  gogaBin: string;
   envProfile?: string;
   signal?: AbortSignal;
-  searchPath?: string;
 }
-const ENGINE = "2.1.6";
-// Only verified preview-equivalent revisions, tied to a specific bundled engine.
-// See scripts/processes/README.md for the source parity check.
-const compilerEquivalents = [
-  {
-    engine: "2.1.6",
-    version: "2.1.5.dev24",
-    commit: "c2dd9814e91dd25b2e74317448f966a3429fe788",
-  },
-];
-function supportsPreview(version: string | null): boolean {
-  if (version === ENGINE) return true;
-  const match = version?.match(/^([^+]+)\+g([0-9a-f]{9,40})$/);
-  return (
-    !!match &&
-    compilerEquivalents.some(
-      (entry) =>
-        entry.engine === ENGINE &&
-        entry.version === match[1] &&
-        entry.commit.startsWith(match[2]),
-    )
-  );
-}
+
 function base(
   status: ProcessPreviewResult["status"],
   phase: string,
@@ -98,64 +73,6 @@ function validate(req: ProcessPreviewRequest) {
   )
     throw Error(t("processEngine.invalidDrafts"));
 }
-async function head(file: string, count: number) {
-  const fd = await open(file, "r");
-  try {
-    if (!(await fd.stat()).isFile()) return "";
-    const b = Buffer.alloc(count);
-    const r = await fd.read(b, 0, b.length, 0);
-    return b.subarray(0, r.bytesRead).toString("utf8");
-  } finally {
-    await fd.close();
-  }
-}
-/** Inspect installation metadata only. Never run a configured launcher for preview.
- * A container/wrapper/executable with no identifiable version is not evidence
- * that the selected runtime matches the bundled compiler. */
-export async function processEngineVersion(
-  ctx: ProcessPreviewContext,
-): Promise<string | null> {
-  const bin = ctx.gogaBin || "goga";
-  let exe: string | undefined;
-  if (path.isAbsolute(bin)) exe = await realpath(bin).catch(() => undefined);
-  else if (bin === "goga") {
-    const paths = [
-      ...(ctx.searchPath ?? process.env.PATH ?? "").split(path.delimiter),
-      path.join(ctx.home, ".local/bin"),
-      "/opt/homebrew/bin",
-      "/usr/local/bin",
-    ];
-    for (const dir of paths) {
-      if (!path.isAbsolute(dir)) continue;
-      exe = await realpath(path.join(dir, bin)).catch(() => undefined);
-      if (exe) break;
-    }
-  }
-  if (!exe) return null;
-  const entry = await head(exe, 2048).catch(() => "");
-  const python = entry
-    .split(/[\r\n]/, 1)[0]
-    .match(/^#!(\/.+\/python(?:[.\d]+)?)$/)?.[1];
-  if (!python || !/^from goga\.cli import app\s*$/m.test(entry)) return null;
-  const prefix = path.dirname(path.dirname(python));
-  const lib = path.join(prefix, "lib");
-  for (const py of (await readdir(lib).catch(() => [])).filter((n) =>
-    /^python3\.\d+$/.test(n),
-  )) {
-    const site = path.join(lib, py, "site-packages");
-    const matches = (await readdir(site).catch(() => [])).filter((n) =>
-      /^goga-[0-9][\w.\-+]*\.dist-info$/.test(n),
-    );
-    if (matches.length !== 1) continue;
-    const meta = await head(
-      path.join(site, matches[0], "METADATA"),
-      4096,
-    ).catch(() => "");
-    if (/^Name:\s*goga\s*$/im.test(meta))
-      return meta.match(/^Version:\s*([^\r\n]+)$/im)?.[1].trim() ?? null;
-  }
-  return null;
-}
 function runtimePath() {
   return process.resourcesPath && !process.defaultApp
     ? path.join(process.resourcesPath, "processes-runtime")
@@ -184,11 +101,7 @@ export async function executeProcessPreview(
   const manifest = JSON.parse(
     await readFile(path.join(dir, "manifest.json"), "utf8"),
   );
-  if (
-    manifest.contract !== 1 ||
-    manifest.engine !== ENGINE ||
-    manifest.arch !== process.arch
-  )
+  if (manifest.contract !== 1 || manifest.arch !== process.arch)
     throw Error(t("processEngine.incompatible"));
   const py = path.join(dir, "bin/python3.14");
   const policy = [
@@ -285,15 +198,6 @@ export async function runProcessPreview(
   validate(req);
   try {
     ctx.signal?.throwIfAborted();
-    const version = await processEngineVersion(ctx);
-    if (!supportsPreview(version))
-      return base(
-        "unavailable",
-        "runtime",
-        version
-          ? t("processEngine.version", { version, engine: ENGINE })
-          : t("processEngine.noVersion", { engine: ENGINE }),
-      );
     const read = async (
       kind: "pipeline" | "workflow" | "profile",
       name: string,

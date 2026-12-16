@@ -13,8 +13,6 @@
   "resolve": "Could not resolve the requested profile.",
   "unavailable": "Preview unavailable.",
   "exited": "Preview worker exited: {status}",
-  "version": "Project uses Goga {version}; structural preview supports {engine}.",
-  "noVersion": "Could not verify the version of the configured Goga executable; structural preview supports {engine}.",
   "pipelineMissing": "Pipeline source not found: {name}",
   "workflowMissing": "Workflow source not found: {name}",
   "workingCopyChanged": "Cannot recover this process edit: the working copy changed.",

@@ -1388,16 +1388,32 @@ export class HostService extends EventEmitter {
       await this.validateBinding(project);return document;
     });
   }
-  async previewProcess(scope:ScopeRef,request:ProcessPreviewRequest) {
-    this.check();const key=JSON.stringify(this.parseScope(scope)),controller=new AbortController();
-    this.processPreviews.get(key)?.abort();this.processPreviews.set(key,controller);
-    try{return await this.snapshot(scope,async()=>{
-      const project=await this.project(scope),root=this.root(project),call=await this.invocation(project);
-      await recoverProcessTransaction(root,this.dataDir,()=>this.validateBinding(project));
-      const binary=await this.resolveAssistantGogaBinary(call.executable,call.env.PATH??process.env.PATH??"/usr/bin:/bin",root,controller.signal);
-      const result=await runProcessPreview({root,home:this.home,gogaBin:binary??call.executable,envProfile:call.env.GOGA_PROFILE,searchPath:call.env.PATH,signal:controller.signal},request);
-      controller.signal.throwIfAborted();await this.validateBinding(project);return result;
-    })}finally{if(this.processPreviews.get(key)===controller)this.processPreviews.delete(key)}
+  async previewProcess(scope: ScopeRef, request: ProcessPreviewRequest) {
+    this.check();
+    const key = JSON.stringify(this.parseScope(scope));
+    const controller = new AbortController();
+    this.processPreviews.get(key)?.abort();
+    this.processPreviews.set(key, controller);
+    try {
+      return await this.snapshot(scope, async () => {
+        const project = await this.project(scope);
+        const root = this.root(project);
+        // Preview uses the bundled compiler, not the launcher's executable or PATH.
+        const { env } = this.context.getStore()!.document.value;
+        if (this.bindings.has(project)) assertContextEnvironment(env);
+        const envProfile = env.find((entry) => entry.key === "GOGA_PROFILE")?.value;
+        await recoverProcessTransaction(root, this.dataDir, () => this.validateBinding(project));
+        const result = await runProcessPreview(
+          { root, home: this.home, envProfile, signal: controller.signal },
+          request,
+        );
+        controller.signal.throwIfAborted();
+        await this.validateBinding(project);
+        return result;
+      });
+    } finally {
+      if (this.processPreviews.get(key) === controller) this.processPreviews.delete(key);
+    }
   }
   async saveProcessGroup(scope:ScopeRef,changes:ProcessChange[]) {
     this.check();return this.exclusive(scopeProjectId(scope),()=>this.snapshot(scope,async()=>{

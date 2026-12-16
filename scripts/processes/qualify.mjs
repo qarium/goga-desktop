@@ -182,20 +182,8 @@ extend:
   await writeFile(f(project, "workflows", "sample"), workflowText);
   await writeFile(f(project, "profiles", "checks"), req.profileText);
   await writeFile(f(home, "profiles", "checks"), "broken: true\n");
-  // Installation metadata is inspected; the selected binary itself is never invoked.
-  const bin = path.join(scratch, "installation/bin/goga");
-  const meta = path.join(
-    scratch,
-    "installation/lib/python3.13/site-packages/goga-2.1.6.dist-info",
-  );
-  await mkdir(path.dirname(bin), { recursive: true });
-  await mkdir(meta, { recursive: true });
-  await writeFile(
-    bin,
-    `#!${path.join(scratch, "installation/bin/python")}\nfrom goga.cli import app\n`,
-  );
-  await writeFile(path.join(meta, "METADATA"), "Name: goga\nVersion: 2.1.6\n");
-  const ctx = { root: project, home, gogaBin: bin };
+  // Preview must work with only the selected sources and bundled worker.
+  const ctx = { root: project, home };
   assert.equal((await listProcessSources(ctx)).pipelines[0].origin, "home");
   r = await runProcessPreview(ctx, {
     pipeline: "sample",
@@ -206,17 +194,7 @@ extend:
   assert.equal(r.profileSource, "project");
   assert.equal(r.profileActivation, "workflow");
   assert.equal(r.appliedWorkflow, "sample");
-  // The verified dev revision must render the entire same graph, including
-  // the profile-fed workflow macro/loop, through the regular host entry point.
-  const versionedRequest = {pipeline: "sample", workflow: null, profile: null};
   assert.deepEqual(r.stages.map(stage => stage.id), ["collect", "check_api", "check_ui"]);
-  await rm(meta, { recursive: true });
-  const devVersion = "2.1.5.dev24+gc2dd9814e";
-  const devMeta = path.join(path.dirname(meta), "goga-" + devVersion + ".dist-info");
-  await mkdir(devMeta);
-  await writeFile(path.join(devMeta, "METADATA"), "Name: goga\nVersion: " + devVersion + "\n");
-  assert.deepEqual(await runProcessPreview(ctx, versionedRequest), r);
-  // Keep testing this actual selection for the other host scenarios below.
   // Selecting a differently named workflow compiles exactly that overlay (not
   // the namesake and not the bare pipeline); clearing it selects neither.
   const selectedText = "extend:\n  manual_review: {title: Review, prompt: Review manually., after: [collect]}\n";

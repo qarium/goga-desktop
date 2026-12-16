@@ -1,4 +1,4 @@
-import { beforeEach, afterEach, describe, it, expect } from "vitest";
+import { beforeEach, afterEach, describe, it, expect, vi } from "vitest";
 import {
   mkdtemp,
   mkdir,
@@ -11,11 +11,12 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  runProcessPreview,
-  processEngineVersion,
   listProcessSources,
   readProcessSource,
 } from "../src/host/processes-preview";
+import { DesktopStateStore } from "../src/host/desktop-state";
+import { HostService } from "../src/host/service";
+
 describe("Processes sources and preview capabilities", () => {
   let temp: string, root: string, home: string;
   beforeEach(async () => {
@@ -94,91 +95,49 @@ describe("Processes sources and preview capabilities", () => {
       ),
     ).toThrow();
   });
-  it("never launches a wrapper to discover its version and keeps a version mismatch honest", async () => {
-    const marker = path.join(temp, "must-not-exist"),
-      bin = path.join(temp, "goga");
-    await writeFile(bin, '#!/bin/sh\ntouch "' + marker + '"\n', {
-      mode: 0o755,
-    });
-    const ctx = { root, home, gogaBin: bin };
-    expect(await processEngineVersion(ctx)).toBeNull();
-    const unresolved = await runProcessPreview(ctx, {
-      pipeline: "sample",
-      workflow: null,
-      profile: null,
-    });
-    expect(unresolved).toMatchObject({
-      status: "unavailable",
-      diagnostic: { phase: "runtime" },
-      stages: [],
-    });
-    await expect(access(marker)).rejects.toThrow();
-    const fake = path.join(temp, "installed");
-    const lib = path.join(
-      fake,
-      "lib",
-      "python3.13",
-      "site-packages",
-      "goga-9.9.9.dist-info",
-    );
-    await mkdir(lib, { recursive: true });
-    await writeFile(path.join(lib, "METADATA"), "Name: goga\nVersion: 9.9.9\n");
-    await writeFile(
-      bin,
-      "#!" + path.join(fake, "bin/python") + "\nfrom goga.cli import app\n",
-    );
-    const r = await runProcessPreview(ctx, {
-      pipeline: "sample",
-      workflow: null,
-      profile: null,
-    });
-    expect(r.status).toBe("unavailable");
-    expect(r.diagnostic?.message).toContain("9.9.9");
-  });
-  it("allows a verified compiler-equivalent development revision, not its version family or a similar SHA", async () => {
-    const prefix = path.join(temp, "install");
-    const bin = path.join(prefix, "bin/goga");
-    const site = path.join(prefix, "lib/python3.13/site-packages");
-    const ctx = { root, home, gogaBin: bin };
-    const request = { pipeline: "missing", workflow: null, profile: null };
-    await mkdir(path.dirname(bin), { recursive: true });
-    await writeFile(
-      bin,
-      "#!" + path.join(prefix, "bin/python") + "\nfrom goga.cli import app\n",
-    );
-    const candidate = async (version: string) => {
-      const meta = path.join(site, "goga-" + version + ".dist-info");
-      await mkdir(meta, { recursive: true });
-      await writeFile(
-        path.join(meta, "METADATA"),
-        "Name: goga\nVersion: " + version + "\n",
-      );
-      try {
-        return await runProcessPreview(ctx, request);
-      } finally {
-        await rm(meta, { recursive: true, force: true });
+  it.each(["2.1.7", "9.9.9", "wrapper", "missing"])(
+    "resolves preview sources without consulting the project CLI (%s)",
+    async (installation) => {
+      const bin = path.join(temp, "bin/goga");
+      const marker = path.join(temp, "must-not-exist");
+      await mkdir(path.dirname(bin));
+      if (installation === "wrapper") {
+        await writeFile(bin, '#!/bin/sh\ntouch "' + marker + '"\n', { mode: 0o755 });
+      } else if (installation !== "missing") {
+        await writeFile(
+          bin,
+          "#!" + path.join(temp, "bin/python") + "\nfrom goga.cli import app\n",
+          { mode: 0o755 },
+        );
+        const meta = path.join(
+          temp, "lib/python3.13/site-packages", "goga-" + installation + ".dist-info",
+        );
+        await mkdir(meta, { recursive: true });
+        await writeFile(path.join(meta, "METADATA"), "Name: goga\nVersion: " + installation + "\n");
       }
-    };
-    // An accepted installation proceeds to source resolution; the fixture has no pipeline.
-    for (const version of [
-      "2.1.6",
-      "2.1.5.dev24+gc2dd9814e",
-      "2.1.5.dev24+gc2dd9814e91dd25b2e74317448f966a3429fe788",
-    ])
-      expect((await candidate(version)).diagnostic?.phase, version).toBe(
-        "source",
-      );
-    for (const version of [
-      "2.1.5",
-      "2.1.7",
-      "2.1.5.dev24+gc2dd9814",
-      "2.1.5.dev24+gc2dd9814f",
-      "2.1.5.dev24+gc2dd9814e91dd25b2e74317448f966a3429fe789",
-      "2.1.5.dev25+gc2dd9814e",
-      "2.1.5.dev24+gc2dd9814e.d20261215",
-    ])
-      expect((await candidate(version)).diagnostic?.phase, version).toBe(
-        "runtime",
-      );
-  });
+
+      const dataDir = path.join(temp, "data");
+      const state = new DesktopStateStore(home, dataDir);
+      await state.addProject({ id: "sample", name: "Sample", path: root });
+      const shellPath = vi.fn(async () => path.dirname(bin));
+      const host = new HostService({ home, dataDir, goga: bin, shellPath });
+      try {
+        // Missing input must be diagnosed before any packaged worker is needed.
+        const result = await host.previewProcess("sample", {
+          pipeline: "missing",
+          workflow: null,
+          profile: null,
+        });
+        expect(result).toMatchObject({
+          status: "error",
+          diagnostic: { phase: "source", message: expect.stringContaining("missing") },
+          stages: [],
+        });
+        expect(shellPath).not.toHaveBeenCalled();
+        await expect(access(marker)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        await host.dispose();
+      }
+    },
+  );
 });
