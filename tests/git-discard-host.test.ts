@@ -629,3 +629,170 @@ it(
   }),
   gitIntegrationBudget(30000),
 );
+
+it(
+  "rolls back one staged block, preserving unrelated index and disk changes, modes and HEAD",
+  fixtureScope.run(async () => {
+    const f = await fixture(),
+      scope = f.project.id;
+    const p = path.join(f.root, "file.txt");
+    const base = "a\r\nb\r\nc\r\nd\r\ne\r\n";
+    await fs.writeFile(p, base);
+    await f.git(["add", "file.txt"]);
+    await f.git(["commit", "-m", "prepare block fixture"]);
+    const head = (await f.git(["rev-parse", "HEAD"])).trim();
+    await fs.writeFile(p, "A\r\nb\r\nc\r\nd\r\nE\r\n");
+    await fs.writeFile(path.join(f.root, "other.txt"), "KEEP\n");
+    await f.git(["add", "."]);
+    const current = "A\r\nb\r\nc\r\nd\r\nE\r\nextra\r\n";
+    await fs.writeFile(p, current);
+    await fs.chmod(p, 0o755);
+    const request = { scope, head, path: "file.txt", base, current, index: 0, message: "" };
+    const { token } = await f.host.prepareGitHunkRollback(request);
+    expect(await fs.readFile(p, "utf8")).toBe(current);
+    expect(await f.host.executeGitDiscard(token)).toMatchObject({ status: "discarded" });
+    expect(await fs.readFile(p, "utf8")).toBe("a\r\nb\r\nc\r\nd\r\nE\r\nextra\r\n");
+    expect((await fs.stat(p)).mode & 0o777).toBe(0o755);
+    expect(await f.git(["show", ":file.txt"])).toBe("a\r\nb\r\nc\r\nd\r\nE\r\n");
+    expect(await f.git(["show", ":other.txt"])).toBe("KEEP\n");
+    expect((await f.git(["rev-parse", "HEAD"])).trim()).toBe(head);
+    await expect(f.host.executeGitDiscard(token)).rejects.toThrow();
+    expect(f.trashed).toHaveLength(0);
+  }),
+  gitIntegrationBudget(30000),
+);
+
+it(
+  "restores a deleted block without dropping a new line, rejecting stale worktree and index versions",
+  fixtureScope.run(async () => {
+    const f = await fixture(),
+      scope = f.project.id,
+      p = path.join(f.root, "file.txt");
+    const base = "one\ntwo\nthree\nfour\n";
+    await fs.writeFile(p, base);
+    await f.git(["add", "."]);
+    await f.git(["commit", "-m", "base"]);
+    const head = (await f.git(["rev-parse", "HEAD"])).trim();
+    const current = "one\nfour\nfive\n";
+    await fs.writeFile(p, current);
+    const request = { scope, head, path: "file.txt", base, current, index: 0, message: "" };
+    for (const patch of [
+      { index: 2 },
+      { current: "stale" },
+      { base: "forged" },
+      { head: "0".repeat(40) },
+      { path: "../bad" },
+    ])
+      await expect(f.host.prepareGitHunkRollback({ ...request, ...patch })).rejects.toThrow();
+    const first = await f.host.prepareGitHunkRollback(request);
+    await fs.writeFile(p, "one\nstaged\nfour\n");
+    await expect(f.host.executeGitDiscard(first.token)).rejects.toThrow();
+    await f.git(["add", "file.txt"]);
+    await fs.writeFile(p, current);
+    await expect(f.host.prepareGitHunkRollback(request)).rejects.toThrow();
+    expect(await fs.readFile(p, "utf8")).toBe(current);
+    await f.git(["restore", "--staged", "file.txt"]);
+    const second = await f.host.prepareGitHunkRollback(request);
+    const prior = await fs.readFile(path.join(f.root, ".git", "index"));
+    expect(await f.host.executeGitDiscard(second.token)).toMatchObject({
+      status: "discarded", indexPublished: false,
+    });
+    expect(await fs.readFile(path.join(f.root, ".git", "index"))).toEqual(prior);
+    expect(await fs.readFile(p, "utf8")).toBe(base + "five\n");
+    expect(await f.git(["show", ":file.txt"])).toBe(base);
+  }),
+  gitIntegrationBudget(35000),
+);
+
+it(
+  "saves and commits just one editor interval, then rolls back only the staged interval in the same real file",
+  fixtureScope.run(async () => {
+    const f = await fixture(),
+      scope = f.project.id;
+    const { createOverviewStore } = await import("../src/renderer/overview/store");
+    const { applyEditorHunk } = await import("../src/renderer/overview/hunk-actions");
+    const api = f.host as unknown as import("../src/shared/bridge").DesktopAPI;
+    const store = createOverviewStore(api, scope);
+    const name = "file.txt",
+      p = path.join(f.root, name);
+    const base = "first\nseparator\nsecond\nmiddle\nthird\n";
+    await fs.writeFile(p, base);
+    await f.git(["add", name]);
+    await f.git(["commit", "-m", "base"]);
+    const saved = base.replace("second", "STAGED");
+    await fs.writeFile(p, saved);
+    await f.git(["add", name]);
+    const head = (await f.git(["rev-parse", "HEAD"])).trim();
+    await store.open(name);
+    const draft = saved.replace("first", "new first\nextra").replace("third", "draft");
+    store.edit(name, draft);
+    const { captureChangeBlock } = await import("../src/renderer/assistant/document-context");
+    const { lineHunks } = await import("../src/shared/line-changes");
+    const observed = await f.host.readOverviewLineBase(scope, name);
+    expect(observed).toBe(base);
+    const attachment = captureChangeBlock(name, observed!, draft, lineHunks(observed!, draft)[1]);
+    expect(attachment.text).toBe("");
+    expect(attachment.fragments).toEqual([
+      {
+        kind: "fragment",
+        title: "file.txt @@ -3,1 +4,1 @@",
+        text: "-second\n+STAGED",
+      },
+    ]);
+    expect(await fs.readFile(p, "utf8")).toBe(saved);
+    await applyEditorHunk(api, store, scope, name, head, base, draft, 0, "Only the first block");
+    const committed = base.replace("first", "new first\nextra");
+    const newHead = (await f.git(["rev-parse", "HEAD"])).trim();
+    expect(newHead).not.toBe(head);
+    expect((await f.git(["rev-list", "--count", head + "..HEAD"])).trim()).toBe("1");
+    expect(await f.git(["show", "HEAD:" + name])).toBe(committed);
+    const indexed = committed.replace("second", "STAGED");
+    expect(await f.git(["show", ":" + name])).toBe(indexed);
+    expect(await fs.readFile(p, "utf8")).toBe(indexed);
+    expect(store.getSnapshot().files[name].text).toBe(draft);
+    expect(store.getPresentation().files[name].dirty).toBe(true);
+    await applyEditorHunk(api, store, scope, name, newHead, committed, draft, 0);
+    expect(await fs.readFile(p, "utf8")).toBe(committed);
+    expect(await f.git(["show", ":" + name])).toBe(committed);
+    const pending = committed.replace("third", "draft");
+    expect(store.getSnapshot().files[name].text).toBe(pending);
+    await applyEditorHunk(api, store, scope, name, newHead, committed, pending, 0);
+    expect(store.getSnapshot().files[name].text).toBe(committed);
+    expect(store.getPresentation().files[name].dirty).toBe(false);
+    expect(await f.git(["status", "--porcelain"])).toBe("");
+    expect((await f.git(["rev-parse", "HEAD"])).trim()).toBe(newHead);
+    store.dispose();
+  }),
+  gitIntegrationBudget(60000),
+);
+
+it(
+  "rolls back the added lines of a new file without deleting the file or moving it to Trash",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    const head = (await f.git(["rev-parse", "HEAD"])).trim();
+    const current = "one\ntwo\n";
+    for (const name of ["untracked.txt", "staged.txt"]) {
+      const file = path.join(f.root, name);
+      await fs.writeFile(file, current);
+      if (name === "staged.txt") await f.git(["add", name]);
+      const { token } = await f.host.prepareGitHunkRollback({
+        scope: f.project.id,
+        path: name,
+        base: "",
+        current,
+        head,
+        index: 0,
+        message: "",
+      });
+      expect(await f.host.executeGitDiscard(token)).toMatchObject({
+        status: "discarded", indexPublished: name === "staged.txt",
+      });
+      expect(await fs.readFile(file, "utf8")).toBe("");
+      expect(await f.git(["ls-files", "--", name])).toBe("");
+    }
+    expect(f.trashed).toHaveLength(0);
+    expect((await f.git(["rev-parse", "HEAD"])).trim()).toBe(head);
+  }),
+  gitIntegrationBudget(50000),
+);

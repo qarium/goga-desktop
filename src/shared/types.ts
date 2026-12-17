@@ -28,6 +28,8 @@ export interface ProjectEnvironment {
   runtime: boolean;
 }
 export interface ProjectSettings {
+  /** IDs of inherited variables explicitly enabled for this project's runtime. */
+  sharedRuntime?: string[];
   startupTimeoutMinutes?: number;
   executable: string;
   profile: string;
@@ -40,6 +42,7 @@ export interface ProjectSettingsDocument {
 /** Only a CAS refusal is retryable; transport errors remain failures. */
 export type ProjectSettingsSaveResponse = ProjectSettingsView | { code: "settings-version-conflict" };
 export interface ProjectSettingsView extends ProjectSettingsDocument {
+  sharedEnv?: import("./shared-environment").InheritedEnvironmentVariable[];
   profiles: { name: string; source: "home" | "project" }[];
 }
 export interface LaunchDiscoveryOptions {

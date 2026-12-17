@@ -10,6 +10,7 @@ import {
   readdir,
   readFile,
   stat,
+  symlink,
   utimes,
 } from "node:fs/promises";
 import path from "node:path";
@@ -74,6 +75,247 @@ async function fixture() {
   const project = await host.addProject(root);
   return { base, home, root, runner, host, project, git };
 }
+it(
+  "compares an open Project file to HEAD through edits, staging, renaming and committing",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    const base = (file: string) => f.host.readOverviewLineBase(f.project.id, file);
+    expect(await base("file.txt")).toBe("base\n");
+    await writeFile(path.join(f.root, "file.txt"), "staged\n");
+    await f.git(["add", "file.txt"]);
+    await writeFile(path.join(f.root, "file.txt"), "working\n");
+    const index = path.join(f.root, ".git/index");
+    const before = await readFile(index);
+    expect(await base("file.txt")).toBe("base\n");
+    expect(await readFile(index)).toEqual(before);
+    await f.git(["-c", "commit.gpgSign=false", "commit", "-m", "staged"]);
+    expect(await base("file.txt")).toBe("staged\n");
+    await f.git(["mv", "file.txt", "renamed [1].txt"]);
+    expect(await base("renamed [1].txt")).toBe("staged\n");
+    const added = ":(exclude)hello *.txt";
+    await writeFile(path.join(f.root, added), "new\n");
+    expect(await base(added)).toBe("");
+    await f.git(["--literal-pathspecs", "add", "--", added]);
+    expect(await base(added)).toBe("");
+  }),
+  gitIntegrationBudget(15000),
+);
+it(
+  "omits Project line markers for unsafe files, ignored paths and unavailable or non-text bases",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    const base = (file: string) => f.host.readOverviewLineBase(f.project.id, file);
+    await writeFile(path.join(f.root, ".gitignore"), "ignored.txt\n");
+    await writeFile(path.join(f.root, "ignored.txt"), "ignored\n");
+    await symlink("file.txt", path.join(f.root, "link.txt"));
+    await f.git(["init", "-b", "main", "nested"]);
+    await writeFile(path.join(f.root, "nested/file.txt"), "nested\n");
+    await writeFile(path.join(f.root, "binary.txt"), "old\0text");
+    await writeFile(path.join(f.root, "invalid.txt"), Buffer.from([0xf0, 0x90, 0x80]));
+    await writeFile(path.join(f.root, "large.txt"), "x".repeat(1024 * 1024 + 1));
+    await f.git(["add", "binary.txt", "invalid.txt", "large.txt"]);
+    await f.git(["-c", "commit.gpgSign=false", "commit", "-m", "fixtures"]);
+    for (const name of ["binary.txt", "invalid.txt", "large.txt"])
+      await writeFile(path.join(f.root, name), "regular\n");
+    for (const name of [
+      "ignored.txt", "link.txt", ".git/config", "../file.txt", "missing.txt",
+      "binary.txt", "invalid.txt", "large.txt", "nested/file.txt",
+    ])
+      expect(await base(name), name).toBeNull();
+    await rm(path.join(f.root, ".git"), { recursive: true });
+    expect(await base("file.txt")).toBeNull();
+    await f.git(["init", "-b", "main"]);
+    expect(await base("file.txt")).toBe("");
+  }),
+  gitIntegrationBudget(15000),
+);
+it(
+  "commits one editor hunk, preserving staged and working edits in this file and others",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    const file = path.join(f.root, "file.txt");
+    const base = "first\nanchor\nmiddle\nanchor two\nlast\n";
+    const staged = base.replace("first", "already staged");
+    const current = staged
+      .replace("middle", "chosen")
+      .replace("last", "not selected");
+    await writeFile(file, base);
+    await f.git(["commit", "-am", "separate changes"]);
+    await writeFile(file, staged);
+    await writeFile(path.join(f.root, "other"), "prepared\n");
+    await f.git(["add", "file.txt", "other"]);
+    await writeFile(file, current);
+    await writeFile(path.join(f.root, "other"), "not staged\n");
+    const head = (await f.git(["rev-parse", "HEAD"])).trim();
+    const request = {
+      scope: f.project.id,
+      path: "file.txt",
+      base,
+      current,
+      head,
+      index: 1,
+      message: "Just the middle",
+    };
+    const preview = await f.host.prepareGitHunk(request);
+    expect(await f.git(["show", ":file.txt"])).toBe(staged);
+    const result = await f.host.executeGitCommit(preview.token);
+    expect(result.status).toBe("committed");
+    expect(await f.git(["show", "HEAD:file.txt"])).toBe(
+      base.replace("middle", "chosen"),
+    );
+    expect(await f.git(["show", ":file.txt"])).toBe(
+      staged.replace("middle", "chosen"),
+    );
+    expect(await readFile(file, "utf8")).toBe(current);
+    expect(await f.git(["show", ":other"])).toBe("prepared\n");
+    expect(await readFile(path.join(f.root, "other"), "utf8")).toBe(
+      "not staged\n",
+    );
+    expect(await f.git(["diff", "--name-only", head, "HEAD"])).toBe(
+      "file.txt\n",
+    );
+    await expect(f.host.executeGitCommit(preview.token)).rejects.toThrow();
+    expect(await f.git(["rev-list", "--count", head + "..HEAD"])).toBe("1\n");
+  }),
+  gitIntegrationBudget(30000),
+);
+it(
+  "commits a staged deletion hunk without taking a later staged addition",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    const file = path.join(f.root, "file.txt");
+    const base = "one\nto remove\nthree\nfour\n";
+    const current = "one\nthree\nfour\nnew\n";
+    await writeFile(file, base);
+    await f.git(["commit", "-am", "baseline"]);
+    await writeFile(file, current);
+    await f.git(["add", "file.txt"]);
+    const head = (await f.git(["rev-parse", "HEAD"])).trim();
+    const preview = await f.host.prepareGitHunk({
+      scope: f.project.id,
+      path: "file.txt",
+      base,
+      current,
+      head,
+      index: 0,
+      message: "Remove one line",
+    });
+    expect((await f.host.executeGitCommit(preview.token)).status).toBe(
+      "committed",
+    );
+    expect(await f.git(["show", "HEAD:file.txt"])).toBe("one\nthree\nfour\n");
+    expect(await f.git(["show", ":file.txt"])).toBe(current);
+    expect(await readFile(file, "utf8")).toBe(current);
+  }),
+  gitIntegrationBudget(30000),
+);
+it(
+  "commits the new file hunk as the first commit without taking an unrelated staged file",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    await rm(path.join(f.root, ".git"), { recursive: true });
+    await f.git(["init", "-b", "main"]);
+    await f.git(["add", "file.txt"]);
+    const name = ":(exclude) new[1].txt",
+      current = "first\r\nsecond";
+    await writeFile(path.join(f.root, name), current);
+    const preview = await f.host.prepareGitHunk({
+      scope: f.project.id,
+      path: name,
+      base: "",
+      current,
+      head: null,
+      index: 0,
+      message: "First file",
+    });
+    expect((await f.host.executeGitCommit(preview.token)).status).toBe(
+      "committed",
+    );
+    expect(await f.git(["ls-tree", "--name-only", "HEAD"])).toBe(name + "\n");
+    expect(await f.git(["show", "HEAD:" + name])).toBe(current);
+    expect(await f.git(["diff", "--cached", "--name-only"])).toBe("file.txt\n");
+  }),
+  gitIntegrationBudget(30000),
+);
+it(
+  "commits an inserted EOF hunk in a topic only, preserving a staged executable bit",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    const clone = await new CloneManager(f.home, f.runner).ensure(f.project, {
+      projectId: f.project.id,
+      year: "2026",
+      topic: "feature",
+      branch: "feature",
+    });
+    const scope = worktreeContextRef(clone);
+    const git = async (...args: string[]) =>
+      (await f.runner.command("git", args, clone.path)).stdout;
+    const head = (await git("rev-parse", "HEAD")).trim();
+    const current = "keep this local\nbase\nappend without a final newline";
+    await git("update-index", "--chmod=+x", "file.txt");
+    await writeFile(path.join(clone.path, "file.txt"), current);
+    const preview = await f.host.prepareGitHunk({
+      scope,
+      path: "file.txt",
+      base: "base\n",
+      current,
+      head,
+      index: 1,
+      message: "Append in the topic",
+    });
+    const result = await f.host.executeGitCommit(preview.token);
+    expect(result.status).toBe("committed");
+    expect(result.scope).toEqual(scope);
+    expect(await git("show", "HEAD:file.txt")).toBe(
+      "base\nappend without a final newline",
+    );
+    expect(await git("ls-tree", "HEAD", "--", "file.txt")).toMatch(/^100644 /);
+    expect(await git("ls-files", "-s", "--", "file.txt")).toMatch(/^100755 /);
+    expect(await readFile(path.join(clone.path, "file.txt"), "utf8")).toBe(
+      current,
+    );
+    expect(await f.git(["show", "HEAD:file.txt"])).toBe("base\n");
+    expect((await f.git(["rev-parse", "HEAD"])).trim()).toBe(head);
+  }),
+  gitIntegrationBudget(30000),
+);
+it(
+  "rejects stale, forged or overlapping editor hunk selections without writing a commit",
+  fixtureScope.run(async () => {
+    const f = await fixture();
+    const file = path.join(f.root, "file.txt");
+    const head = (await f.git(["rev-parse", "HEAD"])).trim();
+    const request = {
+      scope: f.project.id,
+      path: "file.txt",
+      base: "base\n",
+      current: "chosen\n",
+      head,
+      index: 0,
+      message: "Should not appear",
+    };
+    await writeFile(file, request.current);
+    for (const d of [
+      { head: null },
+      { base: "wrong\n" },
+      { current: "wrong\n" },
+      { index: 1 },
+    ])
+      await expect(
+        f.host.prepareGitHunk({ ...request, ...d }),
+      ).rejects.toThrow();
+    const p = await f.host.prepareGitHunk(request);
+    await writeFile(file, "intervening\n");
+    await expect(f.host.executeGitCommit(p.token)).rejects.toThrow();
+    await f.git(["add", "file.txt"]);
+    await writeFile(file, request.current);
+    await expect(f.host.prepareGitHunk(request)).rejects.toThrow();
+    expect(await f.git(["show", ":file.txt"])).toBe("intervening\n");
+    expect(await readFile(file, "utf8")).toBe(request.current);
+    expect((await f.git(["rev-parse", "HEAD"])).trim()).toBe(head);
+  }),
+  gitIntegrationBudget(45000),
+);
 it(
   "commits only selected primary files through a one-use ticket without publishing",
   fixtureScope.run(async () => {
@@ -313,6 +555,9 @@ it(
       false,
     );
     const batch = { scope, revision: snapshot.revision, paths: ["clone.txt"] };
+    expect(await f.host.readOverviewLineBase(scope, "clone.txt")).toBe("");
+    expect(await f.host.readOverviewLineBase(scope, "primary.txt")).toBeNull();
+    expect(await f.host.readOverviewLineBase({ ...scope, revision: scope.revision + 1 }, "file.txt")).toBeNull();
     await expect(f.host.readGitDiffBatch(batch)).resolves.toEqual([
       { scope, revision: snapshot.revision, path: "clone.txt",
         changes: { kind: "text", text: "only clone\n" } },
@@ -368,6 +613,7 @@ it(
     await git(["commit", "-m", "theirs"]);
     await git(["checkout", "feature"]);
     await expect(git(["merge", "--no-edit", "other"])).rejects.toThrow();
+    expect(await f.host.readOverviewLineBase(worktreeContextRef(clone), "file.txt")).toBeNull();
     const snapshot = await f.host.readGitWorkspace(worktreeContextRef(clone));
     expect(snapshot.operation).toBe("merge");
     expect(snapshot.files.find((file) => file.path === "file.txt")?.kind).toBe(
@@ -782,12 +1028,14 @@ it(
     expect(await f.host.readGitSummary(f.project.id)).toEqual({
       scope: f.project.id,
       branch: "main",
+      head: expect.stringMatching(/^[0-9a-f]{40,64}$/),
       changedFiles: 2,
       conflicts: 0,
     });
     expect(await f.host.readGitSummary(scope)).toEqual({
       scope,
       branch: "feature",
+      head: expect.stringMatching(/^[0-9a-f]{40,64}$/),
       changedFiles: 1,
       conflicts: 0,
     });

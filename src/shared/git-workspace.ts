@@ -71,6 +71,8 @@ export interface GitWorkspaceFile {
 }
 /** Display only: never a revision or authority for a write. */
 export interface GitWorkspaceSummary {
+  /** Already present in porcelain status; invalidates the editor's line comparison on commit. */
+  head?: string | null;
   /** Missing is not a clean Git status; legacy summaries omit this field. */
   repository?: "missing";
   scope: ScopeRef;

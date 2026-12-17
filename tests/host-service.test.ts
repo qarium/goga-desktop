@@ -33,6 +33,7 @@ async function setup(
   own = false,
   fileClipboard?: FileClipboard,
   diagnostics?: DesktopDiagnosticsJournal,
+  environmentCrypto?: ConstructorParameters<typeof HostService>[0]["environmentCrypto"],
 ) {
   const dir = await mkdtemp("/private/tmp/goga-service-");
   dirs.push(dir);
@@ -144,6 +145,7 @@ async function setup(
     runner,
     fileClipboard,
     diagnostics,
+    environmentCrypto,
   });
   services.push(service);
   const project = await service.addProject(repo);
@@ -2069,6 +2071,146 @@ it.each(["text", "missing", "commit"] as const)(
       expect(await readFile(file, "utf8")).toBe("external after save");
   },
 );
+const setupSharedEnvironment = () => setup(false, undefined, undefined, {
+  seal: (value) => Buffer.from(value).toString("base64"),
+  open: (value) => Buffer.from(value, "base64").toString(),
+});
+it.each([false, true])(
+  "keeps shared values out of editable settings and passes only project opt-ins to pipeline -e (enabled: %s)",
+  async (enabled) => {
+    const { service, project, runner } = await setupSharedEnvironment();
+    const secret = "synthetic-shared-pipeline-token";
+    const shared = await service.saveSharedEnvironment(
+      [
+        { key: "SHARED_URL", value: "service.test", secret: false },
+        { key: "SHARED_TOKEN", value: secret, secret: true },
+      ],
+      (await service.readSharedEnvironment()).version,
+    );
+    const id = shared.variables.find((row) => row.key === "SHARED_TOKEN")!.id;
+    const document = await service.readProjectSettings(project.id);
+    expect(document.value.env).toEqual([]);
+    expect(document.value.sharedRuntime ?? []).toEqual([]);
+    expect(document.sharedEnv).toHaveLength(2);
+    expect(document.sharedEnv).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: "SHARED_URL", value: "service.test" }),
+      expect.objectContaining({ id, key: "SHARED_TOKEN", secret: true }),
+    ]));
+    const saved = enabled
+      ? await service.saveProjectSettings(
+          project.id, { ...document.value, sharedRuntime: [id] }, document.version,
+        )
+      : document;
+    const reopened = await service.readProjectSettings(project.id);
+    expect(reopened.value.env).toEqual([]);
+    expect(reopened.value.sharedRuntime ?? []).toEqual(enabled ? [id] : []);
+    expect(JSON.stringify([
+      shared, await service.readSharedEnvironment(), document, saved, reopened,
+    ])).not.toContain(secret);
+
+    const dashboard = fakeDiagnosticDashboard(runner);
+    try {
+      const command = vi.spyOn(runner, "command");
+      const start = vi.spyOn(runner, "start");
+      const catalog = await service.discover(project.id, { forLaunchForm: true });
+      const request = noTopicDiagnosticRequest(project.id);
+      const preview = await service.preview({
+        projectId: project.id, pipeline: request.pipeline, workflow: request.workflow,
+        profile: "", skips: [], formReadId: catalog.formReadId,
+      });
+      const run = await service.launch({ ...request, previewToken: preview.token });
+      const metadata = command.mock.calls.filter(([exe]) => exe === "fake");
+      expect(metadata.some(([, args]) => args.includes("--list"))).toBe(true);
+      expect(metadata.some(([, args]) => args.includes("--info"))).toBe(true);
+      expect(start).toHaveBeenCalledTimes(1);
+      for (const [, , , env] of [...metadata, ...start.mock.calls])
+        expect(env).toMatchObject({ SHARED_URL: "service.test", SHARED_TOKEN: secret });
+      const args = start.mock.calls[0][1];
+      expect(args.flatMap((arg, i) => arg === "-e" ? [args[i + 1]] : []))
+        .toEqual(enabled ? [`SHARED_TOKEN=${secret}`] : []);
+      await service.stop(run.id);
+      expect(JSON.stringify([catalog, preview, run, service.runs()])).not.toContain(secret);
+    } finally {
+      dashboard.restore();
+    }
+  },
+  gitIntegrationBudget(20000),
+);
+it("scopes shared terminal and assistant environments and redaction to the owning project", async () => {
+  const { service, project, home, runner } = await setupSharedEnvironment();
+  const otherRoot = path.join(path.dirname(home), "other");
+  await mkdir(otherRoot);
+  const other = await service.addProject(otherRoot);
+  const start = vi.spyOn(runner, "start").mockImplementation(() => {
+    throw Error("Environment preparation must not start a process");
+  });
+  const secret = "synthetic-project-private-value";
+  await service.syncEnvironmentGroups([{ id: "team", projectIds: [project.id] }]);
+  await service.saveSharedEnvironment(
+    [
+      { key: "SHARED_COLOR", secret: false, value: "blue" },
+      { key: "TEAM_COLOR", secret: true, value: secret, groupIds: ["team"] },
+    ],
+    (await service.readSharedEnvironment()).version,
+  );
+  for (const current of [project, other]) {
+    const expected = current === project ? [secret] : [];
+    const owner = await service.assistantOwner(current.id);
+    const cwd = await service.assistantWorkingDirectory(current.id, owner);
+    const signal = new AbortController().signal;
+    const shell = await service.assistantProjectShell(current.id, owner, cwd, signal);
+    expect(shell.secrets).toEqual(expected);
+    expect(await service.assistantProjectSecretValues(current.id, owner, cwd, signal)).toEqual(expected);
+    const terminal = await service.prepareTerminalLaunch(current.id, {
+      accountShell: () => "/bin/bash",
+      inherited: { HOME: home, PATH: "/usr/bin:/bin" },
+    });
+    try {
+      for (const env of [terminal.env, shell.env]) {
+        expect(env.SHARED_COLOR).toBe("blue");
+        expect(env.TEAM_COLOR).toBe(expected[0]);
+      }
+    } finally {
+      terminal.dispose?.();
+    }
+  }
+  expect(start).not.toHaveBeenCalled();
+});
+it("invalidates an in-flight preview when a project leaves a shared variable's group", async () => {
+  const { service, project, runner } = await setupSharedEnvironment();
+  const group = "engineering";
+  await service.syncEnvironmentGroups([{ id: group, projectIds: [project.id] }]);
+  const secret = "synthetic-engineering-only";
+  await service.saveSharedEnvironment(
+    [{ key: "TEAM_TOKEN", value: secret, secret: true, groupIds: [group] }],
+    (await service.readSharedEnvironment()).version,
+  );
+  const before = await service.readProjectSettings(project.id);
+  const request = {
+    projectId: project.id, pipeline: "build", workflow: "auto", profile: "", skips: [],
+  };
+  const command = runner.command;
+  const observations: (string | undefined)[] = [];
+  runner.command = async (exe, args, cwd, env, stdin) => {
+    if (exe === "fake" && args.includes("--info")) {
+      observations.push(env?.TEAM_TOKEN);
+      if (observations.length === 1)
+        await service.syncEnvironmentGroups([{ id: group, projectIds: [] }]);
+    }
+    return command(exe, args, cwd, env, stdin);
+  };
+  await expect(service.preview(request)).rejects.toThrow();
+  expect(observations[0]).toBe(secret);
+  const moved = await service.readProjectSettings(project.id);
+  expect(moved.version).not.toBe(before.version);
+  expect(moved.sharedEnv ?? []).toEqual([]);
+  await service.preview(request);
+  expect(observations.at(-1)).toBeUndefined();
+  // Removing the last link makes the variable available to all projects again.
+  await service.syncEnvironmentGroups([]);
+  await service.preview(request);
+  expect(observations.at(-1)).toBe(secret);
+}, gitIntegrationBudget(20000));
 it("uses project binary/env for all Goga metadata and sends only runtime rows to pipeline argv", async () => {
   const { service, project, runner, calls } = await setup(true);
   const oldCommand = runner.command,

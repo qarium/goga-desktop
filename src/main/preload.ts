@@ -230,6 +230,8 @@ const api: DesktopAPI = {
     invoke("execute-git-discard-recovery", token),
   prepareGitDiscard: (request) => invoke("prepare-git-discard", request),
   executeGitDiscard: (token) => invoke("execute-git-discard", token),
+  prepareGitHunk: (request) => invoke("prepare-git-hunk", request),
+  prepareGitHunkRollback: (request) => invoke("prepare-git-hunk-rollback", request),
   prepareGitCommit: (request) => invoke("prepare-git-commit", request),
   executeGitCommit: (token) => invoke("execute-git-commit", token),
   terminalPresets: createTerminalPresetAPI((channel,...args)=>ipcRenderer.invoke(channel,...args)),
@@ -334,6 +336,7 @@ const api: DesktopAPI = {
   stopOverviewNavigation: lease => invoke("stop-overview-navigation", lease),
   overviewDefinition: (scope, lease, docs, file, point) => invoke("overview-definition", scope, lease, docs, file, point),
   readOverviewFile: (scope, path) => invoke("read-overview-file", scope, path),
+  readOverviewLineBase: (scope, path) => invoke("read-overview-line-base", scope, path),
   readOverviewPage: (scope, path, version, offset, anchor) =>
     invoke("read-overview-page", scope, path, version, offset, anchor),
   searchOverviewFile: (scope, path, version, query, from, direction) =>
@@ -395,6 +398,9 @@ const api: DesktopAPI = {
   restoreDashboard: (id) => invoke("restore-dashboard", id),
   selectRun: (id) => invoke("select-run", id),
   setDashboardViewport: (bounds) => invoke("set-dashboard-viewport", bounds),
+  readSharedEnvironment: () => invoke("read-shared-environment"),
+  saveSharedEnvironment: (variables, version) => invoke("save-shared-environment", variables, version),
+  syncEnvironmentGroups: groups => invoke("sync-environment-groups", groups),
   listSettings: () => invoke("list-settings"),
   readSettings: (kind, name) => invoke("read-settings", kind, name),
   saveSettings: (kind, name, text, version) =>

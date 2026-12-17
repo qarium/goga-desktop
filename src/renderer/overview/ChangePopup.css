@@ -1,0 +1,265 @@
+.ov-hunk-band {
+  position: fixed;
+  z-index: 90;
+  pointer-events: none;
+  background: #5e9ae217;
+}
+.ov-hunk-band[data-kind="add"] {
+  background: #50b78717;
+}
+.ov-hunk-band[data-kind="delete"] {
+  background: #8597b562;
+}
+
+.ov-hunk-popup {
+  position: fixed;
+  z-index: 91;
+  container-type: inline-size;
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: #101b2e;
+  border: 1px solid #374b65;
+  border-radius: 9px;
+  box-shadow: var(--menu-shadow);
+  color: var(--text);
+  outline: none;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.ov-hunk-popup svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.8;
+  flex: none;
+}
+.ov-hunk-popup button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.ov-hunk-tools {
+  display: flex;
+  align-items: center;
+  min-height: 43px;
+  gap: 4px;
+  padding: 6px 7px;
+  user-select: none;
+}
+.ov-hunk-tools strong {
+  margin-inline: 5px;
+  font-weight: 600;
+}
+.ov-hunk-tools button {
+  flex: none;
+  width: 29px;
+  height: 29px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #a6bdd8;
+}
+.ov-hunk-tools .ov-hunk-action {
+  width: auto;
+  padding: 0 8px;
+  color: #b9c9de;
+  font-weight: 500;
+}
+.ov-hunk-tools button:hover:enabled {
+  color: #69dfd1;
+  background: #203449;
+}
+.ov-hunk-tools .ov-hunk-action:hover:enabled {
+  color: #e3ebf7;
+  background: #1c2a40;
+}
+.ov-hunk-tools .ov-hunk-action:active:enabled {
+  background: #26364e;
+}
+.ov-hunk-rule {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  margin-inline: 5px;
+  background: var(--line);
+}
+.ov-hunk-position {
+  color: #c0cee0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ov-hunk-stats {
+  display: flex;
+  gap: 8px;
+  color: #80deac;
+  padding-inline: 5px;
+  font:
+    12px ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
+}
+.ov-hunk-minus {
+  color: #f09ba6;
+}
+.ov-hunk-stats + .ov-hunk-action,
+.ov-hunk-tools strong + .ov-hunk-stats {
+  margin-left: auto;
+}
+
+.ov-hunk-diff {
+  overflow: auto;
+  overscroll-behavior: contain;
+  max-height: min(32vh, 235px);
+  font:
+    12px/23px ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
+  background: #0a1321;
+  border-top: 1px solid #24344a;
+  user-select: text;
+}
+.ov-hunk-diff:focus-visible {
+  outline: 1px solid #83dacc;
+  outline-offset: -2px;
+}
+.ov-hunk-diff small {
+  display: block;
+  padding: 6px 12px;
+  color: var(--muted);
+}
+.ov-hunk-old,
+.ov-hunk-new {
+  display: flex;
+  align-items: baseline;
+  min-width: max-content;
+  height: 23px;
+  white-space: pre;
+  padding-right: 15px;
+}
+.ov-hunk-old {
+  background: #38222e;
+  color: #f0b6bc;
+}
+.ov-hunk-new {
+  background: #12352f;
+  color: #b6e4ca;
+}
+.ov-hunk-diff code {
+  font: inherit;
+  tab-size: 4;
+}
+.ov-hunk-diff span {
+  flex: none;
+  min-width: 34px;
+  text-align: right;
+  padding-left: 6px;
+  opacity: 0.7;
+  font-size: 11px;
+  user-select: none;
+}
+.ov-hunk-diff span + span {
+  min-width: 27px;
+  padding: 0;
+  text-align: center;
+  opacity: 0.95;
+  font-size: 13px;
+  line-height: 1;
+}
+.ov-hunk-diff mark {
+  background: #813c4b;
+  color: inherit;
+  border-radius: 2px;
+}
+.ov-hunk-new mark {
+  background: #206549;
+}
+.ov-hunk-confirm,
+.ov-hunk-message {
+  padding: 13px 15px 12px;
+  border-top: 1px solid var(--line);
+  background: #111b2e;
+}
+.ov-hunk-message,
+.ov-hunk-confirm p {
+  color: #a2b3c9;
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.ov-hunk-message[role="alert"] {
+  color: var(--feedback-error-fg);
+}
+.ov-hunk-confirm textarea {
+  display: block;
+  margin: 0 0 8px;
+  min-height: 0;
+  line-height: 1.5;
+  resize: none;
+}
+.ov-hunk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+.ov-hunk-actions button {
+  min-height: 32px;
+  padding: 5px 13px;
+}
+@container (max-width: 495px) {
+  .ov-hunk-tools .ov-hunk-action {
+    width: 29px;
+    padding: 0;
+  }
+  .ov-hunk-action span {
+    display: none;
+  }
+  .ov-hunk-tools {
+    gap: 1px;
+  }
+}
+@container (max-width: 385px) {
+  .ov-hunk-rule,
+  .ov-hunk-stats {
+    display: none;
+  }
+  .ov-hunk-tools strong {
+    font-size: 12px;
+    flex: 1;
+  }
+  .ov-hunk-position {
+    font-size: 11px;
+  }
+}
+
+.ov-hunk-notice {
+  position: absolute;
+  z-index: 4;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: max-content;
+  max-width: 95%;
+  padding: 8px 14px;
+  border: 1px solid #374b63;
+  background: #18253b;
+  border-radius: 8px;
+  box-shadow: var(--menu-shadow);
+  font-size: 12px;
+}
+.ov-hunk-notice button {
+  padding: 3px 6px;
+  color: var(--accent);
+  border: 0;
+  background: transparent;
+}

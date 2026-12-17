@@ -1,3 +1,4 @@
+import type { EnvironmentGroup, SharedEnvironmentDocument, SharedEnvironmentDraft } from "./shared-environment";
 import type { DemoCommand, DemoState, DemoStreamFrame } from "./demonstrations";
 import type { ClearRunHistoryRequest, ClearRunHistoryResult } from "./run-history";
 import type { ProjectRemovalRequest } from "./project-registration";
@@ -211,6 +212,8 @@ export interface DesktopAPI {
   stopOverviewNavigation(lease: string): Promise<void>;
   overviewDefinition(scope: ScopeRef, lease: string, docs: import("./overview-navigation").NavDocument[], path: string, point: import("./overview-navigation").NavPoint): Promise<import("./overview-navigation").NavResult>;
   readOverviewFile(scope: ScopeRef, path: string): Promise<OverviewFile>;
+  /** Committed text for line markers. Empty for new files, null if no reliable comparison is available. */
+  readOverviewLineBase(scope: ScopeRef, path: string): Promise<string | null>;
   readOverviewPage(scope: ScopeRef, path: string, version: string, offset: number, anchor: OverviewPageAnchor): Promise<OverviewPage>;
   searchOverviewFile(scope: ScopeRef, path: string, version: string, query: string, from: number, direction: OverviewSearchDirection): Promise<OverviewSearchResult>;
   prepareOverviewFileAction(
@@ -282,6 +285,8 @@ export interface DesktopAPI {
   executeGitDiscardRecovery(token: string): Promise<GitDiscardRecoveryResult>;
   prepareGitDiscard(request: GitDiscardRequest): Promise<GitDiscardPreview>;
   executeGitDiscard(token: string): Promise<GitDiscardResult>;
+  prepareGitHunk(request: import("./git-hunk").GitHunkRequest): Promise<{token: string}>;
+  prepareGitHunkRollback(request: import("./git-hunk").GitHunkRequest): Promise<{token: string}>;
   prepareGitCommit(request: GitCommitRequest): Promise<GitCommitPreview>;
   executeGitCommit(token: string): Promise<GitCommitResult>;
   readGitConflict(
@@ -488,6 +493,9 @@ export interface DesktopAPI {
   restoreDashboard?(id: string): Promise<void | DiagnosticFailureResult>;
   selectRun(id: string | null): Promise<void>;
   setDashboardViewport?(bounds: DashboardViewport): Promise<void>;
+  readSharedEnvironment(): Promise<SharedEnvironmentDocument>;
+  saveSharedEnvironment(variables: SharedEnvironmentDraft[], version: string): Promise<SharedEnvironmentDocument>;
+  syncEnvironmentGroups(groups: EnvironmentGroup[] | null): Promise<void>;
   listSettings(): Promise<{ profiles: string[] }>;
   readSettings(kind: SettingsKind, name?: string): Promise<SettingsFile>;
   saveSettings(

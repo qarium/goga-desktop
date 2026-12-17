@@ -1,4 +1,7 @@
 import { profileShape } from "../../shared/assistant-profile-evidence";
+import { isAssistantWorkspaceLocatorPath } from "../../shared/assistant-workspace-path";
+import type { LineHunk } from "../../shared/line-changes";
+import { cleanEvidence, type AssistantSource } from "./compose";
 import type { EditorState } from "@codemirror/state";
 import {
   isOverviewPath,
@@ -84,6 +87,47 @@ export function wholeFileCapture(title: string) {
 }
 export function wholeCapturedFilePath(title: string): string | undefined {
   return wholeFileCapture(title)?.path;
+}
+
+// The title carries the unified diff coordinates, including a zero-length
+// side at the beginning of a file. This is a snapshot, not a file locator.
+export function changeBlockCapture(title: string) {
+  const match = /^(.+) @@ -(\d+),(\d+) \+(\d+),(\d+) @@$/u.exec(title);
+  if (!match || !isAssistantDocumentPath(match[1])) return;
+  const [, path, previous, removed, start, added] = match;
+  const first = Number(start), count = Number(added);
+  const suffix = count ? ":" + first + (count === 1 ? "" : "–" + (first + count - 1)) : " · −" + removed;
+  return { path, suffix, oldStart: Number(previous), newStart: first, removed: Number(removed), added: count };
+}
+
+export function captureChangeBlock(
+  path: string, base: string, current: string, hunk: LineHunk,
+): AssistantSource {
+  if (!isAssistantDocumentPath(path) || !isAssistantWorkspaceLocatorPath(path) || cleanEvidence(path) !== path)
+    throw Error("context-path");
+  const {a, b, old, now} = hunk;
+  if (!old.length && !now.length) throw sourceError();
+  const header = (start: number, count: number) => (count ? start + 1 : start) + "," + count;
+  const title = path + " @@ -" + header(a, old.length) + " +" + header(b, now.length) + " @@";
+  function side(doc: string, start: number, rows: readonly string[], sign: "-" | "+") {
+    const source = doc.split(/\r?\n/);
+    if (source.at(-1) === "") source.pop();
+    const end = start + rows.length;
+    if (!Number.isSafeInteger(start) || start < 0 || end > source.length ||
+        rows.some((row, i) => source[start + i] !== row)) throw sourceError();
+    if (!rows.length) return [];
+    // Look above each side for enclosing secrets (env sections, PEM blocks).
+    // Never include those surrounding lines or the complete editor buffers.
+    const hidden = maskedSourceLines(end, i => source[i]);
+    const output = rows.map((row, i) => sign + (hidden.has(start + i) ? "[redacted]" : cleanEvidence(row)));
+    if (end === source.length && !doc.endsWith("\n")) output.push("\\ No newline at end of file");
+    return output;
+  }
+  const text = [...side(base, a, old, "-"), ...side(current, b, now, "+")].join("\n");
+  const encoder = new TextEncoder();
+  if (encoder.encode(title).length > 512 || encoder.encode(text).length > 16_000)
+    throw Error("fragment-limit");
+  return { title, text: "", fragments: [{kind: "fragment", title, text}], shareFragments: true };
 }
 
 export function captureRanges(

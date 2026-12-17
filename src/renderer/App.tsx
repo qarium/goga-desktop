@@ -388,7 +388,9 @@ export function App() {
   const refreshFlights=useRef(new Set<string>());
   const [refreshingIds,setRefreshingIds]=useState<string[]>([]);
   const projectPageVisible=page!=="home" && page!=="settings";
-  const organization=useProjectOrganization(projects,catalogReady);
+  const groupSyncError = useCallback((error: unknown) => setError(message(error)), [setError]);
+  const organization=useProjectOrganization(projects,catalogReady,groupSyncError);
+  const { sharedEnvironmentRevision } = organization;
   const sessionStore=useHomeSessions(settingsDocuments,projects);
   const documentEntries=useSyncExternalStore(sessionStore.subscribe,sessionStore.getSnapshot);
   const projectsRef = useRef(projects);
@@ -1708,6 +1710,7 @@ export function App() {
   const topicScope = JSON.stringify([
     projectId,
     settingsRevision[projectId],
+    sharedEnvironmentRevision,
     workflowRevision,
     homeDocumentRevision,
     topicsRevision,
@@ -2684,6 +2687,8 @@ export function App() {
         <RetainedViews activeKey={page === "settings" ? "settings" : null}>
           <div className="scroll-area global-settings-scroll-area">
             <Settings
+              groups={organization.environmentGroups}
+              onSharedEnvironmentSaved={organization.environmentChanged}
               documents={settingsDocuments}
               selectedTab={globalSettingsTab}
               onTabChange={setGlobalSettingsTab}
@@ -3419,7 +3424,7 @@ export function App() {
             )}
             <RetainedViews activeKey={page==="processes" && !contextUnavailable ? sectionKey("processes") : null} retain={retainProjectView}>
               {project && <ProcessesWorkspace project={project} owner={selectedContext?contextRef(selectedContext):undefined}
-                store={settingsDocuments} savedSettingsVersion={settingsRevision[project.id]}
+                store={settingsDocuments} savedSettingsVersion={JSON.stringify([settingsRevision[project.id], sharedEnvironmentRevision])}
                 initialDocument={processEntries[documentScopeId(selectedContext?contextRef(selectedContext):project.id)]}/>}
             </RetainedViews>
             <ProjectDocumentStatusOutlet.Provider value={documentStatusOutlet}>
@@ -3433,6 +3438,7 @@ export function App() {
               >
                 {project && (
                   <ProjectSettings
+                    sharedEnvironmentRevision={sharedEnvironmentRevision}
                     embedded
                     documents={settingsDocuments}
                     specificationsState={specificationsState}
@@ -3501,6 +3507,7 @@ export function App() {
                     )}
                     revision={JSON.stringify([
                       settingsRevision[buildProject.id],
+                      sharedEnvironmentRevision,
                       settingsDocuments.projectRevision(
                         owner ? contextRef(owner) : buildProject.id,
                       ),
@@ -3554,6 +3561,7 @@ export function App() {
                     onTopicsChanged={() => topicsChanged(launchProject.id)}
                     settingsRevision={JSON.stringify([
                       settingsRevision[launchProject.id],
+                      sharedEnvironmentRevision,
                       settingsDocuments.projectRevision(
                         owner ? contextRef(owner) : launchProject.id,
                       ),

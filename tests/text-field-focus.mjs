@@ -357,7 +357,7 @@ try {
   // Settings contain both native selects and the shared searchable picker.
   // Mount the latter so arrows, return focus and the option list use its real handlers.
   const pickerFixture = await build({
-    absWorkingDir: root, bundle: true, write: false, jsx: "automatic", loader: { ".css": "empty" },
+    absWorkingDir: root, bundle: true, write: false, jsx: "automatic", loader: { ".css": "empty" }, logLevel: "silent",
     define: { "process.env.NODE_ENV": '"production"' },
     stdin: { resolveDir: root, loader: "tsx", contents: `
       import { useState } from "react";
@@ -365,6 +365,8 @@ try {
       import { createRoot } from "react-dom/client";
       import { SearchablePicker } from "./src/renderer/SearchablePicker";
       import { InterfaceLanguageSettings } from "./src/renderer/InterfaceLanguageSettings";
+      import { SettingsSelect } from "./src/renderer/SettingsSelect";
+      import { AssistantSettings } from "./src/renderer/assistant/AssistantSettings";
       import { setLocale } from "./src/shared/i18n";
       let root;
       function Picker({ disabled, className }) {
@@ -378,6 +380,27 @@ try {
         flushSync(() => root.render(<Picker disabled={disabled} className={className} />));
       };
       window.unmountPicker = () => root?.unmount();
+      window.renderSettingsSelect = disabled => {
+        root = createRoot(document.querySelector("[data-picker]"));
+        flushSync(() => root.render(<label>Choice<SettingsSelect disabled={disabled}>
+          <option>One</option><option>Two</option>
+        </SettingsSelect></label>));
+      };
+      window.renderConnections = () => {
+        setLocale("en");
+        const label = "long-account-".repeat(6) + "@example.invalid";
+        const model = { id: "fixture", name: "LongModelName".repeat(7) };
+        window.goga = { assistant: {
+          listConnections: async () => [],
+          listChatGPTAccounts: async () => [{id:"test", label, linked:true}, {id:"old", label:"Offline", linked:false}],
+          signInChatGPTAccount: async () => {},
+          listChatGPTModels: async () => [{...model, reasoningEfforts:["high"]}],
+          listClaudeNativeAccounts: async () => [{id:"test", email:label, state:"connected"}],
+          listClaudeNativeModels: async () => [{...model, efforts:["high"]}],
+        } };
+        root = createRoot(document.querySelector("[data-picker]"));
+        flushSync(() => root.render(<AssistantSettings />));
+      };
       window.renderLanguage = () => {
         setLocale("en");
         window.savedLanguages = [];
@@ -388,24 +411,29 @@ try {
     ` },
   });
   await page.addScriptTag({ content: pickerFixture.outputFiles[0].text });
+  async function checkMenu(control, name) {
+    assert.equal(await control.evaluate(e => getComputedStyle(e).appearance), "base-select",
+      name + " opens a Desktop picker rather than the macOS option menu");
+    await control.click();
+    await control.locator("option").first().waitFor({state:"visible"});
+    const themed = await control.evaluate(e => {
+      const popup = getComputedStyle(e, "::picker(select)");
+      const reference = getComputedStyle(document.querySelector(".searchable-menu"));
+      return getComputedStyle(e, "::picker-icon").display === "none" &&
+        ["backgroundColor", "color", "borderTopColor", "borderRadius", "boxShadow"]
+          .every(key => popup[key] === reference[key]);
+    });
+    assert.ok(themed, name + " shares the Desktop menu surface and uses just one arrow");
+    assert.ok(await control.evaluate(e => Array.from(e.options).every(o => o.scrollWidth <= o.clientWidth)),
+      name + " should wrap long menu options");
+  }
   for (const width of [1000, 280]) {
     await install(`<section class="settings-panel" style="width:${width}px; padding:0"><div data-picker></div><div class="searchable-menu" hidden></div></section>`);
     await page.evaluate(() => window.renderLanguage());
     const picker = main.getByRole("combobox", { name: "Language" });
-    assert.equal(await picker.evaluate(e => getComputedStyle(e).appearance), "base-select",
-      "Language opens a Desktop picker rather than the macOS option menu");
     assert.ok((await picker.boundingBox()).width <= Math.min(width, 380));
-    await picker.click();
-    const russian = main.getByRole("option", { name: "Русский" });
-    await russian.waitFor({state:"visible"});
-    const themed = await picker.evaluate(e => {
-      const popup = getComputedStyle(e, "::picker(select)");
-      const reference = getComputedStyle(document.querySelector(".searchable-menu"));
-      return ["backgroundColor", "color", "borderTopColor", "borderRadius", "boxShadow"]
-        .every(key => popup[key] === reference[key]);
-    });
-    assert.ok(themed, "Open language picker shares the Desktop menu surface");
-    await russian.click();
+    await checkMenu(picker, "Language");
+    await main.getByRole("option", { name: "Русский" }).click();
     const translated = main.getByRole("combobox", {name:"Язык"});
     await translated.waitFor();
     await translated.press("Space");
@@ -420,6 +448,37 @@ try {
     assert.deepEqual(await page.evaluate(() => window.savedLanguages), ["ru", "en"]);
     await page.evaluate(() => window.unmountPicker());
   }
+  // Exercise all nine selects in the actual connection editor, including dynamic account options.
+  for (const width of [720, 280]) {
+    await install(`<section class="settings-panel structured-settings" style="width:${width}px;padding:0"><div data-picker></div><div class="searchable-menu" hidden></div></section>`);
+    await page.evaluate(() => window.renderConnections());
+    await main.getByRole("button", {name:"Add connection"}).click();
+    const field = name => main.getByRole("combobox", {name, exact:true});
+    const agent = field("Agent"), mode = field("Connection mode");
+    for (const account of ["ChatGPT account", "Claude Code account"]) {
+      if (account === "Claude Code account") {
+        await agent.selectOption("claude");
+        await mode.selectOption("claude-account");
+      }
+      await field("Model").selectOption("fixture");
+      for (const name of [account, "Model", "Reasoning effort"]) {
+        const control = field(name);
+        await checkMenu(control, name);
+        await page.keyboard.press("Escape");
+        assert.ok(await control.evaluate(e => e.scrollWidth <= e.clientWidth), name + " overflows its field");
+      }
+    }
+    await checkMenu(agent, "Agent");
+    await page.keyboard.press("Escape");
+    await checkMenu(mode, "Connection mode");
+    await mode.locator('option[value="claude-custom"]').click();
+    const method = field("Authentication method");
+    await checkMenu(method, "Authentication method");
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    assert.equal(await method.inputValue(), "bearer");
+    await page.evaluate(() => { window.unmountPicker(); delete window.goga; });
+  }
   const app = "settings-panel structured-settings", project = "project-settings-panel";
   const selectors = [
     ["language", app, "interface-language-settings"],
@@ -429,13 +488,15 @@ try {
     ["browser", app, "demo-engine-edit", true],
     ["year", project, "history-controls", "history-year-picker"],
   ];
-  async function settingsSelector([, panel, context, picker], disabled = false) {
+  async function settingsSelector([name, panel, context, picker], disabled = false) {
     await page.evaluate(() => window.unmountPicker());
-    const control = picker ? '<div data-picker></div>' :
+    const styled = name === "connection" || name === "language";
+    const control = picker || styled ? '<div data-picker></div>' :
       `<label>Choice<select ${disabled ? "disabled" : ""}><option>One</option><option>Two</option></select></label>`;
     await install(`<section class="${panel}"><div class="${context}">${control}</div>
       <p class="error" role="alert">Could not save</p></section>`);
     if (picker) await page.evaluate(args => window.renderPicker(...args), [disabled, picker === true ? "" : picker]);
+    if (styled) await page.evaluate(disabled => window.renderSettingsSelect(disabled), disabled);
     return main.getByRole("combobox");
   }
   async function selectorPaint(control) {

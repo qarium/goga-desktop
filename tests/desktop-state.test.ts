@@ -602,3 +602,122 @@ describe("removing a project only from the Desktop registry", () => {
     ]);
   });
 });
+
+describe("shared Desktop environment", () => {
+  const crypto = () => ({
+    seal: vi.fn((value: string) => Buffer.from(value).toString("base64")),
+    open: vi.fn((value: string) => Buffer.from(value, "base64").toString()),
+  });
+  const token = { key: "TEAM_TOKEN", value: "synthetic-secret", secret: true };
+
+  it("keeps secrets sealed across restarts, keeps the original by ID and never copies it to a project", async () => {
+    const {home, old, root} = await setup([project("p"), project("q")]);
+    const vault = crypto();
+    const store = new DesktopStateStore(home, old, vault);
+    const initial = await store.readSharedEnvironment();
+    const first = await store.saveSharedEnvironment([token], initial.version);
+    const [masked] = first.variables;
+    expect(masked).toEqual({id: expect.any(String), key: token.key, secret: true});
+    const file = path.join(root, "settings", "shared-environment.json");
+    expect((await fs.stat(file)).mode & 0o777).toBe(0o600);
+    expect(await fs.readFile(file, "utf8")).not.toContain(token.value);
+    await expect(store.saveSharedEnvironment([], initial.version)).rejects.toThrow();
+    await expect(store.saveSharedEnvironment([{...masked, secret: false}], first.version)).rejects.toThrow();
+    const next = await store.saveSharedEnvironment([{...masked, key: "RENAMED"}], first.version);
+    const editor = await store.read("p", "edit");
+    expect(editor.sharedEnv).toEqual(next.variables);
+    expect(vault.open).not.toHaveBeenCalled();
+    const saved = await store.save("p", {...editor.value, sharedRuntime:[masked.id]}, editor.version);
+    expect(saved).toEqual(await store.read("p", "edit"));
+    expect(saved.value.env).toEqual([]);
+    expect(JSON.stringify(saved)).not.toContain(token.value);
+    expect(await fs.readFile(settingsPath(root, "p"), "utf8")).not.toContain(token.value);
+    const fresh = new DesktopStateStore(home, old, vault);
+    expect((await fresh.read("p")).value.env).toEqual([{...token, key:"RENAMED", runtime:true}]);
+    expect((await fresh.read("q")).value.env).toEqual([{...token, key:"RENAMED", runtime:false}]);
+    const cleared = await fresh.saveSharedEnvironment([], next.version);
+    const recreated = await fresh.saveSharedEnvironment([{...token, key:"RENAMED"}], cleared.version);
+    expect(recreated.variables[0].id).not.toBe(masked.id);
+    expect((await fresh.read("p")).value.env[0].runtime).toBe(false);
+    expect((await fresh.read("p", "edit")).value.sharedRuntime).toBeUndefined();
+  });
+
+  it("never resolves a shadowed secret and restores the previous switch after removing the override", async () => {
+    const {home, old} = await setup([project("p")]);
+    const vault = crypto();
+    const store = new DesktopStateStore(home, old, vault);
+    const shared = await store.saveSharedEnvironment([token], (await store.readSharedEnvironment()).version);
+    const sharedRuntime = [shared.variables[0].id];
+    const local = { key: token.key, value: "local", secret: false, runtime: false };
+    const shadowed = await store.save("p", {...defaults, sharedRuntime, env:[local]}, (await store.read("p","edit")).version);
+    expect(shadowed.sharedEnv?.[0].shadowed).toBe(true);
+    expect((await store.readRegisteredProject("p")).document.value.env).toEqual([local]);
+    expect(vault.open).not.toHaveBeenCalled();
+    await store.save("p", {...defaults, sharedRuntime}, shadowed.version);
+    expect((await store.read("p")).value.env).toEqual([{...token, runtime:true}]);
+  });
+
+  it("distinguishes moving out of an empty group, missing preferences and deleting the last group", async () => {
+    const {home, old} = await setup([project("p"), project("q"), project("r")]);
+    const vault = crypto();
+    const store = new DesktopStateStore(home, old, vault);
+    const a = {id:"a", projectIds:["p"]}, b = {id:"b", projectIds:["q"]};
+    await store.syncEnvironmentGroups([a,b]);
+    const outside = await store.read("r","edit");
+    const initial = await store.readSharedEnvironment();
+    const saved = await store.saveSharedEnvironment([{...token, groupIds:["a","b"]}], initial.version);
+    const inside = await store.read("p","edit");
+    expect(inside.sharedEnv?.[0].key).toBe(token.key);
+    expect(await store.read("r","edit")).toEqual(outside);
+    await expect(store.save("r", {...defaults, sharedRuntime:[saved.variables[0].id]}, outside.version)).rejects.toThrow();
+    await store.syncEnvironmentGroups([{...a, projectIds:[]},b]);
+    await expect(store.save("p", defaults, inside.version)).rejects.toThrow();
+    expect((await store.read("p")).value.env).toEqual([]);
+    await store.syncEnvironmentGroups(null);
+    expect((await store.read("q")).value.env).toEqual([]);
+    expect(vault.open).not.toHaveBeenCalled();
+    expect(await store.readSharedEnvironment()).toEqual(saved);
+    const other = new DesktopStateStore(home, old, vault);
+    await other.syncEnvironmentGroups([]);
+    expect((await other.read("r")).value.env).toEqual([]);
+    await other.saveSharedEnvironment(saved.variables, saved.version);
+    await store.syncEnvironmentGroups([a,b]);
+    await store.syncEnvironmentGroups([b]);
+    expect((await store.readSharedEnvironment()).variables[0].groupIds).toEqual(["b"]);
+    expect((await store.read("p")).value.env).toEqual([]);
+    expect((await store.read("q")).value.env[0].value).toBe(token.value);
+    await store.syncEnvironmentGroups([]);
+    expect((await store.readSharedEnvironment()).variables[0].groupIds).toBeUndefined();
+    expect((await other.read("r")).value.env).toEqual([{...token,runtime:false}]);
+  });
+
+  it("rejects runtime flags, reserved names, duplicate names and unprotected secrets without changing state", async () => {
+    const {store, root} = await setup([project()]);
+    const initial = await store.readSharedEnvironment();
+    const plain = { key:"COLOR", value:"red", secret:false };
+    for (const rows of [
+      [token], [{...plain, runtime: true}], [{...plain, key:"GIT_DIR"}],
+      [plain, plain], [{...plain, value:"broken\nline"}],
+      [{...plain, groupIds:["missing"]}],
+    ]) {
+      await expect(store.saveSharedEnvironment(rows, initial.version)).rejects.toThrow();
+    }
+    expect(await store.readSharedEnvironment()).toEqual(initial);
+    expect(await fs.readdir(path.join(root, "settings"))).toEqual([]);
+  });
+
+  it("checks transport limits on the merged environment and still allows disabling an oversized runtime entry", async () => {
+    const {store} = await setup([project("p")]);
+    const row = {key:"COMMON", value:"small", secret:false};
+    const saved = await store.saveSharedEnvironment([row], (await store.readSharedEnvironment()).version);
+    const enabled = {...defaults, sharedRuntime:[saved.variables[0].id],
+      env:[{key:"LOCAL", value:"A".repeat(30000), secret:false, runtime:true}]};
+    await store.save("p",enabled,(await store.read("p","edit")).version);
+    await store.saveSharedEnvironment([{...saved.variables[0], value:"B".repeat(30000)}],saved.version);
+    await expect(store.read("p")).rejects.toThrow();
+    const fresh = await store.read("p","edit");
+    await expect(store.save("p",fresh.value,fresh.version)).rejects.toThrow();
+    await store.save("p",{...fresh.value, sharedRuntime:[]},fresh.version);
+    expect((await store.read("p")).value.env.map(row => row.runtime)).toEqual([true,false]);
+  });
+});

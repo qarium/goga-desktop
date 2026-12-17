@@ -189,6 +189,46 @@ select {
   background-position: right 12px center;
   background-size: 12px 8px;
 }
+/* Use the Desktop menu surface for both forms, keeping native select
+   semantics, keyboard navigation and the existing field chevron. */
+select.settings-select {
+  appearance: base-select;
+  align-items: center;
+  white-space: nowrap;
+}
+select.settings-select > button {
+  all: unset;
+  min-width: 0;
+}
+select.settings-select selectedcontent {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+select.settings-select::picker-icon {
+  display: none;
+}
+select.settings-select::picker(select) {
+  appearance: base-select;
+  margin-block: 4px;
+  padding: 4px;
+  inline-size: anchor-size(width);
+  max-block-size: min(320px, 45vh);
+}
+.settings-select option {
+  min-height: 32px;
+  padding: 6px 9px;
+  border-radius: 5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+select.settings-select:enabled, .settings-select option:enabled { cursor: pointer; }
+.settings-select option:checked:enabled { color: var(--teal); }
+.settings-select option:enabled:is(:hover, :focus-visible) {
+  background: var(--raised);
+  outline: var(--text-field-focus-outline);
+}
 /* Settings pickers follow the field focus treatment. Keep the native
    chevron above the tint; searchable pickers draw their own icon in markup. */
 :where(.settings-panel, .project-settings-panel) :is(select, button[role="combobox"]):enabled:focus {

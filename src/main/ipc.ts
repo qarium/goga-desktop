@@ -1,4 +1,5 @@
 import { navDocumentSchema, navPointSchema, navLeaseSchema } from "../shared/overview-navigation";
+import { environmentGroupsSchema, sharedEnvironmentDraftsSchema, sharedRuntimeSchema } from "../shared/shared-environment";
 import { ProjectSettingsVersionConflict } from "../host/desktop-state";
 import { t } from "../shared/i18n";
 import { isClaudeNativeModelId } from "../shared/assistant";
@@ -66,6 +67,7 @@ import {
   gitCommitRequestSchema,
   gitCommitTokenSchema,
 } from "../shared/git-commit";
+import { gitHunkSchema, gitHunkRollbackSchema } from "../shared/git-hunk";
 import {
   historyYearSchema,
   historyEntrySchema,
@@ -836,6 +838,14 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
   handle("execute-git-discard", (token) =>
     d.service.executeGitDiscard(gitDiscardTokenSchema.parse(token)),
   );
+  handleRead("prepareGitHunk", (request) => {
+    const input = gitHunkSchema.parse(request);
+    return readCall(input.scope, () => d.service.prepareGitHunk(input));
+  });
+  handleRead("prepareGitHunkRollback", (request) => {
+    const input = gitHunkRollbackSchema.parse(request);
+    return readCall(input.scope, () => d.service.prepareGitHunkRollback(input));
+  });
   handleRead("prepareGitCommit", (request) => {
     const input = gitCommitRequestSchema.parse(request);
     return readCall(input.scope, () => d.service.prepareGitCommit(input));
@@ -1103,6 +1113,11 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
     const relativePath = overviewPathSchema.parse(p);
     return readCall(input, () => d.service.readOverviewFile(input, relativePath), relativePath);
   });
+  handleRead("readOverviewLineBase", (scope, p) => {
+    const input = scopeRefSchema.parse(scope);
+    const relativePath = overviewPathSchema.parse(p);
+    return readCall(input, () => d.service.readOverviewLineBase(input, relativePath), relativePath);
+  });
   handleRead("readOverviewPage", (scope, p, v, start, side) => {
     const input = scopeRefSchema.parse(scope);
     const file = overviewPathSchema.parse(p), version = overviewPageVersionSchema.parse(v);
@@ -1253,6 +1268,7 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
         startupTimeoutMinutes: z
           .custom<number>(isStartupTimeoutMinutes)
           .optional(),
+        sharedRuntime: sharedRuntimeSchema.optional(),
         executable: z.string().max(4096),
         profile: z.string().max(180),
         env: z
@@ -1327,6 +1343,20 @@ export function registerIPC(ipc: Pick<IpcMain, "handle">, d: Dependencies) {
     d.service.clearRunHistory(clearRunHistoryRequestSchema.parse(value)),
   );
   handle("stop-run", (value) => d.stop(id.parse(value)));
+  handleRead("readSharedEnvironment", (...args) => {
+    if (args.length) throw new Error(t("native.invalidProjectSettings"));
+    return readCall(null, () => d.service.readSharedEnvironment());
+  });
+  handle("save-shared-environment", (...args) => {
+    const input = z.tuple([sharedEnvironmentDraftsSchema, id]).safeParse(args);
+    if (!input.success) throw new Error(t("native.invalidProjectSettings"));
+    return d.service.saveSharedEnvironment(...input.data);
+  });
+  handle("sync-environment-groups", (...args) => {
+    const input = z.tuple([environmentGroupsSchema.nullable()]).safeParse(args);
+    if (!input.success) throw new Error(t("native.invalidProjectSettings"));
+    return d.service.syncEnvironmentGroups(input.data[0]);
+  });
   handleRead("listSettings", () => readCall(null, () => d.settings.listSettings()));
   handleRead("readSettings", (kind, name) => {
     const input = z.enum(["config", "profile"]).parse(kind);

@@ -6,7 +6,7 @@ import {
   useState,
   type Ref,
 } from "react";
-import { Prec } from "@codemirror/state";
+import { ChangeSet, Prec, type Text } from "@codemirror/state";
 import { overviewSearch, openOverviewSearch } from "./editor-search";
 import { EditorView, keymap } from "@codemirror/view";
 import {
@@ -23,8 +23,27 @@ import {
 } from "./languages";
 
 import { sourceTheme } from "./source-token-theme";
+import { changeGutter, updateChangeGutter } from "./change-gutter";
+import { ChangePopup } from "./ChangePopup";
+import { applyLineHunk, type LineHunk } from "../../shared/line-changes";
+import { t } from "../../shared/i18n";
+import { preparationErrorMessage } from "../preparation-error";
 import { createNavigation } from "./navigation/extension";
 import type { NavigationPresentation } from "./navigation/types";
+
+// Apply exactly the displayed rows to CodeMirror. A full-buffer reload would
+// move the caret and map unrelated draft edits out of the undo history.
+function rollbackEdit(doc: Text, base: string, hunk: LineHunk) {
+  const before = doc.toString();
+  const after = applyLineHunk(base, before, hunk, "rollback");
+  const offset = (row: number) => row < doc.lines ? doc.line(row + 1).from : doc.length;
+  // Appending to an unterminated last line also inserted its line break.
+  const from = Math.min(offset(hunk.b), after.length);
+  const to = offset(hunk.b + hunk.now.length);
+  const insert = after.slice(from, after.length - (doc.length - to));
+  const changes = ChangeSet.of({ from, to, insert }, doc.length, "\n");
+  return { before, after, changes, restore: changes.invert(doc) };
+}
 
 export interface OverviewEditorCommands {
   readAssistantState: () => import("@codemirror/state").EditorState | undefined;
@@ -38,6 +57,13 @@ export interface OverviewEditorProps {
   projectNavigation?: import("./navigation/project").ProjectNavigation;
   path: string;
   value: string;
+  lineBase?: string | null;
+  hunkActions?: {
+    dirty: boolean;
+    disabledReason?: string;
+    apply(index: number, message?: string): Promise<void>;
+    attach?(index: number, hunk: LineHunk): Promise<boolean>;
+  };
   onChange: (value: string) => void;
   onSave?: () => void;
   readOnly?: boolean;
@@ -73,6 +99,8 @@ export function OverviewEditor(props: OverviewEditorProps) {
 function OverviewFileEditor({
   path,
   value,
+  lineBase = null,
+  hunkActions,
   onChange,
   onSave,
   readOnly,
@@ -158,9 +186,63 @@ function OverviewFileEditor({
       });
   }, [navigation, languageId, support, active]);
 
+  const [popup, setPopup] = useState<{
+    base: string | null; text: string; hunks: LineHunk[]; index: number; error?: string;
+  }>();
+  const [notice, setNotice] = useState<{restore?: ChangeSet; after: string}>();
+  const [rollback, setRollback] = useState<ReturnType<typeof rollbackEdit>>();
+  useEffect(() => {
+    if (!notice) return;
+    if (!active || value !== notice.after) { setNotice(undefined); return; }
+    const timer = setTimeout(() => setNotice(undefined), 6500);
+    return () => clearTimeout(timer);
+  }, [notice, value, active]);
+  const flight = useRef(false);
+  const [pending, setPending] = useState(false);
+  useEffect(() => {
+    if (rollback && (!pending || value === rollback.after)) setRollback(undefined);
+  }, [pending, rollback, value]);
+  const interactive = !!hunkActions && active;
+  useEffect(() => {
+    setPopup(undefined);
+    if (!view.current || largePreview) return;
+    return updateChangeGutter(view.current, lineBase, value, interactive ? (hunks, index) => {
+      if (flight.current) return;
+      setNotice(undefined);
+      setPopup(prev => prev?.index === index ? undefined : {base: lineBase, text: value, hunks, index});
+    } : undefined);
+  }, [lineBase, value, largePreview, interactive]);
+
+  async function perform(action: () => Promise<boolean | void>) {
+    if (flight.current || !popup || view.current?.state.doc.toString() !== popup.text) return;
+    flight.current = true;
+    setPending(true);
+    try {
+      if (await action() !== false) setPopup(undefined);
+    } catch (error) {
+      setPopup(prev => prev === popup ? {...prev, error: preparationErrorMessage(error)} : prev);
+    } finally {
+      flight.current = false;
+      setPending(false);
+    }
+  }
+
+  function apply(message?: string) {
+    if (!popup || lineBase === null || !hunkActions) return;
+    void perform(async () => {
+      const edit = message === undefined
+        ? rollbackEdit(view.current!.state.doc, lineBase, popup.hunks[popup.index])
+        : undefined;
+      if (edit) setRollback(edit);
+      await hunkActions.apply(popup.index, message);
+      setNotice(edit ? {after: edit.after, restore: edit.restore} : {after: value});
+    });
+  }
+
   const extensions = useMemo(
     () => [
       navigation.extensions,
+      largePreview ? [] : changeGutter,
       (!largePreview && support) || [],
       syntaxHighlighting(overviewHighlightStyle),
       Prec.highest(sourceTheme),
@@ -188,6 +270,7 @@ function OverviewFileEditor({
           if (current) project.current?.attach(path, current);
         }}
         value={value}
+        externalChange={rollback?.after === value ? rollback : undefined}
         onChange={onChange}
         canEdit={canEdit}
         readOnly={readOnly}
@@ -198,6 +281,38 @@ function OverviewFileEditor({
         label={path}
         extensions={extensions}
       />
+      {notice && active && notice.after === value && (
+        <div className="ov-hunk-notice" role="status">
+          {t(!notice.restore ? "gitHost.hunkCommitted" : "gitHost.hunkRolledBack")}
+          {notice.restore && (
+            <button type="button" disabled={readOnly} onClick={() => {
+              const editor = view.current;
+              if (!editor || editor.state.doc.toString() !== notice.after || editor.state.readOnly ||
+                  canEdit?.() === false) return;
+              editor.dispatch({ changes: notice.restore });
+              setNotice(undefined);
+            }}>{t("overview.hunkUndoDraft")}</button>
+          )}
+        </div>
+      )}
+      {active && hunkActions && view.current && popup && lineBase === popup.base && value === popup.text && (
+        <ChangePopup
+          view={view.current}
+          hunk={popup.hunks[popup.index]}
+          index={popup.index}
+          count={popup.hunks.length}
+          dirty={hunkActions.dirty}
+          busy={pending || !!readOnly}
+          disabledReason={hunkActions.disabledReason}
+          error={popup.error}
+          onClose={() => setPopup(undefined)}
+          onSelect={index => setPopup({...popup, index, error: undefined})}
+          onCommit={apply}
+          onRollback={() => apply()}
+          onAttach={hunkActions.attach && (() => void perform(() =>
+            hunkActions.attach!(popup.index, popup.hunks[popup.index])))}
+        />
+      )}
     </div>
   );
 }

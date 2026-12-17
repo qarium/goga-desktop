@@ -1,4 +1,6 @@
 import { t as gitMessage } from "../shared/i18n";
+import type { GitHunkRequest } from "../shared/git-hunk";
+import { prepareHunkTexts } from "./git-hunk";
 import { randomBytes } from "node:crypto";
 import { readdirSync } from "node:fs";
 import path from "node:path";
@@ -55,8 +57,10 @@ interface State {
   work: Map<string, File | null>;
   policies: Map<string, Policy>;
   entries: Map<string, Entry>;
+  staged: Map<string, Entry>;
 }
 interface Ticket {
+  hunk?: { working: Buffer; index?: Entry & { bytes: Buffer } };
   preview: GitDiscardPreview;
   fingerprint: string;
 }
@@ -75,6 +79,7 @@ function fingerprint(s: State) {
       work: [...s.work].map(([n, f]) => [n, f?.identity ?? "missing"]),
       policies: [...s.policies],
       entries: [...s.entries],
+      staged: [...s.staged],
     }),
   );
 }
@@ -179,7 +184,7 @@ function assertRawRestore(p: Policy) {
     );
 }
 
-/** Whole selected files only. The host supplies owner validation, exclusive
+/** Whole selected files or one host-recomputed text interval. The host supplies owner validation, exclusive
  * lifecycle locking and offline Git. Not an atomic multi-file transaction: every
  * moved original and old index remain recoverable until final success verification. */
 export abstract class GitDiscardActions {
@@ -337,14 +342,18 @@ export abstract class GitDiscardActions {
         );
       entries.set(m[3], { mode: m[1], oid: m[2] });
     }
+    const stagedEntries = new Map<string, Entry>();
     const staged = (
       await this.git(c, ["ls-files", "--stage", "-z", "--", ...names])
     ).stdout;
-    for (const row of staged.split("\0").filter(Boolean))
-      if (!/^(100644|100755) [a-f0-9]{40,64} 0\t/.test(row))
+    for (const row of staged.split("\0").filter(Boolean)) {
+      const m = /^(100644|100755) ([a-f0-9]{40}|[a-f0-9]{64}) 0\t([\s\S]+)$/.exec(row);
+      if (!m || !names.includes(m[3]) || stagedEntries.has(m[3]))
         throw Error(
           gitMessage("gitHost.theIndexContainsAConflictLinkOrSubmoduleDiscard"),
         );
+      stagedEntries.set(m[3], { mode: m[1], oid: m[2] });
+    }
     const flags = (await this.git(c, ["ls-files", "-v", "-z", "--", ...names]))
       .stdout;
     if (
@@ -372,6 +381,7 @@ export abstract class GitDiscardActions {
       head,
       branch,
       entries,
+      staged: stagedEntries,
       policies,
       ...initial,
     };
@@ -414,9 +424,16 @@ export abstract class GitDiscardActions {
     return result;
   }
   async prepare(input: GitDiscardRequest): Promise<GitDiscardPreview> {
-    const req = gitDiscardRequestSchema.parse(input);
-    return this.options.context(req.scope, async (c) => {
+    return this.prepareSelection(gitDiscardRequestSchema.parse(input));
+  }
+
+  protected async prepareSelection(input: GitDiscardRequest | GitHunkRequest): Promise<GitDiscardPreview> {
+    return this.options.context(input.scope, async (c) => {
       const snapshot = await c.snapshot();
+      const hunk = "index" in input ? input : undefined;
+      const req = "paths" in input ? input : {
+        scope: input.scope, paths: [input.path], revision: snapshot.revision,
+      };
       if (
         snapshot.revision !== req.revision ||
         JSON.stringify(snapshot.scope) !== JSON.stringify(req.scope)
@@ -447,13 +464,14 @@ export abstract class GitDiscardActions {
           paths.add(f.originalPath);
         }
       const names = [...paths];
+      if (hunk && names.length !== 1) throw Error(gitMessage("gitHost.hunkRenameUnsupported"));
       gitDiscardRequestSchema.parse({ ...req, paths: names });
       const s = await this.capture(c, names);
       if (s.head !== snapshot.head || s.branch !== snapshot.branch)
         throw stale();
       const items: GitDiscardPreview["items"] = names.map((name) => ({
         path: name,
-        action: s.entries.has(name) ? "restore" : "trash",
+        action: hunk || s.entries.has(name) ? "restore" : "trash",
       }));
       if (
         !this.options.trashItem &&
@@ -462,7 +480,24 @@ export abstract class GitDiscardActions {
         throw Error(
           gitMessage("gitHost.systemTrashIsUnavailableNewFilesWillNotBe"),
         );
-      await this.sources(c, s);
+      const sources = await this.sources(c, s);
+      let plan: Ticket["hunk"];
+      if (hunk) {
+        const { path: name, current, head, base } = hunk;
+        if (head !== s.head || !s.work.get(name)?.bytes.equals(Buffer.from(current)) ||
+            !(sources.get(name) ?? Buffer.alloc(0)).equals(Buffer.from(base))) {
+          throw Error(gitMessage("gitHost.hunkChanged"));
+        }
+        const entry = s.staged.get(name);
+        if (!entry && s.entries.has(name)) throw Error(gitMessage("gitHost.hunkIndexConflict"));
+        const bytes = (await this.sources(c, { ...s, entries: s.staged })).get(name) ?? Buffer.alloc(0);
+        const result = prepareHunkTexts(hunk, bytes, "rollback");
+        const index = Buffer.from(result.index);
+        // Undoing all added lines is not permission to delete a new file.
+        plan = { working: Buffer.from(result.working) };
+        if (entry && (s.entries.has(name) || index.length || !bytes.length))
+          plan.index = { bytes: index, mode: entry.mode, oid: identity(index, s.head.length) };
+      }
       if (fingerprint(await this.capture(c, names)) !== fingerprint(s))
         throw stale();
       const preview: GitDiscardPreview = {
@@ -482,6 +517,7 @@ export abstract class GitDiscardActions {
       this.tickets.set(preview.token, {
         preview: structuredClone(preview),
         fingerprint: fingerprint(s),
+        hunk: plan,
       });
       return preview;
     });

@@ -10,7 +10,7 @@ import { NativeBackgroundTasks, settleBackgroundRow, type NativeBackgroundTask }
 import { usesClaudeEndpoint, usesOpenCodeEndpoint } from "../../shared/assistant";
 import { assistantGitEvidenceAvoids, parseAssistantGitAttachment } from "./git-context-evidence";
 import { isAssistantHeaderIntent } from "../../shared/assistant-guidance";
-import { isAssistantApiCredentialName, isAssistantConnectionVariable } from "../../shared/assistant-environment";
+import { claudeAuthTokenName, isAssistantApiCredentialName, isAssistantConnectionVariable } from "../../shared/assistant-environment";
 import { parseAssistantProfilePatch } from "../../shared/assistant-profile-patch";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { overviewPathSchema } from "../../shared/project-overview";
@@ -197,7 +197,8 @@ const fields = z
     agent: z.enum(ASSISTANT_AGENTS),
     env: z.record(z.string(), text(4096)).optional(),
     envPatch: z.record(z.string(), text(4096).nullable()).optional(),
-    secretEnvKeys: z.array(z.string().refine(isAssistantConnectionVariable)).max(32)
+    secretEnvKeys: z.array(z.string().refine(key =>
+      isAssistantConnectionVariable(key) || key === claudeAuthTokenName)).max(32)
       .refine((keys) => new Set(keys).size === keys.length).optional(),
   })
   .strict();
@@ -380,6 +381,27 @@ export function connectionFields(raw: AssistantConnectionInput) {
   const r = fields.safeParse(raw);
   if (!r.success) return fail("invalid");
   const p = r.data;
+  // Normalize only the parsed copy, before merging with a saved connection.
+  // Older Bearer connections already use the protected API-key slot plus
+  // the header mode. Never put the provider token in an adapter variable.
+  const input = p.env ?? p.envPatch;
+  if (input && Object.hasOwn(input, claudeAuthTokenName)) {
+    if (p.auth !== "claude-custom") return fail("invalid");
+    const token = input[claudeAuthTokenName];
+    if (typeof token === "string") {
+      if (typeof input.ANTHROPIC_API_KEY === "string") return fail("invalid");
+      input.ANTHROPIC_API_KEY = token;
+      p.claudeCustomAuth = "bearer";
+    } else if (p.envPatch && !Object.hasOwn(input, "ANTHROPIC_API_KEY")) {
+      p.envPatch.ANTHROPIC_API_KEY = null;
+    }
+    delete input[claudeAuthTokenName];
+  }
+  if (p.secretEnvKeys?.includes(claudeAuthTokenName)) {
+    if (p.auth !== "claude-custom" || p.secretEnvKeys.includes("ANTHROPIC_API_KEY"))
+      return fail("invalid");
+    p.secretEnvKeys = p.secretEnvKeys.map(key => key === claudeAuthTokenName ? "ANTHROPIC_API_KEY" : key);
+  }
   if (
     !!(p.env && p.envPatch) ||
     (p.claudeCustomAuth !== undefined && p.auth !== "claude-custom") ||

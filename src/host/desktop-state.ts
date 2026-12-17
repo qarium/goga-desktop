@@ -11,6 +11,14 @@ import { lstat, mkdir, open, rename, unlink, link } from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { Project } from "../shared/types";
+import {
+  sharedEnvironmentDraftsSchema, sharedRuntimeSchema,
+  type EnvironmentGroup, type SharedEnvironmentDraft,
+} from "../shared/shared-environment";
+import {
+  groupIndex, prepareSharedRows, projectDocument, projectEnvironment,
+  sharedDocument, storedEnvironment, type EnvironmentCrypto,
+} from "./shared-environment";
 import { profileName } from "./parsers";
 import { noSymlinks } from "./settings";
 import {
@@ -25,6 +33,7 @@ export interface ProjectEnvironmentEntry {
   runtime: boolean;
 }
 export interface ProjectSettings {
+  sharedRuntime?: string[];
   executable: string;
   profile: string;
   startupTimeoutMinutes?: number;
@@ -74,6 +83,11 @@ export function validateProjectSettings(value: unknown): ProjectSettings {
   }
   const keys = new Set<string>();
   const result: ProjectSettings = { executable, profile, env: [] };
+  if (value.sharedRuntime !== undefined) {
+    const ids = sharedRuntimeSchema.safeParse(value.sharedRuntime);
+    if (!ids.success) throw invalid();
+    if (ids.data.length) result.sharedRuntime = ids.data;
+  }
   // Legacy documents keep their original shape; consumers apply the default.
   if (startupTimeoutMinutes !== undefined) {
     if (!isStartupTimeoutMinutes(startupTimeoutMinutes)) throw invalid();
@@ -154,9 +168,11 @@ function parse(text: string): Record<string, unknown> {
  */
 export class DesktopStateStore {
   private root: string;
+  private organization?: ReturnType<typeof groupIndex>;
   constructor(
     private home: string,
     private legacyDataDir: string,
+    private environmentCrypto?: EnvironmentCrypto,
   ) {
     if (!path.isAbsolute(home) || !path.isAbsolute(legacyDataDir))
       throw corrupt();
@@ -388,6 +404,63 @@ export class DesktopStateStore {
     }, true);
   }
 
+  private async sharedSettings(directoryReady = false) {
+    const directory = path.join(this.root, "settings");
+    if (!directoryReady) await this.directory(directory);
+    const file = path.join(directory, "shared-environment.json");
+    const raw = await this.readText(file);
+    if (raw === undefined) return { file, raw, rows: [], revision: "" };
+    const disk = parse(raw);
+    const rows = storedEnvironment.safeParse(disk.variables);
+    if (!rows.success) throw corrupt();
+    return { file, raw, rows: rows.data, revision: disk.revision as string };
+  }
+
+  async readSharedEnvironment() {
+    return this.locked(async () => {
+      const { rows, revision } = await this.sharedSettings();
+      return sharedDocument(rows, revision);
+    });
+  }
+
+  async saveSharedEnvironment(input: SharedEnvironmentDraft[], version: string) {
+    const drafts = sharedEnvironmentDraftsSchema.safeParse(input);
+    if (!drafts.success) throw invalid();
+    return this.locked(async () => {
+      const current = await this.sharedSettings();
+      if (version !== sharedDocument(current.rows, current.revision).version) throw conflict();
+      const variables = prepareSharedRows(
+        drafts.data, current.rows, this.organization?.groups, this.environmentCrypto,
+      );
+      const revision = randomUUID();
+      await this.write(current.file, { schemaVersion: 1, revision, variables }, current.raw);
+      return sharedDocument(variables, revision);
+    }, true);
+  }
+
+  async syncEnvironmentGroups(input: EnvironmentGroup[] | null) {
+    if (input === null) {
+      this.organization = undefined;
+      return;
+    }
+    const next = groupIndex(input);
+    const previous = this.organization;
+    this.organization = next;
+    // Membership is owned by the sidebar. An empty group is NOT dissolved.
+    // A first snapshot (e.g. another desktop profile) is not a delete event.
+    if (!previous) return;
+    const removed = new Set([...previous.groups].filter(id => !next.groups.has(id)));
+    if (!removed.size) return;
+    await this.locked(async () => {
+      const { rows, revision, file, raw } = await this.sharedSettings();
+      if (!rows.some(row => row.groupIds.some(id => removed.has(id)))) return;
+      const variables = rows.map(row => ({
+        ...row, groupIds: row.groupIds.filter(id => !removed.has(id)),
+      }));
+      await this.write(file, { schemaVersion: 1, revision, variables }, raw);
+    }, true);
+  }
+
   private async settings(projectId: string) {
     if (typeof projectId !== "string") throw new StateError(tr("host.unknownProject"));
     const project = (await this.registry()).projects.find(
@@ -412,36 +485,47 @@ export class DesktopStateStore {
     const disk = parse(raw);
     if (disk.projectId !== projectId) throw corrupt();
     const value = validateProjectSettings(disk.value);
-    return { project, file, raw, document: { value, version: hash(raw) } };
+    const rows = projectEnvironment(
+      (await this.sharedSettings(true)).rows, this.organization?.membership.get(projectId),
+    );
+    return { project, file, raw, value, rows };
   }
 
   /** Fresh registry binding and settings from the same lease. No owner data
    * survives the read: each admission/verification boundary reopens the files. */
   async readRegisteredProject(projectId: string) {
     return this.locked(async () => {
-      const { project, document } = await this.settings(projectId);
+      const { project, raw, value, rows } = await this.settings(projectId);
+      const document = projectDocument(raw, value, rows, "effective", this.environmentCrypto);
       return { project, document };
     });
   }
 
-  async read(projectId: string): Promise<ProjectSettingsDocument> {
-    return this.locked(async () => (await this.settings(projectId)).document);
+  async read(projectId: string, mode: "edit" | "effective" = "effective") {
+    return this.locked(async () => {
+      const { raw, value, rows } = await this.settings(projectId);
+      return projectDocument(raw, value, rows, mode, this.environmentCrypto);
+    });
   }
 
   async save(
     projectId: string,
     value: unknown,
     expectedVersion: string,
-  ): Promise<ProjectSettingsDocument> {
+  ) {
     // Validate/copy before awaiting the lock, so callers cannot mutate a queued save.
     const validated = validateProjectSettings(value);
     return this.locked(async () => {
       const current = await this.settings(projectId);
       if (
         typeof expectedVersion !== "string" ||
-        current.document.version !== expectedVersion
+        projectDocument(current.raw, current.value, current.rows, "edit").version !== expectedVersion
       )
         throw conflict();
+      if (validated.sharedRuntime?.some(id => !current.rows.some(row => row.id === id)))
+        throw invalid();
+      // Validate combined Docker transport limits without persisting inherited values.
+      projectDocument(current.raw, validated, current.rows, "effective", this.environmentCrypto);
       const raw = await this.write(
         current.file,
         {
@@ -452,7 +536,7 @@ export class DesktopStateStore {
         },
         current.raw,
       );
-      return { value: validated, version: hash(raw) };
+      return projectDocument(raw, validated, current.rows, "edit");
     }, true);
   }
 }

@@ -9,7 +9,7 @@ import { lstat, mkdir, link, mkdtemp, readFile, realpath, rename, rm, symlink, w
 import { tmpdir } from "node:os";
 import { PassThrough, Writable } from "node:stream";
 import { ClientSideConnection, type RequestPermissionRequest } from "@agentclientprotocol/sdk";
-import { claudeNativeFileFailure, claudeNativeActivityArgument, claudeNativeActivityResult, claudeNativeConsentMode, claudeNativeElicitation, claudeNativeWorkspaceReview, prepareClaudeNativeEdit } from "../src/host/assistant/claude-native-acp-approval";
+import { claudeNativeFileFailure, claudeNativeActivityArgument, claudeNativeActivityResult, claudeNativeConsentMode, claudeNativeElicitation, claudeNativeWorkspaceReview, prepareClaudeNativeEdit, prepareClaudeNativeEditVote } from "../src/host/assistant/claude-native-acp-approval";
 import { claudeAcpToolNameKey } from "../src/host/assistant/private-stream";
 import { parsePatchReview } from "../src/renderer/assistant/patch-review";
 import { privateAcpStream } from "../src/host/assistant/private-stream";
@@ -701,6 +701,47 @@ it("binds native Approve to the physical file and exact on-disk base shown in th
   } finally { await rm(sandbox, { recursive: true, force: true }); }
 });
 
+it("allows native project creation with missing parents, without creating anything before the vote", async () => {
+  const workspace = await mkdtemp(path.join(await realpath(tmpdir()), "goga-native-profile-"));
+  try {
+    const goga = path.join(workspace, ".goga");
+    await mkdir(goga);
+    const request = { kind: "write" as const, path: ".goga/profiles/postmortems.yml", newText: "language: Russian\n" };
+    const vote = await prepareClaudeNativeEditVote(workspace, request, []);
+    expect(vote.permission).toMatchObject({
+      label: "file.edit", path: request.path, detail: request.path, nativePatch: true, mutates: true,
+    });
+    expect(parsePatchReview(vote.manual().detail)?.files[0]).toMatchObject({ path: request.path, status: "added" });
+    await vote.assertCurrent();
+    await expect(lstat(path.join(goga, "profiles"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    const edit = { kind: "edit" as const, path: "new/nested/file.md", oldText: "", newText: "new", replaceAll: false };
+    const nested = await prepareClaudeNativeEditVote(workspace, edit, []);
+    await nested.assertCurrent();
+    await expect(prepareClaudeNativeEditVote(workspace, { ...edit, oldText: "missing" }, [])).rejects.toThrow();
+    await mkdir(path.join(workspace, "new"));
+    await expect(nested.assertCurrent()).rejects.toThrow();
+    await rename(goga, path.join(workspace, "previous"));
+    await mkdir(goga);
+    await expect(vote.assertCurrent()).rejects.toThrow();
+  } finally { await rm(workspace, { recursive: true, force: true }); }
+});
+
+it("rejects redirected missing parents and does not extend native creation to missing external directories", async () => {
+  const sandbox = await mkdtemp(path.join(await realpath(tmpdir()), "goga-native-parent-"));
+  try {
+    const workspace = path.join(sandbox, "repo");
+    await mkdir(workspace);
+    const request = { kind: "write" as const, path: "generated/sub/file.md", newText: "new" };
+    const vote = await prepareClaudeNativeEditVote(workspace, request, []);
+    await symlink(sandbox, path.join(workspace, "generated"));
+    await expect(vote.assertCurrent()).rejects.toThrow();
+    await expect(prepareClaudeNativeEditVote(workspace, request, [])).rejects.toThrow();
+    await expect(prepareClaudeNativeEditVote(workspace, { ...request, path: path.join(sandbox, "sub/file.md") },
+      [], undefined, [path.join(sandbox, "protected")])).rejects.toThrow();
+  } finally { await rm(sandbox, { recursive: true, force: true }); }
+});
+
 it("requires a reviewed creation to still be new and in the same directory when approved", async () => {
   const workspace = await mkdtemp(path.join(await realpath(tmpdir()), "goga-native-create-"));
   try {
@@ -900,6 +941,52 @@ it.each([undefined, "fixture-anthropic-key"])("uses the scoped Messages relay fo
     .resolves.toBe(JSON.stringify(answer));
   expect(run).toHaveBeenCalledTimes(2);
   expect(upstream).toHaveBeenCalledTimes(1);
+});
+it("uses ANTHROPIC_AUTH_TOKEN only as the upstream Bearer credential for Claude Custom", async () => {
+  const { connectionFields } = await import("../src/host/assistant/domain");
+  const token = "synthetic-provider-token";
+  const endpoint = "https://models.example.org/anthropic/v1";
+  const fields = connectionFields({
+    agent: "claude", auth: "claude-custom", name: "Fixture", model: "team/claude", endpoint,
+    envPatch: { ANTHROPIC_AUTH_TOKEN: token },
+  });
+  expect(fields.claudeCustomAuth).toBe("bearer");
+  expect(fields.envPatch).toEqual({ ANTHROPIC_API_KEY: token });
+  const env = fields.envPatch as Record<string, string>;
+  const profile = {
+    id: p.id, agent: fields.agent, auth: fields.auth, name: fields.name, model: fields.model,
+    endpoint: fields.endpoint, claudeCustomAuth: fields.claudeCustomAuth, envKeys: Object.keys(env), env,
+  };
+  const answer = { type: "message", content: [{ type: "text", text: "fixture response" }] };
+  const upstream = vi.fn<typeof fetch>(async () => Response.json(answer));
+  const runtime = new ManagedACP("/unused", "/unused", undefined, undefined, false, undefined, undefined, upstream);
+  const run = vi.spyOn(runtime as unknown as {
+    run(connection: AssistantConnection, signal: AbortSignal, turn: {
+      env: Record<string, string>; previewSecrets?: readonly string[];
+    }): Promise<string>;
+  }, "run").mockImplementation(async (connection, signal, turn) => {
+    expect(connection.endpoint).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/v1$/);
+    expect(turn.env).toEqual({ ANTHROPIC_API_KEY: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(JSON.stringify(turn.env)).not.toContain(token);
+    expect(turn.previewSecrets).toContain(token);
+    const response = await fetch(connection.endpoint + "/messages", {
+      method: "POST", signal,
+      headers: { "content-type": "application/json", "x-api-key": turn.env.ANTHROPIC_API_KEY },
+      body: JSON.stringify({ model: connection.model, messages: [{ role: "user", content: "Fixture" }], max_tokens: 16 }),
+    });
+    expect(response.status).toBe(200);
+    return JSON.stringify(await response.json());
+  });
+  await expect(runtime.ask(profile, { question: "Fixture", intent: "screen.help", attachments: [] }, [],
+    AbortSignal.timeout(5000))).resolves.toBe(JSON.stringify(answer));
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(upstream).toHaveBeenCalledTimes(1);
+  const [url, init] = upstream.mock.calls[0];
+  expect(url).toBe(endpoint + "/messages");
+  const headers = new Headers(init?.headers);
+  expect(headers.get("authorization")).toBe("Bearer " + token);
+  expect(headers.has("x-api-key")).toBe(false);
+  expect(String(init?.body)).not.toContain(token);
 });
 it("does not use browser credentials or accept a remote or injected local destination", () => {
   expect(approvedModelURL(p).port).toBe(48888);

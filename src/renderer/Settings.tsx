@@ -1,4 +1,7 @@
+import { FileCode2, Variable } from "lucide-react";
 import { t } from "../shared/i18n";
+import { SharedEnvironmentSettings } from "./SharedEnvironmentSettings";
+import { SettingsSubnav } from "./SettingsSubnav";
 import { useLocale } from "./useLocale";
 import { InterfaceLanguageSettings } from "./InterfaceLanguageSettings";
 import { RetainedViews, useViewActive } from "./RetainedViews";
@@ -59,11 +62,15 @@ export const DEFAULT_SETTINGS_TAB = "workspace";
 
 export function Settings({
   documents,
+  groups,
+  onSharedEnvironmentSaved,
   onBack,
   selectedTab,
   onTabChange,
 }: {
   documents?: SettingsDocuments;
+  groups?: readonly { id: string; name: string }[];
+  onSharedEnvironmentSaved?: () => void;
   onBack?: () => void;
   selectedTab?: string;
   onTabChange?: (tab: string) => void;
@@ -84,6 +91,10 @@ export function Settings({
     [error, setError] = useState("");
   const tab = selectedTab ?? ownTab,
     setTab = onTabChange ?? setOwnTab;
+  const [configView, setConfigView] = useState<"file" | "environment">("file");
+  const hasEnvironment = typeof window.goga?.readSharedEnvironment === "function"
+    && typeof window.goga?.saveSharedEnvironment === "function";
+  const showEnvironment = hasEnvironment && configView === "environment";
   const standalone =
     tab === "assistants" || tab === "workspace" || tab === "terminal" || tab === "demonstrations";
   const viewActive = useViewActive();
@@ -212,13 +223,32 @@ export function Settings({
         ) : tab === "terminal" ? (
           <TerminalPresetSettings />
         ) : tab === "config" ? (
-          <SettingsDocument
-            store={store}
-            source={{ scope: "home", kind: "config" }}
-            path="~/.goga/config.yml"
-            title={t("general.gogaConfiguration")}
-            description={t("general.configurationForThisComputerManagePersonalProfilesInProfiles")}
-          />
+          <>
+            {hasEnvironment && (
+              <SettingsSubnav
+                className="configuration-views"
+                label={t("general.configuration")}
+                value={configView}
+                options={[
+                  { value: "file", label: "config.yml", icon: FileCode2 },
+                  { value: "environment", label: t("general.environmentVariables"), icon: Variable },
+                ]}
+                onChange={setConfigView}
+              />
+            )}
+            <RetainedViews activeKey={showEnvironment ? null : "file"}>
+              <SettingsDocument
+                store={store}
+                source={{ scope: "home", kind: "config" }}
+                path="~/.goga/config.yml"
+                title={t("general.gogaConfiguration")}
+                description={t("general.configurationForThisComputerManagePersonalProfilesInProfiles")}
+              />
+            </RetainedViews>
+            {showEnvironment && (
+              <SharedEnvironmentSettings groups={groups} onSaved={onSharedEnvironmentSaved} />
+            )}
+          </>
         ) : (
           <LoadingBoundary
             background={settled !== ""}
@@ -286,7 +316,7 @@ export function Settings({
       {tab === "profiles" && error && settled === loadKey && (
         <button onClick={() => setAttempt((n) => n + 1)}>{t("general.retryLoading")}</button>
       )}
-      {!standalone && (
+      {!standalone && !(tab === "config" && showEnvironment) && (
         <p className="memory-note">{t("general.draftsStayInThisWindowUntilYouCloseOr")}</p>
       )}
     </section>

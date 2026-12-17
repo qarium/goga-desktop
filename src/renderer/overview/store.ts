@@ -710,6 +710,58 @@ export function createOverviewStore(
         );
       return result;
     },
+    /** Serialize the whole review → publish → readback interval with editor
+     * saves and assistant publications. Keep any unrelated unsaved buffer. */
+    async withChangeBlock(
+      path: string, scope: ScopeRef, text: string,
+      run: (context: {
+        document: OverviewFile;
+        check: () => void;
+        accept: (document: OverviewFile, draft: string) => void;
+        invalidate: () => void;
+      }) => Promise<void>,
+    ) {
+      const stale = () => Error(msg("gitHost.hunkChanged"));
+      const initial = state.files[path];
+      if (disposed || !initial || initial.busy || owner !== scope || initial.document.readOnly ||
+          initial.changedExternally || !initial.document.exists || initial.text !== text ||
+          (initial.dirtyOrigin && !sameOverviewOwner(initial.dirtyOrigin, owner))) throw stale();
+      const release = beginEditorMutation(owner, [path]);
+      if (!release) throw stale();
+      let mutated = false;
+      try {
+        const done = await withFile(path, false, async runtime => {
+          const edits = runtime.edits;
+          let baseline = initial.document;
+          const check = () => {
+            if (!current(path, runtime) || !runtime.available || owner !== scope ||
+                runtime.edits !== edits || state.files[path].document !== baseline ||
+                state.files[path].changedExternally) throw stale();
+          };
+          check();
+          await run({
+            document: baseline, check,
+            accept(document, draft) {
+              check();
+              if (!document.exists || document.readOnly || document.paged || document.relativePath !== path)
+                throw stale();
+              if (state.files[path].text !== draft) runtime.edits++;
+              baseline = document;
+              updateFile(path, runtime, {
+                document, text: draft, dirtyOrigin: draft === document.text ? undefined : scope,
+                error: undefined, changedExternally: false,
+              });
+            },
+            invalidate() { mutated = true; },
+          });
+          return true;
+        });
+        if (!done) throw stale();
+      } finally {
+        release();
+        if (mutated && owner === scope) await changed(path);
+      }
+    },
     async save(path: string, confirmedText?: string): Promise<boolean> {
       if (state.files[path]?.document.readOnly) return false;
       const release = beginEditorMutation(owner, [path]);

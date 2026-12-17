@@ -1,0 +1,38 @@
+.project-shared-env-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 18px;
+  padding: 12px 0;
+}
+.project-shared-env-row:first-child {
+  padding-top: 0;
+}
+.project-shared-env-row + .project-shared-env-row {
+  border-top: 1px solid var(--line);
+}
+.project-shared-env-variable {
+  display: grid;
+  flex: 1 1 160px;
+  min-width: 0;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.project-shared-env-variable :is(code, span) {
+  color: var(--muted);
+  white-space: pre-wrap;
+  user-select: text;
+}
+.project-shared-env-row .project-env-controls {
+  align-items: center;
+  justify-content: flex-end;
+  margin-left: auto;
+}
+.project-shared-env-row .hint {
+  margin: 0;
+}
+.project-shared-env-row .check-row:has(input:disabled) {
+  color: var(--muted);
+  cursor: default;
+}

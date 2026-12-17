@@ -1,0 +1,121 @@
+.configuration-views { margin-bottom: 20px; }
+.shared-env { container-type: inline-size; }
+.shared-env-intro {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.shared-env-intro { margin-bottom: 18px; }
+.shared-env-intro .hint { flex: 1 1 360px; margin: 0; }
+.shared-env-intro .primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.shared-env-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 16px;
+  align-items: center;
+  border-top: 1px solid var(--line);
+  padding: 12px 0;
+}
+.shared-env-key {
+  display: grid;
+  gap: 4px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.shared-env-key > * {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.shared-env-key span { color: var(--muted); font-size: 12px; }
+.shared-env-value {
+  display: block;
+  white-space: pre;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.shared-env-value svg {
+  vertical-align: middle;
+  margin-right: 6px;
+  color: var(--muted);
+}
+dialog.shared-env-dialog {
+  width: min(480px, calc(100% - 24px));
+}
+.shared-env-dialog > header h2,
+.shared-env-dialog .hint,
+.shared-env-dialog .error { margin: 0; }
+.shared-env-dialog fieldset {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+.shared-env-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.shared-env-field > label {
+  min-width: 0;
+  color: var(--muted);
+}
+.shared-env-field > label > input {
+  margin: 0;
+  font-size: 13px;
+  line-height: 18px;
+}
+.shared-env-field .project-env-controls .check-row {
+  display: flex;
+  font-size: 12px;
+  color: var(--text);
+}
+.shared-env-groups {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+  display: grid;
+  gap: 4px;
+}
+.shared-env-group-list {
+  margin-top: 6px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  max-height: min(200px, 30vh);
+  overflow-y: auto;
+}
+.shared-env-group-list label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 36px;
+  padding: 7px 11px;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  cursor: pointer;
+}
+.shared-env-group-list label + label { border-top: 1px solid var(--line); }
+.shared-env-group-list label:has(input:enabled):hover { background: var(--raised); }
+.shared-env-group-list label:has(input:disabled) {
+  color: var(--muted);
+  cursor: default;
+}
+.shared-env-group-list svg { flex: none; color: var(--muted); }
+.shared-env-group-list input { color-scheme: dark; cursor: inherit; }
+.shared-env-dialog .form-actions {
+  margin-top: 16px;
+  padding-top: 14px;
+  gap: 8px;
+}
+@container (max-width: 520px) {
+  .shared-env-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 6px;
+  }
+  .shared-env-row .wv-toolbar-actions {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+}

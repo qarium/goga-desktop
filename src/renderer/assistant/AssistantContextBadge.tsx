@@ -3,6 +3,7 @@ import { processCatalogs, suggestedSourceSkills } from "../../shared/assistant-p
 import {
   CircleAlert,
   FileCode,
+  FileDiff,
   Folder,
   GitCommitHorizontal,
   GitMerge,
@@ -23,7 +24,7 @@ import {
 import { isOverviewPath } from "../../shared/project-overview";
 import { useLocale } from "../useLocale";
 import type { Evidence } from "./compose";
-import { wholeFileCapture } from "./document-context";
+import { changeBlockCapture, wholeFileCapture } from "./document-context";
 
 type BadgeItem =
   | AssistantNativeContextItem
@@ -161,6 +162,30 @@ function GitPreview({ item }: { item: AssistantGitContextItem }) {
   );
 }
 
+function ChangeBlockPreview({ block, excerpt }: {
+  block: NonNullable<ReturnType<typeof changeBlockCapture>>;
+  excerpt: Evidence;
+}) {
+  let removed = block.oldStart, added = block.newStart;
+  return (
+    <>
+      <div className="assistant-change-block-path" title={excerpt.title}>
+        <code>{block.path}</code>
+        {block.added > 0 && <span>+{block.added}</span>}
+        {block.removed > 0 && <span>−{block.removed}</span>}
+      </div>
+      <pre className="assistant-change-block" tabIndex={0}>
+        {excerpt.text.split("\n").map((row, i) => {
+          const kind = row[0] === "+" ? "added" : row[0] === "-" ? "removed" : undefined;
+          const line = kind === "added" ? added++ : kind === "removed" ? removed++ : undefined;
+          return <span key={i} data-line={line} className={kind}>{row}</span>;
+        })}
+      </pre>
+      <p>{t("assistant.contextChangeBlockNote")}</p>
+    </>
+  );
+}
+
 /** Inspect public navigation only. Reading the badge never captures evidence or starts a turn. */
 export function AssistantScreenBadge({ context }: { context: AssistantScreenContext }) {
   useLocale();
@@ -210,6 +235,7 @@ export function AssistantContextBadge({
   const attachment =
     item.kind === "composer-attachment" ? item.attachment : undefined;
   const excerpt = fragment ? item : attachment?.kind === "fragment" ? attachment : undefined;
+  const block = excerpt && changeBlockCapture(excerpt.title);
   const snapshot = excerpt && wholeFileCapture(excerpt.title);
   const snapshotPath = snapshot?.path;
   const selection = !!excerpt && !snapshotPath;
@@ -239,7 +265,7 @@ export function AssistantContextBadge({
       : folder || attachmentFile
         ? attachment?.title
         : snapshotPath;
-  const type = t(
+  const type = block ? t("assistant.contextChangeBlock") : t(
     git
       ? git.kind === "git-commit"
         ? "assistantErrors.commitFiles"
@@ -274,9 +300,9 @@ export function AssistantContextBadge({
             : fragment || terminal
               ? item.title
               : (attachment?.title ?? type);
-  const fullName = catalog ? name : (path ?? name);
+  const fullName = block ? block.path + block.suffix : catalog ? name : (path ?? name);
   const preview = t("assistant.contextPreview", { name: fullName });
-  const Icon = git
+  const Icon = block ? FileDiff : git
     ? git.kind === "git-commit"
       ? GitCommitHorizontal
       : GitMerge
@@ -291,7 +317,7 @@ export function AssistantContextBadge({
             : file
               ? FileCode
               : Paperclip;
-  const shortName = terminal
+  const shortName = block ? block.path.split("/").at(-1)! + block.suffix : terminal
     ? t("assistant.contextTerminalCount", {
         name,
         count: item.output ? item.output.split("\n").length : 0,
@@ -328,10 +354,10 @@ export function AssistantContextBadge({
             aria-hidden="true"
           />
           <span className="assistant-context-badge-label">
-            {!git && type !== shortName && (
+            {!git && !block && type !== shortName && (
               <span className="assistant-context-badge-type">{type}</span>
             )}
-            <span className="assistant-context-badge-name" title={path ?? name}>
+            <span className="assistant-context-badge-name" title={block ? fullName : path ?? name}>
               {shortName}
             </span>
             {running && (
@@ -366,6 +392,8 @@ export function AssistantContextBadge({
         {expanded &&
           (git ? (
             <GitPreview item={git} />
+          ) : block && excerpt ? (
+            <ChangeBlockPreview block={block} excerpt={excerpt} />
           ) : terminal ? (
             <>
               {item.command !== undefined ? (

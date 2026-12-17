@@ -1,5 +1,5 @@
 import { ToolbarActions } from "../ToolbarActions";
-import { wholeCapturedFilePath } from "./document-context";
+import { changeBlockCapture, wholeCapturedFilePath } from "./document-context";
 import { isAssistantPublicScreenHint } from "../../shared/assistant-memory";
 import { ActiveScreenView, useActiveScreenRegistration } from "./active-screen-view";
 import { assistantScreenContext, assistantScreenContextSchema, assistantScreenPlace, assistantProjectSection } from "../../shared/assistant-screen";
@@ -47,6 +47,7 @@ import { AssistantModePicker, type ActionMode } from "./AssistantModePicker";
 import { Sparkles, X, Settings2, FilePenLine, Globe2 } from "lucide-react";
 import { t, getLocale } from "../../shared/i18n";
 import { isAssistantWorkspaceLocatorPath } from "../../shared/assistant-workspace-path";
+import { gitFilePathSchema } from "../../shared/git-workspace";
 import type { ScopeRef } from "../../shared/context";
 import {
   usesLegacyScreenContext, usesNativeScreenContext,
@@ -107,7 +108,8 @@ function helpAt(rows: HelpRows | undefined, count: number) {
   const hint = rows?.get(count);
   return hint && <PipelineAssistantHint hint={hint} />;
 }
-const isSelectionAttachment = (a: Evidence) => a.kind === "fragment" && !wholeCapturedFilePath(a.title);
+const isSelectionAttachment = (a: Evidence) =>
+  a.kind === "fragment" && !wholeCapturedFilePath(a.title) && !changeBlockCapture(a.title);
 const retainedEvidence = (a: Evidence) =>
   a.kind === "fragment" || a.kind === QUOTE_KIND || isProcessCatalogKind(a.kind ?? "");
 const empty = (): Composer => ({
@@ -258,6 +260,16 @@ function isExactClaudeBash(permission: AssistantPermission) {
   return permission.label === "bash" && permission.bashPreview === "command" &&
     permission.path === undefined && permission.check === undefined &&
     permission.followUpCheck === undefined && !!parseStockBashReview(permission.detail);
+}
+
+// A native Auto edit carries just the host-validated target, not a human
+// diff or a generic workspace locator (which excludes project profiles).
+function isExactClaudeAutoPatch(p: AssistantPermission) {
+  return p.label === "file.edit" && p.nativePatch === true && p.automatic === true && p.mutates === true &&
+    p.detail === p.path && gitFilePathSchema.safeParse(p.path).success && !/[\r\n\t\\]/.test(p.detail) &&
+    p.check === undefined && p.followUpCheck === undefined && p.bashPreview === undefined &&
+    p.nativeBashUserScope === undefined && p.nativeBashBackground === undefined &&
+    p.nativeBashAllowedDomains === undefined && p.nativeBashTimeoutMs === undefined;
 }
 
 function usesClaudeLiveActions(chat: AssistantChat | null | undefined,
@@ -2186,7 +2198,8 @@ export function AssistantProvider({
       if (!liveFlight() || !flightAutoEnabled(flight) || p.automatic !== true || !p.id ||
           flight.submittedPermissions.has(p.id) || (claudePermissions && p.label === "bash_check") ||
           (bash && (!claudePermissions || !p.mutates || !isExactClaudeBash(p))) ||
-          (!visible() && !(bash && p.nativeBashUserScope === true))) return;
+          (!visible() && !(bash && p.nativeBashUserScope === true) &&
+            !(claudePermissions && isExactClaudeAutoPatch(p)))) return;
       flight.submittedPermissions.add(p.id);
       const editors = mutationContext.current;
       let allow = false;
@@ -2205,12 +2218,12 @@ export function AssistantProvider({
       }
     };
     let checkingHidden = false;
-    const hiddenBashPoll = claudePermissions && owner && setInterval(async () => {
+    const hiddenClaudePoll = claudePermissions && owner && setInterval(async () => {
       if (checkingHidden || !liveFlight() || !flight.dispatched || flight.visiblePermissionPoll || !flightAutoEnabled(flight)) return;
       checkingHidden = true;
       try {
         for (const p of await api.permissions(h,g))
-          if (p.nativeBashUserScope && isExactClaudeBash(p)) await flight.voteAutomatic?.(p,()=>false);
+          await flight.voteAutomatic?.(p,()=>false);
       } catch { /* A subsequent poll can still find an unsettled ticket. */ }
       finally { checkingHidden = false; }
     },300);
@@ -2411,7 +2424,7 @@ export function AssistantProvider({
             : reason);
       }
     } finally {
-      if (hiddenBashPoll) clearInterval(hiddenBashPoll);
+      if (hiddenClaudePoll) clearInterval(hiddenClaudePoll);
       if (inFlight.current.get(flightKey) === flight) {
         if ((recovery || retry || continuation) && sendQueue.get(flightKey).items.length) sendQueue.pause(flightKey);
         inFlight.current.delete(flightKey);

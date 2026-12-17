@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {randomBytes,randomUUID} from "node:crypto";
-import {writeFile,readFile} from "node:fs/promises";
+import {writeFile,readFile,lstat} from "node:fs/promises";
 import path from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
 import {reply} from "./claude-custom-turn-fixture.mjs";
@@ -156,8 +156,9 @@ async function exerciseWrite({assistant,open,cwd,question,record,install,auto}){
   const final="HTML fixture complete "+suffix;
   const small="<!doctype html><title>Small diagram</title>\n",large="<html>\n"+diagram.replace(/\p{Cf}/gu,"").repeat(3)+"</html>\n";
   const invalidCanary="fixture-private-write-argument-"+suffix;
-  const specs=auto?[[null,null,false],["native-small-diagram.html",small,true],["postmortems-agenda-diagram.html",diagram,true],["large-agenda.html",large,true]]:
-    [["review-agenda.html",diagram,false],["review-agenda.html",diagram,true]];
+  const nested=auto?"generated/diagrams/native-small-diagram.html":"review/diagrams/review-agenda.html";
+  const specs=auto?[[null,null,false],[nested,small,true],["postmortems-agenda-diagram.html",diagram,true],["large-agenda.html",large,true]]:
+    [[nested,diagram,false],[nested,diagram,true]];
   const steps=specs.map(([name,content],i)=>({id:"toolu_fixture_write_"+i+"_"+suffix.replaceAll("-",""),name:"Write",
     input:name ? {file_path:path.join(cwd,name),content} : {not_a_write_parameter:invalidCanary}}));
   for(const step of steps) if(step.input.file_path) await assert.rejects(readFile(step.input.file_path),{code:"ENOENT"});
@@ -197,6 +198,7 @@ async function exerciseWrite({assistant,open,cwd,question,record,install,auto}){
         const index=auto?specs.findIndex(([name])=>name===card.path):i;
         assert.ok(index>=0&&index<steps.length);assert.equal(card.path,specs[index][0]);
         await assert.rejects(readFile(steps[index].input.file_path),{code:"ENOENT"});
+        if(card.path===nested)await assert.rejects(lstat(path.dirname(steps[index].input.file_path)),{code:"ENOENT"});
         if(!auto){
           assert.ok(!/[\u200b\u200d]/u.test(card.detail),"Invisible characters in displayed diff");
           for(const code of ["200B","200D"])assert.match(card.detail,new RegExp("(?:U\\+|\\\\u\\{?)"+code,"i"),"Missing visible code point in displayed diff");

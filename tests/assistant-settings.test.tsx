@@ -1165,7 +1165,7 @@ it("adds a Claude Code custom HTTPS server without requiring an API key", async 
   fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "claude" } });
   expect(screen.getByRole("option", { name: "Custom server" })).toHaveProperty("value", "claude-custom");
   fireEvent.change(screen.getByLabelText("Connection mode"), { target: { value: "claude-custom" } });
-  expect(screen.getByLabelText("API key format")).toHaveProperty("value", "api-key");
+  expect(screen.getByLabelText("Authentication method")).toHaveProperty("value", "api-key");
   expect(screen.getByText(/Anthropic Messages API/)).toBeTruthy();
   expect(screen.queryByText(/OpenAI Responses API/)).toBeNull();
   expect(screen.getByLabelText("API key (optional)")).toHaveProperty("required", false);
@@ -1400,12 +1400,12 @@ it("never carries a Z.AI URL, API key or environment into a native Claude Code c
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
   fireEvent.click(await within(await screen.findByRole("article", { name: "Z.AI" })).findByRole("button", { name: /^Edit / }));
-  expect(screen.getByLabelText("API key format")).toHaveProperty("value", "bearer");
+  expect(screen.getByLabelText("Authentication method")).toHaveProperty("value", "bearer");
   fireEvent.change(screen.getByLabelText("Connection mode"), { target: { value: "claude-account" } });
   expect(screen.getByLabelText("Connection mode")).toHaveProperty("value", "claude-account");
   expect(screen.queryByLabelText("Model service URL")).toBeNull();
   expect(screen.queryByLabelText("API key (optional)")).toBeNull();
-  expect(screen.queryByLabelText("API key format")).toBeNull();
+  expect(screen.queryByLabelText("Authentication method")).toBeNull();
   const modelSelector = within(screen.getByRole("combobox", { name: "Model" }));
   expect(modelSelector.getAllByRole("option")).toHaveLength(1);
   expect(modelSelector.getByRole("option", { name: "Default", selected: true })).toBeTruthy();
@@ -1468,28 +1468,108 @@ it("persists the Claude Custom server Bearer option without changing which API k
   vi.stubGlobal("goga", { assistant: api });
   render(<AssistantSettings />);
   fireEvent.click(await screen.findByRole("button", { name: /^Edit / }));
-  const format = screen.getByLabelText("API key format");
+  const format = screen.getByLabelText("Authentication method");
   expect(format).toHaveProperty("value", "api-key");
-  expect(screen.getByRole("option", { name: "Bearer token (Authorization)" })).toBeTruthy();
+  expect(screen.getByRole("option", { name: "Bearer token (Authorization) · ANTHROPIC_AUTH_TOKEN" })).toBeTruthy();
   fireEvent.change(format, { target: { value: "bearer" } });
-  expect(screen.getByRole("button", { name: "Remove saved key" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Remove saved token" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
-  await waitFor(() => expect(screen.queryByLabelText("API key format")).toBeNull());
+  await waitFor(() => expect(screen.queryByLabelText("Authentication method")).toBeNull());
   expect(api.saveConnection).toHaveBeenNthCalledWith(1, {
     id: profile.id, name: profile.name, auth: profile.auth, agent: profile.agent,
     endpoint: profile.endpoint, model: profile.model, claudeCustomAuth: "bearer",
   });
 
   fireEvent.click(screen.getByRole("button", { name: /^Edit / }));
-  expect(screen.getByLabelText("API key format")).toHaveProperty("value", "bearer");
-  expect(screen.getByLabelText("API key (optional)")).toHaveProperty("value", "");
-  fireEvent.change(screen.getByLabelText("API key format"), { target: { value: "api-key" } });
+  expect(screen.getByLabelText("Authentication method")).toHaveProperty("value", "bearer");
+  expect(screen.getByLabelText("Auth token (optional)")).toHaveProperty("value", "");
+  fireEvent.change(screen.getByLabelText("Authentication method"), { target: { value: "api-key" } });
   fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
-  await waitFor(() => expect(screen.queryByLabelText("API key format")).toBeNull());
+  await waitFor(() => expect(screen.queryByLabelText("Authentication method")).toBeNull());
   expect(api.saveConnection).toHaveBeenNthCalledWith(2, {
     id: profile.id, name: profile.name, auth: profile.auth, agent: profile.agent,
     endpoint: profile.endpoint, model: profile.model,
   });
+});
+
+it.each(["selector", "Advanced"])("saves a Claude Custom token via %s as a protected Bearer credential", async (route) => {
+  setLocale("en");
+  const profile = {
+    id: "custom-token", agent: "claude", auth: "claude-custom", name: "Token fixture",
+    endpoint: "https://models.example.org/v1", model: "claude", envKeys: ["ANTHROPIC_API_KEY"],
+  };
+  const api = {
+    listConnections: vi.fn(async () => [profile]),
+    saveConnection: vi.fn(async (input: AssistantConnectionInput) =>
+      ({ ...profile, claudeCustomAuth: input.claudeCustomAuth })),
+  };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  const edit = async () => fireEvent.click(await screen.findByRole("button", { name: "Edit Token fixture" }));
+  await edit();
+  const format = screen.getByLabelText("Authentication method");
+  expect(screen.getByRole("option", { name: /ANTHROPIC_API_KEY/ })).toHaveProperty("value", "api-key");
+  expect(screen.getByRole("option", { name: /ANTHROPIC_AUTH_TOKEN/ })).toHaveProperty("value", "bearer");
+  if (route === "Advanced") {
+    fireEvent.click(screen.getByText("Advanced"));
+    fireEvent.click(screen.getByRole("button", { name: "Add variable" }));
+    fireEvent.change(screen.getByLabelText("Variable name"), { target: { value: "ANTHROPIC_AUTH_TOKEN" } });
+    expect(screen.getByLabelText("Secret: ANTHROPIC_AUTH_TOKEN")).toMatchObject({ checked: true, disabled: true });
+    expect(screen.queryByLabelText("API key (optional)")).toBeNull();
+  } else {
+    fireEvent.change(format, { target: { value: "bearer" } });
+    expect(screen.getByText(/without the Bearer prefix/)).toBeTruthy();
+  }
+  expect(format).toHaveProperty("value", "bearer");
+  const field = screen.getByLabelText(route === "Advanced" ? "Value for ANTHROPIC_AUTH_TOKEN" : "Auth token (optional)");
+  expect(field).toHaveProperty("type", "password");
+  fireEvent.change(field, { target: { value: "Bearer unwanted-prefix" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+  expect(await screen.findByText(/without spaces or the “Bearer” prefix/)).toBeTruthy();
+  expect(api.saveConnection).not.toHaveBeenCalled();
+  fireEvent.change(field, { target: { value: "new-fixture-token" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+  await waitFor(() => expect(api.saveConnection).toHaveBeenCalledTimes(1));
+  expect(api.saveConnection.mock.calls[0][0]).toMatchObject({
+    auth: "claude-custom", claudeCustomAuth: "bearer", envPatch: { ANTHROPIC_AUTH_TOKEN: "new-fixture-token" },
+  });
+  await edit();
+  expect(screen.getByLabelText("Auth token (optional)")).toMatchObject({
+    value: "", placeholder: "••••••••", type: "password", name: "ANTHROPIC_AUTH_TOKEN",
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Remove saved token" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+  await waitFor(() => expect(api.saveConnection).toHaveBeenCalledTimes(2));
+  expect(api.saveConnection.mock.calls[1][0].envPatch).toEqual({ ANTHROPIC_API_KEY: null });
+});
+
+it("never silently overrides a typed Claude credential or carries a token to another server", async () => {
+  setLocale("en");
+  const api = { listConnections: vi.fn(async () => []), saveConnection: vi.fn() };
+  vi.stubGlobal("goga", { assistant: api });
+  render(<AssistantSettings />);
+  fireEvent.click(screen.getByRole("button", { name: "Add connection" }));
+  const change = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  change("Agent", "claude");
+  change("Connection mode", "claude-custom");
+  change("Connection name", "Fixture");
+  change("Model", "custom");
+  change("Model service URL", "https://first.example.com");
+  change("API key (optional)", "typed-key");
+  fireEvent.click(screen.getByText("Advanced"));
+  fireEvent.click(screen.getByRole("button", { name: "Add variable" }));
+  change("Variable name", "ANTHROPIC_AUTH_TOKEN");
+  change("Value for ANTHROPIC_AUTH_TOKEN", "new-token");
+  fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+  expect(await screen.findByText(/Enter one credential only/)).toBeTruthy();
+  expect(api.saveConnection).not.toHaveBeenCalled();
+  change("Variable name", "TEAM_REGION");
+  expect(screen.getByLabelText("Value for TEAM_REGION")).toHaveProperty("value", "");
+  change("Variable name", "ANTHROPIC_AUTH_TOKEN");
+  change("Value for ANTHROPIC_AUTH_TOKEN", "new-token");
+  change("Model service URL", "https://another.example.com");
+  expect(screen.queryByLabelText("Value for ANTHROPIC_AUTH_TOKEN")).toBeNull();
+  expect(screen.getByLabelText("API key (optional)")).toHaveProperty("value", "");
 });
 
 it("keeps custom and official Claude credentials separate when switching connection modes", async () => {
@@ -1501,17 +1581,17 @@ it("keeps custom and official Claude credentials separate when switching connect
   fireEvent.change(screen.getByLabelText("Agent"), { target: { value: "claude" } });
   const modes = screen.getByLabelText("Connection mode");
   fireEvent.change(screen.getByLabelText("Anthropic API key"), { target: { value: "official-only" } });
-  expect(screen.queryByLabelText("API key format")).toBeNull();
+  expect(screen.queryByLabelText("Authentication method")).toBeNull();
   fireEvent.change(modes, { target: { value: "claude-custom" } });
   expect(screen.getByLabelText("API key (optional)")).toHaveProperty("value", "");
   fireEvent.change(screen.getByLabelText("Model service URL"), { target: { value: "https://models.example.com/v1" } });
   fireEvent.change(screen.getByLabelText("API key (optional)"), { target: { value: "custom-only" } });
-  fireEvent.change(screen.getByLabelText("API key format"), { target: { value: "bearer" } });
-  expect(screen.getByLabelText("API key (optional)")).toHaveProperty("value", "custom-only");
+  fireEvent.change(screen.getByLabelText("Authentication method"), { target: { value: "bearer" } });
+  expect(screen.getByLabelText("Auth token (optional)")).toHaveProperty("value", "custom-only");
   fireEvent.change(modes, { target: { value: "api" } });
   expect(screen.getByLabelText("Anthropic API key")).toHaveProperty("value", "");
   fireEvent.change(modes, { target: { value: "claude-custom" } });
-  expect(screen.getByLabelText("API key format")).toHaveProperty("value", "api-key");
+  expect(screen.getByLabelText("Authentication method")).toHaveProperty("value", "api-key");
   expect(screen.getByLabelText("API key (optional)")).toHaveProperty("value", "");
   expect(screen.getByLabelText("Model service URL")).toHaveProperty("value", "");
   expect(api.saveConnection).not.toHaveBeenCalled();
@@ -2589,8 +2669,8 @@ it("checks only the opened saved target, never the edited draft, and ignores its
   await act(async () => finish({ status: "known", levels: ["medium", "max"] }));
   expect(screen.queryByText(/server-reported levels|checking which levels/i)).toBeNull();
   fireEvent.change(screen.getByLabelText("Model service URL"), { target: { value: "https://other.example.org" } });
-  fireEvent.change(screen.getByLabelText("API key format"), { target: { value: "bearer" } });
-  const key = screen.getByLabelText("API key (optional)");
+  fireEvent.change(screen.getByLabelText("Authentication method"), { target: { value: "bearer" } });
+  const key = screen.getByLabelText("Auth token (optional)");
   fireEvent.change(key, { target: { value: "synthetic-token" } });
   fireEvent.blur(key);
   expect(customEffortField().disabled).toBe(false);
@@ -2651,7 +2731,7 @@ it("does not reuse a removed saved key or send its reference under a different a
   await screen.findByText(/did not report supported levels/i);
   fireEvent.click(screen.getByRole("button", { name: "Remove saved key" }));
   expect(screen.queryByText(/did not report supported levels/i)).toBeNull();
-  fireEvent.change(screen.getByLabelText("API key format"), { target: { value: "bearer" } });
+  fireEvent.change(screen.getByLabelText("Authentication method"), { target: { value: "bearer" } });
   expect(customEffortField().disabled).toBe(false);
   expect(query).toHaveBeenCalledTimes(1);
 });

@@ -5,6 +5,9 @@ it("classifies and validates overview access for the exact shell and relative fi
   const handlers = new Map<string, Function>();
   const service = {
     readOverviewFile: vi.fn(async () => ({})),
+    readOverviewLineBase: vi.fn(async () => "base"),
+    prepareGitHunk: vi.fn(async () => ({token:"one"})),
+    prepareGitHunkRollback: vi.fn(async () => ({token:"two"})),
     saveOverviewFile: vi.fn(async () => ({})),
     scanOverviewContracts: vi.fn(async () => ({ entries: [], directories: [], partial: false })),
     listOverviewDirectory: vi.fn(async () => ({})),
@@ -37,6 +40,29 @@ it("classifies and validates overview access for the exact shell and relative fi
   ).toThrow();
   await read!(event, "p", "src/main.go");
   expect(service.readOverviewFile).toHaveBeenCalledWith("p", "src/main.go");
+  const base = handlers.get("goga:read-overview-line-base")!;
+  expect(IPC_SCOPES["read-overview-line-base"]).toBe("topic-or-primary-admin");
+  for (const path of ["../x", "/etc/passwd", ".git/config", "src/../x", ""])
+    expect(() => base(event, "p", path)).toThrow();
+  expect(() => base({ ...event, sender: { id: 2 } }, "p", "main.go")).toThrow();
+  expect(service.readOverviewLineBase).not.toHaveBeenCalled();
+  expect(await base(event, "p", "src/main.go")).toBe("base");
+  expect(service.readOverviewLineBase).toHaveBeenCalledWith("p", "src/main.go");
+  for (const [name, action, message] of [
+    ["prepare-git-hunk", service.prepareGitHunk, "Block"],
+    ["prepare-git-hunk-rollback", service.prepareGitHunkRollback, ""],
+  ] as const) {
+    const prepare = handlers.get("goga:" + name)!;
+    expect(IPC_SCOPES[name]).toBe("topic-or-primary-admin");
+    const request = { scope:"p", path:"src/main.go", head:"a".repeat(40), index:0, base:"a", current:"b", message };
+    for (const patch of [{path:"../file"}, {scope:null}, {index:-1}, {current:"a\0b"},
+      {base:"a".repeat(1048577)}, {patch:"forged"}, {message: message ? "" : "fake"}])
+      expect(()=>prepare(event,{...request,...patch})).toThrow();
+    expect(()=>prepare({...event,sender:{id:2}},request)).toThrow();
+    expect(action).not.toHaveBeenCalled();
+    await prepare(event,request);
+    expect(action).toHaveBeenCalledExactlyOnceWith(request);
+  }
   const save = handlers.get("goga:save-overview-file")!;
   expect(() => save(event, "p", "main.go", "hi", "not-version")).toThrow();
   await save(event, "p", "main.go", "\ufeffpackage main\r\n", "a".repeat(64));

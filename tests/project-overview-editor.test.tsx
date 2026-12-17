@@ -31,6 +31,8 @@ import {
   type OverviewEditorProps,
 } from "../src/renderer/overview/OverviewEditor";
 import * as languages from "../src/renderer/overview/languages";
+import { ChangePopup } from "../src/renderer/overview/ChangePopup";
+import { lineChanges } from "../src/renderer/overview/line-changes";
 
 afterEach(() => {
   cleanup();
@@ -43,6 +45,126 @@ const editor = () =>
       .querySelector(".yaml-code-editor")!
       .shadowRoot!.querySelector(".cm-content") as HTMLElement,
   )!;
+
+function changePopup() {
+  render(<OverviewEditor path="sample.txt" value={"one\nnew 💙\nlast\n"} onChange={vi.fn()} />);
+  const props = {
+    view: editor(),
+    hunk: { a: 1, b: 1, old: ["new 💚"], now: ["new 💙"] },
+    index: 0, count: 3, dirty: true, busy: false,
+    onSelect: vi.fn(), onClose: vi.fn(), onCommit: vi.fn(),
+    onRollback: vi.fn(), onAttach: vi.fn(),
+  };
+  const ui = render(<ChangePopup {...props} />);
+  const click = (name: string) => fireEvent.click(ui.getByRole("button", { name }));
+  return { props, ui, click };
+}
+
+it("shows a single before/after block, wraps navigation and only attaches on request", () => {
+  const { props, ui, click } = changePopup();
+  expect([...ui.getByRole("region").querySelectorAll("code")].map(row => row.textContent))
+    .toEqual(["new 💚", "new 💙"]);
+  expect([...ui.getByRole("region").querySelectorAll("mark")].map(token => token.textContent))
+    .toEqual(["💚", "💙"]);
+  click("Предыдущий блок");
+  click("Следующий блок");
+  expect(props.onSelect.mock.calls).toEqual([[2], [1]]);
+  expect(props.onAttach).not.toHaveBeenCalled();
+  click("Добавить блок в черновик ассистента");
+  expect(props.onAttach).toHaveBeenCalledTimes(1);
+  expect(props.onCommit).not.toHaveBeenCalled();
+  expect(props.onRollback).not.toHaveBeenCalled();
+  fireEvent.pointerDown(document.body);
+  expect(props.onClose).toHaveBeenCalledTimes(1);
+});
+
+it("requires a nonblank block commit message and never repeats a busy submission", () => {
+  const { props, ui, click } = changePopup();
+  click("Закоммитить только этот блок");
+  const input = ui.getByRole("textbox", { name: "Сообщение коммита" });
+  expect(document.activeElement).toBe(input);
+  fireEvent.change(input, { target: { value: "  " } });
+  click("Сохранить и закоммитить блок");
+  expect(props.onCommit).not.toHaveBeenCalled();
+  fireEvent.change(input, { target: { value: " New value " } });
+  fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+  expect(props.onCommit).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+  expect(props.onCommit.mock.calls).toEqual([["New value"]]);
+  ui.rerender(<ChangePopup {...props} busy />);
+  click("Сохранить и закоммитить блок");
+  fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+  expect(props.onCommit).toHaveBeenCalledTimes(1);
+  ui.rerender(<ChangePopup {...props} error="Stale snapshot" disabledReason="Reload" />);
+  expect(ui.getByRole("alert").textContent).toBe("Stale snapshot");
+  expect((input as HTMLTextAreaElement).value).toBe(" New value ");
+  click("Сохранить и закоммитить блок");
+  expect(props.onCommit).toHaveBeenCalledTimes(1);
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(ui.queryByRole("textbox")).toBeNull();
+  expect(props.onClose).not.toHaveBeenCalled();
+  fireEvent.keyDown(ui.getByRole("dialog"), { key: "Escape" });
+  expect(props.onClose).toHaveBeenCalledTimes(1);
+});
+
+it("never transfers confirmation to another block and restores only after explicit confirmation", () => {
+  const { props, ui, click } = changePopup();
+  click("Откатить только этот блок");
+  click("Отмена");
+  expect(props.onRollback).not.toHaveBeenCalled();
+  click("Откатить только этот блок");
+  ui.rerender(<ChangePopup {...props} index={1}
+    hunk={{ a: 0, b: 0, old: ["<script>", "removed"], now: [] }} />);
+  expect(props.onClose).not.toHaveBeenCalled();
+  expect(ui.queryByRole("button", { name: "Откатить блок" })).toBeNull();
+  expect(ui.getByRole("region").querySelector("script, .ov-hunk-new")).toBeNull();
+  click("Откатить только этот блок");
+  expect(ui.getByRole("dialog").getAttribute("aria-label")).toBe("Восстановить 2 удалённые строки?");
+  expect(props.onRollback).not.toHaveBeenCalled();
+  click("Восстановить блок");
+  expect(props.onRollback).toHaveBeenCalledTimes(1);
+  expect(props.onCommit).not.toHaveBeenCalled();
+});
+
+it("maps independent edits to the current lines without marking shifted or repeated code", () => {
+  const before = "start\n{\none\n}\n{\ntwo\n}\nend\n";
+  const after = "header\nstart\n{\nnew one\nextra\n}\n{\n}\nend\n";
+  expect(lineChanges(before, after)).toEqual([
+    { line: 1, kind: "added" },
+    { line: 4, kind: "modified" },
+    { line: 5, kind: "added" },
+    { line: 8, kind: "deleted-before" },
+  ]);
+  expect(lineChanges(before, before)).toEqual([]);
+});
+
+it("marks each removed block once, including the start, end and fully emptied editor", () => {
+  expect(lineChanges("x\ny\na\nb\nc\nd\ne\n", "a\nb\nd\n")).toEqual([
+    { line: 1, kind: "deleted-before" },
+    { line: 3, kind: "deleted-before" },
+    { line: 3, kind: "deleted-after" },
+  ]);
+  expect(lineChanges("a\nb\nc", "a\nnew")).toEqual([
+    { line: 2, kind: "modified" }, { line: 2, kind: "deleted-after" },
+  ]);
+  expect(lineChanges("a\nb\n", "")).toEqual([{ line: 1, kind: "deleted-before" }]);
+});
+
+it("counts real lines, not CodeMirror's final placeholder, with or without a trailing newline", () => {
+  expect(lineChanges("", "a\n\nb\n")).toEqual([1, 2, 3].map(line => ({ line, kind: "added" })));
+  expect(lineChanges("", "\n")).toEqual([{ line: 1, kind: "added" }]);
+  expect(lineChanges("a", "a\nb")).toEqual([{ line: 2, kind: "added" }]);
+  expect(lineChanges("a\nb\n", "a")).toEqual([{ line: 1, kind: "deleted-after" }]);
+  expect(lineChanges("a\r\nb\r\n", "a\nb\n")).toEqual([]);
+  expect(lineChanges("a\nb\n", "a\nb")).toEqual([{ line: 2, kind: "modified" }]);
+});
+
+it("keeps a large repeated middle aligned between edits at opposite ends", () => {
+  const body = "  }\n".repeat(20_000);
+  expect(lineChanges("old\n" + body + "end\n", "new\nextra\n" + body + "changed\n")).toEqual([
+    { line: 1, kind: "modified" }, { line: 2, kind: "added" }, { line: 20_003, kind: "modified" },
+  ]);
+});
 
 it.each([
   ["main.ts", '\ufeffconst name = "🙂";\r\n// next\n'],

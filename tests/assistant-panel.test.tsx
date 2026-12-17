@@ -6479,6 +6479,75 @@ it.each([false,true])("handles the originating Auto Bash vote once while another
   } finally { await act(async()=>reply("Done")); }
 });
 
+const nativeProfilePath = ".goga/profiles/postmortems.yml";
+const nativeProfileEdit: AssistantPermission = {
+  id: "create-profile", label: "file.edit", nativePatch: true, mutates: true,
+  path: nativeProfilePath, detail: nativeProfilePath, automatic: true,
+};
+
+it.each([
+  ["Account", false], ["Account", true], ["Custom", false], ["Custom", true],
+] as const)("checks only the original Claude %s Auto patch while another project is visible (dirty: %s)", async (runtime, dirty) => {
+  const { api, handle, reply } = runtime === "Account" ? liveClaudeFixture() : liveCustomDiagnosticFixture();
+  const check = vi.fn((scope: ScopeRef) => scopeKey(scope) === scopeKey(owner("B")) ? dirty : !dirty);
+  const workspaceDirty = vi.fn(() => false);
+  const tickets: AssistantPermission[] = [
+    pendingAutomaticWrite,
+    { ...nativeProfileEdit, id: "generic-edit", nativePatch: undefined },
+    { ...nativeProfileEdit, id: "manual", automatic: undefined },
+    { ...nativeProfileEdit, id: "combined", followUpCheck: "shell-syntax" },
+    { ...nativeProfileEdit, id: "different-path", detail: "unrelated.yml" },
+    { ...nativeProfileEdit, id: "outside", path: "../other", detail: "../other" },
+    nativeProfileEdit,
+  ];
+  let issued = false;
+  vi.mocked(api.permissions).mockImplementation(async h => h === handle && issued ? tickets : []);
+  render(<View dirty={check} workspaceDirty={workspaceDirty} />);
+  click("Assistant");
+  await chooseMode("Auto");
+  await ask("Create the profile");
+  await waitFor(() => expect(api.send).toHaveBeenCalledOnce());
+  try {
+    click("Workspace A");
+    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith(owner("A"), "first"));
+    issued = true;
+    await waitFor(() => expect(api.decide).toHaveBeenCalledExactlyOnceWith(handle, 0, nativeProfileEdit.id, !dirty));
+    expect(check).toHaveBeenCalledExactlyOnceWith(owner("B"), nativeProfilePath);
+    expect(workspaceDirty).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.queryByText(t("assistant.autoBlocked"))).toBeNull();
+    vi.mocked(api.permissions).mockResolvedValue([nativeProfileEdit]);
+    const prior = vi.mocked(api.permissions).mock.calls.length;
+    click("Workspace B");
+    await waitFor(() => expect(vi.mocked(api.permissions).mock.calls.length).toBeGreaterThan(prior));
+    expect(api.decide).toHaveBeenCalledTimes(1);
+  } finally { await act(async () => reply("Done")); }
+});
+
+it("keeps the Claude native profile patch visible for an explicit manual decision", async () => {
+  const { api, handle, reply } = liveClaudeFixture();
+  const detail = [JSON.stringify([nativeProfilePath]), "", "--- /dev/null", "+++ " + nativeProfilePath,
+    "@@ -0,0 +1,1 @@", "+language: Russian", ""].join("\n");
+  vi.mocked(api.permissions).mockImplementation(async h => h === handle
+    ? [{ ...nativeProfileEdit, automatic: undefined, detail }] : []);
+  render(<View dirty={() => false} />);
+  click("Assistant");
+  await chooseMode("With approval");
+  await ask("Create the profile");
+  try {
+    const diff = await screen.findByRole("region", { name: "Changes in " + nativeProfilePath });
+    expect(diff.textContent).toContain("language: Russian");
+    click("Workspace A");
+    await waitFor(() => expect(api.open).toHaveBeenLastCalledWith(owner("A"), "first"));
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    click("Workspace B");
+    await screen.findByRole("region", { name: "Changes in " + nativeProfilePath });
+    expect(api.decide).not.toHaveBeenCalled();
+    click("Approve");
+    await waitFor(() => expect(api.decide).toHaveBeenCalledExactlyOnceWith(handle, 0, nativeProfileEdit.id, true));
+  } finally { await act(async () => reply("Done")); }
+});
+
 it("does not decide an Auto Bash ticket after the panel was explicitly closed and the turn cancelled", async () => {
   const {api,handle,reply}=liveClaudeFixture();
   let issue=false;

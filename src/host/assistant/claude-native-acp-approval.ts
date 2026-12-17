@@ -120,7 +120,7 @@ async function hasExactEntry(folder: string, name: string, signal?: AbortSignal)
   return false;
 }
 
-async function observeNativeEditFile(root: string, filePath: string, signal?: AbortSignal) {
+async function observeNativeEditFile(root: string, filePath: string, allowMissingParents: boolean, signal?: AbortSignal) {
   if (!gitFilePathSchema.safeParse(filePath).success) throw changedEdit();
   signal?.throwIfAborted();
   if (await realpath(root) !== root) throw changedEdit();
@@ -134,7 +134,9 @@ async function observeNativeEditFile(root: string, filePath: string, signal?: Ab
     const target = path.join(folder, name);
     const leaf = index === parts.length - 1;
     const stat = await lstat(target, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
-      if (leaf && error.code === "ENOENT") return undefined;
+      // Native creation can make the parent directories. The trail pins
+      // every existing ancestor and the depth of the first missing entry.
+      if ((leaf || allowMissingParents) && error.code === "ENOENT") return undefined;
       throw error;
     });
     if (stat === undefined) return { revision: trail.join("/") + "/missing", text: null };
@@ -168,15 +170,6 @@ async function observeNativeEditFile(root: string, filePath: string, signal?: Ab
     } finally { await file.close(); }
   }
   throw changedEdit();
-}
-
-function checkNativeEditStillCurrent(
-  root: string, path: string, baseline: Awaited<ReturnType<typeof observeNativeEditFile>>, signal?: AbortSignal,
-) {
-  return async () => {
-    const latest = await observeNativeEditFile(root, path, signal);
-    if (latest.revision !== baseline.revision || latest.text !== baseline.text) throw changedEdit();
-  };
 }
 
 function nativeEditPreview(before: string | null, requested: NativeFileRequest) {
@@ -221,7 +214,13 @@ export async function prepareClaudeNativeEditVote(
     physicalRoot = path.parse(requested.path).root;
     relative = requested.path.slice(physicalRoot.length);
   }
-  const baseline = await observeNativeEditFile(physicalRoot, relative, signal);
+  const allowMissingParents = !path.isAbsolute(requested.path) && (requested.kind === "write" || !requested.oldText);
+  const observe = () => observeNativeEditFile(physicalRoot, relative, allowMissingParents, signal);
+  const baseline = await observe();
+  const assertCurrent = async () => {
+    const latest = await observe();
+    if (latest.revision !== baseline.revision || latest.text !== baseline.text) throw changedEdit();
+  };
   const next = nativeEditPreview(baseline.text, requested);
   if (!fileText(next) || hasAssistantSecret(baseline.text ?? "", secrets) ||
       hasAssistantSecret(next, secrets) || hasAssistantSecret(requested.path, secrets)) throw changedEdit();
@@ -235,7 +234,7 @@ export async function prepareClaudeNativeEditVote(
     if (!detail || hasAssistantSecret(detail, secrets)) throw changedEdit();
     return {...permission,detail};
   };
-  return { permission, manual, assertCurrent: checkNativeEditStillCurrent(physicalRoot, relative, baseline, signal) };
+  return { permission, manual, assertCurrent };
 }
 
 /** Eager human preview for callers that explicitly request a review. */

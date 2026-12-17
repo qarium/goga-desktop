@@ -1452,3 +1452,40 @@ it("registers the four skill-folder operations as app settings and accepts only 
   await add(valid,id,folder.name);expect(library.add).toHaveBeenCalledExactlyOnceWith(id,folder.name);
   await remove(valid,id);expect(library.remove).toHaveBeenCalledExactlyOnceWith(id);
 });
+
+it("keeps global environment edits separate from project runtime switches and restricts both to the shell", async () => {
+  const handlers = new Map<string, Function>();
+  const service = {
+    readSharedEnvironment: vi.fn(async () => ({ variables: [], version: "v" })),
+    syncEnvironmentGroups: vi.fn(async () => {}),
+    saveSharedEnvironment: vi.fn(async () => {}),
+    saveProjectSettings: vi.fn(async () => {}),
+  };
+  const url = "file:///app/index.html";
+  registerIPC({ handle: (key: string, fn: Function) => handlers.set(key, fn) } as any, {
+    service, settings: {}, window: { webContents: { id: 1 } }, shellURL: url,
+  } as any);
+  const shell = {sender:{id:1},senderFrame:{url,parent:null}};
+  const id = "f86c1d6e-8c40-481a-b011-d91643d05e67";
+  const list = handlers.get("goga:read-shared-environment")!;
+  const sync = handlers.get("goga:sync-environment-groups")!;
+  const edit = handlers.get("goga:save-shared-environment")!;
+  const project = handlers.get("goga:save-project-settings")!;
+  const row = { key:"COLOR", value:"red", secret:false };
+  const settings = { executable:"goga", profile:"", env:[], sharedRuntime:[id] };
+  for (const call of [list, sync, edit, project])
+    expect(() => call({...shell, sender:{id:2}})).toThrow();
+  expect(() => list(shell, "extra")).toThrow();
+  expect(() => edit(shell, [{...row,runtime:true}], "v")).toThrow();
+  expect(() => sync(shell, [{id:"g",name:"ignored",projectIds:[]}])).toThrow();
+  expect(() => project(shell, "p", {...settings, sharedEnv:[row]}, "v")).toThrow();
+  expect(() => project(shell, "p", {...settings, sharedRuntime:["COLOR"]}, "v")).toThrow();
+  expect(() => project(shell, "p", {...settings, sharedRuntime:[id,id]}, "v")).toThrow();
+  for (const method of Object.values(service)) expect(method).not.toHaveBeenCalled();
+  await expect(handlers.get("goga:read-request")!(shell,id,"readSharedEnvironment",[])).resolves.toEqual({variables:[],version:"v"});
+  await sync(shell, [{id:"g",projectIds:["p"]}]);
+  await edit(shell, [row],"v");
+  await project(shell,"p",settings,"v");
+  expect(service.saveSharedEnvironment).toHaveBeenCalledExactlyOnceWith([row],"v");
+  expect(service.saveProjectSettings).toHaveBeenCalledExactlyOnceWith("p",settings,"v");
+});

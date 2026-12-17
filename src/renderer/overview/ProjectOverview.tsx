@@ -1,6 +1,7 @@
 import { ToolbarActions } from "../ToolbarActions";
-import { AssistantIcon } from "../assistant/AssistantContext";
-import { captureRanges, captureMarkdown } from "../assistant/document-context";
+import { AssistantIcon, useAssistant } from "../assistant/AssistantContext";
+import { applyEditorHunk } from "./hunk-actions";
+import { captureChangeBlock, captureRanges, captureMarkdown } from "../assistant/document-context";
 import { OverviewTreeHelp } from "../assistant/OverviewTreeHelp";
 import type { FailureSource } from "../assistant/failure-evidence";
 import { FailureHelp } from "../assistant/FailureHelp";
@@ -10,6 +11,8 @@ import type { HomeSessions } from "../home/session-summary";
 import { selectOverviewRows } from "./selection";
 import { searchContractTree, useContractTree } from "./contract-tree";
 import { createOverviewTransport } from "./transport";
+import { gitSummaryCacheFor } from "../git-summary-cache";
+import { readWithSignalUsing } from "../read-request";
 import { createProjectNavigation } from "./navigation/project";
 import {
   useCallback,
@@ -79,15 +82,63 @@ import "./overview.css";
 function useFileText(store: OverviewStore, path: string) {
   return useSyncExternalStore(store.subscribe, () => store.getSnapshot().files[path]?.text ?? "");
 }
+// Observe the existing header poll, not the document text. Neither typing
+// nor staging changes the base, and a commit can leave the file count unchanged.
+function useLineBase(api: DesktopAPI, scope: ScopeRef, path: string, enabled: boolean) {
+  const cache = gitSummaryCacheFor(api);
+  const subscribe = useCallback((notify: () => void) =>
+    enabled ? cache.subscribe(scope, notify) : () => {}, [cache, scope, enabled]);
+  const head = useSyncExternalStore(subscribe, () => cache.getSnapshot(scope).lastGood?.head);
+  const [base, setBase] = useState<{ scope: ScopeRef; path: string; text: string | null; head?: string | null }>();
+  useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
+    const accept = (text: string | null) => {
+      if (!controller.signal.aborted) setBase({ scope, path, text, head });
+    };
+    void readWithSignalUsing(api, controller.signal, "readOverviewLineBase", scope, path)
+      .then(accept, () => accept(null));
+    return () => controller.abort();
+  }, [api, scope, path, enabled, head]);
+  // Keep the markers in place while a new HEAD loads, but never let a
+  // confirmation prepared against the old revision survive the switch.
+  return enabled && base?.scope === scope && base.path === path
+    ? { ...base, current: base.head === head } : null;
+}
+
 function LiveEditor({
-  store, ...props
-}: Omit<OverviewEditorProps, "value" | "onChange" | "onSave"> & { store: OverviewStore }) {
+  store, api, compare, ...props
+}: Omit<OverviewEditorProps, "value" | "onChange" | "onSave" | "lineBase"> & {
+  store: OverviewStore; api: DesktopAPI; compare: boolean;
+}) {
   useLocale();
   const text = useFileText(store, props.path);
+  const assistant = useAssistant();
+  const scope = store.sessionScope();
+  const { path } = props;
+  const observed = useLineBase(api, scope, path, compare);
+  const lineBase = observed?.text ?? null;
+  const file = store.getSnapshot().files[path];
   return (
     <OverviewEditor
       {...props}
       value={text}
+      lineBase={lineBase}
+      hunkActions={observed?.current && lineBase !== null && file ? {
+        dirty: text !== file.document.text,
+        disabledReason: file.changedExternally ? msg("gitHost.hunkChanged") : undefined,
+        apply: (index, message) => applyEditorHunk(api, store, scope, path, observed?.head, lineBase, text, index, message),
+        attach: api.assistant ? (_, hunk) => assistant.capture({
+          owner: scope, intent: "editor.fragments", label: msg("overview.hunkAttach"),
+          prepare: () => {
+            const live = store.getSnapshot();
+            if (store.sessionScope() !== scope || live.active !== path ||
+                live.files[path]?.text !== text || live.files[path]?.busy)
+              throw Error(msg("assistantPlaces.scopeError"));
+            return captureChangeBlock(path, lineBase, text, hunk);
+          },
+        }) : undefined,
+      } : undefined}
       onChange={(value) => store.edit(props.path, value)}
       canEdit={() => !props.readOnly && !store.isPublicationLocked(props.path)}
       onSave={() => void store.save(props.path)}
@@ -1457,6 +1508,8 @@ export function ProjectOverview({
               ) : (
                 <LiveEditor
                   store={store}
+                  api={api}
+                  compare={visibleWorkspace && scopeReady && file.exists && !file.readOnly}
                   key={state.active}
                   path={state.active!}
                   largePreview={file.readOnly}

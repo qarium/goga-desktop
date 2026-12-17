@@ -56,13 +56,14 @@ let api: any;
 let store: ReturnType<typeof createSettingsDocuments>;
 let guard: { current: ProjectSettingsGuard | null };
 const onSaved = vi.fn();
-function panel(owner?: TopicContextRef) {
+function panel(owner?: TopicContextRef, sharedEnvironmentRevision = 0) {
   return (
     <ProjectSettings
       key={documentScopeId(owner ?? project.id)}
       project={project}
       owner={owner}
       documents={store}
+      sharedEnvironmentRevision={sharedEnvironmentRevision}
       guard={guard}
       onBack={() => {}}
       onBusy={() => {}}
@@ -790,6 +791,151 @@ it.each(["Оставить мои значения", "Использовать �
     });
   },
 );
+
+const shared = [
+  { id: "secret-id", key: "TOKEN", secret: true },
+  { id: "public-id", key: "ENDPOINT", value: "example.test", secret: false },
+];
+const sharedSwitch = (key: string) => screen.getByRole<HTMLInputElement>("switch", {
+  name: `Передавать в runtime ${key}`,
+});
+
+it("shows read-only shared variables, masks secrets and only saves selected IDs", async () => {
+  api.readProjectSettings.mockResolvedValue({
+    ...settings(a),
+    sharedEnv: [{ ...shared[0], value: "must-not-render" }, shared[1]],
+  });
+  const view = render(panel(a));
+  await ready();
+  const section = screen.getByText("Общие переменные").closest("section")!;
+  expect(within(section).getByText("example.test")).toBeTruthy();
+  expect(within(section).getByLabelText("Секретное значение скрыто")).toBeTruthy();
+  expect(view.container.innerHTML).not.toContain("must-not-render");
+  expect(section.querySelectorAll("input:not([role=switch]),textarea")).toHaveLength(0);
+  expect(sharedSwitch("TOKEN").checked).toBe(false);
+  fireEvent.click(sharedSwitch("TOKEN"));
+  expect(guard.current?.dirty).toBe(true);
+  fireEvent.click(sharedSwitch("TOKEN"));
+  expect(guard.current?.dirty).toBe(false);
+  fireEvent.click(sharedSwitch("TOKEN"));
+  await act(async () => { await guard.current!.save(); });
+  expect(api.saveProjectSettings).toHaveBeenCalledWith(
+    a, { ...settings(a).value, sharedRuntime: ["secret-id"] }, "registry-v1",
+  );
+  expect(guard.current?.dirty).toBe(false);
+});
+
+it("creates a blank local override and restores the inherited runtime choice on removal", async () => {
+  api.readProjectSettings.mockResolvedValue({
+    ...settings(a), sharedEnv: shared,
+    value: { ...settings(a).value, sharedRuntime: ["secret-id"] },
+  });
+  render(panel(a));
+  await ready();
+  fireEvent.click(screen.getByRole("button", { name: "Переопределить TOKEN в этом проекте" }));
+  const input = screen.getByLabelText<HTMLInputElement>("Значение 1");
+  expect(input.type).toBe("password");
+  expect(input.value).toBe("");
+  expect(document.activeElement).toBe(input);
+  expect(screen.getByLabelText<HTMLInputElement>("Имя 1").value).toBe("TOKEN");
+  expect(sharedSwitch("TOKEN").disabled).toBe(true);
+  expect(sharedSwitch("1").checked).toBe(true);
+  fireEvent.click(sharedSwitch("1"));
+  fireEvent.click(screen.getByRole("button", { name: "Удалить переменную 1" }));
+  expect(sharedSwitch("TOKEN").disabled).toBe(false);
+  expect(sharedSwitch("TOKEN").checked).toBe(true);
+  expect(guard.current?.dirty).toBe(false);
+});
+
+it("keeps the enabled shared switch across saving an override, reopening, and removing it", async () => {
+  const original = { ...settings(a).value, sharedRuntime: ["secret-id"] };
+  api.readProjectSettings.mockResolvedValueOnce({ ...settings(a), value: original, sharedEnv: shared });
+  const override = { key: "TOKEN", value: "local-only", secret: true, runtime: false };
+  const saved = {
+    ...settings(a, "registry-v2"),
+    value: { ...original, env: [override] },
+    sharedEnv: [{ ...shared[0], shadowed: true }],
+  };
+  api.saveProjectSettings.mockResolvedValueOnce(saved);
+  const view = render(panel(a));
+  await ready();
+  fireEvent.click(screen.getByRole("button", { name: "Переопределить TOKEN в этом проекте" }));
+  fireEvent.change(screen.getByLabelText("Значение 1"), { target: { value: override.value } });
+  fireEvent.click(sharedSwitch("1"));
+  await act(async () => { await guard.current!.save(); });
+  expect(api.saveProjectSettings).toHaveBeenLastCalledWith(a, saved.value, "registry-v1");
+  view.unmount();
+  api.readProjectSettings.mockResolvedValueOnce(saved);
+  api.saveProjectSettings.mockResolvedValueOnce({ ...settings(a, "registry-v3"), value: original, sharedEnv: shared });
+  render(panel(a));
+  await ready();
+  expect(sharedSwitch("TOKEN").disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Удалить переменную 1" }));
+  expect(sharedSwitch("TOKEN").checked).toBe(true);
+  await act(async () => { await guard.current!.save(); });
+  expect(api.saveProjectSettings).toHaveBeenLastCalledWith(a, original, "registry-v2");
+  expect(sharedSwitch("TOKEN").checked).toBe(true);
+  expect(guard.current?.dirty).toBe(false);
+});
+
+it("refreshes shared visibility and runtime without discarding local unsaved changes", async () => {
+  api.readProjectSettings.mockResolvedValueOnce({ ...settings(a), sharedEnv: shared });
+  const view = render(panel(a));
+  await ready();
+  edit("local-draft");
+  fireEvent.click(sharedSwitch("TOKEN"));
+  fireEvent.click(sharedSwitch("ENDPOINT"));
+  const added = { id: "new-id", key: "EXTRA", secret: false, value: "new" };
+  api.readProjectSettings.mockResolvedValueOnce({
+    ...settings(a, "registry-v2"),
+    value: { ...settings(a).value, sharedRuntime: ["new-id"] },
+    sharedEnv: [{ ...shared[1], value: "updated.test" }, added],
+  });
+  view.rerender(panel(a, 1));
+  await screen.findByText("updated.test");
+  expect(screen.queryByText("TOKEN")).toBeNull();
+  expect((await ready()).value).toBe("local-draft");
+  expect(sharedSwitch("ENDPOINT").checked).toBe(true);
+  expect(sharedSwitch("EXTRA").checked).toBe(true);
+  await act(async () => { await guard.current!.save(); });
+  expect(api.saveProjectSettings).toHaveBeenCalledWith(
+    a,
+    { ...settings(a).value, executable: "local-draft", sharedRuntime: ["public-id", "new-id"] },
+    "registry-v2",
+  );
+});
+
+it("hides stale variables on a failed group refresh and retries without clearing the project draft", async () => {
+  api.readProjectSettings.mockResolvedValueOnce({ ...settings(a), sharedEnv: shared });
+  const view = render(panel(a));
+  await ready();
+  edit("kept-draft");
+  api.readProjectSettings.mockRejectedValueOnce(new Error("unavailable"));
+  view.rerender(panel(a, 1));
+  const retry = await screen.findByRole("button", { name: "Повторить загрузку" });
+  expect(view.container.textContent).not.toContain("example.test");
+  api.readProjectSettings.mockResolvedValueOnce({ ...settings(a), sharedEnv: [] });
+  fireEvent.click(retry);
+  expect((await ready()).value).toBe("kept-draft");
+  expect(screen.queryByText("Общие переменные")).toBeNull();
+  expect(guard.current?.dirty).toBe(true);
+});
+
+it("merges independent shared switches after a CAS refusal, excluding unavailable IDs", async () => {
+  const { saveProjectSettingsReconciled } = await import("../src/renderer/project-settings-save");
+  const latest = {
+    ...settings(a, "registry-v2"), sharedEnv: shared,
+    value: { ...settings(a).value, profile: "elsewhere", sharedRuntime: ["public-id"] },
+  };
+  api.saveProjectSettings.mockResolvedValueOnce({ code: "settings-version-conflict" });
+  api.readProjectSettings.mockResolvedValueOnce(latest);
+  await saveProjectSettingsReconciled(api, a, settings(a), {
+    ...settings(a).value, sharedRuntime: ["secret-id", "removed-id"],
+  });
+  expect(api.saveProjectSettings).toHaveBeenLastCalledWith(
+    a, { ...latest.value, sharedRuntime: ["secret-id", "public-id"] }, "registry-v2",
+  );
+});
 
 it("merges environment additions/removals and retains explicit runtime flags without leaking values", async () => {
   const { reconcileProjectSettings } =

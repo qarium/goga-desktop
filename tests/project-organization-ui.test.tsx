@@ -58,3 +58,40 @@ it("reads the current preference on a storage event, not a stale event payload",
   expect(view.result.current.organization.groups[0]).toEqual(saved.groups[0]);
   expect(view.result.current.issue).toBeNull();
 });
+
+it("syncs membership, not presentation, and only dissolves links for an actual group deletion", async () => {
+  const syncEnvironmentGroups = vi.fn(async (_groups: unknown) => {});
+  vi.stubGlobal("goga", {syncEnvironmentGroups});
+  try {
+    localStorage.setItem(organizationKey, JSON.stringify(saved));
+    const view = renderHook(({ready}) => useProjectOrganization([{id:"a"},{id:"b"}],ready),
+      {initialProps:{ready:false}});
+    expect(syncEnvironmentGroups).not.toHaveBeenCalled();
+    await act(async () => view.rerender({ready:true}));
+    expect(syncEnvironmentGroups).toHaveBeenCalledExactlyOnceWith([{id:"g",projectIds:["a","b"]}]);
+    const revision = view.result.current.sharedEnvironmentRevision;
+    const dispatch = view.result.current.dispatch;
+    act(() => dispatch({type:"setCollapsed", id:"g", collapsed:false}));
+    act(() => dispatch({type:"renameGroup", id:"g", name:"Team"}));
+    act(() => dispatch({type:"moveProject", id:"a", groupId:"g", anchor:"b", side:"after"}));
+    expect(syncEnvironmentGroups).toHaveBeenCalledTimes(1);
+    await act(async () => dispatch({type:"moveProject", id:"a",groupId:null}));
+    expect(syncEnvironmentGroups).toHaveBeenLastCalledWith([{id:"g",projectIds:["b"]}]);
+    expect(view.result.current.sharedEnvironmentRevision).toBeGreaterThan(revision);
+    await act(async () => dispatch({type:"dissolveGroup",id:"g"}));
+    expect(syncEnvironmentGroups).toHaveBeenLastCalledWith([]);
+    await act(async () => {
+      localStorage.removeItem(organizationKey);
+      window.dispatchEvent(new StorageEvent("storage", {key:organizationKey}));
+    });
+    expect(syncEnvironmentGroups).toHaveBeenLastCalledWith(null);
+    localStorage.setItem(organizationKey, "{invalid");
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent("storage", {key:organizationKey}));
+    });
+    expect(view.result.current.issue?.kind).toBe("protected");
+    expect(syncEnvironmentGroups).toHaveBeenLastCalledWith(null);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

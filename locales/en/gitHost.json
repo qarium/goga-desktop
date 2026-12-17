@@ -1,4 +1,13 @@
 {
+  "hunkIndexConflict": "A different version of this block is staged. Review it in Changes before continuing.",
+  "hunkRenameUnsupported": "This file has a pending rename. Finish the rename in Changes before changing individual blocks.",
+  "hunkChanged": "The file or Git state changed. Refresh the file and review the block again.",
+  "hunkUnsupported": "Git cannot change this block safely. Review the file in Changes.",
+  "hunkCommitted": "Only this block was committed.",
+  "hunkRolledBack": "Changes in this block were rolled back.",
+  "hunkDirtyOverlap": "The saved changes overlap this draft. Save the file first, then review the block again.",
+  "hunkReview": "Could not verify the result. Review the file in Changes before trying again.",
+  "hunkDraftCommit": "Save and commit block",
   "switchNeedsReview": "Git finished switching branches, but Desktop could not verify the resulting files. Review the current state before making another Git change.",
   "keepSwitchedWorkspace": "Keep the current branch, files and index exactly as they are and enable Git changes again. The branch switch will not be repeated.",
   "switchReviewComplete": "Current state kept. You can commit now. The branch switch was not repeated.",

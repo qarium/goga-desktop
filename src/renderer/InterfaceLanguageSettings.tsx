@@ -1,4 +1,5 @@
 import { useState, useRef, useId } from "react";
+import { SettingsSelect } from "./SettingsSelect";
 import { setLocale, supportedLocales, t } from "../shared/i18n";
 import { useLocale, type LanguageBridge } from "./useLocale";
 
@@ -31,7 +32,7 @@ export function InterfaceLanguageSettings() {
       <h3>
         <label htmlFor={id}>{t("settings.language")}</label>
       </h3>
-      <select
+      <SettingsSelect
         id={id}
         aria-describedby={id + "-hint"}
         value={locale}
@@ -43,7 +44,7 @@ export function InterfaceLanguageSettings() {
             {name}
           </option>
         ))}
-      </select>
+      </SettingsSelect>
       <p className="hint" id={id + "-hint"}>
         {t("settings.languageHint")}
       </p>

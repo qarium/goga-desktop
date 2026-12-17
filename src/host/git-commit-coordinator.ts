@@ -1,4 +1,6 @@
 import { t as gitMessage } from "../shared/i18n";
+import { gitHunkSchema, type GitHunkRequest } from "../shared/git-hunk";
+import { planHunkCommit, type HunkCommitPlan } from "./git-hunk-commit";
 import type { NativeGitOperationResult } from "../shared/git-native-operation";
 import {
   gitCommitRequestSchema,
@@ -55,6 +57,7 @@ class CommitConfigLease extends GitMergeSafety {
   }
 }
 interface CoordinatorTicket {
+  hunk?: HunkCommitPlan;
   token: string;
   intent: string;
   paths: readonly string[];
@@ -88,10 +91,28 @@ export class GitCommitCoordinator extends GitWorkspaceActions {
     });
   }
   override async prepare(input: GitCommitRequest) {
-    const request = gitCommitRequestSchema.parse(input);
+    return this.prepareSelection(gitCommitRequestSchema.parse(input));
+  }
+  async prepareHunk(input: GitHunkRequest) {
+    // The internal preview also carries author/signing evidence for the journal.
+    // Do not expose its whole-file labels for a single-block confirmation.
+    const { token } = await this.prepareSelection(gitHunkSchema.parse(input));
+    return { token };
+  }
+  private async prepareSelection(request: GitCommitRequest | GitHunkRequest) {
     return this.options.context(request.scope, async (c) => {
       if (!c.native) throw stale();
-      const p = await this.prepareInContext(request, c);
+      const hunk = "paths" in request ? undefined : request;
+      const selection =
+        "paths" in request
+          ? request
+          : gitCommitRequestSchema.parse({
+              scope: request.scope,
+              paths: [request.path],
+              message: request.message,
+              revision: (await c.snapshot()).revision,
+            });
+      const p = await this.prepareInContext(selection, c);
       try {
         const ticket = this.tickets.get(p.token)!;
         const snapshot = await c.snapshot();
@@ -118,12 +139,12 @@ export class GitCommitCoordinator extends GitWorkspaceActions {
               i < 0 ? "" : row.slice(i + 1),
             ] as const;
           });
-        const reader = this.proofReader(
-          c,
-          await c.native.client(configuration),
-          paths,
-        );
+        const client = await c.native.client(configuration);
+        const reader = this.proofReader(c, client, paths);
         const baseline = await reader.captureBaseline(p, ticket.state);
+        const plan = hunk
+          ? await planHunkCommit(hunk, baseline, client)
+          : undefined;
         if (
           JSON.stringify(await this.capture(c, p.paths)) !==
           JSON.stringify(ticket.state)
@@ -137,8 +158,10 @@ export class GitCommitCoordinator extends GitWorkspaceActions {
           p.author,
           p.committer,
           p.signing,
+          ...(plan ? ["hunk", plan.commit.entry, plan.index.entry] : []),
         ]);
         this.nativeTickets.set(p.token, {
+          hunk: plan,
           token: c.native.journal.prepare("commit", baseline.recovery, intent),
           intent,
           paths,
@@ -217,9 +240,11 @@ export class GitCommitCoordinator extends GitWorkspaceActions {
             return r;
           };
           const entry = (name: string) =>
-            ticket.state.blobs[name] === null
-              ? undefined
-              : `${ticket.state.modes[name]} ${ticket.state.blobs[name]}`;
+            native.hunk
+              ? native.hunk.commit.entry
+              : ticket.state.blobs[name] === null
+                ? undefined
+                : `${ticket.state.modes[name]} ${ticket.state.blobs[name]}`;
           const read = async (command: "log" | "ls-tree", args: string[]) =>
             checked(await client.run({ policy: "local-read", command, args }));
           const verifyCommit = async () => {
@@ -310,39 +335,59 @@ export class GitCommitCoordinator extends GitWorkspaceActions {
                     }),
                   );
                   if (failed(seeded)) return seeded;
-                  const added = append(
-                    await indexed.run({
-                      policy: "local-write",
-                      command: "add",
-                      args: [
-                        "--all",
-                        "--pathspec-from-file=-",
-                        "--pathspec-file-nul",
-                      ],
-                      stdin: gitLiteralPaths(p.paths),
-                    }),
-                  );
-                  if (failed(added)) return added;
-                  const prepared = commitEntries(
-                    checked(
+                  const hunk = native.hunk;
+                  if (hunk) {
+                    // Publish objects only through Git, inside the same journal
+                    // and temporary index as an ordinary selected-file commit.
+                    const blobs =
+                      hunk.index.oid === hunk.commit.oid
+                        ? [hunk.commit]
+                        : [hunk.commit, hunk.index];
+                    for (const blob of blobs) {
+                      const hashed = await indexed.run({
+                        policy: "local-write",
+                        command: "hash-object",
+                        args: ["-w", "--no-filters", "--stdin"],
+                        stdin: blob.bytes,
+                      });
+                      if (failed(hashed)) return hashed;
+                      if (checked(hashed).trim() !== blob.oid) throw stale();
+                    }
+                  } else {
+                    const added = append(
                       await indexed.run({
-                        policy: "local-read",
-                        command: "ls-files",
-                        args: ["--stage", "-z"],
+                        policy: "local-write",
+                        command: "add",
+                        args: [
+                          "--all",
+                          "--pathspec-from-file=-",
+                          "--pathspec-file-nul",
+                        ],
+                        stdin: gitLiteralPaths(p.paths),
                       }),
-                    ),
-                  );
-                  if (
-                    commitOutside(prepared, p.paths) !==
-                    commitOutside(reader.originalHeadTree(), p.paths)
-                  )
-                    throw stale();
-                  for (const name of p.paths)
+                    );
+                    if (failed(added)) return added;
+                    const prepared = commitEntries(
+                      checked(
+                        await indexed.run({
+                          policy: "local-read",
+                          command: "ls-files",
+                          args: ["--stage", "-z"],
+                        }),
+                      ),
+                    );
                     if (
-                      (prepared.get(name)?.split(" ")[1] ?? null) !==
-                      ticket.state.blobs[name]
+                      commitOutside(prepared, p.paths) !==
+                      commitOutside(reader.originalHeadTree(), p.paths)
                     )
                       throw stale();
+                    for (const name of p.paths)
+                      if (
+                        (prepared.get(name)?.split(" ")[1] ?? null) !==
+                        ticket.state.blobs[name]
+                      )
+                        throw stale();
+                  }
                   const zero = "0".repeat(
                     ticket.state.head?.length ??
                       Object.values(ticket.state.blobs).find(Boolean)?.length ??
@@ -351,12 +396,15 @@ export class GitCommitCoordinator extends GitWorkspaceActions {
                   const indexInfo = Buffer.from(
                     p.paths
                       .map((name) =>
-                        ticket.state.blobs[name] === null
+                        entry(name) === undefined
                           ? `0 ${zero}\t${name}\0`
-                          : `${ticket.state.modes[name]} ${ticket.state.blobs[name]} 0\t${name}\0`,
+                          : `${entry(name)} 0\t${name}\0`,
                       )
                       .join(""),
                   );
+                  const publishedIndex = hunk
+                    ? Buffer.from(`${hunk.index.entry} 0\t${p.paths[0]}\0`)
+                    : indexInfo;
                   const mode = append(
                     await indexed.run({
                       policy: "local-write",
@@ -406,6 +454,7 @@ export class GitCommitCoordinator extends GitWorkspaceActions {
                     candidate,
                     readyResult.stdout,
                     p.paths,
+                    hunk ? publishedIndex : undefined,
                   );
                   const published = append(
                     await client.run({
@@ -445,7 +494,7 @@ export class GitCommitCoordinator extends GitWorkspaceActions {
                             policy: "local-write",
                             command: "update-index",
                             args: ["-z", "--index-info"],
-                            stdin: indexInfo,
+                            stdin: publishedIndex,
                           }),
                         );
                         if (failed(indexedResult))
@@ -507,7 +556,9 @@ export class GitCommitCoordinator extends GitWorkspaceActions {
               : {}),
             log,
             message: success
-              ? gitMessage("gitHost.localCommitCreatedOtherStagedChangesWerePreserved")
+              ? native.hunk
+                ? gitMessage("gitHost.hunkCommitted")
+                : gitMessage("gitHost.localCommitCreatedOtherStagedChangesWerePreserved")
               : result.outcome === "rejected"
                 ? gitMessage("gitHost.gitDidNotCreateTheCommitTheOriginalData")
                 : gitMessage("gitHost.theCommitNeedsReviewDoNotRepeatTheOperation"),

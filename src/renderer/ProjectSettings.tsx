@@ -2,10 +2,11 @@ import {FailureHelp} from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
 import { createSpecificationsState, type SpecificationsStateStore } from "./project-specifications-state";
-import { saveProjectSettingsReconciled } from "./project-settings-save";
+import { rebaseSharedRuntime, saveProjectSettingsReconciled } from "./project-settings-save";
 import { useProjectSettingsPreload } from "./project-settings-preload";
 import { preparationErrorMessage } from "./preparation-error";
 import "./ProjectContent.css";
+import "./ProjectSharedEnvironment.css";
 import { RetainedViews, useViewActive } from "./RetainedViews";
 import type { TopicContextRef } from "../shared/worktrees";
 import { contextRef } from "./topic-context";
@@ -20,7 +21,7 @@ import {
   type MutableRefObject,
   type SetStateAction,
 } from "react";
-import type { Project, ProjectSettings as Value } from "../shared/types";
+import type { Project, ProjectSettings as Value, ProjectSettingsView } from "../shared/types";
 import "../shared/bridge";
 import {
   DEFAULT_STARTUP_TIMEOUT_MINUTES,
@@ -41,6 +42,9 @@ import {
   assertEnvironmentValue,
 } from "../shared/environment-transport";
 
+const localSettings = (value: Value) => JSON.stringify({ ...value, sharedRuntime: undefined });
+const runtimeSelection = (value: Value) => JSON.stringify([...(value.sharedRuntime ?? [])].sort());
+
 function launchSettingsDraft({ value, doc, timeoutDraft, inputErrors }: RegistrySettingsDraft) {
   // Blank input rows belong to the form, not to the persisted environment.
   // A named variable may intentionally have an empty or whitespace-only value.
@@ -53,22 +57,48 @@ function launchSettingsDraft({ value, doc, timeoutDraft, inputErrors }: Registry
   );
   const dirty = !!doc && (
     timeoutDraft !== savedTimeout ||
-    JSON.stringify(toSave) !== JSON.stringify(doc.value) ||
+    !toSave ||
+    localSettings(toSave) !== localSettings(doc.value) ||
+    runtimeSelection(toSave) !== runtimeSelection(doc.value) ||
     Object.keys(inputErrors).length > 0
   );
   return { toSave, savedTimeout, dirty };
+}
+
+/** Keep even incomplete local rows intact when a shared variable or group changes. */
+function refreshSharedDraft(previous: RegistrySettingsDraft, fresh: ProjectSettingsView): RegistrySettingsDraft {
+  const { doc, value, conflict } = previous;
+  if (!doc || !value) return previous;
+  const merge = (draft: Value): Value => ({
+    ...draft,
+    sharedRuntime: rebaseSharedRuntime(doc.value, draft, fresh.value, fresh.sharedEnv ?? []),
+  });
+  const canAdvance = localSettings(doc.value) === localSettings(fresh.value);
+  return {
+    ...previous,
+    doc: canAdvance ? fresh : {
+      ...doc,
+      profiles: fresh.profiles,
+      sharedEnv: fresh.sharedEnv,
+      value: { ...doc.value, sharedRuntime: fresh.value.sharedRuntime },
+    },
+    value: merge(value),
+    conflict: conflict && { ...conflict, mine: merge(conflict.mine), current: merge(conflict.current) },
+  };
 }
 
 export function EnvironmentValueInput({
   value,
   secret,
   label,
+  placeholder,
   onValue,
   onInvalid,
 }: {
   value: string;
   secret: boolean;
   label: string;
+  placeholder?: string;
   onValue: (value: string) => void;
   onInvalid: (message: string) => void;
 }) {
@@ -134,6 +164,7 @@ export function EnvironmentValueInput({
     <input
       ref={input}
       aria-label={label}
+      placeholder={placeholder}
       type={secret ? "password" : "text"}
       autoComplete="off"
       spellCheck={false}
@@ -159,6 +190,80 @@ export function EnvironmentValueInput({
   );
 }
 
+function SharedVariables({
+  rows, value, onSelection, onOverride,
+}: {
+  rows: NonNullable<ProjectSettingsView["sharedEnv"]>;
+  value: Value;
+  onSelection: (ids: string[]) => void;
+  onOverride: (row: Value["env"][number]) => void;
+}) {
+  useLocale();
+  const selected = new Set(value.sharedRuntime);
+  const local = new Set(value.env.map(({ key }) => key));
+  return (
+    <section className="project-settings-section">
+      <div>
+        <h3>{msg("project.sharedVariables")}</h3>
+        <p className="hint">{msg("project.sharedVariablesHint")}</p>
+      </div>
+      <div>
+        {rows.map(({ id, key, value: text, secret }) => {
+          // Use the draft, so adding or removing an override takes effect before saving.
+          const shadowed = local.has(key);
+          const enabled = selected.has(id);
+          return (
+            <div key={id} className="project-shared-env-row">
+              <div className="project-shared-env-variable">
+                <strong>{key}</strong>
+                {secret ? (
+                  <span role="img" aria-label={msg("project.sharedValueHidden")}>••••••••</span>
+                ) : text ? (
+                  <code>{text}</code>
+                ) : (
+                  <span>{msg("project.sharedValueEmpty")}</span>
+                )}
+              </div>
+              <div className="project-env-controls">
+                {shadowed ? (
+                  <span className="hint">{msg("project.overriddenVariable")}</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="quiet"
+                    aria-label={msg("project.overrideVariableLabel", { key })}
+                    onClick={() => onOverride({ key, value: "", secret, runtime: enabled })}
+                  >
+                    {msg("project.overrideVariable")}
+                  </button>
+                )}
+                <label className="check-row">
+                  <input
+                    className="runtime-switch"
+                    aria-label={msg("project.passToRuntime", { value1: key })}
+                    role="switch"
+                    type="checkbox"
+                    disabled={shadowed}
+                    checked={!shadowed && enabled}
+                    aria-checked={!shadowed && enabled}
+                    onChange={(e) => {
+                      const ids = new Set(selected);
+                      if (e.target.checked) ids.add(id);
+                      else ids.delete(id);
+                      onSelection([...ids]);
+                    }}
+                  />
+                  {msg("project.passToRuntime2")}
+                </label>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 export interface ProjectSettingsGuard {
   dirty: boolean;
   busy: boolean;
@@ -174,6 +279,7 @@ export function ProjectSettings({
   onBusy,
   documents,
   specificationsState,
+  sharedEnvironmentRevision = 0,
   selectedTab,
   onTabChange,
   embedded = false,
@@ -182,6 +288,7 @@ export function ProjectSettings({
   embedded?: boolean;
   documents?: SettingsDocuments;
   specificationsState?: SpecificationsStateStore;
+  sharedEnvironmentRevision?: number;
   selectedTab?: string;
   onTabChange?: (tab: string) => void;
   project: Project;
@@ -248,13 +355,21 @@ export function ProjectSettings({
     setNotice = setter("notice"),
     setSaving = setter("saving");
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const loadKey = JSON.stringify([scopeKey, attempt]);
+  const loadKey = JSON.stringify([scopeKey, attempt, sharedEnvironmentRevision]);
   const [settled, setSettled] = useState("");
   const profileLoadKey = JSON.stringify([catalogKey, profileCatalogAttempt]);
   const [profileSettled, setProfileSettled] = useState("");
   const alive = useRef(false);
   const inFlight = useRef(false);
+  const lastValueLabel = useRef<HTMLLabelElement>(null);
+  const focusOverride = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusOverride.current) return;
+    focusOverride.current = false;
+    lastValueLabel.current?.control?.focus();
+  }, [value?.env]);
   const { toSave, savedTimeout, dirty } = launchSettingsDraft(registryDraft);
   const timeoutValid =
     timeoutDraft.trim() !== "" && isStartupTimeoutMinutes(Number(timeoutDraft));
@@ -269,17 +384,16 @@ export function ProjectSettings({
       (d) => {
         if (!current) return;
         documentStore.updateRegistryDraft(scope, (previous) => {
-          const hasDraft =
-            previous.doc &&
-            (previous.doc.version !== readBaseVersion ||
-              previous.saving ||
-              launchSettingsDraft(previous).dirty);
+          const staleRead = previous.doc?.version !== readBaseVersion || previous.saving;
+          const hasDraft = launchSettingsDraft(previous).dirty || !!previous.conflict;
+          if (!staleRead && hasDraft && (previous.doc?.sharedEnv?.length || d.sharedEnv?.length))
+            return refreshSharedDraft(previous, d);
           // Refresh catalog metadata, not the stale base version of a dirty draft.
           // Host registry CAS must still reject an overwrite after another scope saved.
-          return hasDraft
+          return previous.doc && (staleRead || hasDraft)
             ? {
                 ...previous,
-                doc: { ...previous.doc!, profiles: d.profiles },
+                doc: { ...previous.doc, profiles: d.profiles },
               }
             : {
                 ...previous,
@@ -294,12 +408,14 @@ export function ProjectSettings({
                 ),
               };
         });
+        setLoadFailed(false);
         setLoading(false);
         setSettled(loadKey);
       },
       () => {
         if (!current) return;
         setError(msg("project.couldNotLoadProjectSettingsTryAgain"));
+        setLoadFailed(true);
         setLoading(false);
         setSettled(loadKey);
       },
@@ -308,7 +424,7 @@ export function ProjectSettings({
       current = false;
       alive.current = false;
     };
-  }, [scopeKey, attempt]);
+  }, [loadKey]);
   // Refresh only profile metadata, never value/version or timeout/env drafts.
   useEffect(() => {
     if (!doc || appliedCatalogKey.current === catalogKey) return;
@@ -336,7 +452,7 @@ export function ProjectSettings({
     return () => {
       current = false;
     };
-  }, [scopeKey, catalogKey, !!doc, profileCatalogAttempt]);
+  }, [read, catalogKey, !!doc, profileCatalogAttempt]);
   const [launchRevision, setLaunchRevision] = useState(0);
   const preload = useProjectSettingsPreload(
     documentStore, scope, viewActive, tab,
@@ -394,6 +510,7 @@ export function ProjectSettings({
         return false;
       }
       const next = result.document;
+      if (alive.current) setLoadFailed(false);
       setDoc(next);
       setValue(next.value);
       setTimeoutDraft(
@@ -614,7 +731,7 @@ export function ProjectSettings({
                             }
                           />
                         </label>
-                        <label>{msg("project.value")}<EnvironmentValueInput
+                        <label ref={i === value.env.length - 1 ? lastValueLabel : null}>{msg("project.value")}<EnvironmentValueInput
                             label={msg("project.value2", { value1: String(i + 1) })}
                             secret={row.secret}
                             value={row.value}
@@ -732,6 +849,21 @@ export function ProjectSettings({
                     <p className="hint">{msg("project.hidingAValueOnlyMasksItOnScreenValuesAre")}</p>
                   </div>
                 </section>
+                {loadFailed ? (
+                  <button type="button" onClick={() => setAttempt((a) => a + 1)}>
+                    {msg("project.retryLoading")}
+                  </button>
+                ) : settled === loadKey && !!doc?.sharedEnv?.length && (
+                  <SharedVariables
+                    rows={doc.sharedEnv}
+                    value={value}
+                    onSelection={(sharedRuntime) => edit({ ...value, sharedRuntime })}
+                    onOverride={(row) => {
+                      focusOverride.current = true;
+                      edit({ ...value, env: [...value.env, row] });
+                    }}
+                  />
+                )}
                 <div className="form-actions">
                   <span className="hint">
                     {dirty ? msg("project.unsavedChanges") : msg("project.noChanges")}

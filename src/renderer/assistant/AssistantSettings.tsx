@@ -1,6 +1,7 @@
 import { useAssistantScreenView } from "./active-screen-view";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import {
+  claudeAuthTokenName,
   isAssistantApiCredentialName,
   isAssistantConnectionVariable,
 } from "../../shared/assistant-environment";
@@ -436,11 +437,11 @@ export function AssistantSettings() {
     setVars((xs) =>
       xs
         .filter(
-          (x) => x.name !== "OPENAI_API_KEY" && x.name !== "ANTHROPIC_API_KEY",
+          (x) => !isAssistantApiCredentialName(x.name) && x.name !== claudeAuthTokenName,
         )
         .concat(
           (base?.envKeys ?? [])
-            .filter((x) => x === "OPENAI_API_KEY" || x === "ANTHROPIC_API_KEY")
+            .filter(isAssistantApiCredentialName)
             .map((x) => row(x, true)),
         ),
     );
@@ -453,7 +454,8 @@ export function AssistantSettings() {
       form.endpoint.trim() !== endpoint.trim()
     ) {
       // A key entered or saved for a previous address does not follow the URL.
-      setVars((xs) => xs.filter((x) => x.name !== apiKeyName(form.agent)));
+      setVars((xs) => xs.filter((x) =>
+        x.name !== apiKeyName(form.agent) && x.name !== claudeAuthTokenName));
       setFormError("");
     }
     setForm({ ...form, endpoint });
@@ -699,13 +701,23 @@ export function AssistantSettings() {
     const patch: Record<string, string | null> = Object.create(null);
     const seen = new Set<string>();
     const marked: string[] = [];
+    const advancedToken = f.mode === "claude-custom" && vars.some(v => v.name === claudeAuthTokenName);
+    const bearer = f.mode === "claude-custom" && (advancedToken || f.claudeCustomAuth === "bearer");
     for (const item of vars) {
       if (!item.name && !item.value) continue;
-      if (!isAssistantConnectionVariable(item.name) || seen.has(item.name))
+      const token = advancedToken && item.name === claudeAuthTokenName;
+      if ((!token && !isAssistantConnectionVariable(item.name)) || seen.has(item.name))
         throw Error(t("assistant.envInvalid"));
       seen.add(item.name);
-      if (item.value || !item.stored) patch[item.name] = item.value;
-      if (item.secret && !isAssistantApiCredentialName(item.name))
+      if (advancedToken && item.name === "ANTHROPIC_API_KEY" && item.value)
+        throw Error(t("assistant.claudeCredentialConflict"));
+      if (item.value || !item.stored) {
+        if (bearer && (token || item.name === "ANTHROPIC_API_KEY")) {
+          if (!/^[!-~]{1,4096}$/.test(item.value)) throw Error(t("assistant.claudeTokenInvalid"));
+          patch[claudeAuthTokenName] = item.value;
+        } else patch[item.name] = item.value;
+      }
+      if (item.secret && !token && !isAssistantApiCredentialName(item.name))
         marked.push(item.name);
     }
     for (const old of source?.envKeys ?? [])
@@ -716,7 +728,7 @@ export function AssistantSettings() {
     marked.sort();
     const changeMarks =
       JSON.stringify(previous) !== JSON.stringify(marked) ||
-      Object.keys(patch).some((key) => !isAssistantApiCredentialName(key));
+      Object.keys(patch).some((key) => key !== claudeAuthTokenName && !isAssistantApiCredentialName(key));
     return {
       ...common,
       agent: f.agent,
@@ -736,9 +748,7 @@ export function AssistantSettings() {
               auth: f.mode,
               ...(f.mode === "codex-custom" && isCustomReasoningEffortValue(f.reasoningEffort)
                 ? { reasoningEffort: f.reasoningEffort } : {}),
-              ...(f.mode === "claude-custom" && f.claudeCustomAuth
-                ? { claudeCustomAuth: f.claudeCustomAuth }
-                : {}),
+              ...(bearer ? { claudeCustomAuth: "bearer" as const } : {}),
             }
           : {}),
       ...(Object.keys(patch).length ? { envPatch: patch } : {}),

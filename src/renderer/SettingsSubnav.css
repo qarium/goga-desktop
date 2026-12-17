@@ -1,0 +1,38 @@
+.settings-subnav {
+  min-width: 0;
+  container-type: inline-size;
+}
+.settings-subnav-buttons {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.settings-subnav-buttons button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+  min-height: 32px;
+  padding: 5px 11px;
+}
+.settings-subnav .settings-subnav-buttons button[aria-current="page"] {
+  color: var(--teal);
+  background: color-mix(in srgb, var(--teal) 13%, var(--surface));
+  border-color: color-mix(in srgb, var(--teal) 38%, var(--line));
+}
+.settings-subnav-buttons button:hover:not([aria-current]) {
+  background: var(--surface);
+  color: var(--text);
+}
+@container (max-width: 460px) {
+  .settings-subnav-buttons {
+    gap: 2px;
+  }
+  .settings-subnav-buttons button {
+    padding-inline: 6px;
+  }
+}

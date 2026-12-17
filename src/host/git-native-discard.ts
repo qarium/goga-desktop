@@ -1,3 +1,4 @@
+import { gitHunkRollbackSchema, type GitHunkRequest } from "../shared/git-hunk";
 import { t as gitMessage } from "../shared/i18n";
 import path from "node:path";
 import {
@@ -38,7 +39,7 @@ import {
   assertNoNativeGitLocks,
   type NativeGitState,
 } from "./git-native-state";
-import { assertParents, directory, regular, stat } from "./git-conflict-state";
+import { assertParents, directory, regular, stat, hash } from "./git-conflict-state";
 import { ByteCommandError } from "./process";
 
 const stale = () =>
@@ -101,6 +102,13 @@ export class NativeGitDiscardActions extends GitDiscardActions {
   executeRecovery(token: string) {
     return this.recovery().execute(token);
   }
+  async prepareHunk(input: GitHunkRequest) {
+    const preview = await this.prepareSelection(gitHunkRollbackSchema.parse(input));
+    // A partial rollback must never implicitly retire a previous full-file operation.
+    const recovery = await this.recovery().inspect(preview.scope);
+    if (recovery.state !== "clear") throw Error(recovery.message);
+    return { token: preview.token };
+  }
   override async prepare(input: GitDiscardRequest): Promise<GitDiscardPreview> {
     const preview = await super.prepare(input);
     if (
@@ -135,6 +143,12 @@ export class NativeGitDiscardActions extends GitDiscardActions {
     const guard = await createDiscardGuard(c, names, protectedPaths);
     const before = await guard.capture(),
       sources = await this.sources(c, s);
+    const indexEntries = new Map(s.entries);
+    if (t.hunk) {
+      sources.set(names[0], t.hunk.working);
+      if (t.hunk.index) indexEntries.set(names[0], t.hunk.index);
+      else indexEntries.delete(names[0]);
+    }
     if (
       gitDiscardStateFingerprint(await this.capture(c, names)) !==
         t.fingerprint ||
@@ -142,8 +156,11 @@ export class NativeGitDiscardActions extends GitDiscardActions {
     )
       throw stale();
     assertNativeGitState(before, await guard.capture());
-    const intent = nativeIntent(["discard", names, t.preview.items]);
-    const details = JSON.stringify(["discard", names, t.preview.items]);
+    const items = t.hunk ? [{ ...t.preview.items[0], hunk: nativeIntent([
+      hash(t.hunk.working), t.hunk.index?.oid, t.hunk.index?.mode,
+    ]) }] : t.preview.items;
+    const intent = nativeIntent(["discard", names, items]);
+    const details = JSON.stringify(["discard", names, items]);
     if (Buffer.byteLength(details) > 65536)
       throw Error(gitMessage("gitHost.tooManyFilesSelectFewerFilesToDiscard"));
     const token = guard.journal.prepare("discard", before, intent, details);
@@ -224,6 +241,17 @@ export class NativeGitDiscardActions extends GitDiscardActions {
       intentFingerprint: intent,
       capture: guard.capture,
       run: async (confirmed) => {
+        // Write any new partial index blob before touching the file. Its identity
+        // is bound to this ticket; no worktree filter or "git add" is involved.
+        const target = t.hunk?.index;
+        if (target && target.oid !== s.staged.get(names[0])?.oid && target.oid !== s.entries.get(names[0])?.oid) {
+          const saved = await guard.client.run({
+            policy: "local-write", command: "hash-object",
+            args: ["-w", "--no-filters", "--stdin"], stdin: target.bytes,
+          });
+          if (!saved.processSettled || saved.signal !== null || saved.exitCode !== 0 ||
+              saved.stdout.toString().trim() !== target.oid) throw stale();
+        }
         staging = mkdtempSync(path.join(c.root, ".git/goga-native-files-"));
         stagingIdentity = directory(staging);
         let i = 0;
@@ -241,7 +269,7 @@ export class NativeGitDiscardActions extends GitDiscardActions {
           if (bytes) {
             const file = path.join(sub, "ready"),
               mode = s.work.get(name)?.mode ?? 0o644;
-            const targetMode =
+            const targetMode = t.hunk ? mode :
               s.entries.get(name)!.mode === "100755"
                 ? mode | ((mode & 0o444) >> 2) | 0o100
                 : mode & ~0o111;
@@ -316,6 +344,11 @@ export class NativeGitDiscardActions extends GitDiscardActions {
             const afterWork = await guard.capture();
             preserved(confirmed, afterWork);
             if (afterWork.index !== confirmed.index) throw stale();
+            // A working-only rollback has nothing to publish in the index.
+            // Re-adding an identical tuple can still lose intent-to-add flags.
+            const previous = s.staged.get(names[0]);
+            if (t.hunk && previous?.mode === target?.mode && previous?.oid === target?.oid)
+              return;
             failureStep = "discard-index";
             this.options.beforePublishIndex?.();
             assertDisk();
@@ -323,7 +356,7 @@ export class NativeGitDiscardActions extends GitDiscardActions {
             const zero = "0".repeat(s.head.length),
               input = names
                 .map((name) => {
-                  const e = s.entries.get(name);
+                  const e = indexEntries.get(name);
                   return `0 ${zero}\t${name}\0${e ? `${e.mode} ${e.oid} 0\t${name}\0` : ""}`;
                 })
                 .join("");
@@ -408,7 +441,7 @@ export class NativeGitDiscardActions extends GitDiscardActions {
         assertDisk();
         const wanted = names
           .flatMap((name) => {
-            const e = s.entries.get(name);
+            const e = indexEntries.get(name);
             return e ? [`${e.mode} ${e.oid} 0\t${name}`] : [];
           })
           .sort();
@@ -474,7 +507,7 @@ export class NativeGitDiscardActions extends GitDiscardActions {
         ? { recoveryPath: result.recoveryPath ?? staging }
         : {}),
       message: success
-        ? gitMessage("gitHost.selectedChangesDiscardedOtherFilesAndStagedChangesWere")
+        ? t.hunk ? gitMessage("gitHost.hunkRolledBack") : gitMessage("gitHost.selectedChangesDiscardedOtherFilesAndStagedChangesWere")
         : gitMessage("gitHost.discardNeedsReviewDoNotRepeatItAutomaticallyRecovery"),
       log: log + (staging ? gitMessage("gitHost.internalRecoveryData", { staging }) : ""),
     };

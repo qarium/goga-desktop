@@ -1,36 +1,15 @@
-.assistant-settings .assistant-settings-nav {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-  align-items: center;
+.assistant-settings-nav {
   margin-bottom: 4px;
 }
 .assistant-connection-fields .assistant-model-field-error {
   color: var(--feedback-error-fg);
 }
-.assistant-settings-nav button,
 .assistant-page-header button,
 .assistant-connection-form .assistant-editor-back {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
-}
-.assistant-settings .assistant-settings-nav button {
-  color: var(--muted);
-  background: transparent;
-  border-color: transparent;
-  min-height: 32px;
-  padding: 5px 11px;
-}
-.assistant-settings .assistant-settings-nav button[aria-current="page"] {
-  color: var(--teal);
-  background: color-mix(in srgb, var(--teal) 13%, var(--surface));
-  border-color: color-mix(in srgb, var(--teal) 38%, var(--line));
-}
-.assistant-settings .assistant-settings-nav button:hover:not([aria-current]) {
-  background: var(--surface);
-  color: var(--text);
 }
 .assistant-settings-nav [data-page="archive"] {
   margin-inline-start: auto;
@@ -105,11 +84,5 @@ dialog.assistant-discard-dialog {
 @container (max-width: 460px) {
   .assistant-editor-choice {
     grid-template-columns: 1fr;
-  }
-  .assistant-settings .assistant-settings-nav {
-    gap: 2px;
-  }
-  .assistant-settings .assistant-settings-nav button {
-    padding-inline: 6px;
   }
 }

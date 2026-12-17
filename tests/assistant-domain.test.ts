@@ -3932,6 +3932,58 @@ it("accepts only explicit Claude HTTPS custom connections with Anthropic credent
     expect(() => connectionFields({ ...customClaude, ...changes })).toThrow();
 });
 
+it("accepts the Anthropic token alias only for a Claude Custom credential, never as a runtime variable", () => {
+  const env = { ANTHROPIC_AUTH_TOKEN: "fixture-secret", REGION: "test" };
+  const normalized = connectionFields({ ...customClaude, env, secretEnvKeys: ["ANTHROPIC_AUTH_TOKEN"] });
+  expect(normalized).toMatchObject({ claudeCustomAuth: "bearer", secretEnvKeys: ["ANTHROPIC_API_KEY"] });
+  expect(normalized.env).toEqual({ ANTHROPIC_API_KEY: "fixture-secret", REGION: "test" });
+  expect(env).toEqual({ ANTHROPIC_AUTH_TOKEN: "fixture-secret", REGION: "test" });
+  for (const preset of [customCodex, claudeAccount, chatGPTConnection, base,
+    { ...customClaude, auth: undefined, endpoint: "https://api.anthropic.com/v1" }]) {
+    expect(() => connectionFields({ ...preset, env })).toThrow();
+    expect(() => connectionFields({ ...preset, envPatch: { ANTHROPIC_AUTH_TOKEN: null } })).toThrow();
+  }
+  for (const token of ["", "Bearer token", "bad\nheader", "a".repeat(4097)]) {
+    expect(() => connectionFields({ ...customClaude, envPatch: { ANTHROPIC_AUTH_TOKEN: token } })).toThrow();
+  }
+  expect(() => connectionFields({ ...customClaude, env: { ...env, ANTHROPIC_API_KEY: "another" } })).toThrow();
+  expect(() => connectionFields({ ...customClaude, envPatch: { ANTHROPIC_BASE_URL: customClaude.endpoint } })).toThrow();
+  expect(connectionFields({
+    ...customClaude, envPatch: { ANTHROPIC_AUTH_TOKEN: "new-token", ANTHROPIC_API_KEY: null },
+  })).toMatchObject({ claudeCustomAuth: "bearer", envPatch: { ANTHROPIC_API_KEY: "new-token" } });
+});
+
+it("reopens and clears a protected custom token without exposing it or inheriting it at another URL", async () => {
+  const ask = vi.fn<AgentTransport["ask"]>(async () => '{"answer":"ok"}');
+  const make = () => new AssistantDomain(dir, crypto, async () => "general", {
+    ask, probe: async () => ({ available: true, message: "ok" }),
+  });
+  const token = "synthetic-custom-secret";
+  let app = make();
+  try {
+    const setup = { ...customClaude, envPatch: { ANTHROPIC_AUTH_TOKEN: token }, secretEnvKeys: [] };
+    const { id } = await app.saveConnection(setup);
+    app.dispose();
+    app = make();
+    const [visible] = await app.listConnections();
+    expect(visible).toMatchObject({ id, claudeCustomAuth: "bearer", envKeys: ["ANTHROPIC_API_KEY"] });
+    expect(JSON.stringify(visible)).not.toContain(token);
+    const keep = { ...customClaude, id, name: "Renamed", claudeCustomAuth: "bearer" as const };
+    await app.saveConnection(keep);
+    const chat = await app.open(null, id);
+    await app.send(chat.handle, chat.generation, input("fixture"));
+    const sent = ask.mock.calls.at(-1)![0];
+    expect(sent.env).toEqual({ ANTHROPIC_API_KEY: token });
+    expect(sent.secretEnvKeys).toContain("ANTHROPIC_API_KEY");
+    expect(sent.claudeCustomAuth).toBe("bearer");
+    expect((await app.saveConnection({ ...keep, envPatch: { ANTHROPIC_AUTH_TOKEN: null } })).envKeys).toEqual([]);
+    await app.saveConnection({ ...setup, id });
+    expect((await app.saveConnection({ ...keep, endpoint: "https://other.example.org/anthropic" })).envKeys).toEqual([]);
+  } finally {
+    app.dispose();
+  }
+});
+
 it("allows the Bearer header option only for Claude Custom server", () => {
   const claudeCustomAuth = "bearer" as const;
   expect(connectionFields({ ...customClaude, claudeCustomAuth }))

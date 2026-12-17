@@ -10,6 +10,10 @@ export function isAssistantEnvironmentName(name: string): boolean {
     )
   );
 }
+// Input alias for the Claude Custom credential only. This must never become
+// a general environment variable inherited by the adapter or its children.
+export const claudeAuthTokenName = "ANTHROPIC_AUTH_TOKEN";
+
 /** These dedicated credential fields are not configurable environment secrets. */
 export const isAssistantApiCredentialName = (name: string) =>
   name === "OPENAI_API_KEY" || name === "ANTHROPIC_API_KEY";

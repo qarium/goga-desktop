@@ -117,6 +117,7 @@ export function createOrganizationStore(storage: () => StorageAccess) {
   }
   return {
     getSnapshot: () => snapshot,
+    hasRecord: () => hadRecord,
     subscribe: (fn: () => void) => {
       listeners.add(fn);
       return () => {

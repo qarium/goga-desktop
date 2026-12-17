@@ -188,6 +188,7 @@ if (!app.requestSingleInstanceLock()) {
       const diagnostics = diagnosticsSupported
         ? diagnosticsJournal() : undefined;
       const service = new HostService({
+        environmentCrypto: assistantCrypto,
         navigationInstalled:
           !app.isPackaged || existsSync(path.join(process.resourcesPath, "navigation-runtimes")),
         navigationResources: app.isPackaged

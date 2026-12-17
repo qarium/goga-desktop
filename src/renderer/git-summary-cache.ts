@@ -10,6 +10,7 @@ const summarySchema = z
   .object({
     scope: scopeRefSchema,
     repository: z.literal("missing").optional(),
+    head: z.string().nullable().optional(),
     branch: z.string().nullable(),
     changedFiles: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
     conflicts: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),

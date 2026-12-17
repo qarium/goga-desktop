@@ -1,10 +1,11 @@
-import { CommandOutputLimitError } from "./process";
+import { CommandExitError, CommandOutputLimitError } from "./process";
 import { t as gitMessage } from "../shared/i18n";
 import { createHash } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { scopeRefSchema, type ScopeRef } from "../shared/context";
+import { gitOidSchema } from "../shared/git-history";
 import { withPrivateGitRead, type PrivateGitRead } from "./git-private-read";
 import { assertReadActive } from "./read-scope";
 import {
@@ -399,6 +400,56 @@ export class GitWorkspaceReader {
   ): Promise<T> {
     return this.withRead(read, options);
   }
+  /** Read the same base as Changes, including staged edits. Only a proven new
+   * file has an empty base; unsupported or ignored files have no markers. */
+  async lineBase(name: string): Promise<string | null> {
+    gitFilePathSchema.parse(name);
+    for (let dir = path.dirname(name); dir !== "."; dir = path.dirname(dir)) {
+      if (await stat(path.join(this.root, dir, ".git"))) return null;
+    }
+    return this.withRead(async ({ git }) => {
+      // Never use a renderer-supplied path as a revision. Ignore non-regular
+      // index modes, unmerged stages, and pathspec prefix matches.
+      const listing = await git(["ls-files", "--stage", "--others", "--exclude-standard", "-z", "--", name]);
+      const untracked = listing === name + "\0";
+      if (!untracked && /^100(?:644|755) [a-f0-9]+ 0\t([^\0]+)\0$/.exec(listing)?.[1] !== name)
+        return null;
+      let head: string;
+      try {
+        head = gitOidSchema.parse((await git(["rev-parse", "--verify", "--quiet", "HEAD"])).trim());
+      } catch (error) {
+        if (error instanceof CommandExitError && error.exitCode === 1) return ""; // unborn branch
+        throw error;
+      }
+      const tree = (file: string) => git(["ls-tree", "--long", "-z", "--full-tree", head, "--", file]);
+      let source = name;
+      let row = await tree(name);
+      if (!row && !untracked) {
+        // Limiting this diff to the destination alone would hide the source
+        // of a staged rename. Only ask for names, and only for index additions.
+        const renames = (await git([
+          "diff", "--cached", "--name-status", "-z", "--find-renames", "-l1000", "--diff-filter=R",
+          "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", head, "--",
+        ])).split("\0");
+        if (renames.pop() !== "" || renames.length % 3) return null;
+        for (let i = 0; i < renames.length; i += 3) {
+          if (!/^R\d+$/.test(renames[i])) return null;
+          if (renames[i + 2] === name) source = gitFilePathSchema.parse(renames[i + 1]);
+        }
+        if (source !== name) row = await tree(source);
+      }
+      if (!row) return source === name ? "" : null;
+      const blob = /^100(?:644|755) blob ([a-f0-9]+) +(\d+)\t([^\0]+)\0$/.exec(row);
+      if (!blob || blob[3] !== source || Number(blob[2]) > LIMIT) return null;
+      const oid = gitOidSchema.parse(blob[1]);
+      const text = await git(["cat-file", "blob", oid]);
+      // The runner decodes UTF-8. Replacement characters can have exactly
+      // the same byte length as invalid input, so compare the blob identity.
+      const hash = createHash(oid.length === 40 ? "sha1" : "sha256")
+        .update("blob " + Buffer.byteLength(text) + "\0").update(text).digest("hex");
+      return hash === oid ? text : null;
+    });
+  }
   private async fileStat(name: string) {
     const parts = gitFilePathSchema.parse(name).split("/");
     let current = this.root;
@@ -483,6 +534,7 @@ export class GitWorkspaceReader {
       const { parsed } = await this.status(context);
       return {
         scope: this.scope,
+        head: parsed.head,
         branch: parsed.branch,
         changedFiles: parsed.files.length,
         conflicts: parsed.files.filter((file) => file.kind === "conflict")

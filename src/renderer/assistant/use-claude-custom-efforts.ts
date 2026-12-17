@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AssistantAPI, AssistantClaudeCustomEffortCapabilities, AssistantClaudeCustomEffortQuery, AssistantConnection,
 } from "../../shared/assistant";
+import { claudeAuthTokenName } from "../../shared/assistant-environment";
 import { isClaudeCustomModelId } from "../../shared/assistant-model-id";
 import { isCustomServerUrl, type Form, type Variable } from "./connection-form-model";
 
@@ -13,6 +14,7 @@ export function useClaudeCustomEfforts(
   const saved = form?.mode === "claude-custom" && source?.auth === "claude-custom" &&
     form.endpoint.trim() === source.endpoint && form.model.trim() === source.model &&
     form.claudeCustomAuth === source.claudeCustomAuth && !credential?.value &&
+    !vars.some(v => v.name === claudeAuthTokenName) &&
     (!source.envKeys.includes("ANTHROPIC_API_KEY") || credential?.stored) ? source : undefined;
   // Only the saved target can be queried; draft credentials never leave the form here.
   const target = useMemo((): AssistantClaudeCustomEffortQuery | undefined => {

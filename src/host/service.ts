@@ -1,3 +1,5 @@
+import type { EnvironmentCrypto } from "./shared-environment";
+import type { EnvironmentGroup, SharedEnvironmentDraft } from "../shared/shared-environment";
 import {runProcessPreview,listProcessSources,readProcessSource} from "./processes-preview";
 import type {ProcessPreviewRequest,ProcessSourceRequest} from "../shared/processes";
 import type {ProcessChange} from "../shared/process-group";
@@ -157,6 +159,7 @@ import {
   gitCommitTokenSchema,
   type GitCommitRequest,
 } from "../shared/git-commit";
+import { gitHunkSchema, gitHunkRollbackSchema, type GitHunkRequest } from "../shared/git-hunk";
 import {
   gitConflictSaveRequestSchema,
   gitConflictSaveTokenSchema,
@@ -358,6 +361,7 @@ import {
   readProjectDocument,
   renameProjectDocument,
   saveProjectDocument,
+  validateProjectDocumentText,
 } from "./project-documents";
 import { assertReadActive, readSignal, withOfflineGitReadScope, withReadScope } from "./read-scope";
 import {
@@ -691,6 +695,7 @@ export class HostService extends EventEmitter {
   private readonly demonstrationActive?: (projectId:string, contextId?:string)=>boolean;
   private readonly demoAdmissions = new Map<symbol,ScopeRef>();
   constructor(options: {
+    environmentCrypto?: EnvironmentCrypto;
     navigationResources?: string;
     navigationInstalled?: boolean;
     demonstrationActive?: (projectId:string, contextId?:string)=>boolean;
@@ -729,7 +734,7 @@ export class HostService extends EventEmitter {
     });
     this.dataDir = options.dataDir;
     this.goga = options.goga ?? "goga";
-    this.state = new DesktopStateStore(this.home, this.dataDir);
+    this.state = new DesktopStateStore(this.home, this.dataDir, options.environmentCrypto);
     this.runner = options.runner ?? new NodeRunner(120000, { HOME: this.home });
     this.projectCreation = new ProjectCreationCoordinator({
       home: this.home,
@@ -976,7 +981,7 @@ export class HostService extends EventEmitter {
     if (
       ctx &&
       ctx.document.version !==
-        (await this.state.read(scopeProjectId(id))).version
+        (await this.state.read(scopeProjectId(id), "edit")).version
     )
       throw new Error(
         tr("host.projectSettingsChangedThePreviewIsStaleRefreshBeforeLaunching"),
@@ -1139,7 +1144,7 @@ export class HostService extends EventEmitter {
     const projectId = scopeProjectId(scope);
     const settings = await this.state.read(projectId);
     await this.verifyAssistantProjectWorkspace(scope, owner, expected, signal);
-    if ((await this.state.read(projectId)).version !== settings.version)
+    if ((await this.state.read(projectId, "edit")).version !== settings.version)
       throw Error(tr("assistantHost.changed"));
     signal.throwIfAborted();
     return Object.freeze([...new Set(settings.value.env.flatMap(({ value, secret }) =>
@@ -1179,7 +1184,7 @@ export class HostService extends EventEmitter {
     }, 0) > 128 * 1024)
       throw Error(tr("host.invalidProjectSettings"));
     await checkWorkspace();
-    if ((await this.state.read(projectId)).version !== settings.version)
+    if ((await this.state.read(projectId, "edit")).version !== settings.version)
       throw Error(tr("host.projectSettingsChangedThePreviewIsStaleRefreshBeforeLaunching"));
     signal.throwIfAborted();
     observeSettings?.(settings.version);
@@ -1311,11 +1316,24 @@ export class HostService extends EventEmitter {
       { inherited: { ...process.env, HOME: this.home }, ...system },
     );
   }
+  async readSharedEnvironment() {
+    this.check();
+    assertReadActive();
+    return this.state.readSharedEnvironment();
+  }
+  async saveSharedEnvironment(variables: SharedEnvironmentDraft[], version: string) {
+    this.check();
+    return this.state.saveSharedEnvironment(variables, version);
+  }
+  async syncEnvironmentGroups(groups: EnvironmentGroup[] | null) {
+    this.check();
+    return this.state.syncEnvironmentGroups(groups);
+  }
   async readProjectSettings(id: ScopeRef): Promise<ProjectSettingsView> {
     assertReadActive();
     const p = await this.project(id);
     const result = {
-      ...(await this.state.read(scopeProjectId(id))),
+      ...(await this.state.read(scopeProjectId(id), "edit")),
       profiles: await this.profiles(p),
     };
     // A settings document is project-wide; its profile catalog is owner-local.
@@ -1580,6 +1598,24 @@ export class HostService extends EventEmitter {
   readOverviewFile(scope: ScopeRef, p: string, purpose: "preview" | "document" = "preview"): Promise<OverviewFile> {
     const read = purpose === "preview" ? overviewFiles.readOverviewPreview : overviewFiles.readOverviewFile;
     return this.overviewRead(scope, (project) => read(this.root(project), p));
+  }
+  async readOverviewLineBase(scope: ScopeRef, p: string): Promise<string | null> {
+    try {
+      return await this.gitWorkspaceRead(scope, async (reader, { root }) => {
+        // Verify the actual openable path, without reading the editor's working bytes again.
+        const entry = await checkedOverviewEntry(root, p, false, true);
+        if (entry.info.size > 1024 * 1024) return null;
+        const text = await reader.lineBase(p);
+        if (text === null) return null;
+        validateProjectDocumentText(text, { kind: "source", path: p });
+        await entry.verify();
+        return text;
+      });
+    } catch {
+      // Optional markers must not prevent editing a local folder or a stale/unsupported file.
+      assertReadActive();
+      return null;
+    }
   }
   readOverviewPage(scope: ScopeRef, p: string, version: string, offset: number, anchor: OverviewPageAnchor) {
     return this.overviewRead(scope, project => overviewFiles.readOverviewPage(this.root(project), p, version, offset, anchor, readSignal()));
@@ -3661,7 +3697,7 @@ export class HostService extends EventEmitter {
                 !current ||
                 current.path !== project.path ||
                 root !== (await realpath(root)) ||
-                settings.version !== (await this.state.read(project.id)).version
+                settings.version !== (await this.state.read(project.id, "edit")).version
               )
                 throw Error(
                   tr("host.theOwnerOrOperationSettingsChangedPreviewAgain"),
@@ -3679,7 +3715,7 @@ export class HostService extends EventEmitter {
               }
               this.assertCatalog(epoch);
               if (
-                settings.version !== (await this.state.read(project.id)).version
+                settings.version !== (await this.state.read(project.id, "edit")).version
               )
                 throw Error(tr("host.operationSettingsChanged"));
             };
@@ -4356,6 +4392,12 @@ export class HostService extends EventEmitter {
     const token = gitDiscardTokenSchema.parse(input);
     return this.operation(() => this.gitDiscardActions.execute(token));
   }
+  async prepareGitHunk(input: GitHunkRequest) {
+    return this.gitActions.prepareHunk(gitHunkSchema.parse(input));
+  }
+  async prepareGitHunkRollback(input: GitHunkRequest) {
+    return this.gitDiscardActions.prepareHunk(gitHunkRollbackSchema.parse(input));
+  }
   async prepareGitCommit(input: GitCommitRequest) {
     return this.gitActions.prepare(gitCommitRequestSchema.parse(input));
   }
@@ -4628,7 +4670,7 @@ export class HostService extends EventEmitter {
                 verify: async () => {
                   this.check();
                   if (
-                    (await this.state.read(request.projectId)).version !==
+                    (await this.state.read(request.projectId, "edit")).version !==
                     repositorySnapshot.document.version
                   )
                     throw Error(
@@ -7221,7 +7263,7 @@ export class HostService extends EventEmitter {
       facts ? (facts.branch ? facts.branch + "\n" : "") :
         repository ? await this.cmd(p, ["branch", "--show-current"], true) : "",
       process.env.GOGA_PROFILE ?? "",
-      (await this.state.read(p.id)).version,
+      (await this.state.read(p.id, "edit")).version,
       JSON.stringify((await this.invocation(p)).value),
     ];
     const walk = async (dir: string, depth = 0) => {
@@ -7457,6 +7499,8 @@ export class HostService extends EventEmitter {
     args: string[],
     env: NodeJS.ProcessEnv,
   ) {
+    // Persisting the run may span a group move or an edit to shared settings.
+    await this.assertSettings(p.id);
     this.assertLaunchAllowed();
     if (!this.recovery) return this.runner.start(exe, args, this.root(p), env);
     const launched = await this.recovery.launch({

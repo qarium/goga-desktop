@@ -136,7 +136,10 @@ export class GitDiscardRecoveryActions {
             !item ||
             item.path !== names[i] ||
             !["restore", "trash"].includes(item.action) ||
-            Object.keys(item).sort().join() !== "action,path",
+            !(Object.keys(item).sort().join() === "action,path" ||
+              (names.length === 1 && item.action === "restore" &&
+                Object.keys(item).sort().join() === "action,hunk,path" &&
+                typeof item.hunk === "string" && /^[a-f0-9]{64}$/.test(item.hunk))),
         )
       )
         throw stale();

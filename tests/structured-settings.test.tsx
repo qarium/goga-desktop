@@ -7,7 +7,7 @@ import {
 } from "./helpers/prototype-context-fixture";
 import React from "react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   act,
   cleanup,
@@ -15,6 +15,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { EditorView } from "@codemirror/view";
 import { Settings } from "../src/renderer/Settings";
@@ -769,4 +770,173 @@ it.each([
   expect(api.listSettings).not.toHaveBeenCalled();
   expect(api.readSettings).not.toHaveBeenCalled();
   expect(api.demoState).not.toHaveBeenCalled();
+});
+
+describe("shared environment in personal configuration", () => {
+  const groups = [{ id: "a", name: "Backend" }, { id: "b", name: "Frontend" }];
+  const dialog = () => within(screen.getByRole("dialog"));
+  const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  const field = (label: string, value: string) =>
+    fireEvent.change(dialog().getByLabelText(label), { target: { value } });
+  const save = () => dialog().getByRole("button", { name: "Сохранить" }) as HTMLButtonElement;
+  const installed: ("showModal" | "close")[] = [];
+  beforeAll(() => {
+    for (const method of ["showModal", "close"] as const) {
+      if (typeof HTMLDialogElement.prototype[method] === "function") continue;
+      installed.push(method);
+      Object.defineProperty(HTMLDialogElement.prototype, method, {
+        configurable: true,
+        value(this: HTMLDialogElement) { this.open = method === "showModal"; },
+      });
+    }
+  });
+  afterAll(() => {
+    for (const method of installed) Reflect.deleteProperty(HTMLDialogElement.prototype, method);
+  });
+
+  it("adds a scoped secret without runtime, preserves it on edits, and confirms deletion independently of YAML", async () => {
+    const saved = { id: "one", key: "ACCESS", secret: true, groupIds: ["a", "b"] };
+    const onSaved = vi.fn();
+    api.readSharedEnvironment = vi.fn(async () => ({ variables: [], version: "v0" }));
+    api.saveSharedEnvironment = vi.fn()
+      .mockResolvedValueOnce({ variables: [saved], version: "v1" })
+      .mockResolvedValueOnce({ variables: [{ ...saved, groupIds: ["b"] }], version: "v2" })
+      .mockResolvedValueOnce({ variables: [], version: "v3" });
+    render(<Settings groups={groups} onSharedEnvironmentSaved={onSaved} />);
+    click("Конфигурация");
+    const view = await reveal();
+    act(() => view.dispatch({ changes: { from: 0, insert: "# Unsaved\n" } }));
+    expect(api.readSharedEnvironment).not.toHaveBeenCalled();
+    const navigation = within(screen.getByRole("navigation", { name: "Конфигурация" }));
+    expect(navigation.getByRole("button", { current: "page" }).textContent).toBe("config.yml");
+    click("Переменные окружения");
+    await screen.findByText("Общих переменных пока нет.");
+    expect(navigation.getByRole("button", { current: "page" }).textContent).toBe("Переменные окружения");
+    click("Добавить переменную");
+    field("Имя", "ACCESS");
+    const secret = dialog().getByRole("switch", { name: "Секрет" });
+    expect(dialog().getByLabelText("Значение").compareDocumentPosition(secret)
+      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(secret.compareDocumentPosition(dialog().getByRole("group", { name: "Группы проектов" }))
+      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(secret);
+    expect(dialog().getByLabelText("Значение").getAttribute("type")).toBe("password");
+    expect(dialog().getAllByRole("switch")).toHaveLength(1);
+    field("Значение", "synthetic-value");
+    for (const group of groups) fireEvent.click(dialog().getByRole("checkbox", { name: group.name }));
+    fireEvent.click(save());
+    expect(await screen.findByText("Backend, Frontend")).toBeTruthy();
+    expect(api.saveSharedEnvironment).toHaveBeenLastCalledWith([
+      { key: "ACCESS", value: "synthetic-value", secret: true, groupIds: ["a", "b"] },
+    ], "v0");
+    expect(screen.queryByDisplayValue("synthetic-value")).toBeNull();
+    expect(screen.getByText("••••••••")).toBeTruthy();
+    click("Изменить переменную ACCESS");
+    expect(dialog().getByLabelText("Значение").getAttribute("placeholder")).toBe("••••••••");
+    expect((dialog().getByLabelText("Значение") as HTMLInputElement).value).toBe("");
+    fireEvent.click(dialog().getByRole("checkbox", { name: "Backend" }));
+    fireEvent.click(save());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.saveSharedEnvironment).toHaveBeenLastCalledWith([{ ...saved, groupIds: ["b"] }], "v1");
+    click("Удалить переменную ACCESS");
+    click("Отмена");
+    expect(api.saveSharedEnvironment).toHaveBeenCalledTimes(2);
+    click("Удалить переменную ACCESS");
+    click("Удалить");
+    await screen.findByText("Общих переменных пока нет.");
+    expect(api.saveSharedEnvironment).toHaveBeenLastCalledWith([], "v2");
+    expect(onSaved).toHaveBeenCalledTimes(3);
+    click("config.yml");
+    expect(navigation.getByRole("button", { current: "page" }).textContent).toBe("config.yml");
+    expect(editor()).toBe(view);
+    expect(view.state.doc.toString()).toContain("# Unsaved");
+    expect(api.readSettings).toHaveBeenCalledOnce();
+    expect(api.saveSettings).not.toHaveBeenCalled();
+  });
+
+  it("drops removed group links without a write and never unmasks a stored value", async () => {
+    const saved = { id: "one", key: "ACCESS", secret: true, groupIds: ["a", "b"] };
+    const other = { id: "two", key: "REGION", secret: false, value: "east", groupIds: ["b"] };
+    api.readSharedEnvironment = vi.fn(async () => ({ variables: [saved, other], version: "v8" }));
+    api.saveSharedEnvironment = vi.fn().mockRejectedValue(new Error("synthetic-private-error"));
+    const { rerender } = render(<Settings selectedTab="config" groups={groups} />);
+    click("Переменные окружения");
+    await screen.findByText("Backend, Frontend");
+    rerender(<Settings selectedTab="config" groups={[groups[0]]} />);
+    expect(screen.getByText("Backend")).toBeTruthy();
+    expect(screen.getByText("Все проекты")).toBeTruthy();
+    rerender(<Settings selectedTab="config" groups={[]} />);
+    expect(screen.getAllByText("Все проекты")).toHaveLength(2);
+    expect(api.saveSharedEnvironment).not.toHaveBeenCalled();
+    click("Изменить переменную ACCESS");
+    fireEvent.click(dialog().getByRole("switch", { name: "Секрет" }));
+    expect(save().disabled).toBe(true);
+    field("Значение", "public");
+    for (const name of ["REGION", "GIT_WORK_TREE", "a-b", "a".repeat(129)]) {
+      field("Имя", name);
+      expect(save().disabled).toBe(true);
+    }
+    field("Имя", "REPLACEMENT");
+    fireEvent.click(save());
+    await dialog().findByRole("alert");
+    expect(api.saveSharedEnvironment).toHaveBeenCalledWith([
+      { id: "one", key: "REPLACEMENT", value: "public", secret: false },
+      { id: "two", key: "REGION", value: "east", secret: false },
+    ], "v8");
+    expect(document.body.textContent).not.toContain("synthetic-private-error");
+    expect((dialog().getByLabelText("Значение") as HTMLInputElement).value).toBe("public");
+    click("Отмена");
+    expect(screen.getByText("ACCESS")).toBeTruthy();
+    expect(api.readSettings).not.toHaveBeenCalled();
+  });
+
+  it("keeps an open draft when its last group disappears and retries a failed read without showing private details", async () => {
+    const saved = { id: "one", key: "ACCESS", secret: true, groupIds: ["b"] };
+    const original = { id: "two", key: "LOCATION", value: "west", secret: false, groupIds: ["a"] };
+    const updated = { id: "two", key: "LOCATION", value: "east", secret: false };
+    api.readSharedEnvironment = vi.fn()
+      .mockRejectedValueOnce(new Error("private-detail"))
+      .mockResolvedValueOnce({ variables: [saved, original], version: "v1" });
+    api.saveSharedEnvironment = vi.fn(async () => ({ variables: [saved, updated], version: "v2" }));
+    const { rerender } = render(<Settings selectedTab="config" groups={groups} />);
+    click("Переменные окружения");
+    await screen.findByRole("alert");
+    expect(document.body.textContent).not.toContain("private-detail");
+    click("Повторить загрузку");
+    await screen.findByText("LOCATION");
+    click("Изменить переменную LOCATION");
+    field("Значение", "east");
+    rerender(<Settings selectedTab="config" groups={[groups[1]]} />);
+    expect(dialog().queryByRole("checkbox", { name: "Backend" })).toBeNull();
+    expect(api.saveSharedEnvironment).not.toHaveBeenCalled();
+    fireEvent.click(save());
+    await screen.findByText("Все проекты");
+    expect(api.saveSharedEnvironment).toHaveBeenCalledWith([saved, updated], "v1");
+  });
+
+  it("never broadens an unknown scope or treats an unavailable sidebar as deletion", async () => {
+    const hidden = { id: "one", key: "ACCESS", secret: true, groupIds: ["foreign"] };
+    const scoped = { id: "two", key: "LOCATION", value: "west", secret: false, groupIds: ["a"] };
+    const updated = { ...scoped, value: "east" };
+    api.readSharedEnvironment = vi.fn(async () => ({ variables: [hidden, scoped], version: "v1" }));
+    api.saveSharedEnvironment = vi.fn(async () => ({ variables: [hidden, updated], version: "v2" }));
+    const { rerender } = render(<Settings selectedTab="config" groups={groups} />);
+    click("Переменные окружения");
+    await screen.findByText("Группа недоступна");
+    expect(screen.queryByText("Все проекты")).toBeNull();
+    click("Изменить переменную LOCATION");
+    field("Значение", "east");
+    rerender(<Settings selectedTab="config" groups={undefined} />);
+    const binding = dialog().getByRole("checkbox", { name: "Группа недоступна" }) as HTMLInputElement;
+    expect(binding.checked && binding.disabled).toBe(true);
+    fireEvent.click(save());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.saveSharedEnvironment).toHaveBeenCalledWith([hidden, updated], "v1");
+    rerender(<Settings selectedTab="config" groups={groups} />);
+    click("Изменить переменную ACCESS");
+    field("Имя", "ACCESS_TOKEN");
+    fireEvent.click(save());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.saveSharedEnvironment).toHaveBeenLastCalledWith([{ ...hidden, key: "ACCESS_TOKEN" }, updated], "v2");
+  });
 });

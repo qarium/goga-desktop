@@ -463,6 +463,24 @@ button.assistant-context-screen:is(:hover, :focus-visible) {
   margin: 0;
   overflow: auto;
 }
+.assistant-context-badge-preview > .assistant-change-block {
+  margin-block-start: 6px;
+  padding: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+.assistant-change-block-path { display: flex; gap: 8px; align-items: baseline; font-size: 12px; }
+.assistant-change-block-path > code { flex: 1; min-width: 0; }
+.assistant-change-block > span { display: flex; gap: 6px; padding-inline: 6px; }
+.assistant-change-block > span::before {
+  content: attr(data-line);
+  flex: 0 0 4ch;
+  text-align: right;
+  color: var(--muted);
+}
+.assistant-change-block > .removed { background: #3b202b; color: #e8a6ae; }
+.assistant-change-block > .added { background: #10352c; color: #a2debf; }
 .assistant-git-badge-preview {
   max-block-size: min(14rem, 40vh);
   overflow: auto;

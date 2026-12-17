@@ -10,11 +10,30 @@ export interface SettingsConflict {
   mine: ProjectSettings;
   current: ProjectSettings;
 }
+
+/** A runtime switch is independent of every other switch and of local overrides. */
+export function rebaseSharedRuntime(
+  base: ProjectSettings,
+  draft: ProjectSettings,
+  latest: ProjectSettings,
+  available?: ProjectSettingsView["sharedEnv"],
+): string[] {
+  const before = new Set(base.sharedRuntime);
+  const selected = new Set(draft.sharedRuntime);
+  const next = new Set(latest.sharedRuntime);
+  for (const id of before) if (!selected.has(id)) next.delete(id);
+  for (const id of selected) if (!before.has(id)) next.add(id);
+  // A removed variable or group must not be re-enabled by an older draft.
+  if (!available) return [...next];
+  return available.filter(({ id }) => next.has(id)).map(({ id }) => id);
+}
+
 /** Merge only edits relative to the form's captured base. Values never enter diagnostics. */
 export function reconcileProjectSettings(
   base: ProjectSettings,
   draft: ProjectSettings,
   latest: ProjectSettings,
+  available?: ProjectSettingsView["sharedEnv"],
 ): SettingsConflict {
   const fields: string[] = [];
   function select<T>(before: T, mine: T, current: T, label: string): [T, T] {
@@ -25,6 +44,10 @@ export function reconcileProjectSettings(
   }
   const mine = { ...latest, env: [] } as ProjectSettings;
   const current = { ...latest, env: [] } as ProjectSettings;
+  if (base.sharedRuntime || draft.sharedRuntime || latest.sharedRuntime) {
+    const ids = rebaseSharedRuntime(base, draft, latest, available);
+    mine.sharedRuntime = current.sharedRuntime = ids;
+  }
   for (const [key, label] of [
     ["executable", msg("workspace.executable")],
     ["profile", msg("workspace.profile")],
@@ -86,6 +109,7 @@ export async function saveProjectSettingsReconciled(
         captured.value,
         desired,
         latest.value,
+        latest.sharedEnv ?? [],
       );
       if (conflict.fields.length) return { document: latest, conflict };
       captured = latest;

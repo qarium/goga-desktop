@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, expect, test, vi } from "vitest";
 import { AssistantHeader, AssistantIcon, AssistantProvider } from "../src/renderer/assistant/AssistantContext";
 import registry from "../resources/assistant/skills/registry.json";
-import { captureMarkdown } from "../src/renderer/assistant/document-context";
+import { captureChangeBlock, captureMarkdown } from "../src/renderer/assistant/document-context";
 import { AssistantContextBadge } from "../src/renderer/assistant/AssistantContextBadge";
 import { ProcessesHelp } from "../src/renderer/assistant/ProcessesHelp";
 import { FailureHelp } from "../src/renderer/assistant/FailureHelp";
@@ -80,6 +80,9 @@ function show(native: boolean, messages: AssistantChat["messages"] = [], retry?:
       {variant && <AssistantIcon owner={scope} intent="project.document" label="Attach project file"
         prepare={() => ({kind:"file",title:".gitignore",text:"fixture file",
           nativeSource:{kind:"workspace-file",path:".gitignore"}})} />}
+      {variant && <AssistantIcon owner={scope} intent="editor.fragments" label="Attach editor change"
+        prepare={() => captureChangeBlock("src/pricing.py", "setup\nrate = 20\nkeep\nother\n", "setup\nrate = 22\nkeep\nother edit\n",
+          {a:1, b:1, old:["rate = 20"], now:["rate = 22"]})} />}
       <ProcessesHelp owner={scope} />
       <FailureHelp owner={app ? null : scope} action="Operation" error={attached}
         {...(hasRef ? { diagnosticRef } : { diagnosticOperation: "file.read" })} />
@@ -1729,6 +1732,36 @@ function showComposer(connection: typeof composerConnections[number],
   return show(native, messages, undefined, native, false, false, undefined, true,
     composer ? {composer} : undefined, undefined, {connection,route});
 }
+test.each(composerConnections)("keeps a reviewable hunk in the draft until explicit send ($agent/$auth)", async connection => {
+  const api = showComposer(connection);
+  const attach = async () => { await act(async () => fireEvent.click(screen.getByRole("button", {name:"Attach editor change"}))); };
+  await attach();
+  const box = await screen.findByRole("textbox",{name:t("assistant.question")});
+  fireEvent.change(box,{target:{value:"Review this change"}});
+  await attach();
+  const block = await screen.findByRole("group", {name:t("assistant.contextChangeBlock")});
+  expect(block.querySelector(".assistant-context-badge-name")?.textContent).toBe("pricing.py:2");
+  fireEvent.click(within(block).getByRole("button",{name:"Preview src/pricing.py:2"}));
+  const preview = within(block).getByRole("region");
+  expect(preview.querySelector(".removed")?.textContent).toBe("-rate = 20");
+  expect(preview.querySelector(".added")?.textContent).toBe("+rate = 22");
+  expect(preview.querySelector(".added")?.getAttribute("data-line")).toBe("2");
+  expect(preview.textContent).not.toContain("other");
+  fireEvent.click(within(block).getByRole("button",{name:"Remove src/pricing.py:2"}));
+  expect(screen.queryByRole("group", {name:t("assistant.contextChangeBlock")})).toBeNull();
+  expect(screen.getByDisplayValue("Review this change")).toBe(box);
+  await attach();
+  expect(api.send).not.toHaveBeenCalled();
+  fireEvent.keyDown(box,{key:"Enter"});
+  await waitFor(()=>expect(api.send).toHaveBeenCalledOnce());
+  const sent = api.send.mock.calls[0][2];
+  expect(sent.question).toBe("Review this change");
+  expect(sent.screenContext).toEqual({screen:"overview"});
+  expect(connection.agent === "claude" ? sent.attachments : sent.nativeContext).toEqual([
+    {kind:"fragment",title:"src/pricing.py @@ -2,1 +2,1 @@",text:"-rate = 20\n+rate = 22"},
+  ]);
+  expect(JSON.stringify(sent)).not.toMatch(/other|setup|keep/);
+});
 test.each(composerConnections)("presents one truthful composer row and removes only the file ($agent/$auth)", async connection => {
   const native = connection.agent !== "claude";
   const api = showComposer(connection);

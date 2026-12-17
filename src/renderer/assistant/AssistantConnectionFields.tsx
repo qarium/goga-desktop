@@ -1,5 +1,6 @@
 import { type ReactNode, useId } from "react";
-import { isAssistantApiCredentialName } from "../../shared/assistant-environment";
+import { SettingsSelect } from "../SettingsSelect";
+import { claudeAuthTokenName, isAssistantApiCredentialName } from "../../shared/assistant-environment";
 import { Eye, EyeOff, X } from "lucide-react";
 import {
   ASSISTANT_AGENTS, isAssistantCodexReasoningEffort,
@@ -154,6 +155,11 @@ export function ConnectionFields({
   const hasDedicatedKey = custom || form.mode === "api";
   const key = apiKeyName(form.agent);
   const credential = vars.find((x) => x.name === key);
+  // Keep an explicitly named token in its Advanced row while it is being
+  // edited. After saving, the same secret uses the regular masked field.
+  const advancedToken = form.mode === "claude-custom" && vars.some(v => v.name === claudeAuthTokenName);
+  const bearer = form.mode === "claude-custom" && form.claudeCustomAuth === "bearer";
+  const tokenHint = useId();
   return (
     <fieldset disabled={busy} className="assistant-connection-fields">
       {form.agent !== "cursor" && (
@@ -173,7 +179,7 @@ export function ConnectionFields({
       <div className="assistant-editor-choice">
         <label>
           {t("assistant.agent")}
-          <select
+          <SettingsSelect
             value={form.agent}
             onChange={(e) => {
               const agent = e.target.value as AssistantAgent;
@@ -188,12 +194,12 @@ export function ConnectionFields({
                 {names[agent]}
               </option>
             ))}
-          </select>
+          </SettingsSelect>
         </label>
         {form.agent !== "cursor" && (
           <label>
             {t("assistant.providerMode")}
-            <select
+            <SettingsSelect
               value={form.mode}
               onChange={(e) => chooseMode(form.agent, e.target.value as Mode)}
             >
@@ -212,7 +218,7 @@ export function ConnectionFields({
                   {modeLabel(form.agent, mode)}
                 </option>
               ))}
-            </select>
+            </SettingsSelect>
           </label>
         )}
       </div>
@@ -265,7 +271,7 @@ export function ConnectionFields({
             <>
               <label>
                 {t("assistant.modeChatGPT")}
-                <select
+                <SettingsSelect
                   required
                   disabled={!browser}
                   value={form.chatGPTAccountId}
@@ -298,12 +304,12 @@ export function ConnectionFields({
                         " · " + t("assistant.chatGPTSignedOut")}
                     </option>
                   ))}
-                </select>
+                </SettingsSelect>
               </label>
               {accountAction}
               <label>
                 {t("assistant.model")}
-                <select
+                <SettingsSelect
                   required
                   disabled={
                     !accountLinked ||
@@ -344,7 +350,7 @@ export function ConnectionFields({
                         {model.name}
                       </option>
                     ))}
-                </select>
+                </SettingsSelect>
               </label>
               <div id={modelHint} aria-live="polite">
                 {!browser ? (
@@ -388,7 +394,7 @@ export function ConnectionFields({
               </div>
               <label>
                 {t("assistant.chatGPTReasoningEffort")}
-                <select
+                <SettingsSelect
                   aria-describedby={
                     reasoningMessage ? reasoningHint : undefined
                   }
@@ -419,7 +425,7 @@ export function ConnectionFields({
                       {t(`assistant.chatGPTReasoning.${level}`)}
                     </option>
                   ))}
-                </select>
+                </SettingsSelect>
               </label>
               {reasoningMessage && (
                 <small id={reasoningHint} aria-live="polite">
@@ -432,7 +438,7 @@ export function ConnectionFields({
               {claudeAccounts && (
                 <label>
                   {t("assistant.modeClaudeAccount")}
-                  <select
+                  <SettingsSelect
                     required
                     disabled={!nativeClaude || !claudeAccountsReady}
                     value={selectedClaudeAccountId}
@@ -470,13 +476,13 @@ export function ConnectionFields({
                           " · " + claudeNativeStatusText(account)}
                       </option>
                     ))}
-                  </select>
+                  </SettingsSelect>
                 </label>
               )}
               {accountAction}
               <label>
                 {t("assistant.model")}
-                <select
+                <SettingsSelect
                   value={form.model}
                   disabled={
                     !nativeClaude ||
@@ -519,7 +525,7 @@ export function ConnectionFields({
                         {name}
                       </option>
                     ))}
-                </select>
+                </SettingsSelect>
               </label>
               {claudeModelCatalog?.state === "loading" ? (
                 <small id={modelHint} role="status">
@@ -578,7 +584,7 @@ export function ConnectionFields({
           {claudeEfforts.length > 0 && (
             <label>
               {t("assistant.claudeEffortLabel")}
-              <select
+              <SettingsSelect
                 value={form.claudeEffort ?? ""}
                 onChange={e => setForm({ ...form, claudeEffort: claudeEfforts.find(level => level === e.target.value) })}
               >
@@ -586,7 +592,7 @@ export function ConnectionFields({
                 {claudeEfforts.map(level => (
                   <option key={level} value={level}>{t(`assistant.chatGPTReasoning.${level}`)}</option>
                 ))}
-              </select>
+              </SettingsSelect>
             </label>
           )}
           {custom && (
@@ -612,8 +618,9 @@ export function ConnectionFields({
               {form.mode === "claude-custom" && (
                 <label>
                   {t("assistant.claudeCustomAuth")}
-                  <select
-                    value={form.claudeCustomAuth ?? "api-key"}
+                  <SettingsSelect
+                    value={advancedToken || bearer ? "bearer" : "api-key"}
+                    disabled={advancedToken}
                     onChange={(e) =>
                       setForm({
                         ...form,
@@ -623,46 +630,53 @@ export function ConnectionFields({
                     }
                   >
                     <option value="api-key">
-                      {t("assistant.claudeCustomAuthApiKey")}
+                      {t("assistant.claudeCustomAuthApiKey")} · {key}
                     </option>
                     <option value="bearer">
-                      {t("assistant.claudeCustomAuthBearer")}
+                      {t("assistant.claudeCustomAuthBearer")} · {claudeAuthTokenName}
                     </option>
-                  </select>
+                  </SettingsSelect>
                 </label>
               )}
-              <label>
-                {custom
-                  ? t("assistant.customServerKey")
-                  : modeLabel(form.agent, "api")}
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  spellCheck={false}
-                  value={credential?.value ?? ""}
-                  placeholder={credential?.stored ? savedKeyMask : undefined}
-                  aria-describedby={credential?.stored && !credential.value ? savedKeyHint : undefined}
-                  onChange={(e) => {
-                    const value = e.target.value;
-                    if (credential) {
-                      if (custom && !value && !credential.stored)
-                        removeVariable(credential.id);
-                      else updateVar(credential.id, { value });
-                    } else if (!custom || value) addVariable(key, value);
-                  }}
-                />
-              </label>
-              {credential?.stored && !credential.value && (
+              {advancedToken && <small>{t("assistant.claudeTokenAdvanced")}</small>}
+              {(!advancedToken || credential?.value) && (
+                <label>
+                  {bearer ? t("assistant.claudeToken") : custom
+                    ? t("assistant.customServerKey")
+                    : modeLabel(form.agent, "api")}
+                  <input
+                    type="password"
+                    name={form.mode === "claude-custom" ? (bearer ? claudeAuthTokenName : key) : undefined}
+                    autoComplete="new-password"
+                    spellCheck={false}
+                    value={credential?.value ?? ""}
+                    placeholder={credential?.stored ? savedKeyMask : undefined}
+                    aria-describedby={[
+                      credential?.stored && !credential.value && savedKeyHint, bearer && !advancedToken && tokenHint,
+                    ].filter(Boolean).join(" ") || undefined}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      if (credential) {
+                        if (custom && !value && !credential.stored)
+                          removeVariable(credential.id);
+                        else updateVar(credential.id, { value });
+                      } else if (!custom || value) addVariable(key, value);
+                    }}
+                  />
+                </label>
+              )}
+              {bearer && !advancedToken && <small id={tokenHint}>{t("assistant.claudeTokenHint")}</small>}
+              {!advancedToken && credential?.stored && !credential.value && (
                 <small id={savedKeyHint}>{t("assistant.envStored")}</small>
               )}
               {!custom && <small>{t("assistant.apiCredentialNote")}</small>}
-              {credential?.stored && (
+              {!advancedToken && credential?.stored && (
                 <button
                   type="button"
                   className="assistant-clear-credential"
                   onClick={() => removeVariable(credential.id)}
                 >
-                  {t("assistant.clearApiCredential")}
+                  {t(bearer ? "assistant.clearClaudeToken" : "assistant.clearApiCredential")}
                 </button>
               )}
             </>
@@ -689,9 +703,7 @@ export function ConnectionFields({
                 {vars
                   .filter((x) => !hasDedicatedKey || x.name !== key)
                   .map((v) => {
-                    const credentialField = isAssistantApiCredentialName(
-                      v.name,
-                    );
+                    const credentialField = isAssistantApiCredentialName(v.name) || v.name === claudeAuthTokenName;
                     const secret = credentialField || v.secret;
                     return (
                       <div className="assistant-env-row" key={v.id}>
@@ -702,9 +714,15 @@ export function ConnectionFields({
                             spellCheck={false}
                             readOnly={v.stored}
                             value={v.name}
-                            onChange={(e) =>
-                              updateVar(v.id, { name: e.target.value })
-                            }
+                            onChange={(e) => {
+                              const name = e.target.value;
+                              if (name === claudeAuthTokenName) {
+                                updateVar(v.id, { name, secret: true, visible: false });
+                              } else if (v.name === claudeAuthTokenName) {
+                                // Renaming must not turn a token into an ordinary environment value.
+                                updateVar(v.id, { name, value: "", visible: false });
+                              } else updateVar(v.id, { name });
+                            }}
                           />
                         </label>
                         <label>

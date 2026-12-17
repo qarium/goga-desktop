@@ -49,7 +49,10 @@ it.each(["read-overview-schema", "read-overview-contract"])(
   },
 );
 
-it.each(["save-project-document", "save-overview-file", "save-settings"])(
+it.each([
+  "save-project-document", "save-overview-file", "save-settings", "read-overview-file",
+  "prepare-git-hunk", "prepare-git-hunk-rollback", "execute-git-commit", "execute-git-discard",
+])(
   "removes only the known %s wrapper while retaining the exact failure reason",
   (channel) => {
     const reason = "Нет прав на запись файла. Error: полезная подробность";

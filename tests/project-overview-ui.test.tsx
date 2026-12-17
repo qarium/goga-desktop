@@ -15,6 +15,7 @@ import { EditorView } from "@codemirror/view";
 import { undo, undoDepth } from "@codemirror/commands";
 import { installHistoryWorker } from "./helpers/history-worker";
 import { ProjectOverview } from "../src/renderer/overview/ProjectOverview";
+import { gitSummaryCacheFor } from "../src/renderer/git-summary-cache";
 const renderCounts = vi.hoisted(() => ({ graph: 0, tree: 0 }));
 vi.mock("../src/renderer/overview/SchemaGraph", () => ({
   SchemaGraph: ({ onContract, onDrill, scope }: any) => {
@@ -138,6 +139,7 @@ function setup(
     readOverviewPage: vi.fn(async (_scope: unknown, _path: string, _version: string, _offset: number, _anchor: string) =>
       ({ start: 0, end: 10, size: 25 * 1024 * 1024, text: "first page" })),
     searchOverviewFile: vi.fn(async () => null),
+    readOverviewLineBase: vi.fn(async (_scope: string, _path: string): Promise<string | null> => null),
     readOverviewFile: vi.fn(async (_scope: string, path: string) => ({
       ...file,
       relativePath: path,
@@ -1193,6 +1195,73 @@ it("explicit show-file-in-tree navigation selects the shown file's parent rather
   ]);
 });
 
+const markedLines = (kind: string) =>
+  Array.from(overviewEditor()!.dom.querySelectorAll(".cm-lineNumbers ." + kind), el => el.textContent);
+
+it("marks saved and live changes until commit, without fetching Git on input or git add", async () => {
+  const api = setup();
+  let head = "a".repeat(40);
+  vi.stubGlobal("goga", { readGitSummary: vi.fn(async () => ({
+    scope: "p", branch: "main", head, changedFiles: 2, conflicts: 0,
+  })) });
+  const cache = gitSummaryCacheFor(api);
+  const unsubscribe = cache.subscribe("p", () => {});
+  await cache.ensure("p", "manual");
+  unsubscribe();
+  const original = "package main\n\nconst a = 1\nconst b = 2\nconst c = 3\nconst d = 4\n";
+  const saved = original.replace("a = 1", "a = 3");
+  api.readOverviewLineBase.mockResolvedValue(original);
+  api.readOverviewFile.mockResolvedValueOnce({ ...file, text: saved });
+  fireEvent.click(screen.getByText("main.go"));
+  await waitFor(() => expect(markedLines("ov-line-modified")).toEqual(["3"]));
+  const view = overviewEditor()!;
+  act(() => view.dispatch({ changes: { from: 0, insert: "// header\n" } }));
+  await waitFor(() => expect(markedLines("ov-line-added")).toEqual(["1"]));
+  expect(markedLines("ov-line-modified")).toEqual(["4"]);
+  const text = view.state.doc.toString();
+  api.saveOverviewFile.mockResolvedValueOnce({ ...file, text, version: "b".repeat(64) });
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+  await waitFor(() => expect(document.querySelector(".ov-tab-active .ov-dirty")).toBeNull());
+  await act(async () => cache.ensure("p", "active-poll"));
+  expect(api.readOverviewLineBase).toHaveBeenCalledExactlyOnceWith("p", "main.go");
+  expect(markedLines("ov-line-added")).toEqual(["1"]);
+  expect(markedLines("ov-line-modified")).toEqual(["4"]);
+  // Commit the saved text while the editor still has an unsaved deletion.
+  act(() => view.dispatch({ changes: { from: view.state.doc.line(5).from, to: view.state.doc.line(7).from } }));
+  await waitFor(() => expect(markedLines("ov-deleted-before")).toEqual(["5"]));
+  api.readOverviewLineBase.mockResolvedValue(text);
+  head = "b".repeat(40);
+  await act(async () => cache.ensure("p", "active-poll"));
+  await waitFor(() => expect(markedLines("ov-line-added")).toEqual([]));
+  expect(api.readOverviewLineBase).toHaveBeenCalledTimes(2);
+  expect(markedLines("ov-line-modified")).toEqual([]);
+  expect(markedLines("ov-deleted-before")).toEqual(["5"]);
+  expect(overviewEditor()).toBe(view);
+  act(() => { undo(view); });
+  await waitFor(() => expect(markedLines("ov-deleted-before")).toEqual([]));
+  expect(view.state.doc.toString()).toBe(text);
+});
+
+it("ignores another file's late Git response, handles a new file and stays quiet without Git", async () => {
+  const api = setup();
+  let resolve!: (value: string) => void;
+  api.readOverviewLineBase.mockReturnValueOnce(new Promise<string>(done => { resolve = done; }))
+    .mockResolvedValueOnce("").mockRejectedValueOnce(new Error("unavailable"));
+  fireEvent.click(screen.getByText("main.go"));
+  await waitFor(() => expect(api.readOverviewLineBase).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByText("Файл области A"));
+  await waitFor(() => expect(markedLines("ov-line-added")).toEqual(["1"]));
+  await act(async () => resolve("different\n"));
+  expect(markedLines("ov-line-added")).toEqual(["1"]);
+  expect(markedLines("ov-line-modified")).toEqual([]);
+  fireEvent.click(screen.getByRole("tab", { name: "main.go" }));
+  await waitFor(() => expect(api.readOverviewLineBase).toHaveBeenCalledTimes(3));
+  expect(markedLines("ov-line-added")).toEqual([]);
+  expect(markedLines("ov-line-modified")).toEqual([]);
+  expect(overviewEditor()!.state.doc.toString()).toBe(file.text);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 it("publishes the live buffer without rendering the tree and graph for every dirty keystroke", async () => {
   const api = setup();
   fireEvent.click(screen.getByText("README.md"));
@@ -1224,6 +1293,7 @@ it("shows a read-only preview with Find, but without an enabled Replace or Save"
   api.readOverviewFile.mockImplementationOnce(async () => ({...file, readOnly:true}));
   fireEvent.click(screen.getByRole("button",{name:"main.go"}));
   await screen.findByText(/Только просмотр: файл больше 1 МиБ/);
+  expect(api.readOverviewLineBase).not.toHaveBeenCalled();
   expect((screen.getByRole("button",{name:"Найти в файле"}) as HTMLButtonElement).disabled).toBe(false);
   expect((screen.getByRole("button",{name:"Заменить в файле"}) as HTMLButtonElement).disabled).toBe(true);
   expect((screen.getByRole("button",{name:"Сохранить"}) as HTMLButtonElement).disabled).toBe(true);
@@ -1238,6 +1308,7 @@ it("uses a paged reader for a large document, without treating it as empty Markd
   fireEvent.click(screen.getByRole("button",{name:"README.md"}));
   await screen.findByText("first page");
   expect(api.readOverviewPage).toHaveBeenCalledTimes(1);
+  expect(api.readOverviewLineBase).not.toHaveBeenCalled();
   expect(document.querySelector(".yaml-code-editor")).toBeNull();
   expect((screen.getByRole("button",{name:"Заменить в файле"}) as HTMLButtonElement).disabled).toBe(true);
   expect((screen.getByRole("button",{name:"Сохранить"}) as HTMLButtonElement).disabled).toBe(true);
@@ -1282,4 +1353,115 @@ it("toggles contract-only tree and search without closing an open source tab or 
   expect(toggle.getAttribute("aria-pressed")).toBe("false");
   expect(screen.getByLabelText("tree-rows").textContent).toBe("main.go");
   expect(tab.getAttribute("aria-selected")).toBe("true");
+});
+
+it("opens the painted block, confirms one rollback and offers undo in the editor only", async () => {
+  const api = setup();
+  const head = "1".repeat(40);
+  const base = "unchanged\nold\ncontext\nbefore\n";
+  const current = "unchanged\nnew\ncontext\nafter\n";
+  const after = "unchanged\nold\ncontext\nafter\n";
+  const prepare = vi.fn(async () => ({ token: "rollback-ticket" }));
+  const execute = vi.fn(async () => ({ status: "discarded", scope: "p", message: "ok" }));
+  Object.assign(api, {
+    readGitSummary: async () => ({ head }),
+    prepareGitHunkRollback: prepare,
+    executeGitDiscard: execute,
+  });
+  vi.stubGlobal("goga", {
+    readGitSummary: vi.fn(async () => ({
+      scope: "p",
+      branch: "main",
+      head,
+      changedFiles: 1,
+      conflicts: 0,
+    })),
+  });
+  api.readOverviewLineBase.mockResolvedValue(base);
+  api.readOverviewFile
+    .mockResolvedValueOnce({ ...file, text: current })
+    .mockResolvedValue({ ...file, text: after });
+  fireEvent.click(screen.getByText("main.go"));
+  await waitFor(() => expect(markedLines("ov-line-modified")).toEqual(["2", "4"]));
+  const gutter = () => overviewEditor()!.dom.querySelector(".cm-lineNumbers .ov-line-modified")!;
+  const editor = overviewEditor()!;
+  const cursor = editor.state.doc.line(4).from + 2;
+  act(() => editor.dispatch({ selection: { anchor: cursor } }));
+  fireEvent.mouseDown(gutter());
+  const popup = await screen.findByRole("dialog", { name: "Изменения блока" });
+  expect(popup.textContent).toContain("old");
+  expect(popup.textContent).not.toContain("after");
+  fireEvent.click(within(popup).getByRole("button", { name: "Откатить только этот блок" }));
+  expect(prepare).not.toHaveBeenCalled();
+  fireEvent.click(within(popup).getByRole("button", { name: "Откатить блок" }));
+  await waitFor(() => expect(markedLines("ov-line-modified")).toEqual(["4"]));
+  expect(prepare).toHaveBeenCalledExactlyOnceWith({
+    scope: "p",
+    head,
+    path: "main.go",
+    base,
+    current,
+    index: 0,
+    message: "",
+  });
+  expect(execute).toHaveBeenCalledExactlyOnceWith("rollback-ticket");
+  expect(editor.state.doc.toString()).toBe(after);
+  expect(editor.state.selection.main.head).toBe(cursor);
+  fireEvent.click(screen.getByRole("button", { name: "Вернуть в редактор" }));
+  expect(editor.state.doc.toString()).toBe(current);
+  expect(editor.state.selection.main.head).toBe(cursor);
+  expect(api.saveOverviewFile).not.toHaveBeenCalled();
+  expect(execute).toHaveBeenCalledTimes(1);
+});
+
+it("commits a single change from its marker and refreshes the base without losing another unsaved edit", async () => {
+  const api = setup();
+  const oldHead = "1".repeat(40),
+    newHead = "2".repeat(40);
+  const base = "old\nkeep\nlast\n",
+    current = "new\nkeep\nlast\n";
+  let head = oldHead;
+  const prepare = vi.fn(async () => ({ token: "commit-ticket" }));
+  const execute = vi.fn(async () => {
+    head = newHead;
+    api.readOverviewLineBase.mockResolvedValue(current);
+    return { status: "committed", scope: "p", message: "ok" };
+  });
+  const readGitSummary = vi.fn(async () => ({
+    scope: "p",
+    branch: "main",
+    head,
+    changedFiles: 1,
+    conflicts: 0,
+  }));
+  Object.assign(api, { readGitSummary, prepareGitHunk: prepare, executeGitCommit: execute });
+  vi.stubGlobal("goga", { readGitSummary });
+  api.readOverviewLineBase.mockResolvedValue(base);
+  api.readOverviewFile.mockResolvedValue({ ...file, text: current });
+  fireEvent.click(screen.getByText("main.go"));
+  await waitFor(() => expect(markedLines("ov-line-modified")).toEqual(["1"]));
+  const view = overviewEditor()!;
+  act(() => view.dispatch({ changes: { from: view.state.doc.length, insert: "pending\n" } }));
+  await waitFor(() => expect(markedLines("ov-line-added")).toEqual(["4"]));
+  fireEvent.mouseDown(view.dom.querySelector(".cm-lineNumbers .ov-line-modified")!);
+  const popup = await screen.findByRole("dialog", { name: "Изменения блока" });
+  fireEvent.click(within(popup).getByRole("button", { name: "Закоммитить только этот блок" }));
+  const input = within(popup).getByRole("textbox");
+  expect(prepare).not.toHaveBeenCalled();
+  fireEvent.change(input, { target: { value: "One change" } });
+  fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+  await waitFor(() => expect(execute).toHaveBeenCalledExactlyOnceWith("commit-ticket"));
+  expect(prepare).toHaveBeenCalledExactlyOnceWith({
+    scope: "p",
+    head: oldHead,
+    path: "main.go",
+    base,
+    current,
+    index: 0,
+    message: "One change",
+  });
+  await waitFor(() => expect(markedLines("ov-line-modified")).toEqual([]));
+  await waitFor(() => expect(markedLines("ov-line-added")).toEqual(["4"]));
+  expect(view.state.doc.toString()).toBe(current + "pending\n");
+  expect(api.saveOverviewFile).not.toHaveBeenCalled();
 });

@@ -16,6 +16,7 @@ import { HostService } from "../src/host/service";
 import { ShutdownCoordinator } from "../src/main/shutdown-coordinator";
 import { NodeRunner, type Runner } from "../src/host/process";
 import type { BuildRequest } from "../src/shared/build";
+import { gitIntegrationBudget } from "./helpers/git-integration";
 const roots: string[] = [];
 const services: HostService[] = [];
 afterEach(async () => {
@@ -26,7 +27,11 @@ afterEach(async () => {
 });
 const HELP =
   "--session-timeout --idle-timeout --wait --max-iterations --review-patience --base-ref --workflow --profile --env --proxy --add-host --clean --update --skip-review --no-skip-review --skip-manifest-check";
-async function setup(help = HELP, diagnostics?: DesktopDiagnosticsJournal) {
+async function setup(
+  help = HELP,
+  diagnostics?: DesktopDiagnosticsJournal,
+  environmentCrypto?: ConstructorParameters<typeof HostService>[0]["environmentCrypto"],
+) {
   const root = await mkdtemp("/private/tmp/goga-build-");
   roots.push(root);
   const repo = path.join(root, "repo"),
@@ -84,6 +89,7 @@ async function setup(help = HELP, diagnostics?: DesktopDiagnosticsJournal) {
     goga: "fixture-goga",
     runner,
     diagnostics,
+    environmentCrypto,
   });
   services.push(service);
   const p = await service.addProject(repo);
@@ -356,6 +362,52 @@ it("projects exact build process failure into the live run without journaling ou
   });
 });
 
+it("honours shared build opt-ins, local overrides and group changes without leaking secrets", async () => {
+  const f = await setup(HELP, undefined, {
+    seal: (value) => Buffer.from(value).toString("base64"),
+    open: (value) => Buffer.from(value, "base64").toString(),
+  });
+  const { service, p } = f;
+  const group = "engineering";
+  const secret = "synthetic-build-group-token";
+  await service.syncEnvironmentGroups([{ id: group, projectIds: [p.id] }]);
+  const shared = await service.saveSharedEnvironment(
+    [
+      { key: "TEAM_TOKEN", value: secret, secret: true, groupIds: [group] },
+      { key: "SHARED_HOST", value: "host-only", secret: false },
+      { key: "BUILD_MODE", value: "shared-mode", secret: false },
+    ],
+    (await service.readSharedEnvironment()).version,
+  );
+  const tokenId = shared.variables.find((row) => row.key === "TEAM_TOKEN")!.id;
+  const local = { key: "BUILD_MODE", value: "local-mode", runtime: false, secret: false };
+  const document = await service.readProjectSettings(p.id);
+  const saved = await service.saveProjectSettings(
+    p.id, { ...document.value, env: [local], sharedRuntime: [tokenId] }, document.version,
+  );
+  expect(saved.value.env).toEqual([local]);
+  expect(saved.sharedEnv?.filter((row) => !row.shadowed && row.key === local.key)).toEqual([]);
+  const request = await f.request();
+  const run = await service.launchBuild(request);
+  expect(f.calls.at(-1)?.env).toEqual({
+    TEAM_TOKEN: secret, SHARED_HOST: "host-only", BUILD_MODE: "local-mode",
+  });
+  expect(f.calls.at(-1)?.args).toEqual(["build", "plan.md", "--env", `TEAM_TOKEN=${secret}`]);
+  f.children[0].stderr.write(`failed: ${secret}\n`);
+  await service.stop(run.id);
+  expect(service.runs()[0].output?.text).toContain("failed:");
+  expect(JSON.stringify([saved, request, run, service.runs()])).not.toContain(secret);
+
+  const stale = await f.request();
+  await service.syncEnvironmentGroups([{ id: group, projectIds: [] }]);
+  await expect(service.launchBuild(stale)).rejects.toThrow();
+  await expect(service.repeatBuild(run.id, false)).rejects.toThrow();
+  expect(f.children).toHaveLength(1);
+  const fresh = await service.launchBuild(await f.request());
+  expect(f.calls.at(-1)?.env).toEqual({ SHARED_HOST: "host-only", BUILD_MODE: "local-mode" });
+  expect(f.calls.at(-1)?.args).toEqual(["build", "plan.md"]);
+  await service.stop(fresh.id);
+}, gitIntegrationBudget(15000));
 it("applies project runtime env verbatim then per-run overrides, using selected executable", async () => {
   const f = await setup();
   const document = await f.service.readProjectSettings(f.p.id);

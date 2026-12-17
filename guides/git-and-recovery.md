@@ -70,6 +70,25 @@ instructions or activation on click. Both Claude and OpenCode load it on
 request through their existing tool channels. Resolving a file does not
 continue a paused merge or rebase, or retry the original exchange.
 
+## Change blocks in the Project editor
+
+Select an added or modified line marker, or a deletion triangle, to compare
+one block of the live editor with HEAD. Staging does not clear the markers.
+The assistant action attaches the path, ranges and a snapshot of just those
+removed and added lines to the current draft. It does not send the draft.
+
+Commit and Roll back require separate confirmation. Committing an unsaved
+block first saves that block, not the rest of the draft. A later Git failure
+can leave this edit saved but uncommitted. The host recomputes the block
+against the verified file and base and preserves independent staged changes.
+If a saved or staged version overlaps ambiguously, review it rather than
+silently replacing it or falling back to a whole-file operation.
+
+A draft-only rollback stays in the editor. For a saved change, Desktop also
+restores the affected lines on disk and removes the matching staged change,
+if present. Rolling back all lines of a new file leaves the file in place.
+Bringing a rolled-back block back into the editor does not stage or commit it.
+
 ## Commit drafts and previous Git operations
 
 Selecting files and typing a commit message are local edits, not Git writes. A

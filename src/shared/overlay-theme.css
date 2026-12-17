@@ -23,7 +23,7 @@
   .git-branch-menu, .searchable-menu, .workflow-name-popup, .project-list-menu,
   .terminal-actions-menu, .terminal-add-menu, .home-session-menu,
   .repository-operation-popup, .topic-popup-error, .ov-file-menu),
-.interface-language-settings select::picker(select) {
+select.settings-select::picker(select) {
   background: var(--overlay-bg);
   color: var(--overlay-fg);
   border: 1px solid var(--overlay-line);

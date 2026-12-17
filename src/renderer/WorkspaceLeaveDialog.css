@@ -95,23 +95,4 @@
 }
 
 .workspace-settings-sections { display: grid; gap: 28px; align-content: start; }
-.interface-language-settings select {
-  appearance: base-select;
-  align-items: center;
-  width: min(380px, 100%);
-}
-.interface-language-settings select::picker-icon { display: none; }
-.interface-language-settings select::picker(select) {
-  appearance: base-select;
-  margin-block: 4px;
-  padding: 4px;
-  max-block-size: min(320px, 45vh);
-}
-.interface-language-settings option {
-  min-height: 32px;
-  padding: 6px 9px;
-  border-radius: 5px;
-  cursor: pointer;
-}
-.interface-language-settings option:checked { color: var(--teal); }
-.interface-language-settings option:is(:hover, :focus-visible) { background: var(--raised); }
+.interface-language-settings select { width: min(380px, 100%); }

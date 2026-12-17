@@ -1,5 +1,6 @@
 import { Archive, BookOpen, Cable, UsersRound } from "lucide-react";
 import { t } from "../../shared/i18n";
+import { SettingsSubnav } from "../SettingsSubnav";
 import "./AssistantSettingsPages.css";
 
 const pages = [
@@ -22,26 +23,14 @@ export function AssistantSettingsNav({
   hasSkills: boolean;
 }) {
   return (
-    <nav
+    <SettingsSubnav
       className="assistant-settings-nav"
-      aria-label={t("assistant.connections")}
-    >
-      {pages.map(
-        ([key, label, Icon]) =>
-          (key !== "archive" || hasArchive) &&
-          (key !== "skills" || hasSkills) && (
-            <button
-              type="button"
-              key={key}
-              data-page={key}
-              aria-current={page === key ? "page" : undefined}
-              onClick={() => onNavigate(key)}
-            >
-              <Icon size={16} aria-hidden="true" />
-              {t(label)}
-            </button>
-          ),
-      )}
-    </nav>
+      label={t("assistant.connections")}
+      value={page}
+      options={pages
+        .filter(([key]) => (key !== "archive" || hasArchive) && (key !== "skills" || hasSkills))
+        .map(([value, label, icon]) => ({ value, label: t(label), icon }))}
+      onChange={onNavigate}
+    />
   );
 }

@@ -511,6 +511,7 @@ export class CommitProofReader {
   private candidate: string | null = null;
   private baseline: CommitBaseline | undefined;
   private candidateObjects: readonly NativeGitBlobDeclaration[] = [];
+  private plannedIndex?: ReadonlyMap<string, string>;
   private headTree: ReadonlyMap<string, string> | undefined;
   constructor(private readonly options: ProofReaderOptions) {}
   originalHeadTree(): ReadonlyMap<string, string> {
@@ -679,6 +680,7 @@ export class CommitProofReader {
     candidate: string,
     tuples: Buffer,
     selected: readonly string[],
+    hunkIndex?: Buffer,
   ) {
     if (
       this.phase !== 2 ||
@@ -687,11 +689,27 @@ export class CommitProofReader {
     )
       throw stale();
     this.candidate = candidate;
+    if (hunkIndex) {
+      this.plannedIndex = commitEntries(hunkIndex);
+      if (
+        selected.length !== 1 ||
+        this.plannedIndex.size !== 1 ||
+        !this.plannedIndex.has(selected[0])
+      )
+        throw stale();
+    }
+    // For a partial commit the staged contents can be different from both
+    // HEAD and the new commit. Prove both sets of blobs before publication.
     this.candidateObjects = objectDeclarations(
-      await captureNativeIndexRecovery(this.options.client, tuples, selected, {
-        flags: Buffer.alloc(0),
-        freshBatch: true,
-      }),
+      await captureNativeIndexRecovery(
+        this.options.client,
+        hunkIndex ? Buffer.concat([tuples, hunkIndex]) : tuples,
+        selected,
+        {
+          flags: Buffer.alloc(0),
+          freshBatch: true,
+        },
+      ),
     );
   }
   async prove(
@@ -907,9 +925,11 @@ export class CommitProofReader {
         for (const name of b.preview.paths)
           if (
             entries.get(name) !==
-            (b.admission.blobs[name] === null
-              ? undefined
-              : `${b.admission.modes[name]} ${b.admission.blobs[name]}`)
+            (this.plannedIndex
+              ? this.plannedIndex.get(name)
+              : b.admission.blobs[name] === null
+                ? undefined
+                : `${b.admission.modes[name]} ${b.admission.blobs[name]}`)
           )
             throw stale();
       }

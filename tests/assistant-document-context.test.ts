@@ -2,11 +2,47 @@ import { describe, expect, it } from "vitest";
 import { EditorState } from "@codemirror/state";
 import { assistantGuidance } from "../src/shared/assistant-guidance";
 import {
+  captureChangeBlock,
+  changeBlockCapture,
   captureRanges,
   captureMarkdown,
   searchPassages,
   treeEvidence,
 } from "../src/renderer/assistant/document-context";
+import { explicitNativeContext } from "../src/renderer/assistant/compose";
+import { openCodeNativeContextSchema } from "../src/host/assistant/opencode-vault";
+
+describe("editor change block snapshots", () => {
+  it("captures only the selected rows, redacting enclosing secrets on both sides", () => {
+    const source = captureChangeBlock("src/settings.yml",
+      "env:\n  FIELD: old-private\nkeep: untouched\nother: untouched\n", "env:\n  FIELD: new-private\nkeep: untouched\nother: also changed\n",
+      { a: 1, b: 1, old: ["  FIELD: old-private"], now: ["  FIELD: new-private"] });
+    expect(JSON.stringify(source)).not.toMatch(/private|FIELD|env:|other:|untouched/);
+    const evidence = openCodeNativeContextSchema.parse(explicitNativeContext(source));
+    expect(evidence).toEqual([{kind:"fragment", title:"src/settings.yml @@ -2,1 +2,1 @@", text:"-[redacted]\n+[redacted]"}]);
+  });
+  it.each([
+    ["", "added\n", [], ["added"], "f @@ -0,0 +1,1 @@", "+added", ":1"],
+    ["old\nmore\n", "", ["old","more"], [], "f @@ -1,2 +0,0 @@", "-old\n-more", " · −2"],
+    ["old", "old\r\n", ["old"], ["old"], "f @@ -1,1 +1,1 @@", "-old\n\\ No newline at end of file\n+old", ":1"],
+    ["x\r\n", "a\r\nb\r\n", ["x"], ["a","b"], "f @@ -1,1 +1,2 @@", "-x\n+a\n+b", ":1–2"],
+  ] as const)("retains offsets and EOF in %j -> %j", (base, current, old, now, title, text, suffix) => {
+    const source = captureChangeBlock("f",base,current,{a:0,b:0,old:[...old],now:[...now]});
+    const saved = explicitNativeContext(source);
+    expect(openCodeNativeContextSchema.parse(saved)).toEqual([{kind:"fragment",title,text}]);
+    expect(changeBlockCapture(title)).toMatchObject({path:"f",suffix,removed:old.length,added:now.length});
+  });
+  it("rejects protected paths, stale ranges and oversize snapshots without a whole-file fallback", () => {
+    const h = {a:0,b:0,old:["x"],now:["y"]};
+    for (const path of ["../outside", ".env", "local/.ssh/key", ".goga/profiles/demo.yml"]) {
+      expect(() => captureChangeBlock(path,"x","y",h)).toThrow();
+    }
+    expect(() => captureChangeBlock("f","x","external edit",h)).toThrow();
+    expect(() => captureChangeBlock("f","x","y",{...h,a:-1})).toThrow();
+    const body = "я".repeat(8_000);
+    expect(() => captureChangeBlock("f","x",body,{...h,now:[body]})).toThrow("fragment-limit");
+  });
+});
 it("uses the attached document type rather than a legacy manual guidance override", () => {
   const workflow = assistantGuidance("project.document", ["workflow"]);
   expect(workflow).toContain("Use the active workflow");

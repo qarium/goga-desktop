@@ -8,6 +8,7 @@ import { NodeRunner, CommandExitError } from "../src/host/process";
 import { GitWorkspaceReader } from "../src/host/git-workspace-reader";
 import { withOfflineGitReadScope } from "../src/host/read-scope";
 import { GitWorkspaceChangedError } from "../src/shared/git-workspace";
+import { applyIndexHunk, applyLineHunk, hunkMarkers, lineHunks } from "../src/shared/line-changes";
 
 vi.setConfig({ testTimeout: 15000 });
 const cleanup: (() => Promise<void>)[] = [];
@@ -100,6 +101,89 @@ async function fixture(
   });
   return { dir, root, home, git, write, commit, calls, verify, reader };
 }
+
+describe("editor change blocks", () => {
+  it("keeps the two deletion gaps and final separator on a single remaining row independently selectable", () => {
+    const hunks = lineHunks("first\nkeep\nlast\n", "keep\n");
+    expect(hunks.map((h) => hunkMarkers(h, 1))).toEqual([
+      [{ line: 1, kind: "deleted-before" }],
+      [{ line: 1, kind: "deleted-after" }],
+    ]);
+    const mixed = lineHunks("first\nkeep\n", "keep");
+    expect(mixed.map((h) => hunkMarkers(h, 1))).toEqual([
+      [{ line: 1, kind: "deleted-before" }],
+      [{ line: 1, kind: "modified" }],
+    ]);
+    expect(applyLineHunk("first\nkeep\n", "keep", mixed[0], "commit")).toBe(
+      "keep\n",
+    );
+    expect(applyLineHunk("first\nkeep\n", "keep", mixed[1], "commit")).toBe(
+      "first\nkeep",
+    );
+  });
+  it.each([
+    ["a", "a\r\nb"],
+    ["a\nb\n", "a"],
+    ["a\nb", "a\n"],
+    ["a\r\nb\n", "a\r\nB"],
+    ["a\n", ""],
+    ["", "\n"],
+    ["a\r\n", "a"],
+    ["a\n", "a\n\n"],
+    ["a\nb\nc", "a\nreplacement"],
+  ])("round-trips an EOF hunk from %j to %j", (base, current) => {
+    const hunks = lineHunks(base, current);
+    expect(hunks).toHaveLength(1);
+    expect(applyLineHunk(base, current, hunks[0], "commit")).toBe(current);
+    expect(applyLineHunk(base, current, hunks[0], "rollback")).toBe(base);
+    expect(
+      hunkMarkers(
+        hunks[0],
+        current.split("\n").length - Number(current.endsWith("\n") || !current),
+      ).length,
+    ).toBeGreaterThan(0);
+  });
+  it.each([
+    ["a\nb", "a\nb\nc", "a\nB", "a\nB\nc"],
+    ["a\nb\n", "a\nb\nc\n", "a\nB", "a\nB\nc\n"],
+    ["a\r\nb", "a\r\nb\r\nc", "a\r\nB", "a\r\nB\r\nc"],
+    ["a\nb\nc", "a\nb", "a\nB\nc", "a\nB"],
+    ["a\nb\nc", "a\nb", "a\nc", "a"],
+    ["a\nb", "a\nB", "a\nb\r\nc", "a\nB\r\nc"],
+    ["a\nb\nc\n", "a\nc\n", "a\nb\nC\n", "a\nC\n"],
+    ["a\nb\nc\n", "s1\ns2\na\nb\nc\n", "a\nc\n", "s1\ns2\na\nc\n"],
+    ["a\nb\nc\n", "a\r\nb\nc\n", "a\nb\nC\n", "a\r\nb\nC\n"],
+  ])(
+    "maps %j through a disjoint staged or saved document %j",
+    (base, staged, current, merged) => {
+      const [h] = lineHunks(base, current);
+      expect(applyIndexHunk(base, staged, current, h, "commit")).toBe(merged);
+      expect(applyIndexHunk(base, staged, current, h, "rollback")).toBe(staged);
+    },
+  );
+  it("retains disjoint staged changes while removing the exact same staged block", () => {
+    const base = "a\nb\nc\nd\n",
+      staged = "s\na\nb\nC\nd\n",
+      current = "a\nb\nC\nd\n";
+    const [h] = lineHunks(base, current);
+    expect(applyIndexHunk(base, staged, current, h, "commit")).toBe(staged);
+    expect(applyIndexHunk(base, staged, current, h, "rollback")).toBe(
+      "s\n" + base,
+    );
+  });
+  it("does not replace a different staged version, byte-only conversion or overlapping deletion", () => {
+    const base = "a\nb\nc\n",
+      current = "a\nB\nc\n";
+    const [h] = lineHunks(base, current);
+    for (const staged of ["a\nother\nc\n", "a\nc\n", "a\nB\r\nc\n", "a\n"]) {
+      expect(applyIndexHunk(base, staged, current, h, "commit")).toBeNull();
+      expect(applyIndexHunk(base, staged, current, h, "rollback")).toBeNull();
+    }
+    expect(
+      applyIndexHunk(base, "a\nb\r\nc\n", current, h, "commit"),
+    ).toBeNull();
+  });
+});
 
 describe("read-only Git workspace", () => {
   it("reads empty unborn and detached repositories", async () => {
@@ -1786,6 +1870,7 @@ it("display summary counts each changed path once without full snapshot fingerpr
   const summary = await (f.reader as any).summary();
   expect(summary).toEqual({
     scope: "project",
+    head: (await f.git(["rev-parse", "HEAD"])).trim(),
     branch: "main",
     changedFiles: 2,
     conflicts: 0,
@@ -1808,6 +1893,7 @@ it("display summary reports actual conflicts and never treats owner failure as c
   await f.git(["merge", "side"]).catch(() => {});
   expect(await (f.reader as any).summary()).toEqual({
     scope: "project",
+    head: (await f.git(["rev-parse", "HEAD"])).trim(),
     branch: "main",
     changedFiles: 1,
     conflicts: 1,
