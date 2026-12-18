@@ -172,31 +172,61 @@
   min-width: 0;
   flex: 1;
 }
+.git-workspace:has(.git-commit-form) {
+  /* Even with a tall pinned terminal, keep both panes reachable. */
+  overflow-y: auto;
+}
+.git-workspace:has(.git-commit-form) > .git-workspace-content {
+  min-height: min(100px, 25%);
+}
+.git-workspace-footer:has(.git-commit-form) {
+  border-top: 0;
+  padding-top: 0;
+}
+.git-commit-splitter {
+  margin-inline: -24px;
+}
 .git-commit-form {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
-.git-commit-input-row {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-}
-.git-commit-input-row textarea {
-  flex: 1;
+.git-commit-form textarea {
+  width: 100%;
   min-width: 0;
-  min-height: 48px;
-  max-height: 100px;
-  resize: vertical;
+  resize: none;
   padding: 8px 12px;
   font: inherit;
   font-size: 13px;
 }
-.git-commit-input-row button {
-  flex-shrink: 0;
-}
 .git-commit-form p {
   margin: 0;
+}
+.git-changes-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.git-changes-actions > button {
+  min-width: 0;
+  min-height: 32px;
+  padding: 7px 14px;
+  font-size: 12px;
+}
+.git-workspace-footer:has(.git-changes-actions) {
+  container: changes-footer / inline-size;
+}
+@container changes-footer (max-width: 620px) {
+  .git-changes-actions {
+    flex-wrap: wrap;
+  }
+  .git-changes-actions > .git-discard-footer {
+    flex-basis: 100%;
+  }
 }
 .git-commit-preview {
   padding: 20px 24px;

@@ -15,6 +15,7 @@ import { EditorView } from "@codemirror/view";
 import { undo, undoDepth } from "@codemirror/commands";
 import { installHistoryWorker } from "./helpers/history-worker";
 import { ProjectOverview } from "../src/renderer/overview/ProjectOverview";
+import { setAutoSaveOnClose, setAutoSaveOnLeave } from "../src/renderer/workspace-leave-preferences";
 import { gitSummaryCacheFor } from "../src/renderer/git-summary-cache";
 const renderCounts = vi.hoisted(() => ({ graph: 0, tree: 0 }));
 vi.mock("../src/renderer/overview/SchemaGraph", () => ({
@@ -204,6 +205,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  localStorage.removeItem("goga.desktop.autoSaveOnClose.v1");
+  localStorage.removeItem("goga.desktop.autoSaveOnLeave.v1");
   vi.unstubAllGlobals();
 });
 it("keeps long open-file names accessible and separate from the fixed close and dirty controls", async () => {
@@ -349,7 +352,8 @@ it("orders contract actions in the compact header and in the source toolbar", as
     "Обновить контракт",
   ]);
 });
-it("opens source, exposes per-file refresh and protects closing dirty files", async () => {
+it("opens source, exposes per-file refresh and protects closing dirty files even with save on leave", async () => {
+  setAutoSaveOnLeave(true);
   const api = setup();
   fireEvent.click(screen.getByText("main.go"));
   await screen.findByRole("button", { name: "Обновить файл с диска" });
@@ -374,6 +378,77 @@ it("opens source, exposes per-file refresh and protects closing dirty files", as
   expect(overviewEditor()?.state.doc.toString()).toContain("// draft");
   expect(api.saveOverviewFile).not.toHaveBeenCalled();
 });
+it("auto-saves only the requested background tab, then closes all remaining files without saving clean tabs", async () => {
+  const api = setup();
+  fireEvent.click(screen.getByText("main.go"));
+  await waitFor(() => expect(overviewEditor()).toBeTruthy());
+  act(() => overviewEditor()!.dispatch({ changes: { from: 0, insert: "// draft\n" } }));
+  fireEvent.click(screen.getByText("other.md"));
+  await waitFor(() => expect(overviewEditor()?.state.doc.toString()).toBe("# Other"));
+  act(() => overviewEditor()!.dispatch({ changes: { from: 0, insert: "New\n" } }));
+  setAutoSaveOnClose(true); // Kept editors read the current preference, not a mount-time snapshot.
+  api.saveOverviewFile
+    .mockResolvedValueOnce({ ...file, text: "// draft\n" + file.text })
+    .mockResolvedValueOnce({ ...file, relativePath: "other.md", text: "New\n# Other" });
+  fireEvent.click(screen.getByRole("button", { name: "Закрыть main.go" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(screen.queryByRole("tab", { name: "main.go" })).toBeNull());
+  expect(api.saveOverviewFile).toHaveBeenCalledExactlyOnceWith("p", "main.go", "// draft\n" + file.text, file.version);
+  expect(overviewEditor()?.state.doc.toString()).toBe("New\n# Other");
+
+  fireEvent.click(screen.getByText("README.md"));
+  await waitFor(() => expect(overviewEditor()?.state.doc.toString()).toContain("# Readme"));
+  fireEvent.click(screen.getByRole("button", { name: "Закрыть все открытые файлы" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(document.querySelector(".ov-document")).toBeNull());
+  expect(api.saveOverviewFile).toHaveBeenCalledTimes(2);
+  expect(api.saveOverviewFile).toHaveBeenLastCalledWith("p", "other.md", "New\n# Other", file.version);
+});
+
+it("keeps the editor and offers an explicit retry when toolbar auto-save fails", async () => {
+  setAutoSaveOnClose(true);
+  const api = setup();
+  fireEvent.click(screen.getByText("main.go"));
+  await waitFor(() => expect(overviewEditor()).toBeTruthy());
+  act(() => overviewEditor()!.dispatch({ changes: { from: 0, insert: "// draft\n" } }));
+  const draft = "// draft\n" + file.text;
+  api.saveOverviewFile.mockRejectedValueOnce(Error("Disk full")).mockResolvedValueOnce({ ...file, text: draft });
+  fireEvent.click(screen.getByRole("button", { name: "Закрыть файл" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByRole("alert").textContent).toContain("main.go · Disk full");
+  expect(overviewEditor()?.state.doc.toString()).toBe(draft);
+  expect(api.saveOverviewFile).toHaveBeenCalledTimes(1);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Сохранить и закрыть" }));
+  await waitFor(() => expect(document.querySelector(".ov-document")).toBeNull());
+  expect(api.saveOverviewFile).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("does not close or overwrite a newer draft while saving all open tabs", async () => {
+  setAutoSaveOnClose(true);
+  const api = setup();
+  fireEvent.click(screen.getByText("main.go"));
+  await waitFor(() => expect(overviewEditor()).toBeTruthy());
+  act(() => overviewEditor()!.dispatch({ changes: { from: 0, insert: "// draft\n" } }));
+  fireEvent.click(screen.getByText("other.md"));
+  await waitFor(() => expect(overviewEditor()?.state.doc.toString()).toBe("# Other"));
+  act(() => overviewEditor()!.dispatch({ changes: { from: 0, insert: "old\n" } }));
+  let release!: (value: typeof file) => void;
+  api.saveOverviewFile.mockReturnValueOnce(new Promise<typeof file>(resolve => { release = resolve; }));
+  fireEvent.click(screen.getByRole("button", { name: "Закрыть все открытые файлы" }));
+  await waitFor(() => expect(api.saveOverviewFile).toHaveBeenCalledTimes(1));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Закрыть other.md" }).disabled).toBe(true);
+  act(() => overviewEditor()!.dispatch({ changes: { from: 0, insert: "new\n" } }));
+  await act(async () => release({ ...file, text: "// draft\n" + file.text }));
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByRole("alert").textContent).toContain("other.md");
+  expect(api.saveOverviewFile).toHaveBeenCalledTimes(1);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Отмена" }));
+  expect(overviewEditor()?.state.doc.toString()).toBe("new\nold\n# Other");
+  expect(screen.getByRole("tab", { name: "main.go" })).toBeTruthy();
+});
+
 it("shows full contract text separately without replacing file and closes it", async () => {
   setup();
   await waitFor(() =>
@@ -824,7 +899,7 @@ it("does not offer Markdown preview for a programming-language file", async () =
   ).toBeNull();
 });
 
-it.each(["clean", "discard", "save"] as const)(
+it.each(["clean", "discard", "save", "auto"] as const)(
   "restores overview after closing the last fullscreen file (%s)",
   async (mode) => {
     const api = setup();
@@ -844,8 +919,10 @@ it.each(["clean", "discard", "save"] as const)(
       screen.getByRole("button", { name: "Развернуть документ" }),
     );
     expect(document.querySelector(".ov-full-file")).toBeTruthy();
+    if (mode === "auto") setAutoSaveOnClose(true);
     fireEvent.click(screen.getByRole("button", { name: "Закрыть main.go" }));
-    if (mode !== "clean") {
+    if (mode === "auto") expect(screen.queryByRole("dialog")).toBeNull();
+    else if (mode !== "clean") {
       const dialog = await screen.findByRole("dialog");
       fireEvent.click(
         [...dialog.querySelectorAll("button")].find(

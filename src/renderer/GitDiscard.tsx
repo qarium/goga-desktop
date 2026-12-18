@@ -483,20 +483,6 @@ export function GitDiscardFooter({
   return (
     <>
       <div className="git-discard-footer">
-        <button
-          type="button"
-          className="danger"
-          disabled={
-            !discard.supported ||
-            !discard.canDiscard ||
-            unsafe ||
-            unavailable ||
-            discard.locked
-          }
-          onClick={() => {
-            if (snapshot) void discard.prepare(snapshot, selectedPaths);
-          }}
-        >{msg("git.discardChanges")}</button>
         <p role={discard.pending ? "status" : undefined}>
           {discard.pending === "prepare"
             ? msg("git.checkingSelectedFilesForDiscard")
@@ -553,6 +539,20 @@ export function GitDiscardFooter({
           </div>
         )}
       </div>
+      <button
+        type="button"
+        className="danger"
+        disabled={
+          !discard.supported ||
+          !discard.canDiscard ||
+          unsafe ||
+          unavailable ||
+          discard.locked
+        }
+        onClick={() => {
+          if (snapshot) void discard.prepare(snapshot, selectedPaths);
+        }}
+      >{msg("git.discardChanges")}</button>
       {visible && discard.recoveryPreview && (
         <TopicModal
           title={msg(switchPreview ? "git.confirmCurrentBranchState" : "git.keepCurrentState2")}

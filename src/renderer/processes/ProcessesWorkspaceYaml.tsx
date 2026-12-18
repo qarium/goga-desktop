@@ -61,7 +61,7 @@ export function ProcessesYaml({
   groupedKinds: DocumentKind[];
   store: SettingsDocuments;
   onChanged: (kind: DocumentKind, name?: string) => void;
-  onClose: (kind: DocumentKind) => void;
+  onClose: (kind: DocumentKind, onClosed: () => void) => void;
 }) {
   const active = useViewActive();
   const [allExpanded, setAllExpanded] = useState(false);
@@ -72,6 +72,7 @@ export function ProcessesYaml({
     Partial<Record<DocumentKind, HTMLButtonElement | null>>
   >({});
   const editors = useRef<Partial<Record<DocumentKind, EditorView | null>>>({});
+  const saveActions = useRef<Partial<Record<DocumentKind, (() => void) | null>>>({});
   const open = kinds.filter((k) => docs[k].file);
   const id = (k: DocumentKind) => sourceId(docs[k].file!) + k;
   const single = open.find((k) => id(k) === solo);
@@ -210,6 +211,7 @@ export function ProcessesYaml({
                         store={store}
                         grouped={groupedKinds.includes(kind)}
                         disabled={saveDisabled}
+                        saveRef={(save) => { saveActions.current[kind] = save; }}
                       />
                     }
                     reset={
@@ -252,12 +254,12 @@ export function ProcessesYaml({
                     close={
                       <CloseDocumentButton
                         path={displayPath(file)}
-                        onClose={() => {
+                        disabled={!active || !!d.entry?.busy || !!d.entry?.deletion}
+                        onClose={() => onClose(kind, () => {
                           pendingFocus.current = null;
                           setAllExpanded(false);
                           setSolo(null);
-                          onClose(kind);
-                        }}
+                        })}
                       />
                     }
                   />
@@ -275,6 +277,7 @@ export function ProcessesYaml({
                   canEdit={d.canEdit}
                   memory={session.editors.get(key)}
                   onChange={(v) => edit(kind, v)}
+                  onSave={() => saveActions.current[kind]?.()}
                 />
               ) : d.error ? (
                 <p className="pw-message error" role="alert">{d.error}</p>

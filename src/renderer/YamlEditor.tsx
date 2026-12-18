@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import {
   Annotation,
   countColumn,
+  Prec,
   StateEffect,
   type Extension,
   type ChangeSet,
@@ -352,6 +353,8 @@ export interface YamlEditorExternalChange {
 export interface YamlEditorProps {
   value: string;
   onChange: (text: string) => void;
+  /** Only file editors bind the platform save shortcut, not embedded snippets. */
+  onSave?: () => void;
   readOnly?: boolean;
   largePreview?: boolean;
   /** Keep the Processes pane selection when a source is reread from disk. */
@@ -375,6 +378,7 @@ export interface YamlEditorProps {
 export function YamlEditor({
   value,
   onChange,
+  onSave,
   readOnly = false,
   largePreview = false,
   preserveSelectionOnReload = false,
@@ -392,8 +396,8 @@ export function YamlEditor({
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const callback = useRef(onChange);
-  const hooks = useRef({ onUpdate, onView, onExternalChangeRejected, canEdit });
-  hooks.current = { onUpdate, onView, onExternalChangeRejected, canEdit };
+  const hooks = useRef({ onSave, onUpdate, onView, onExternalChangeRejected, canEdit });
+  hooks.current = { onSave, onUpdate, onView, onExternalChangeRejected, canEdit };
   const initial = useRef({ value, readOnly });
   const extra = useRef(new Compartment());
   const editable = useRef(new Compartment());
@@ -421,6 +425,15 @@ export function YamlEditor({
       theme,
       extra.current.of(extensions),
       history(),
+      Prec.highest(keymap.of([{
+        key: "Mod-s",
+        run(view) {
+          const save = hooks.current.onSave;
+          if (!save) return false;
+          if (!view.state.readOnly) save();
+          return true;
+        },
+      }])),
       keymap.of([
         { key: "Enter", run: insertNewline, shift: insertNewline },
         { key: "Tab", run: indentMore, shift: dedentLines },

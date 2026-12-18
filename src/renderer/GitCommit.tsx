@@ -2,7 +2,7 @@ import { useOperationResult } from "./assistant/useOperationResult";
 import { FailureHelp } from "./assistant/FailureHelp";
 import { t as msg } from "../shared/i18n";
 import { useLocale } from "./useLocale";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ScopeRef } from "../shared/context";
 import type { GitWorkspaceSnapshot } from "../shared/git-workspace";
 import type { GitCommitPreview } from "../shared/git-commit";
@@ -200,16 +200,121 @@ export function useGitCommit(scope: ScopeRef, onCommitted: () => void) {
   };
 }
 type CommitState = ReturnType<typeof useGitCommit>;
-export function GitCommitFooter({
+type CommitFormProps = {
+  commit: CommitState;
+  snapshot: GitWorkspaceSnapshot | null;
+  disabled: boolean;
+};
+
+const MIN_MESSAGE_HEIGHT = 34;
+const DEFAULT_MESSAGE_HEIGHT = 48;
+const MIN_CHANGES_HEIGHT = 120;
+
+export function GitCommitForm({ commit, snapshot, disabled }: CommitFormProps) {
+  useLocale();
+  const id = `git-message-${documentScopeId(snapshot?.scope ?? "pending")}`;
+  const input = useRef<HTMLTextAreaElement>(null);
+  const drag = useRef<{ pointer: number; y: number; height: number } | null>(null);
+  const [preferred, setPreferred] = useState(DEFAULT_MESSAGE_HEIGHT);
+  const [maximum, setMaximum] = useState(DEFAULT_MESSAGE_HEIGHT);
+  const height = Math.min(preferred, maximum);
+  const resize = (next: number) =>
+    setPreferred(Math.max(MIN_MESSAGE_HEIGHT, Math.min(maximum, Math.round(next))));
+
+  useLayoutEffect(() => {
+    const field = input.current;
+    const footer = field?.closest(".git-workspace-footer");
+    const workspace = footer?.closest<HTMLElement>(".git-workspace");
+    const changes = workspace?.querySelector(".git-workspace-content");
+    if (!field || !footer || !workspace || !changes) return;
+
+    // Reserve space for the diff and the actual (possibly wrapped) action row.
+    // Keep the preferred height when a dock or a smaller window limits it.
+    const measure = () => {
+      if (!workspace.clientHeight) return;
+      const room = workspace.getBoundingClientRect().bottom -
+        changes.getBoundingClientRect().top - workspace.scrollTop;
+      const fixed = footer.getBoundingClientRect().height - field.getBoundingClientRect().height;
+      setMaximum(Math.max(MIN_MESSAGE_HEIGHT, Math.floor(room - fixed - MIN_CHANGES_HEIGHT)));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(workspace);
+    observer.observe(footer);
+    observer.observe(changes);
+    return () => observer.disconnect();
+  }, []);
+
+  return (
+    <div className="git-commit-form">
+      <div
+        className="git-commit-splitter panel-row-splitter"
+        role="separator"
+        tabIndex={0}
+        aria-label={msg("git.commitPanelHeight")}
+        aria-orientation="horizontal"
+        aria-controls={id}
+        aria-valuemin={MIN_MESSAGE_HEIGHT}
+        aria-valuemax={maximum}
+        aria-valuenow={height}
+        onPointerDown={(event) => {
+          if (event.button !== 0 || drag.current) return;
+          event.preventDefault();
+          event.currentTarget.focus({ preventScroll: true });
+          event.currentTarget.setPointerCapture(event.pointerId);
+          drag.current = { pointer: event.pointerId, y: event.clientY, height };
+        }}
+        onPointerMove={(event) => {
+          const start = drag.current;
+          if (start?.pointer === event.pointerId)
+            resize(start.height + start.y - event.clientY);
+        }}
+        onLostPointerCapture={() => { drag.current = null; }}
+        onDoubleClick={() => setPreferred(DEFAULT_MESSAGE_HEIGHT)}
+        onKeyDown={(event) => {
+          const next = event.key === "ArrowUp" ? height + 16
+            : event.key === "ArrowDown" ? height - 16
+            : event.key === "Home" ? MIN_MESSAGE_HEIGHT
+            : event.key === "End" ? maximum : null;
+          if (next === null) return;
+          event.preventDefault();
+          resize(next);
+        }}
+      />
+      <label htmlFor={id}>{msg("git.commitMessage")}</label>
+      <textarea
+        ref={input}
+        id={id}
+        style={{ height }}
+        aria-label={msg("git.commitMessage")}
+        rows={2}
+        maxLength={10000}
+        value={commit.message}
+        disabled={disabled || !!commit.pending || !!commit.preview}
+        onChange={(e) => commit.setMessage(e.target.value)}
+        placeholder={msg("git.brieflyDescribeTheChanges")}
+      />
+      <p role={commit.pending ? "status" : undefined}>
+        {commit.pending === "prepare"
+          ? msg("git.checkingSelectedFiles")
+          : commit.pending === "execute"
+            ? msg("git.creatingLocalCommit")
+            : commit.uncertain
+              ? msg("git.refreshChangesAndCheckTheGitStateFirstThereWill")
+              : msg("git.selectedFilesTheCommitIncludesCompleteFilesAndWillNot", { length: String(commit.paths.length) })}
+      </p>
+    </div>
+  );
+}
+
+export function GitCommitAction({
   commit,
   snapshot,
   disabled,
   recoveryBlocked = false,
   visible,
-}: {
-  commit: CommitState;
-  snapshot: GitWorkspaceSnapshot | null;
-  disabled: boolean;
+}: CommitFormProps & {
   recoveryBlocked?: boolean;
   visible: boolean;
 }) {
@@ -228,45 +333,19 @@ export function GitCommitFooter({
     commit.paths.every((p) => snapshot.files.some((f) => f.path === p));
   return (
     <>
-      <div className="git-commit-form">
-        <label
-          htmlFor={`git-message-${documentScopeId(snapshot?.scope ?? "pending")}`}
-        >{msg("git.commitMessage")}</label>
-        <div className="git-commit-input-row">
-          <textarea
-            id={`git-message-${documentScopeId(snapshot?.scope ?? "pending")}`}
-            aria-label={msg("git.commitMessage")}
-            rows={2}
-            maxLength={10000}
-            value={commit.message}
-            disabled={disabled || !!commit.pending || !!commit.preview}
-            onChange={(e) => commit.setMessage(e.target.value)}
-            placeholder={msg("git.brieflyDescribeTheChanges")}
-          />
-          <button
-            type="button"
-            className="primary"
-            disabled={
-              blocked ||
-              !available ||
-              !commit.paths.length ||
-              !commit.message.trim()
-            }
-            onClick={() => {
-              if (snapshot) void commit.prepare(snapshot);
-            }}
-          >{msg("git.createCommit")}</button>
-        </div>
-        <p role={commit.pending ? "status" : undefined}>
-          {commit.pending === "prepare"
-            ? msg("git.checkingSelectedFiles")
-            : commit.pending === "execute"
-              ? msg("git.creatingLocalCommit")
-              : commit.uncertain
-                ? msg("git.refreshChangesAndCheckTheGitStateFirstThereWill")
-                : msg("git.selectedFilesTheCommitIncludesCompleteFilesAndWillNot", { length: String(commit.paths.length) })}
-        </p>
-      </div>
+      <button
+        type="button"
+        className="primary"
+        disabled={
+          blocked ||
+          !available ||
+          !commit.paths.length ||
+          !commit.message.trim()
+        }
+        onClick={() => {
+          if (snapshot) void commit.prepare(snapshot);
+        }}
+      >{msg("git.createCommit")}</button>
       {visible && commit.preview && (
         <TopicModal
           title={msg("git.confirmCommit")}

@@ -1575,11 +1575,29 @@ export class AssistantDomain implements AssistantAPI {
         (p.id && !this.rememberedAvailable))
     )
       return fail("changed");
+    const account =
+      p.auth === "chatgpt" && !p.lifetime
+        ? (p.chatGPTAccountId ?? fail("invalid"))
+        : undefined;
+    const revision = account ? this.accountRevisions.get(account) : undefined;
+    if (account && !p.model) return fail("invalid");
+
+    // A metadata edit can retain a saved selection without provider discovery.
+    // Compare with host-owned state, not a renderer flag or a cached catalogue.
+    const matchesSelection = (prev: Profile) =>
+      prev.agent === p.agent && prev.auth === p.auth &&
+      prev.chatGPTRegistration === account &&
+      storedClaudeNativeAccountId(prev) === claudeNativeAccount &&
+      prev.model === p.model && prev.reasoningEffort === p.reasoningEffort &&
+      prev.claudeEffort === p.claudeEffort;
+    const keepSelection = p.id && p.model && (account || claudeNativeAccount)
+      ? matchesSelection(await this.profile(p.id))
+      : false;
+
     // A stored registration UUID is a reference, not authorization on its own.
-    // Validate the chosen account and provider model before editing the file.
     if (claudeNativeAccount) {
       this.assertCurrentClaudeNativeAccount(claudeNativeAccount, claudeRevision);
-      if (p.model) {
+      if (p.model && !keepSelection) {
         const models = await this.listClaudeNativeModels(claudeNativeAccount, p.claudeEffort ? p.model : undefined);
         const selected = models.find(entry => entry.id === p.model);
         if (!selected) throw new PrivateFileError(t("assistantHost.claudeNativeModelUnavailable"));
@@ -1588,19 +1606,14 @@ export class AssistantDomain implements AssistantAPI {
         if (p.claudeEffort && !claudeModelEfforts("claude-account", p.model, models).some(level => level === p.claudeEffort))
           throw new PrivateFileError(t("assistantHost.claudeEffortNotSupported"));
       } else {
-        // The native default is not a model selection. Keep existing Default
-        // connections editable even if the account needs to sign in again.
+        // Both the native default and a retained selection require a registered account.
         await this.requireRegisteredClaudeNativeAccount(claudeNativeAccount);
       }
       this.assertCurrentClaudeNativeAccount(claudeNativeAccount, claudeRevision);
     }
-    const account =
-      p.auth === "chatgpt" && !p.lifetime
-        ? (p.chatGPTAccountId ?? fail("invalid"))
-        : undefined;
-    const revision = account ? this.accountRevisions.get(account) : undefined;
-    if (account) {
-      if (!p.model) return fail("invalid");
+    if (account && keepSelection) {
+      await this.requireLinkedChatGPT(this.unlockedAccountManager(), account, revision);
+    } else if (account) {
       const models = await this.listChatGPTModels(account);
       const model = models.find((entry) => entry.id === p.model);
       if (!model)
@@ -1630,7 +1643,8 @@ export class AssistantDomain implements AssistantAPI {
         (previousClaudeNativeAccount && this.retiringClaudeNativeAccounts.has(previousClaudeNativeAccount))
       )
         return fail("busy");
-      if (p.id && !prev) return fail("changed");
+      // A concurrent account, model or effort change invalidates the exemption.
+      if (p.id && (!prev || (keepSelection && !matchesSelection(prev)))) return fail("changed");
       if (p.id && this.accountLinks.has(p.id)) return fail("busy");
       if (!prev && rows.length >= 48) return fail("limit");
       // Native subscription login belongs exclusively to Claude Code. Do not

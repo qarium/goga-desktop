@@ -54,6 +54,7 @@ export function useProcessDocument(
   // Use the same baseline and CAS as the regular file editor. Poll only the
   // selected sources in a visible view (also on focus); never overwrite a draft.
   const busy = useRef(false);
+  const inspectNow = useRef<(() => Promise<void>) | null>(null);
   useEffect(() => {
     if (!file || !active) return;
     let alive = true,
@@ -104,6 +105,7 @@ export function useProcessDocument(
         checking = false;
       }
     };
+    inspectNow.current = inspect;
     if (local)
       void store.open(local).then(() => {
         if (alive && !store.get(local).memoryOnly) void inspect();
@@ -114,6 +116,7 @@ export function useProcessDocument(
     document.addEventListener("visibilitychange", inspect);
     return () => {
       alive = false;
+      inspectNow.current = null;
       clearInterval(timer);
       window.removeEventListener("focus", inspect);
       document.removeEventListener("visibilitychange", inspect);
@@ -171,6 +174,7 @@ export function useProcessDocument(
   }
   return {
     refresh,
+    inspect: () => { void inspectNow.current?.(); },
     file,
     value,
     local,

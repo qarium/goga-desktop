@@ -1659,6 +1659,67 @@ it("saves ChatGPT connections only with a linked account and available explicit 
   ).toHaveLength(2);
 });
 
+it("edits a saved ChatGPT selection during model discovery or an outage, but still checks account and selection changes", async () => {
+  const manager = browserAccounts();
+  manager.models.mockResolvedValue([{ ...modelA, reasoningEfforts: ["low", "high"] }]);
+  const mount = () => new AssistantDomain(dir, crypto, async () => "general", {
+    ask: vi.fn<AgentTransport["ask"]>(), probe: async () => ({ available: true, message: "ok" }),
+  }, undefined, undefined, manager);
+  let domain = mount();
+  let finish!: () => void;
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  try {
+    await domain.signInChatGPTAccount();
+    await domain.signInChatGPTAccount(accountB);
+    const selection = { ...chatGPTConnection, reasoningEffort: "high" as const };
+    const { id } = await domain.saveConnection(selection);
+    domain.dispose();
+    domain = mount();
+    const edit = { ...selection, id, name: "Renamed", systemPrompt: "Be brief" };
+    manager.models.mockClear().mockRejectedValue(Error("offline")).mockImplementationOnce(async () => {
+      await waiting;
+      return [modelA];
+    });
+    const discovery = domain.listChatGPTModels(accountA);
+    try {
+      await vi.waitFor(() => expect(manager.models).toHaveBeenCalledTimes(1));
+      await expect(domain.saveConnection(edit)).resolves.toMatchObject(edit);
+    } finally { finish(); await discovery; }
+    await expect(domain.listChatGPTModels(accountA)).rejects.toThrow("offline");
+    await expect(domain.saveConnection(edit)).resolves.toMatchObject(edit);
+    expect(manager.models).toHaveBeenCalledTimes(2);
+    for (const change of [{ chatGPTAccountId: accountB }, { model: modelB.id }, { reasoningEffort: "low" }])
+      await expect(domain.saveConnection({ ...edit, ...change })).rejects.toThrow("offline");
+    await domain.signOutChatGPTAccount(accountA);
+    await expect(domain.saveConnection(edit)).rejects.toThrow(t("assistantHost.connectChatGPT"));
+    expect(await domain.listConnections()).toMatchObject([edit]);
+  } finally { domain.dispose(); }
+});
+
+it("does not overwrite a concurrent model change with an offline metadata edit", async () => {
+  const manager = browserAccounts();
+  const domain = new AssistantDomain(dir, crypto, async () => "general", {
+    ask: vi.fn<AgentTransport["ask"]>(), probe: async () => ({ available: true, message: "ok" }),
+  }, undefined, undefined, manager);
+  let finish!: () => void;
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  try {
+    await domain.signInChatGPTAccount();
+    const { id } = await domain.saveConnection(chatGPTConnection);
+    manager.list.mockClear().mockImplementationOnce(async () => {
+      await waiting;
+      return manager.rows;
+    });
+    const stale = domain.saveConnection({ ...chatGPTConnection, id, name: "Stale edit" });
+    await vi.waitFor(() => expect(manager.list).toHaveBeenCalledTimes(1));
+    const replacement = { ...chatGPTConnection, id, model: modelB.id };
+    await domain.saveConnection(replacement);
+    finish();
+    await expect(stale).rejects.toThrow(t("assistantHost.changed"));
+    expect(await domain.listConnections()).toMatchObject([replacement]);
+  } finally { finish(); domain.dispose(); }
+});
+
 it("accepts reasoning only when the chosen ChatGPT model advertises that level", async () => {
   const manager = browserAccounts();
   manager.models.mockResolvedValue([
@@ -3498,6 +3559,32 @@ it("lists and persists only models advertised for the selected native Claude acc
       claudeNativeAccountId: secondary, model: secondaryModel.id,
     });
   } finally { reopened.dispose(); }
+});
+
+it("edits a saved Claude model and effort offline without bypassing account or selection checks", async () => {
+  const registered = vi.fn(async () => true);
+  const catalog = vi.fn(async () => [{ id: "sonnet", name: "Sonnet", efforts: ["low", "high"] as const }]);
+  const mount = () => new AssistantDomain(dir, crypto, async () => "general", {
+    ask: vi.fn<AgentTransport["ask"]>(), probe: async () => ({ available: true, message: "ok" }),
+    listClaudeNativeModels: catalog,
+  }, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, registered);
+  let domain = mount();
+  try {
+    const selection = { ...claudeAccount, model: "sonnet", claudeEffort: "high" as const };
+    const { id } = await domain.saveConnection(selection);
+    domain.dispose();
+    domain = mount();
+    catalog.mockClear().mockRejectedValue(Error("offline"));
+    const edit = { ...selection, id, name: "Renamed", skillExclusions: { [randomUUID()]: ["excluded"] } };
+    await expect(domain.saveConnection(edit)).resolves.toMatchObject(edit);
+    expect(catalog).not.toHaveBeenCalled();
+    for (const change of [{ claudeNativeAccountId: randomUUID() }, { model: "opus" }, { claudeEffort: "low" }])
+      await expect(domain.saveConnection({ ...edit, ...change })).rejects.toThrow();
+    expect(catalog).toHaveBeenCalledTimes(3);
+    registered.mockResolvedValue(false);
+    await expect(domain.saveConnection(edit)).rejects.toThrow(t("assistantHost.changed"));
+    expect(await domain.listConnections()).toMatchObject([edit]);
+  } finally { domain.dispose(); }
 });
 
 it("coalesces native Claude model lookups and rejects late models and saves when their account is retired", async () => {

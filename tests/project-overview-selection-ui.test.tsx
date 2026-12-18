@@ -66,6 +66,19 @@ function setup() {
   render(<ProjectOverview scope="p" api={api as any} />);
   return { api, user: userEvent.setup() };
 }
+it("uses the shared vertical grip and keeps the file tree keyboard-resizable", async () => {
+  setup();
+  await screen.findByRole("treeitem", { name: "a.txt" });
+  const handle = screen.getByRole("separator", { name: "Ширина дерева файлов" });
+  expect(handle.classList.contains("panel-column-splitter")).toBe(true);
+  expect(handle.getAttribute("aria-orientation")).toBe("vertical");
+  const before = Number(handle.getAttribute("aria-valuenow"));
+  fireEvent.keyDown(handle, { key: "ArrowRight" });
+  expect(Number(handle.getAttribute("aria-valuenow"))).toBeGreaterThan(before);
+  fireEvent.keyDown(handle, { key: "ArrowLeft" });
+  expect(Number(handle.getAttribute("aria-valuenow"))).toBe(before);
+});
+
 it.each([false, true])(
   "preserves range/additive group through native right click and copy (search=%s)",
   async (search) => {

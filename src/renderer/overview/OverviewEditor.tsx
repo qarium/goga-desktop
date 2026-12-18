@@ -8,7 +8,7 @@ import {
 } from "react";
 import { ChangeSet, Prec, type Text } from "@codemirror/state";
 import { overviewSearch, openOverviewSearch } from "./editor-search";
-import { EditorView, keymap } from "@codemirror/view";
+import { EditorView } from "@codemirror/view";
 import {
   language,
   syntaxHighlighting,
@@ -121,8 +121,6 @@ function OverviewFileEditor({
         : undefined;
   const [support, setSupport] = useState<LanguageSupport | null>(null);
   const view = useRef<EditorView | null>(null);
-  const save = useRef(onSave);
-  save.current = onSave;
   const report = useRef(onNavigationChange);
   report.current = onNavigationChange;
   const project = useRef(projectNavigation);
@@ -247,17 +245,6 @@ function OverviewFileEditor({
       syntaxHighlighting(overviewHighlightStyle),
       Prec.highest(sourceTheme),
       overviewSearch,
-      Prec.highest(
-        keymap.of([
-          {
-            key: "Mod-s",
-            run(view) {
-              if (!view.state.readOnly) save.current?.();
-              return true;
-            },
-          },
-        ]),
-      ),
     ],
     [navigation, support, largePreview],
   );
@@ -272,6 +259,7 @@ function OverviewFileEditor({
         value={value}
         externalChange={rollback?.after === value ? rollback : undefined}
         onChange={onChange}
+        onSave={onSave}
         canEdit={canEdit}
         readOnly={readOnly}
         largePreview={largePreview}

@@ -124,27 +124,6 @@
   display: block;
   margin: 10px auto;
 }
-.git-history-splitter {
-  height: 9px;
-  flex: none;
-  cursor: row-resize;
-  touch-action: none;
-  background: #121c2f;
-  border-block: 1px solid var(--line);
-}
-.git-history-splitter::after {
-  content: "";
-  display: block;
-  width: 36px;
-  height: 2px;
-  margin: 2px auto;
-  border-radius: 2px;
-  background: #586f8a;
-}
-.git-history-splitter:hover,
-.git-history-splitter:focus-visible {
-  background: #20444c;
-}
 .git-history-details {
   flex: 1;
   min-height: 155px;

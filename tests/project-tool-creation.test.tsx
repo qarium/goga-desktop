@@ -15,6 +15,7 @@ import {
 import { EditorView } from "@codemirror/view";
 import { ProjectStatusShell } from "./helpers/project-status-shell";
 import { ProjectDocuments } from "../src/renderer/ProjectDocuments";
+import { setAutoSaveOnClose } from "../src/renderer/workspace-leave-preferences";
 import { RetainedViews } from "../src/renderer/RetainedViews";
 import {
   createSettingsDocuments,
@@ -118,7 +119,10 @@ beforeEach(() => {
   };
   window.goga = api;
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
 it("closes only the editor and reopens a new tool file without reading or writing it", async () => {
   await mount();
   await create();
@@ -134,6 +138,74 @@ it("closes only the editor and reopens a new tool file without reading or writin
   expect(api.saveProjectDocument).not.toHaveBeenCalled();
   expect(api.deleteDocument).not.toHaveBeenCalled();
 });
+it("saves only the selected tool file on ×, and only closes after a successful write", async () => {
+  setAutoSaveOnClose(true);
+  const context = owner();
+  await mount(context);
+  await create();
+  const untouched = source("new.yaml", "review", context);
+  act(() => store.edit(untouched, "keep: draft\n"));
+  click("Файл café.yml");
+  await waitFor(() => expect(editor()?.state.doc.toString()).toBe("old: true\n"));
+  const selected = source("café.yml", "review", context);
+  act(() => store.edit(selected, "edited: true\n"));
+  const close = "Закрыть файл .goga/tools/review/café.yml";
+  api.saveProjectDocument.mockRejectedValueOnce(Error("Changed on disk"));
+  click(close);
+  expect((await screen.findByRole("alert")).textContent).toContain("Changed on disk");
+  expect(editor()?.state.doc.toString()).toBe("edited: true\n");
+  expect(api.saveProjectDocument).toHaveBeenCalledExactlyOnceWith(
+    context, { kind: "tool", tool: "review", path: "café.yml" }, "edited: true\n", "v1",
+  );
+  click(close);
+  await waitFor(() => expect(editor()).toBeNull());
+  expect(api.saveProjectDocument).toHaveBeenCalledTimes(2);
+  expect(store.get(untouched).text).toBe("keep: draft\n");
+  expect(store.get(untouched).memoryOnly).toBe(true);
+  expect(store.get(selected).document?.text).toBe("edited: true\n");
+  click("Файл café.yml");
+  click(close);
+  expect(editor()).toBeNull();
+  expect(api.saveProjectDocument).toHaveBeenCalledTimes(2);
+});
+
+it("does not close a different tool file when a first save finishes late", async () => {
+  setAutoSaveOnClose(true);
+  await mount();
+  await create();
+  let finish!: (value: unknown) => void;
+  api.saveProjectDocument.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  click("Закрыть файл .goga/tools/review/new.yaml");
+  expect(api.saveProjectDocument).toHaveBeenCalledExactlyOnceWith(
+    "p", { kind: "tool", tool: "review", path: "new.yaml" }, "", "missing",
+  );
+  expect(screen.getByRole("button", { name: "Закрыть файл .goga/tools/review/new.yaml" })).toHaveProperty("disabled", true);
+  click("Файл café.yml");
+  await waitFor(() => expect(editor()?.state.doc.toString()).toBe("old: true\n"));
+  act(() => store.edit(source("café.yml"), "other: edit\n"));
+  await act(async () => finish({
+    text: "", exists: true, version: "v2", relativePath: ".goga/tools/review/new.yaml",
+  }));
+  expect(editor()?.state.doc.toString()).toBe("other: edit\n");
+  expect(store.get(source()).document?.version).toBe("v2");
+});
+
+it("keeps a new edit made immediately after the file was written", async () => {
+  setAutoSaveOnClose(true);
+  await mount();
+  await create();
+  act(() => store.edit(source(), "first: true\n"));
+  const stop = store.subscribe(() => {
+    if (store.get(source()).document?.version !== "v2") return;
+    stop();
+    store.edit(source(), "second: true\n");
+  });
+  click("Закрыть файл .goga/tools/review/new.yaml");
+  await waitFor(() => expect(editor()?.state.doc.toString()).toBe("second: true\n"));
+  expect(api.saveProjectDocument).toHaveBeenCalledTimes(1);
+  expect(store.get(source()).document?.text).toBe("first: true\n");
+});
+
 it.each(["review", "empty"])(
   "creates a blank memory-only YAML draft in %s and only Save writes exact source",
   async (tool) => {

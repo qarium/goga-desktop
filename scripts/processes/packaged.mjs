@@ -381,8 +381,18 @@ extend:
   const names = { Pipeline: "qa:agenda", Workflow: "qa:agenda", Profile: "one" };
   const option = (kind) => page.getByRole("listbox", { name: kind, exact: true })
     .getByRole("option", { name: new RegExp("^" + names[kind] + "(?:\\s|$)") });
-  const closeFile = async (kind) => {
+  const closePrompt = page.getByRole("dialog", { name: "Save changes before closing?", exact: true });
+  const closeFile = async (kind, decision) => {
     await pane(kind).getByRole("button", { name: /^Close file / }).click();
+    if (decision) {
+      await closePrompt.getByRole("button", { name: decision, exact: true }).click();
+      await closePrompt.waitFor({ state: "detached" });
+      if (decision === "Stay here") {
+        assert.equal((await picker(kind).innerText()).trim(), names[kind]);
+        assert.ok(await pane(kind).isVisible());
+        return;
+      }
+    }
     await pane(kind).waitFor({ state: "detached" });
     assert.notEqual((await picker(kind).innerText()).trim(), names[kind],
       "Closing " + kind + " must clear its visible selector value");
@@ -413,16 +423,24 @@ extend:
   assert.ok(await saveAll.isDisabled());
   checkpoint("save");
   const workflowText = before[1] + "# saved together with the profile\n";
-  await workflowPane.locator(".cm-content").click();
-  await page.keyboard.press("Meta+a");
-  await page.keyboard.insertText(workflowText);
-  await closeFile("Workflow");
+  const editWorkflow = async () => {
+    await workflowPane.locator(".cm-content").click();
+    await page.keyboard.press("Meta+a");
+    await page.keyboard.insertText(workflowText);
+  };
+  const draftLine = workflowPane.getByText("# saved together with the profile", { exact: true });
+  await editWorkflow();
+  await closeFile("Workflow", "Stay here");
+  await draftLine.waitFor();
+  await closeFile("Workflow", "Discard changes");
   assert.equal(await page.locator(".cm-content:visible").count(), 2);
   assert.equal((await picker("Pipeline").innerText()).trim(), names.Pipeline);
   assert.equal((await picker("Profile").innerText()).trim(), names.Profile);
   await chooseFile("Workflow");
-  await workflowPane.getByText("# saved together with the profile", { exact: true }).waitFor();
-  await closeFile("Workflow");
+  assert.equal(await draftLine.count(), 0, "A discarded draft must not be restored on reselect");
+  assert.ok(await saveAll.isDisabled());
+  await editWorkflow();
+  await draftLine.waitFor();
   assert.deepEqual(await readInputs(), before);
   const profile = profilePane.locator(".cm-content");
   await profilePane.getByRole("button", { name: "Expand document", exact: true }).click();
@@ -455,8 +473,11 @@ extend:
   assert.equal(await readFile(w, "utf8"), workflowText);
   before[1] = workflowText;
   await page.keyboard.press("Escape");
+  assert.equal(await page.locator(".cm-content:visible").count(), 3);
+  await closeFile("Workflow");
   assert.equal(await page.locator(".cm-content:visible").count(), 2);
   await chooseFile("Workflow");
+  await draftLine.waitFor();
   assert.equal(await page.locator(".cm-content:visible").count(), 3);
   await closeFile("Pipeline");
   assert.equal((await picker("Workflow").innerText()).trim(), names.Workflow);
@@ -612,7 +633,8 @@ extend:
       yamlEditors: 3,
       settingsLeave: "blank row ignored, real edit saved, legacy tabs absent",
       closeAndReopenUsingSelectors: ["Pipeline", "Workflow", "Profile"],
-      reopenedDraftAndRecoveredFromEmptyYaml: true,
+      keptDraftOnStayAndReopenedSavedTextAfterDiscard: true,
+      recoveredFromEmptyYaml: true,
       sameSectionAssistantAcrossViews: true,
       refreshDiscoveredNewProfile: true,
       processesHelpShownWithoutConnection: true,

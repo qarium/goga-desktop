@@ -6,7 +6,8 @@ import {
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { AFM_EMBEDDED_STYLE } from "./afm-style";
-import { WebContentsView, session, ipcMain, type BrowserWindow, type IpcMainEvent } from "electron";
+import { WebContentsView, dialog, shell, session, ipcMain, type BrowserWindow, type IpcMainEvent } from "electron";
+import { afmLinkChannel, externalAFMLink } from "./afm-links";
 import {
   allowedDashboardURL,
   sameDashboardOrigin,
@@ -226,12 +227,30 @@ export class DashboardViews {
     };
     const wc = view.webContents;
     if (!external) {
-      // This handler belongs to one WebContents. The isolated preload supplies
-      // only a boolean, never a run ID. Observer pages get no preload or handler.
-      wc.ipc.handle("goga:afm-focus-preference", (event, ...args: unknown[]) => {
+      // The isolated preload never supplies a run ID. Each channel is scoped
+      // to this page generation. Observer pages get no preload or handler.
+      const trustedPage = (event: Electron.IpcMainInvokeEvent) => {
         const frame = event.senderFrame;
-        if (!alive() || entry.failed || event.sender !== wc || !frame ||
-            frame !== wc.mainFrame || !sameDashboardOrigin(url, frame.url)) return null;
+        return alive() && !entry.failed && event.sender === wc && !!frame &&
+          frame === wc.mainFrame && sameDashboardOrigin(url, frame.url);
+      };
+      wc.ipc.handle(afmLinkChannel, async (event, ...args: unknown[]) => {
+        if (args.length !== 1 || !trustedPage(event) || !this.isSelected(id)) return;
+        const target = externalAFMLink(args[0], new URL(url).origin);
+        if (!target) return;
+        try {
+          await shell.openExternal(target);
+        } catch {
+          // A browser failure is not a dashboard failure. Keep the run visible.
+          if (alive() && this.isSelected(id) && !this.win.isDestroyed())
+            await dialog.showMessageBox(this.win, {
+              type: "error", message: t("native.openLinkFailed"),
+              buttons: [t("native.close")], noLink: true,
+            });
+        }
+      });
+      wc.ipc.handle("goga:afm-focus-preference", (event, ...args: unknown[]) => {
+        if (!trustedPage(event)) return null;
         if (args.length === 1 && typeof args[0] === "boolean") {
           if (args[0]) this.focusOptOut.delete(id);
           else this.focusOptOut.add(id);

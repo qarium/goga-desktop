@@ -1,3 +1,4 @@
+import { observeAFMLinks, afmLinkChannel } from "./afm-links";
 import { initializeAFM } from "./afm-preferences";
 import { initializeAFMFeedFocus } from "./afm-feed-focus";
 import { selectAFMStage } from "./afm-stage-navigation";
@@ -10,6 +11,10 @@ const origin =
     ?.slice(prefix.length) ?? "";
 initializeAFM(window, origin, process.isMainFrame);
 if(process.isMainFrame&&origin&&window.location.origin===origin){
+  observeAFMLinks(window, origin, (url) => {
+    void ipcRenderer.invoke(afmLinkChannel, url).catch(() => {}); // A run can close during the click.
+  });
+
   // Reading the per-run preference on every document also covers reloads and
   // repaired panels. No bridge is exposed to the dashboard's main world.
   const focusChannel = "goga:afm-focus-preference";

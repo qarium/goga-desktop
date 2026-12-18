@@ -364,7 +364,7 @@ function HistoryOwner({
               aria-valuemin={25}
               aria-valuemax={70}
               aria-valuenow={split}
-              className="git-history-splitter"
+              className="git-history-splitter panel-row-splitter"
               onKeyDown={(e) => {
                 if (["ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) {
                   e.preventDefault();

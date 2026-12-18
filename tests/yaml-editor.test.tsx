@@ -34,6 +34,31 @@ const editor = () =>
       .querySelector(".yaml-code-editor")!
       .shadowRoot!.querySelector(".cm-content") as HTMLElement,
   )!;
+it("routes Mod-s to the current writable file only, without replacing the editor", () => {
+  const props = { value: "a: 1", onChange: vi.fn() };
+  const first = vi.fn();
+  const second = vi.fn();
+  const ui = render(<YamlEditor {...props} onSave={first} />);
+  const view = editor();
+  const press = (extra = {}) =>
+    fireEvent.keyDown(view.contentDOM, { key: "s", code: "KeyS", ctrlKey: true, ...extra });
+  expect(press()).toBe(false);
+  expect(first).toHaveBeenCalledTimes(1);
+  ui.rerender(<YamlEditor {...props} onSave={second} />);
+  expect(editor()).toBe(view);
+  press({ key: "S", shiftKey: true });
+  press({ altKey: true });
+  expect(second).not.toHaveBeenCalled();
+  press();
+  ui.rerender(<YamlEditor {...props} onSave={second} readOnly />);
+  press();
+  ui.rerender(<YamlEditor {...props} />);
+  expect(press()).toBe(true);
+  expect(first).toHaveBeenCalledTimes(1);
+  expect(second).toHaveBeenCalledTimes(1);
+  expect(props.onChange).not.toHaveBeenCalled();
+});
+
 it("leaves the file canvas without a decorative frame", () => {
   const styles = document.createElement("style");
   styles.textContent = readFileSync("src/renderer/YamlEditor.css", "utf8");

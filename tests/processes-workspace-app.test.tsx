@@ -146,14 +146,14 @@ it.each(["pipeline", "workflow", "profile"] as const)(
     const picker = await screen.findByRole("combobox", { name: label });
     fireEvent.click(picker);
     fireEvent.click(await screen.findByRole("option", { name: /review/ }));
-    fireEvent.click(screen.getByRole("button", { name: "YAML" }));
+    const views = within(screen.getByRole("group", { name: "Process view" }));
+    fireEvent.click(views.getByRole("button", { name: "YAML" }));
     const input = () =>
       screen.findByRole<HTMLTextAreaElement>("textbox", {
         name: `${label}: ${path}`,
       });
     fireEvent.change(await input(), { target: { value: "name: edited" } });
-    // Close the file first: recovery must reopen the linked document rather than merely resuming the last view.
-    fireEvent.click(screen.getByRole("button", { name: `Close file ${path}` }));
+    // Leaving the section can retain a draft; closing the file itself requires saving or discarding it.
     fireEvent.click(side.getByRole("button", { name: "Home" }));
     const leave = await screen.findByRole("dialog", { name: "Save edits?" });
     fireEvent.click(

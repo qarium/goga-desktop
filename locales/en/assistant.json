@@ -571,6 +571,7 @@
   "chatGPTAccountUnavailable": "Saved account unavailable",
   "chatGPTChooseLinkedAccount": "Choose a connected account. If you do not have one yet, connect ChatGPT above.",
   "chatGPTChooseModel": "Select a model",
+  "accountModelKept": "You can still save changes with the current model.",
   "chatGPTModelsLoading": "Loading models for this account…",
   "chatGPTRetryModels": "Retry loading models",
   "chatGPTModelUnavailable": "{model} is no longer available for this account. Choose another model.",

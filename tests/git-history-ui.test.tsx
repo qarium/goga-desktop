@@ -181,6 +181,7 @@ it("pages without reloading the selection and supports the keyboard splitter", a
   const separator = screen.getByRole("separator", {
     name: "Размер списка коммитов",
   });
+  expect(separator.classList.contains("panel-row-splitter")).toBe(true);
   const before = Number(separator.getAttribute("aria-valuenow"));
   fireEvent.keyDown(separator, { key: "ArrowDown" });
   expect(Number(separator.getAttribute("aria-valuenow"))).toBeGreaterThan(

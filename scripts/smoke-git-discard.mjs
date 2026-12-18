@@ -14,12 +14,14 @@ import React, {useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {GitWorkspace} from ${JSON.stringify(path.resolve("src/renderer/GitWorkspace.tsx"))};
 import ${JSON.stringify(path.resolve("src/renderer/style.css"))};
+import {setLocale} from ${JSON.stringify(path.resolve("src/shared/i18n.ts"))};
+setLocale("ru");
 const fixture=window.fixture={calls:[],prepares:[],scope:null,done:false};
 const files=['src/renderer/Changes.tsx','src/host/selected-files-with-a-long-name.ts','notes/new file.txt'];
 const revision='a'.repeat(64);
 window.goga={
  readGitWorkspace:async scope=>({scope,root:'/synthetic/'+scope,revision:fixture.done?'c'.repeat(64):revision,head:'b'.repeat(40),branch:'feature/git-discard',upstream:null,ahead:0,behind:0,operation:'none',files:files.filter((_,i)=>!fixture.done||i===1).map((path,i)=>({path,indexStatus:i===0?'M':'.',worktreeStatus:i===2?'?':'M',kind:i===2?'untracked':'tracked',submodule:false}))}),
- readGitDiff:async r=>({...r,changes:{kind:'patch',text:'@@ -1 +1 @@\\n-base\\n+working'}}),
+ readGitDiff:async r=>({...r,changes:{kind:'patch',text:'@@ -1 +1 @@\\n-base\\n+working\\n'+' context\\n'.repeat(80)}}),
  prepareGitCommit:async()=>{throw Error('Unexpected commit preparation');},
  executeGitCommit:async()=>{throw Error('Unexpected commit');},
  prepareGitDiscard:async r=>{fixture.prepares.push(r);return {...r,token:'1'.repeat(64),root:'/synthetic/'+r.scope,branch:'feature/git-discard',head:'b'.repeat(40),items:r.paths.map(path=>({path,action:path.startsWith('notes/')?'trash':'restore'})),expiresAt:Date.now()+300000};},
@@ -28,7 +30,7 @@ window.goga={
 function Fixture(){const[scope,setScope]=useState('fixture-wide');const[body,setBody]=useState(null);fixture.scope=scope;fixture.setScope=value=>{fixture.done=false;setScope(value)};
  return <div className="fixture-shell"><header className="fixture-title">Goga <small>DESKTOP · изолированная проверка</small></header>
  <div className="fixture-content"><aside className="fixture-sidebar"><strong>Мой компьютер</strong><p>Тестовый проект</p></aside>
- <main className="fixture-main"><div className="fixture-context"><span>/synthetic/{scope}</span><GitWorkspace scope={scope} open={true} bodyContainer={body} onOpen={()=>{}} onClose={()=>{fixture.closed=true}} revision={0}/></div>
+ <main className="fixture-main"><div className="fixture-context"><span>/synthetic/{scope}</span><GitWorkspace key={scope} scope={scope} open={true} bodyContainer={body} onOpen={()=>{}} onClose={()=>{fixture.closed=true}} revision={0}/></div>
  <div className="git-workspace-stage" ref={setBody}/></main></div></div>;
 }
 createRoot(document.getElementById('root')).render(<Fixture/>);
@@ -140,20 +142,49 @@ async function nativeFixture() {
       await click(".git-file-row button");
       await until('!!document.querySelector(".git-diff-code")');
       const callsBefore = await ev("fixture.calls.length");
-      await click(".git-file-row:nth-child(2) input");
+      await click(".git-file-row:nth-of-type(2) input");
       assert.equal(
         await ev('document.querySelector(".git-commit-form textarea").value'),
         "",
       );
-      await checkButton(".git-discard-footer button");
-      const layout = await ev(
-        '(()=>{const e=document.querySelector(".git-workspace"),f=document.querySelector(".git-workspace-footer"),d=document.querySelector(".git-discard-footer"),r=f.getBoundingClientRect(),dr=d.getBoundingClientRect();return {overflow:e.scrollWidth>e.clientWidth+1,footer:r.bottom<=innerHeight&&r.top>0,discardHeight:dr.height};})()',
-      );
+      const beforeScroll = await ev(`
+        document.querySelector(".git-changes-actions").getBoundingClientRect().top
+      `);
+      await ev(`{
+        const diff = document.querySelector(".git-diff-preview");
+        diff.scrollTop = diff.scrollHeight;
+      }`);
+      await settle();
+      await checkButton(".git-changes-actions > button.danger");
+      await checkButton(".git-changes-actions > button.primary");
+      const layout = await ev(`(() => {
+        const workspace = document.querySelector(".git-workspace");
+        const rect = selector => workspace.querySelector(selector).getBoundingClientRect();
+        const bar = rect(".git-changes-actions");
+        const input = rect(".git-commit-form textarea");
+        const discard = rect(".git-changes-actions > button.danger");
+        const commit = rect(".git-changes-actions > button.primary");
+        return {
+          overflow: workspace.scrollWidth > workspace.clientWidth + 1,
+          footer: rect(".git-workspace-footer").bottom <= innerHeight && bar.top > 0,
+          scrolled: workspace.querySelector(".git-diff-preview").scrollTop > 0,
+          top: bar.top,
+          height: bar.height,
+          below: bar.top >= input.bottom,
+          aligned: Math.abs(discard.top - commit.top) < 1 &&
+            Math.abs(discard.bottom - commit.bottom) < 1 &&
+            Math.abs(commit.right - input.right) < 1,
+          gap: commit.left - discard.right,
+        };
+      })()`);
       assert.equal(layout.overflow, false);
       assert.equal(layout.footer, true);
-      assert.ok(layout.discardHeight < 95, JSON.stringify(layout));
+      assert.equal(layout.scrolled, true);
+      assert.equal(layout.top, beforeScroll);
+      assert.ok(layout.height < 95 && layout.below && layout.aligned, JSON.stringify(layout));
+      assert.ok(layout.gap >= 8 && layout.gap <= 16, JSON.stringify(layout));
       await screenshot("discard-selected-" + name);
-      await click(".git-discard-footer button");
+      await click(".git-changes-actions > button.danger");
       await until('!!document.querySelector(".git-commit-modal[open]")');
       await settle();
       const confirmation = await ev(
@@ -200,13 +231,13 @@ async function nativeFixture() {
         ),
         2,
       );
-      await click(".git-discard-footer button");
+      await click(".git-changes-actions > button.danger");
       await until('!!document.querySelector(".git-commit-modal[open]")');
       win.webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
       win.webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
       await until('!document.querySelector(".git-commit-modal")');
       assert.equal(await ev("fixture.calls.length"), callsBefore);
-      await click(".git-discard-footer button");
+      await click(".git-changes-actions > button.danger");
       await until('!!document.querySelector(".git-commit-modal[open]")');
       await click(".git-commit-preview button");
       await until('!!document.querySelector(".git-workspace-error[open]")');

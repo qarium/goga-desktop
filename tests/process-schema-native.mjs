@@ -131,7 +131,33 @@ try {
   await page.setViewportSize(previousSize);
   await page.goto(originalUrl);
   await verifyDiagramFit(page);
-  await button("Workflow").click();
+  await button("Document").click();
+  const doc = page.getByRole("region", { name: "Document", exact: true });
+  const stage = page.getByRole("region", { name: "Stage", exact: true });
+  for (const width of [620, 980]) {
+    await page.setViewportSize({ ...previousSize, width });
+    const left = await doc.getByRole("group", { name: "Pipeline", exact: true }).boundingBox();
+    const right = await doc.getByRole("group", { name: "Workflow", exact: true }).boundingBox();
+    assert.ok(left && right && left.x + left.width <= right.x && left.y === right.y);
+    assert.ok(await doc.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+  }
+  await page.setViewportSize(previousSize);
+  await doc.getByRole("button", { name: "Add pipeline field" }).click();
+  await modal().getByRole("combobox", { name: "Field" }).selectOption("repeatable");
+  await modal().getByRole("checkbox", { name: "repeatable" }).check();
+  await modal().getByRole("button", { name: "Apply" }).click();
+  assert.equal((await data()).pipeline.text, fixture.pipeline.text.replace("---", "repeatable: true\n---"));
+  assert.equal((await data()).workflow.text, fixture.workflow.text);
+  await button("Undo").click();
+  await doc.getByRole("button", { name: "Add workflow field" }).click();
+  await modal().getByRole("combobox", { name: "Field" }).selectOption("agent");
+  await modal().getByRole("textbox", { name: "agent" }).fill("reviewer");
+  await modal().getByRole("button", { name: "Apply" }).click();
+  assert.equal((await data()).pipeline.text, fixture.pipeline.text);
+  assert.equal((await data()).workflow.text, fixture.workflow.text + "agent: reviewer\n");
+  await button("Undo").click();
+  assert.deepEqual(await data(), fixture);
+  console.log("PASS Document: two columns, independent pipeline and workflow additions, and Undo.");
   await page
     .locator(".ps-document summary")
     .filter({ hasText: "Source template" })
@@ -141,7 +167,7 @@ try {
   assert.equal(await page.locator(".ps-graph-world").count(), 0);
   await page.keyboard.press("Escape");
   assert.equal(await page.locator(".ps-graph-world").count(), 1);
-  await button("Edit prompt · Workflow").last().click();
+  await stage.getByRole("button", { name: "Edit prompt · Workflow", exact: true }).click();
   assert.equal(
     await modal().getByRole("textbox", { name: "prompt" }).inputValue(),
     "Run {{ channel }}",
@@ -155,7 +181,7 @@ try {
       '"Read {{ channel }}" # Preserve template',
     ),
   );
-  await button("Add workflow field").click();
+  await stage.getByRole("button", { name: "Add workflow field", exact: true }).click();
   await modal()
     .getByRole("combobox", { name: "Field", exact: true })
     .selectOption("env");

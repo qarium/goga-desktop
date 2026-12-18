@@ -18,12 +18,16 @@ export interface CreateAction {
 export function ProcessCreate({
   action,
   files,
+  busy,
+  failure,
   onCreate,
   onClose,
 }: {
   action: CreateAction;
   files: ProcessSource[];
-  onCreate(name: string, text: string): Promise<void>;
+  busy: boolean;
+  failure: string;
+  onCreate(name: string, text: string): void;
   onClose(): void;
 }) {
   const { kind } = action,
@@ -32,7 +36,6 @@ export function ProcessCreate({
     heading = useId();
   const [name, setName] = useState(action.initialName ?? ""),
     [error, setError] = useState(""),
-    [busy, setBusy] = useState(false),
     [vars, setVars] = useState<
       {
         key: string;
@@ -41,8 +44,7 @@ export function ProcessCreate({
         id: number;
       }[]
     >([]);
-  const seq = useRef(0),
-    locked = useRef(false);
+  const seq = useRef(0);
   useEffect(() => {
     const n = dialog.current!;
     n.showModal();
@@ -52,13 +54,13 @@ export function ProcessCreate({
     };
   }, []);
   const close = () => {
-      if (!locked.current) onClose();
+      if (!busy) onClose();
     },
     clean = name.trim(),
     shadow =
       !!clean && files.some((f) => f.origin === "home" && f.name === clean);
-  async function create() {
-    if (locked.current) return;
+  function create() {
+    if (busy) return;
     const problem = validateName(kind, clean, files);
     if (problem) {
       setError(problem);
@@ -103,16 +105,11 @@ export function ProcessCreate({
           ? "prompt: ''\n"
           : stringify({ name: clean, description: "" }) +
             "---\n- name: start\n  title: Start\n  prompt: ''\n");
-    setBusy(true);
-    locked.current = true;
+    setError("");
     try {
-      await onCreate(clean, text);
-      onClose();
+      onCreate(clean, text);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      locked.current = false;
-      setBusy(false);
     }
   }
   return (
@@ -128,7 +125,7 @@ export function ProcessCreate({
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          void create();
+          create();
         }}
       >
         <div className="pw-dialog-heading">
@@ -164,6 +161,7 @@ export function ProcessCreate({
             {vars.map((v) => (
               <div key={v.id}>
                 <input
+                  disabled={busy}
                   aria-label={t("processesWorkspace.variableKey")}
                   placeholder={t("processesWorkspace.variableKey")}
                   value={v.key}
@@ -176,6 +174,7 @@ export function ProcessCreate({
                   }
                 />
                 <select
+                  disabled={busy}
                   aria-label={t("processesWorkspace.variableType")}
                   value={v.type}
                   onChange={(e) =>
@@ -201,6 +200,7 @@ export function ProcessCreate({
                 </select>
                 {v.type === "boolean" ? (
                   <input
+                    disabled={busy}
                     aria-label={t("processesWorkspace.variableValue")}
                     type="checkbox"
                     checked={v.value === "true"}
@@ -216,6 +216,7 @@ export function ProcessCreate({
                   />
                 ) : (
                   <input
+                    disabled={busy}
                     type={v.type === "number" ? "number" : "text"}
                     aria-label={t("processesWorkspace.variableValue")}
                     placeholder={t("processesWorkspace.variableValue")}
@@ -232,6 +233,7 @@ export function ProcessCreate({
                 <button
                   type="button"
                   className="quiet"
+                  disabled={busy}
                   aria-label={t("processesWorkspace.removeVariable")}
                   onClick={() => setVars((a) => a.filter((w) => w !== v))}
                 >
@@ -255,9 +257,9 @@ export function ProcessCreate({
             </button>
           </div>
         )}
-        {error && (
+        {(error || failure) && (
           <p className="error" role="alert">
-            {error}
+            {error || failure}
           </p>
         )}
         <div className="form-actions">

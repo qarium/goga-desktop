@@ -498,8 +498,7 @@ export function ProcessSchema({
       stage: true,
     }),
     [expanded, setExpanded] = useState<Section | null>(null);
-  const [doc, setDoc] = useState<"pipeline" | "workflow">("pipeline"),
-    [picked, pick] = useState<string | null>(null),
+  const [picked, pick] = useState<string | null>(null),
     [info, setInfo] = useState("");
   const [dl, setDl] = useState<DialogState | null>(null),
     [error, setError] = useState(""),
@@ -524,9 +523,6 @@ export function ProcessSchema({
     }
     wasSelected.current = id;
   }, [preview, id, picked]);
-  useEffect(() => {
-    if (!wf) setDoc("pipeline");
-  }, [wf]);
   useEffect(() => {
     if (!active) {
       setDl(null);
@@ -631,7 +627,7 @@ export function ProcessSchema({
     tools?: ReactNode,
   ) =>
     (!expanded || expanded === s) && (
-      <section className={"ps-section ps-" + s}>
+      <section className={"ps-section ps-" + s} aria-label={label}>
         {head(s, label, tools)}
         {(expanded || opened[s]) && body}
       </section>
@@ -861,13 +857,11 @@ export function ProcessSchema({
     show({ type: "field", target: f, field: k });
   const add = (f: FieldTarget) =>
     writable(f) ? (
-      <button className="ps-quiet" onClick={() => editor(f)}>
+      <button type="button" className="ps-quiet" onClick={() => editor(f)}>
         <Plus size={14} />
-        {f.scope === "header" || f.scope === "global"
-          ? t("processSchema.addSetting")
-          : f.kind === "pipeline"
-            ? t("processSchema.addPipelineField")
-            : t("processSchema.addWorkflowField")}
+        {f.kind === "pipeline"
+          ? t("processSchema.addPipelineField")
+          : t("processSchema.addWorkflowField")}
       </button>
     ) : null;
   const sourceLink = (kind: SchemaKind, label: string) => (
@@ -933,16 +927,10 @@ export function ProcessSchema({
       {sources[f.kind] && add(f)}
     </div>
   );
-  const documentTarget: FieldTarget =
-    doc === "pipeline"
-      ? { kind: "pipeline", scope: "header", index: 0, path: [], data: header }
-      : {
-          kind: "workflow",
-          scope: "global",
-          index: 0,
-          path: [],
-          data: safeRecord(rawWorkflow),
-        };
+  const documentTargets: FieldTarget[] = [
+    { kind: "pipeline", scope: "header", index: 0, path: [], data: header },
+    { kind: "workflow", scope: "global", index: 0, path: [], data: safeRecord(rawWorkflow) },
+  ];
   const rows = grouped(
     Object.fromEntries(
       Object.entries(leftData).filter(([k]) => k !== "name" && k !== "title"),
@@ -1026,52 +1014,45 @@ export function ProcessSchema({
       {section(
         "document",
         t("processSchema.document"),
-        <div className="ps-inspector">
-          {colHead(documentTarget)}
-          {Object.entries(documentTarget.data)
-            .filter(
-              ([k]) => doc === "pipeline" || !["stages", "extend"].includes(k),
-            )
-            .map(([k, v]) => (
-              <div key={k} className="ps-doc-field">
-                {cell(documentTarget, k, v)}
-              </div>
-            ))}
-          {doc === "workflow" && wf && (
-            <>
-              <details
-                className="ps-source-details"
-                open={template || undefined}
-              >
-                <summary>{t("processSchema.sourceTemplate")}</summary>
-                <pre>{wf.text}</pre>
-              </details>
-              {preview?.renderedWorkflow != null && (
-                <details className="ps-source-details">
-                  <summary>
-                    {t("processSchema.rendered")}
-                    {preview.profileName ? " · " + preview.profileName : ""}
-                  </summary>
-                  <pre>{preview.renderedWorkflow}</pre>
-                </details>
-              )}
-            </>
-          )}
-        </div>,
-        <div className="ps-tabs">
-          {(["pipeline", "workflow"] as const).map((k) => (
-            <button
-              key={k}
-              type="button"
-              aria-pressed={doc === k}
-              disabled={k === "workflow" && !wf}
-              onClick={() => {
-                setDoc(k);
-                setOpened({ ...opened, document: true });
-              }}
+        <div className="ps-inspector ps-columns">
+          {documentTargets.map((target) => (
+            <div
+              key={target.kind}
+              className="ps-doc-column"
+              role="group"
+              aria-label={stageLabel(target.kind)}
             >
-              {stageLabel(k)}
-            </button>
+              {colHead(target)}
+              <div className="ps-doc-fields">
+                {Object.entries(target.data)
+                  .filter(([key]) => target.kind === "pipeline" || !["stages", "extend"].includes(key))
+                  .map(([key, value]) => (
+                    <div key={key} className="ps-fields">
+                      {cell(target, key, value)}
+                    </div>
+                  ))}
+                {target.kind === "workflow" && wf && (
+                  <>
+                    <details
+                      className="ps-source-details"
+                      open={template || undefined}
+                    >
+                      <summary>{t("processSchema.sourceTemplate")}</summary>
+                      <pre>{wf.text}</pre>
+                    </details>
+                    {preview?.renderedWorkflow != null && (
+                      <details className="ps-source-details">
+                        <summary>
+                          {t("processSchema.rendered")}
+                          {preview.profileName ? " · " + preview.profileName : ""}
+                        </summary>
+                        <pre>{preview.renderedWorkflow}</pre>
+                      </details>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
           ))}
         </div>,
       )}
@@ -1105,12 +1086,6 @@ export function ProcessSchema({
                 {colHead(left)}
                 {colHead(right)}
               </div>
-              {template && wf && (
-                <div className="ps-source-hint">
-                  {t("processSchema.generatedInfo")}{" "}
-                  {sourceLink("workflow", t("processSchema.sourceTemplate"))}
-                </div>
-              )}
               {(
                 [
                   "changes",
@@ -1156,27 +1131,6 @@ export function ProcessSchema({
                         ))}
                     </div>
                   ),
-              )}
-              {[
-                preview?.pipelinePrompt,
-                selection.fields.prompt,
-                selection.fields.description,
-              ].some((v) => typeof v === "string" && v.length) && (
-                <details className="ps-source-details">
-                  <summary>{t("processSchema.effectivePrompt")}</summary>
-                  {[
-                    [t("processSchema.flowPrompt"), preview?.pipelinePrompt],
-                    ["prompt", selection.fields.prompt],
-                    ["description", selection.fields.description],
-                  ].map(([label, value]) =>
-                    typeof value === "string" && value.length > 0 ? (
-                      <div key={String(label)}>
-                        <b>{String(label)}</b>
-                        <ProcessPromptValue text={value} />
-                      </div>
-                    ) : null,
-                  )}
-                </details>
               )}
             </>
           ) : (

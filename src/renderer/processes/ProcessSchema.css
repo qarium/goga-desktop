@@ -28,7 +28,6 @@
 .ps-cell-head,
 .ps-actions,
 .ps-node-title,
-.ps-tabs,
 .ps-modal-actions,
 .ps-control-item,
 .ps-new-key {
@@ -75,23 +74,6 @@
 .ps-dialog button.ps-quiet:hover {
   background: var(--raised);
   color: var(--text);
-}
-.ps-tabs {
-  gap: 1px;
-  border: 1px solid var(--line);
-  padding: 2px;
-  border-radius: 6px;
-}
-.ps-tabs button {
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--muted);
-  padding: 4px 9px;
-}
-.ps-tabs button[aria-pressed="true"] {
-  color: var(--teal);
-  background: color-mix(in srgb, var(--teal) 12%, var(--surface));
 }
 .ps-graph-scroll {
   display: grid;
@@ -383,8 +365,7 @@
   color: var(--teal);
 }
 .ps-note,
-.ps-empty,
-.ps-source-hint {
+.ps-empty {
   color: var(--muted);
   margin: 5px 0;
   padding: 8px 0;
@@ -393,9 +374,6 @@
 .ps-empty {
   padding: 15px;
 }
-.ps-source-hint {
-  border-top: 1px solid var(--line);
-}
 .ps-read-id {
   font-size: 15px;
 }
@@ -403,9 +381,18 @@
   color: var(--muted);
   font-weight: normal;
 }
-.ps-doc-field {
-  max-width: 860px;
-  margin-bottom: 9px;
+/* Align both headers even when a long file name wraps. Document fields
+   flow independently: unlike stage overrides they are not paired. */
+.ps-doc-column {
+  display: grid;
+  grid-row: span 2;
+  grid-template-rows: subgrid;
+  min-width: 0;
+}
+.ps-doc-fields {
+  min-width: 0;
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
 }
 .ps-source-details {
   margin: 8px 0;

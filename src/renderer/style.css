@@ -84,50 +84,69 @@ select:focus-visible {
   outline: none;
 }
 /* Keep the resize target wide without painting the whole hit area. */
-.panel-row-splitter {
+:is(.panel-row-splitter, .panel-column-splitter) {
   position: relative;
-  height: 8px;
   flex: none;
-  cursor: row-resize;
   touch-action: none;
+  user-select: none;
 }
-.panel-row-splitter::before,
-.panel-row-splitter::after {
+.panel-row-splitter {
+  height: 8px;
+  cursor: row-resize;
+}
+.panel-column-splitter {
+  width: 5px;
+  cursor: col-resize;
+}
+:is(.panel-row-splitter, .panel-column-splitter)::before,
+:is(.panel-row-splitter, .panel-column-splitter)::after {
   content: "";
   position: absolute;
   pointer-events: none;
+  background: var(--line);
 }
 .panel-row-splitter::before {
   inset-inline: 0;
   top: calc(50% - 1px);
   height: 1px;
-  background: var(--line);
 }
-.panel-row-splitter::after {
+.panel-column-splitter::before {
+  inset-block: 0;
+  left: calc(50% - 0.5px);
+  width: 1px;
+}
+:is(.panel-row-splitter, .panel-column-splitter)::after {
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  width: 36px;
-  height: 2px;
   border-radius: 2px;
   background: color-mix(in srgb, var(--muted) 58%, var(--line));
 }
-.panel-row-splitter:is(:hover, :active, :focus-visible)::after {
+.panel-row-splitter::after {
+  width: 36px;
+  height: 2px;
+}
+.panel-column-splitter::after {
+  width: 2px;
+  height: 36px;
+}
+:is(.panel-row-splitter, .panel-column-splitter):is(:hover, :active, :focus-visible)::after {
   background: var(--muted);
 }
-.panel-row-splitter:focus-visible {
+:is(.panel-row-splitter, .panel-column-splitter):focus-visible {
   outline: none;
 }
-.panel-row-splitter:focus-visible::after {
+:is(.panel-row-splitter, .panel-column-splitter):focus-visible::after {
   outline: 1px solid var(--text);
   outline-offset: 1px;
 }
 @media (forced-colors: active) {
-  .panel-row-splitter::before, .panel-row-splitter::after {
+  :is(.panel-row-splitter, .panel-column-splitter)::before,
+  :is(.panel-row-splitter, .panel-column-splitter)::after {
     forced-color-adjust: none;
     background: GrayText;
   }
-  .panel-row-splitter:is(:hover, :active, :focus-visible)::after {
+  :is(.panel-row-splitter, .panel-column-splitter):is(:hover, :active, :focus-visible)::after {
     background: Highlight;
     outline-color: Highlight;
   }

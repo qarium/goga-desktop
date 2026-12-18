@@ -54,9 +54,10 @@ vi.mock("electron", () => ({
     }),
   },
   dialog: { showMessageBox: vi.fn(async () => ({ response: 1 })) },
+  shell: { openExternal: vi.fn(async () => {}) },
   ipcMain: new EventEmitter(),
 }));
-import { dialog, ipcMain } from "electron";
+import { dialog, ipcMain, shell } from "electron";
 import { DashboardViews } from "../src/main/views";
 import { WindowDashboards } from "../src/main/dashboard-window";
 import type { Run } from "../src/shared/types";
@@ -64,6 +65,7 @@ import type { DesktopDiagnosticInvocation } from "../src/shared/desktop-diagnost
 import { DesktopDiagnosticsJournal } from "../src/host/desktop-diagnostics";
 describe("independent AFM views", () => {
   beforeEach(() => {
+    vi.mocked(shell.openExternal).mockClear();
     fake.created.length = 0;
     fake.sessions.length = 0;
     fake.loads.length = 0;
@@ -76,6 +78,7 @@ describe("independent AFM views", () => {
       show: vi.fn(),
       focus: vi.fn(),
       isMinimized: () => false,
+      isDestroyed: () => false,
       restore: vi.fn(),
     });
     const focus = vi.fn(),
@@ -962,6 +965,48 @@ describe("independent AFM views", () => {
     const popup =
       fake.created[0].webContents.setWindowOpenHandler.mock.calls[0][0];
     expect(popup({ url: "https://evil.test" })).toEqual({ action: "deny" });
+  });
+  it("opens only validated web links from the selected run's live main frame in the OS browser", async () => {
+    const { views, win, error } = fixture();
+    const origin = "http://localhost:4101", url = "https://docs.example.org/report?id=42&ref=a#part";
+    views.reconcile(["run"]);
+    await views.ensure("run", origin);
+    const wc = fake.created[0].webContents;
+    wc.mainFrame = { url: origin + "/feed" };
+    const invoke = wc.ipc.handle.mock.calls.find(([name]: [string]) => name === "goga:afm-open-link")[1];
+    const source = { sender: wc, senderFrame: wc.mainFrame };
+    await invoke(source, url); // Retained but hidden.
+    views.select("run");
+    await invoke({ ...source, senderFrame: { url: origin } }, url);
+    await invoke({ ...source, sender: {} }, url);
+    wc.mainFrame.url = "http://localhost:4200";
+    await invoke(source, url);
+    wc.mainFrame.url = origin;
+    for (const target of [
+      null, { url }, "file:///private/test", "javascript:alert(1)", "mailto:test@example.org",
+      "data:text/plain,no", "goga://run", origin + "/api", "/report", "//example.org",
+      "https://user:pass@example.org", "https://example.org/\nother", "https://example.org/\u202E",
+      "https://example.org/" + "a".repeat(4096),
+    ]) await invoke(source, target);
+    await invoke(source, url, "other");
+    expect(wc.setWindowOpenHandler.mock.calls[0][0]({ url })).toEqual({ action: "deny" });
+    expect(shell.openExternal).not.toHaveBeenCalled();
+
+    await invoke(source, url);
+    expect(shell.openExternal).toHaveBeenCalledExactlyOnceWith(url);
+    expect(wc.loadURL).toHaveBeenCalledExactlyOnceWith(origin);
+    vi.mocked(shell.openExternal).mockRejectedValueOnce(new Error("browser unavailable"));
+    await invoke(source, "http://docs.example.org/");
+    expect(dialog.showMessageBox).toHaveBeenCalledWith(win, expect.objectContaining({ type: "error" }));
+    expect(error).not.toHaveBeenCalled();
+    expect(views.isSelected("run")).toBe(true);
+
+    wc.emit("render-process-gone");
+    await invoke(source, url);
+    expect(await views.restore("run", origin)).toBe(true);
+    await invoke(source, url); // Old generation, same run and origin.
+    expect(shell.openExternal).toHaveBeenCalledTimes(2);
+    views.dispose();
   });
   it("hides failed native views so shell diagnostics stay visible", async () => {
     const { views, error } = fixture();

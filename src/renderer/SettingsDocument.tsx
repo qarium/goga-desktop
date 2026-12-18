@@ -1,4 +1,5 @@
 import { ToolbarActions } from "./ToolbarActions";
+import { readAutoSaveOnClose } from "./workspace-leave-preferences";
 import { CloseDocumentButton } from "./CloseDocumentButton";
 import { DiscardFileDraftsDialog } from "./DiscardFileDraftsDialog";
 import { DocumentHelp } from "./assistant/ProjectDocumentHelp";
@@ -21,6 +22,7 @@ import { ReloadConfirmation } from "./TaskReloadConfirmation";
 import { DocumentDeleteConfirmation } from "./DocumentDeleteConfirmation";
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -86,6 +88,7 @@ export function SettingsDocument({
   // A never-saved file still needs its first Save even if its initial text is unchanged.
   const canSave = dirty || draft.document?.exists === false;
   const actionsLocked = draft.busy || !!draft.deletion || store.isPublicationLocked(source);
+  const saveBlocked = !active || actionsLocked || saveDisabled || !canSave;
   const [resetConsent, setResetConsent] = useState<{
     draft: DocumentDraft;
     close: boolean;
@@ -152,16 +155,33 @@ export function SettingsDocument({
   useEffect(() => {
     if (project) return () => store.cancelDeletion(source);
   }, [store, key]);
-  async function saveAndCloseProfile() {
+  // A retained editor can change selection and come back while a save is pending.
+  const closeGeneration = useRef(0);
+  useLayoutEffect(() => () => { closeGeneration.current++; }, [store, key, active]);
+
+  function saveFile() {
+    if (saveBlocked || store.get(source) !== draft || store.editorIdentity(source) !== editorKey) return;
+    void store.save(source);
+  }
+  async function saveAndClose(mode: "auto" | "confirmed") {
     setResetConsent(null);
-    if (store.get(source) !== draft || !(await store.save(source))) return;
+    const generation = closeGeneration.current;
+    if (saveDisabled || actionsLocked || store.get(source) !== draft || !(await store.save(source))) return;
     const saved = store.get(source);
     if (
-      store.editorIdentity(source) === editorKey &&
-      !saved.deletion &&
-      saved.text === saved.document?.text
-    )
-      store.discard(source);
+      (mode === "auto" && generation !== closeGeneration.current) ||
+      store.editorIdentity(source) !== editorKey ||
+      saved.busy || saved.deletion || saved.text !== saved.document?.text
+    ) return;
+    if (personalProfile) store.discard(source);
+    else onClose?.();
+  }
+  function closeFile() {
+    if (actionsLocked || store.get(source) !== draft) return;
+    if (canSave && readAutoSaveOnClose()) void saveAndClose("auto");
+    else if (!personalProfile) onClose?.();
+    else if (canSave) setResetConsent({ draft, close: true });
+    else store.discard(source);
   }
   const deleteButton = project && isDeletableDocument(source) ? (
     <button
@@ -202,8 +222,8 @@ export function SettingsDocument({
         aria-label={t("general.save")}
         hint={t("general.save")}
         data-post-save-refresh={(postSaveRefresh && canSave && !actionsLocked) || undefined}
-        disabled={actionsLocked || saveDisabled || !canSave}
-        onClick={() => void store.save(source)}
+        disabled={saveBlocked}
+        onClick={saveFile}
       >
         <Save size={16} aria-hidden />
       </HintButton>
@@ -336,7 +356,7 @@ export function SettingsDocument({
                   </HintButton>
                 }
                 close={onClose && (
-                  <CloseDocumentButton path={path} onClose={onClose} disabled={draft.busy || !!draft.deletion} />
+                  <CloseDocumentButton path={path} onClose={closeFile} disabled={actionsLocked} />
                 )}
               />
             </div>
@@ -346,14 +366,7 @@ export function SettingsDocument({
               <ToolbarActions
                 {...fileActions}
                 close={personalProfile && draft.document && (
-                  <CloseDocumentButton
-                    path={path}
-                    disabled={actionsLocked}
-                    onClose={() => {
-                      if (canSave) setResetConsent({ draft, close: true });
-                      else if (store.get(source) === draft) store.discard(source);
-                    }}
-                  />
+                  <CloseDocumentButton path={path} onClose={closeFile} disabled={actionsLocked} />
                 )}
               />
             </div>
@@ -393,7 +406,7 @@ export function SettingsDocument({
           <DiscardFileDraftsDialog
             paths={[path]}
             onCancel={() => setResetConsent(null)}
-            onSave={resetConsent.close ? saveAndCloseProfile : undefined}
+            onSave={resetConsent.close ? () => void saveAndClose("confirmed") : undefined}
             onConfirm={() => {
               setResetConsent(null);
               if (resetConsent.close) {
@@ -437,6 +450,7 @@ export function SettingsDocument({
               label={dockerfile ? "Dockerfile" : "YAML"}
               value={draft.text}
               onChange={(text) => store.edit(source, text)}
+              onSave={saveFile}
               canEdit={() => !store.isPublicationLocked(source)}
               readOnly={draft.busy && !draft.reloading}
               onView={(view) => {

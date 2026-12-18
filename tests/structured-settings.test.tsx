@@ -663,12 +663,54 @@ it("shares the opt-in between workspace reminders and general settings; defaults
     expect(readAutoSaveOnLeave()).toBe(false);
     ui.unmount();
     render(<Settings selectedTab="workspace" />);
-    expect(screen.getByRole("switch").getAttribute("aria-checked")).toBe(
-      "false",
-    );
+    expect(
+      screen.getByRole("switch", { name: "Автосохранение при переходе" }).getAttribute("aria-checked"),
+    ).toBe("false");
   } finally {
     if (old === null) localStorage.removeItem(key);
     else localStorage.setItem(key, old);
+  }
+});
+
+it("keeps closing files an independent opt-in across settings visits", () => {
+  const leave = "goga.desktop.autoSaveOnLeave.v1";
+  const close = "goga.desktop.autoSaveOnClose.v1";
+  const previous = [leave, close].map((key) => [key, localStorage.getItem(key)] as const);
+  const toggle = (name: string) => screen.getByRole("switch", { name });
+  const onClose = () => toggle("Автосохранение при закрытии файла");
+  const onLeave = () => toggle("Автосохранение при переходе");
+  try {
+    localStorage.setItem(leave, "true");
+    localStorage.setItem(close, "invalid");
+    const ui = render(<Settings selectedTab="workspace" />);
+    expect(onClose().getAttribute("aria-checked")).toBe("false");
+    expect(onLeave().getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(onClose());
+    expect(localStorage.getItem(leave)).toBe("true");
+    fireEvent.click(onLeave());
+    ui.unmount();
+    render(<Settings selectedTab="workspace" />);
+    expect(onClose().getAttribute("aria-checked")).toBe("true");
+    expect(onLeave().getAttribute("aria-checked")).toBe("false");
+    expect(api.saveSettings).not.toHaveBeenCalled();
+    const fail = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+      throw Error("storage unavailable");
+    });
+    try {
+      fireEvent.click(onClose());
+      expect(screen.getByRole("alert").textContent).toContain("Не удалось сохранить");
+      expect(onClose().getAttribute("aria-checked")).toBe("true");
+    } finally {
+      fail.mockRestore();
+    }
+    fireEvent.click(onClose());
+    expect(localStorage.getItem(close)).toBe("false");
+    expect(screen.queryByRole("alert")).toBeNull();
+  } finally {
+    for (const [key, old] of previous) {
+      if (old === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, old);
+    }
   }
 });
 

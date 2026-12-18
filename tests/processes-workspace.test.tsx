@@ -13,9 +13,11 @@ import type { DesktopAPI } from "../src/shared/bridge";
 import type {
   ProcessCatalog,
   ProcessPreviewRequest,
+  ProcessPreviewResult,
   ProcessSource,
 } from "../src/shared/processes";
 import { createSettingsDocuments } from "../src/renderer/settings-documents";
+import { setAutoSaveOnClose, setAutoSaveOnLeave } from "../src/renderer/workspace-leave-preferences";
 import { ProcessesWorkspace } from "../src/renderer/processes/ProcessesWorkspace";
 import {
   preferred,
@@ -45,11 +47,13 @@ vi.mock("../src/renderer/YamlEditor", () => ({
     label,
     value,
     onChange,
+    onSave,
     readOnly,
   }: {
     label: string;
     value: string;
     onChange: (text: string) => void;
+    onSave?: () => void;
     readOnly: boolean;
   }) => (
     <textarea
@@ -57,6 +61,12 @@ vi.mock("../src/renderer/YamlEditor", () => ({
       readOnly={readOnly}
       value={value}
       onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => {
+        if (onSave && (e.metaKey || e.ctrlKey) && e.key === "s") {
+          e.preventDefault();
+          onSave();
+        }
+      }}
     />
   ),
 }));
@@ -218,6 +228,10 @@ afterEach(() => {
 const show = (owner?: TopicContextRef) => (
   <ProcessesWorkspace project={prj} store={store} owner={owner} />
 );
+const keepProcessDrafts = async () => {
+  const dialog = await screen.findByRole("dialog", { name: "Save edits?" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Continue without saving" }));
+};
 const openYaml = async () => {
   await screen.findByTestId("schema");
   fireEvent.click(screen.getByRole("button", { name: "YAML" }));
@@ -357,15 +371,27 @@ it("starts the YAML workspace directly with its editors", async () => {
   expect(view.queryByText("Edit the source files, not the rendered output.")).toBeNull();
   expect(yaml.firstElementChild?.contains(view.getByRole("region", { name: "Workflow" }))).toBe(true);
 });
-it.each(yamlSources)("clears just the %s picker on close, and reselecting the file restores its draft", async (label, source) => {
+it.each(yamlSources)("keeps the %s draft on Stay and clears only its picker on Discard, reopening the saved text", async (label, source) => {
   render(show());
   await openYaml();
   await screen.findByRole("textbox", { name: "Profile: " + pf.path });
   const target = { name: label + ": " + source.path };
   const draft = "unsaved " + label;
-  fireEvent.change(screen.getByRole("textbox", target), { target: { value: draft } });
-  closeYamlFile(source);
-  expect(document.activeElement).toBe(yamlPicker(label));
+  const editor = screen.getByRole<HTMLTextAreaElement>("textbox", target);
+  const saved = editor.value;
+  const decide = async (action: "Stay here" | "Discard changes") => {
+    closeYamlFile(source);
+    const dialog = await screen.findByRole("dialog", { name: "Save changes before closing?" });
+    expect(dialog.textContent).toContain(source.path);
+    fireEvent.click(within(dialog).getByRole("button", { name: action }));
+  };
+  fireEvent.change(editor, { target: { value: draft } });
+  await decide("Stay here");
+  expect(yamlPicker(label).textContent).toContain(source.name);
+  expect(editor.isConnected).toBe(true);
+  expect(editor.value).toBe(draft);
+  await decide("Discard changes");
+  await waitFor(() => expect(document.activeElement).toBe(yamlPicker(label)));
   expect(yamlPicker(label).textContent).not.toContain(source.name);
   expect(screen.queryByRole("textbox", target)).toBeNull();
   for (const [otherLabel, other] of yamlSources.filter(([key]) => key !== label)) {
@@ -377,11 +403,519 @@ it.each(yamlSources)("clears just the %s picker on close, and reselecting the fi
   const option = screen.getByRole("option", { name: new RegExp(source.name) });
   expect(option.getAttribute("aria-selected")).toBe("false");
   fireEvent.click(option);
-  expect(((await screen.findByRole("textbox", target)) as HTMLTextAreaElement).value).toBe(draft);
+  expect(((await screen.findByRole("textbox", target)) as HTMLTextAreaElement).value).toBe(saved);
   expect(screen.getAllByRole("textbox")).toHaveLength(3);
   expect(api.saveProcessGroup).not.toHaveBeenCalled();
   expect(api.saveProjectDocument).not.toHaveBeenCalled();
 });
+describe("switching between Schema and YAML", () => {
+  const view = (name: "Schema" | "YAML") =>
+    fireEvent.click(within(screen.getByRole("group", { name: "Process view" })).getByRole("button", { name }));
+  const pipelineEditor = () =>
+    screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Pipeline: " + pipe.path });
+  afterEach(() => {
+    localStorage.removeItem("goga.desktop.autoSaveOnLeave.v1");
+    localStorage.removeItem("goga.desktop.autoSaveOnClose.v1");
+  });
+
+  it("asks before switching, stays on cancel and remembers only a successful Save and continue", async () => {
+    render(show());
+    await openYaml();
+    const editor = await pipelineEditor();
+    await screen.findByRole("textbox", { name: "Profile: " + pf.path });
+    const key = fileKey("fixture", pipe.kind, pipe.name);
+    fireEvent.change(editor, { target: { value: "saved on switch" } });
+    view("Schema");
+    const ask = () => within(screen.getByRole("dialog", { name: "Save edits?" }));
+    expect(ask().getByRole("list").textContent).toContain(pipe.path);
+    fireEvent.click(ask().getByRole("checkbox"));
+    fireEvent.click(ask().getByRole("button", { name: "Stay here" }));
+    expect(editor.isConnected).toBe(true);
+    expect(disk.get(key)?.version).toBe("v1");
+    view("Schema");
+    fireEvent.click(ask().getByRole("checkbox"));
+    fireEvent.click(ask().getByRole("button", { name: "Save and continue" }));
+    await screen.findByTestId("schema");
+    expect(disk.get(key)?.text).toBe("saved on switch");
+    expect(schemaProbe.current?.sources.pipeline.text).toBe("saved on switch");
+    fireEvent.click(screen.getByRole("button", { name: "Edit schema" }));
+    await waitFor(() => expect(schemaProbe.current?.sources.pipeline.text).toContain("#changed"));
+    view("YAML");
+    expect((await pipelineEditor()).value).toBe("saved on switch\n#changed");
+    expect(disk.get(key)?.text).toBe("saved on switch\n#changed");
+    expect(api.saveProcessGroup).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(localStorage.getItem("goga.desktop.autoSaveOnClose.v1")).not.toBe("true");
+  });
+
+  it("does not opt in or leave Schema when the confirmed save fails", async () => {
+    render(show());
+    const edit = await screen.findByRole("button", { name: "Edit schema" });
+    await waitFor(() => expect(schemaProbe.current?.updating).toBe(false));
+    fireEvent.click(edit);
+    await waitFor(() => expect(schemaProbe.current?.sources.pipeline.text).toContain("#changed"));
+    api.saveProcessGroup.mockRejectedValueOnce(Error("version changed"));
+    view("YAML");
+    const ask = within(screen.getByRole("dialog", { name: "Save edits?" }));
+    fireEvent.click(ask.getByRole("checkbox"));
+    fireEvent.click(ask.getByRole("button", { name: "Save and continue" }));
+    await screen.findByRole("alert");
+    expect(screen.getByTestId("schema")).toBeTruthy();
+    expect(schemaProbe.current?.sources.pipeline.text).toContain("#changed");
+    expect(localStorage.getItem("goga.desktop.autoSaveOnLeave.v1")).not.toBe("true");
+    expect(disk.get(fileKey("fixture", pipe.kind, pipe.name))?.version).toBe("v1");
+  });
+
+  it("waits for one topic save and a fresh preview, ignoring late draft results", async () => {
+    setAutoSaveOnLeave(true);
+    render(show(topic));
+    await openYaml();
+    const editor = await pipelineEditor();
+    await screen.findByRole("textbox", { name: "Profile: " + pf.path });
+    const original = api.previewProcess.getMockImplementation();
+    const old = deferred<ProcessPreviewResult>();
+    api.previewProcess.mockClear().mockReturnValueOnce(old.promise);
+    fireEvent.change(editor, { target: { value: "new pipeline" } });
+    await waitFor(() => expect(api.previewProcess).toHaveBeenCalled());
+    const fresh = deferred<ProcessPreviewResult>();
+    api.previewProcess.mockReturnValue(fresh.promise);
+    const writing = deferred<void>();
+    const write = api.saveProcessGroup.getMockImplementation();
+    api.saveProcessGroup.mockImplementationOnce(async (...args: unknown[]) => {
+      await writing.promise;
+      return write(...args);
+    });
+    view("YAML");
+    expect(api.saveProcessGroup).not.toHaveBeenCalled();
+    view("Schema");
+    view("Schema");
+    expect(editor.isConnected).toBe(true);
+    expect(api.saveProcessGroup).toHaveBeenCalledExactlyOnceWith(topic, [
+      { target: { kind: "pipeline", name: pipe.name }, text: "new pipeline", version: "v1" },
+    ]);
+    await act(async () => writing.resolve());
+    await waitFor(() => expect(editor.isConnected).toBe(false));
+    expect(screen.queryByTestId("schema")).toBeNull();
+    expectProcessLoader();
+    await waitFor(() => expect(api.previewProcess.mock.calls.length).toBeGreaterThan(1));
+    const [owner, request] = api.previewProcess.mock.calls.at(-1);
+    expect(owner).toEqual(topic);
+    expect(request.drafts.pipeline).toBe("new pipeline");
+    const updated = await original(owner, request);
+    await act(async () => fresh.resolve({ ...updated, renderedWorkflow: "new" }));
+    await screen.findByTestId("schema");
+    await act(async () => old.resolve({ ...updated, renderedWorkflow: "stale" }));
+    expect(schemaProbe.current?.preview?.renderedWorkflow).toBe("new");
+    expect(api.saveProjectDocument).not.toHaveBeenCalled();
+  });
+
+  it("starts a fresh preview on explicit file Save without waiting for the typing delay", async () => {
+    render(show());
+    await openYaml();
+    const editor = await pipelineEditor();
+    await screen.findByRole("textbox", {name: "Profile: " + pf.path});
+    const save = within(editor.closest("section")!).getByRole("button", { name: "Save " + pipe.path });
+    api.previewProcess.mockClear();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      fireEvent.change(editor, { target: { value: "explicit save" } });
+      expect(api.previewProcess).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.click(save); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(api.saveProjectDocument).toHaveBeenCalledTimes(1);
+      expect(api.previewProcess).toHaveBeenCalledTimes(1);
+      expect(api.previewProcess.mock.calls[0][1].drafts.pipeline).toBe("explicit save");
+      expect(editor.isConnected).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not apply a delayed view switch to a different selected pipeline", async () => {
+    setAutoSaveOnLeave(true);
+    render(show());
+    await openYaml();
+    const editor = await pipelineEditor();
+    fireEvent.change(editor, { target: { value: "saved in original" } });
+    const writing = deferred<void>();
+    const write = api.saveProcessGroup.getMockImplementation();
+    api.saveProcessGroup.mockImplementationOnce(async (...args: unknown[]) => {
+      await writing.promise;
+      return write(...args);
+    });
+    view("Schema");
+    selectYamlFile("Pipeline", ext.name);
+    const other = await screen.findByRole("textbox", { name: "Pipeline: " + ext.path });
+    await act(async () => writing.resolve());
+    expect(other.isConnected).toBe(true);
+    expect(disk.get(fileKey("fixture", pipe.kind, pipe.name))?.text).toBe("saved in original");
+    expect(api.saveProcessGroup).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks open columns immediately without replacing a draft or treating navigation as close", async () => {
+    setAutoSaveOnClose(true);
+    render(show());
+    await openYaml();
+    const editor = await pipelineEditor();
+    fireEvent.change(editor, { target: { value: "unsaved pipeline" } });
+    view("Schema");
+    await keepProcessDrafts();
+    await screen.findByTestId("schema");
+    for (const f of [pipe, wf, pf]) {
+      const key = fileKey("fixture", f.kind, f.name);
+      disk.set(key, { ...disk.get(key)!, text: "disk " + f.kind, version: "other" });
+    }
+    view("YAML");
+    await keepProcessDrafts();
+    await waitFor(() => {
+      for (const [label, f] of yamlSources) {
+        const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: label + ": " + f.path });
+        expect(input.value).toBe(f === pipe ? "unsaved pipeline" : "disk " + f.kind);
+      }
+    });
+    await screen.findByText("File changed on disk");
+    expect(api.saveProcessGroup).not.toHaveBeenCalled();
+    expect(api.saveProjectDocument).not.toHaveBeenCalled();
+  });
+
+  it("keeps the current view on a write error, then allows inspecting the conflict without a retry", async () => {
+    setAutoSaveOnLeave(true);
+    render(show());
+    const edit = await screen.findByRole("button", { name: "Edit schema" });
+    await waitFor(() => expect(schemaProbe.current?.updating).toBe(false));
+    fireEvent.click(edit);
+    await waitFor(() => expect(schemaProbe.current?.sources.pipeline.text).toContain("#changed"));
+    const key = fileKey("fixture", pipe.kind, pipe.name);
+    disk.set(key, { ...disk.get(key)!, text: "their version", version: "other" });
+    fireEvent.click(screen.getByRole("button", { name: "Go to pipeline" }));
+    await screen.findByRole("alert");
+    expect(screen.getByTestId("schema")).toBeTruthy();
+    expect(api.saveProcessGroup).toHaveBeenCalledTimes(1);
+    const inspect = await screen.findByRole("button", { name: /Pipeline: .*version changed/i });
+    fireEvent.click(inspect);
+    expect((await pipelineEditor()).value).toContain("#changed");
+    await screen.findByText("File changed on disk");
+    view("Schema");
+    expect((await pipelineEditor()).value).toContain("#changed");
+    expect(api.saveProcessGroup).toHaveBeenCalledTimes(1);
+    expect(disk.get(key)?.text).toBe("their version");
+  });
+
+  it("does not switch away from edits made while the previous save was completing", async () => {
+    setAutoSaveOnLeave(true);
+    render(show());
+    await openYaml();
+    const editor = await pipelineEditor();
+    const write = store.saveProcessGroup;
+    vi.spyOn(store, "saveProcessGroup").mockImplementationOnce(async (scope, batch) => {
+      const ok = await write(scope, batch);
+      store.editProcess(sourceOf(scope, pipe.kind, pipe.name), "next draft");
+      return ok;
+    });
+    fireEvent.change(editor, { target: { value: "first draft" } });
+    view("Schema");
+    await screen.findByText(/There are new edits/);
+    expect(editor.isConnected).toBe(true);
+    expect(editor.value).toBe("next draft");
+    expect(disk.get(fileKey("fixture", pipe.kind, pipe.name))?.text).toBe("first draft");
+    expect(api.saveProcessGroup).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("replacing process sources in the pickers", () => {
+  const override = first("workflow", "other-flow");
+  const ci = first("profile", "ci-profile");
+  beforeEach(async () => {
+    api.listProcessSources.mockResolvedValue({ ...catalog, workflows: [wf, override], profiles: [pf, ci] });
+    for (const file of [override, ci]) {
+      disk.set(fileKey("fixture", file.kind, file.name), {
+        relativePath: file.path, text: file.name, exists: true, version: "v1",
+      });
+    }
+    render(show());
+    await openYaml();
+    await screen.findByRole("textbox", { name: "Profile: " + pf.path });
+  });
+  afterEach(() => {
+    localStorage.removeItem("goga.desktop.autoSaveOnClose.v1");
+    localStorage.removeItem("goga.desktop.autoSaveOnLeave.v1");
+  });
+  const editor = (label: string, file: ProcessSource) =>
+    screen.getByRole<HTMLTextAreaElement>("textbox", { name: label + ": " + file.path });
+  const ask = async () => within(await screen.findByRole("dialog", { name: "Save changes before closing?" }));
+  const saved = (file: ProcessSource) => disk.get(fileKey("fixture", file.kind, file.name))!;
+
+  it.each(yamlSources)("handles Stay and Save before replacing the selected %s", async (label, file) => {
+    setAutoSaveOnLeave(true);
+    const replacement = { pipeline: ext, workflow: override, profile: ci }[file.kind];
+    const input = editor(label, file);
+    fireEvent.change(input, { target: { value: "my change" } });
+    selectYamlFile(label, replacement.name);
+    const firstAsk = await ask();
+    expect(firstAsk.getByRole("list").textContent).toBe(file.path);
+    fireEvent.click(firstAsk.getByRole("button", { name: "Stay here" }));
+    expect(input.isConnected).toBe(true);
+    expect(input.value).toBe("my change");
+    expect(yamlPicker(label).textContent).toContain(file.name);
+    expect(saved(file).version).toBe("v1");
+    selectYamlFile(label, replacement.name);
+    fireEvent.click((await ask()).getByRole("button", { name: "Save" }));
+    await screen.findByRole("textbox", { name: label + ": " + replacement.path });
+    expect(saved(file).text).toBe("my change");
+    expect(api.saveProjectDocument).toHaveBeenCalledTimes(1);
+    expect(api.saveProcessGroup).not.toHaveBeenCalled();
+  });
+
+  it("does not close a file on reselect, and discards only the replaced workflow, not its automatic profile", async () => {
+    fireEvent.change(editor("Workflow", wf), { target: { value: "workflow draft" } });
+    fireEvent.change(editor("Profile", pf), { target: { value: "still editing" } });
+    selectYamlFile("Workflow", wf.name);
+    selectYamlFile("Workflow", "Automatic");
+    selectYamlFile("Pipeline", pipe.name);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(editor("Workflow", wf).value).toBe("workflow draft");
+    selectYamlFile("Workflow", override.name);
+    const dialog = await ask();
+    expect(dialog.getByRole("list").textContent).toBe(wf.path);
+    fireEvent.click(dialog.getByRole("button", { name: "Discard changes" }));
+    await screen.findByRole("textbox", { name: "Workflow: " + override.path });
+    expect(editor("Profile", pf).value).toBe("still editing");
+    expect(store.get(sourceOf("fixture", wf.kind, wf.name)).text).toBe(saved(wf).text);
+    expect(saved(pf).version).toBe("v1");
+    expect(api.saveProjectDocument).not.toHaveBeenCalled();
+    expect(api.saveProcessGroup).not.toHaveBeenCalled();
+  });
+
+  it("automatically saves a replaced workflow and its changed automatic profile together, leaving the pipeline alone", async () => {
+    setAutoSaveOnClose(true);
+    const preview = api.previewProcess.getMockImplementation();
+    api.previewProcess.mockImplementation(async (scope: ScopeRef, request: ProcessPreviewRequest) => ({
+      ...await preview(scope, request), profileName: request.workflow === override.name ? ci.name : pf.name,
+    }));
+    for (const [label, file] of yamlSources)
+      fireEvent.change(editor(label, file), { target: { value: "edit " + file.kind } });
+    selectYamlFile("Workflow", override.name);
+    await screen.findByRole("textbox", { name: "Profile: " + ci.path });
+    expect(saved(wf).text).toBe("edit workflow");
+    expect(saved(pf).text).toBe("edit profile");
+    expect(saved(pipe).version).toBe("v1");
+    expect(editor("Pipeline", pipe).value).toBe("edit pipeline");
+    expect(api.saveProcessGroup).toHaveBeenCalledTimes(1);
+    expect(api.saveProjectDocument).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("uses the destination workflow draft, not its older disk profile, to identify closing files", async () => {
+    const other = sourceOf("fixture", override.kind, override.name);
+    const preview = api.previewProcess.getMockImplementation();
+    api.previewProcess.mockImplementation(async (scope: ScopeRef, request: ProcessPreviewRequest) => ({
+      ...await preview(scope, request),
+      profileName: request.drafts?.workflow === "profile: ci-profile" ? ci.name : pf.name,
+    }));
+    await act(async () => { await store.open(other); store.editProcess(other, "profile: ci-profile"); });
+    fireEvent.change(editor("Profile", pf), { target: { value: "dirty old profile" } });
+    selectYamlFile("Workflow", override.name);
+    const dialog = await ask();
+    expect(dialog.getByRole("list").textContent).toBe(pf.path);
+    fireEvent.click(dialog.getByRole("button", { name: "Discard changes" }));
+    await screen.findByRole("textbox", { name: "Profile: " + ci.path });
+    expect(editor("Workflow", override).value).toBe("profile: ci-profile");
+    expect(saved(override).version).toBe("v1");
+    expect(saved(pf).version).toBe("v1");
+  });
+
+  it("asks before creating a replacement from a picker and writes nothing on Stay", async () => {
+    fireEvent.change(editor("Workflow", wf), { target: { value: "unfinished workflow" } });
+    selectYamlFile("Workflow", "New Workflow");
+    const form = within(await screen.findByRole("dialog", { name: /New Workflow/ }));
+    fireEvent.change(form.getByRole("textbox"), { target: { value: "brand-new" } });
+    fireEvent.click(form.getByRole("button", { name: "Create" }));
+    const confirm = await ask();
+    expect(confirm.getByRole("list").textContent).toBe(wf.path);
+    fireEvent.click(confirm.getByRole("button", { name: "Stay here" }));
+    expect(form.getByDisplayValue("brand-new").isConnected).toBe(true);
+    expect(editor("Workflow", wf).value).toBe("unfinished workflow");
+    expect(api.saveProjectDocument).not.toHaveBeenCalled();
+    expect(api.saveProcessGroup).not.toHaveBeenCalled();
+    expect(store.workflowState("fixture").drafts).not.toContain("brand-new");
+  });
+
+  it("retains the new profile and its variables if saving the previous file fails", async () => {
+    setAutoSaveOnClose(true);
+    fireEvent.change(editor("Profile", pf), { target: { value: "env: old" } });
+    selectYamlFile("Profile", "New Profile");
+    const dialog = await screen.findByRole("dialog", { name: /New Profile/ });
+    const form = within(dialog);
+    fireEvent.change(form.getByRole("textbox"), { target: { value: "brand-new" } });
+    fireEvent.click(form.getByRole("button", { name: "Add variable" }));
+    fireEvent.change(form.getByLabelText("Variable"), { target: { value: "env" } });
+    fireEvent.change(form.getByLabelText("Value"), { target: { value: "staging" } });
+    const writing = deferred<ProjectDocument>();
+    api.saveProjectDocument.mockReturnValueOnce(writing.promise);
+    const create = form.getByRole<HTMLButtonElement>("button", { name: "Create" });
+    fireEvent.click(create);
+    expect(create.disabled).toBe(true);
+    await act(async () => writing.reject(Error("write failed")));
+    expect(dialog.isConnected).toBe(true);
+    expect(form.getByRole("alert").textContent).toContain("write failed");
+    expect(create.disabled).toBe(false);
+    expect(editor("Profile", pf).value).toBe("env: old");
+    expect(api.saveProjectDocument).toHaveBeenCalledTimes(1);
+    fireEvent.click(create);
+    await waitFor(() => expect(dialog.isConnected).toBe(false));
+    expect(api.saveProjectDocument).toHaveBeenCalledTimes(3);
+    expect(saved(pf).text).toBe("env: old");
+    expect(api.saveProjectDocument).toHaveBeenLastCalledWith(
+      "fixture", { kind: "profile", name: "brand-new" }, "env: staging\n", "missing",
+    );
+  });
+
+  it("shows the failed file after a second selection overtakes its write", async () => {
+    setAutoSaveOnClose(true);
+    const writing = deferred<ProjectDocument>();
+    api.saveProjectDocument.mockReturnValueOnce(writing.promise);
+    fireEvent.change(editor("Workflow", wf), { target: { value: "my workflow" } });
+    closeYamlFile(wf);
+    selectYamlFile("Workflow", override.name);
+    await screen.findByRole("textbox", { name: "Workflow: " + override.path });
+    await act(async () => writing.reject(Error("write failed")));
+    expect((await screen.findByRole("alert")).textContent).toContain(wf.path);
+    expect(editor("Workflow", override).value).toBe(override.name);
+    expect(store.get(sourceOf("fixture", wf.kind, wf.name)).text).toBe("my workflow");
+    expect(api.saveProjectDocument).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains the original picker and draft on an autosave conflict", async () => {
+    setAutoSaveOnClose(true);
+    fireEvent.change(editor("Workflow", wf), { target: { value: "my draft" } });
+    disk.set(fileKey("fixture", wf.kind, wf.name), { ...saved(wf), text: "theirs", version: "v3" });
+    selectYamlFile("Workflow", "Without workflow");
+    await waitFor(() => expect(screen.getAllByRole("alert").length).toBeGreaterThan(0));
+    expect(yamlPicker("Workflow").textContent).toContain(wf.name);
+    expect(editor("Workflow", wf).value).toBe("my draft");
+    expect(saved(wf).text).toBe("theirs");
+    expect(api.saveProjectDocument).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not discard edits made after a replacement was requested", async () => {
+    fireEvent.change(editor("Profile", pf), { target: { value: "old draft" } });
+    selectYamlFile("Profile", ci.name);
+    const dialog = await ask();
+    act(() => store.editProcess(sourceOf("fixture", pf.kind, pf.name), "newer draft"));
+    fireEvent.click(dialog.getByRole("button", { name: "Discard changes" }));
+    expect(editor("Profile", pf).value).toBe("newer draft");
+    expect(saved(pf).version).toBe("v1");
+    expect(screen.getByRole("alert")).toBeTruthy();
+  });
+});
+
+describe("save on explicit YAML close", () => {
+  beforeEach(() => setAutoSaveOnClose(true));
+  afterEach(() => setAutoSaveOnClose(false));
+
+  it("saves only the closed topic file, not its neighbours or an inherited library source", async () => {
+    render(show(topic));
+    await openYaml();
+    const workflow = await screen.findByRole("textbox", { name: "Workflow: " + wf.path });
+    const pipeline = await screen.findByRole("textbox", { name: "Pipeline: " + pipe.path });
+    fireEvent.change(workflow, { target: { value: "workflow edit" } });
+    fireEvent.change(pipeline, { target: { value: "other draft" } });
+    closeYamlFile(wf);
+    await waitFor(() => expect(workflow.isConnected).toBe(false));
+    expect(api.saveProjectDocument).toHaveBeenCalledExactlyOnceWith(
+      topic, { kind: wf.kind, name: wf.name }, "workflow edit", "v1",
+    );
+    expect(disk.get(fileKey(topic, pipe.kind, pipe.name))?.version).toBe("v1");
+    expect(store.get(sourceOf(topic, pipe.kind, pipe.name)).text).toBe("other draft");
+    selectYamlFile("Pipeline", ext.name);
+    await screen.findByRole("textbox", { name: "Pipeline: " + ext.path });
+    expect(api.saveProjectDocument).toHaveBeenNthCalledWith(
+      2, topic, { kind: pipe.kind, name: pipe.name }, "other draft", "v1",
+    );
+    expect(disk.get(fileKey(topic, pipe.kind, pipe.name))?.text).toBe("other draft");
+    closeYamlFile(ext);
+    expect(yamlPicker("Pipeline").textContent).not.toContain(ext.name);
+    expect(api.saveProjectDocument).toHaveBeenCalledTimes(2);
+    expect(api.saveProcessGroup).not.toHaveBeenCalled();
+  });
+
+  it("saves a linked pair atomically and closes just the requested pane", async () => {
+    render(show());
+    await openYaml();
+    await screen.findByRole("textbox", { name: "Profile: " + pf.path });
+    act(() => {
+      for (const file of [pipe, wf, pf])
+        store.editProcess(sourceOf("fixture", file.kind, file.name), "edit " + file.kind);
+      store.linkProcessGroup("fixture", [pipe, wf].map(({kind,name}) => ({kind,name})));
+    });
+    closeYamlFile(pipe);
+    await waitFor(() => expect(yamlPicker("Pipeline").textContent).not.toContain(pipe.name));
+    expect(yamlPicker("Workflow").textContent).toContain(wf.name);
+    expect(api.saveProcessGroup).toHaveBeenCalledTimes(1);
+    expect(api.saveProcessGroup.mock.calls[0][1]).toEqual([pipe,wf].map(({kind,name}) => ({
+      target: {kind,name}, text: "edit " + kind, version: "v1",
+    })));
+    expect(api.saveProjectDocument).not.toHaveBeenCalled();
+    expect(disk.get(fileKey("fixture", pf.kind, pf.name))?.version).toBe("v1");
+  });
+
+  it("keeps a failed save expanded and does not retry over a known conflict", async () => {
+    render(show());
+    await openYaml();
+    const editor = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Pipeline: " + pipe.path });
+    const pane = within(editor.closest("section")!);
+    fireEvent.click(pane.getByRole("button", { name: "Expand document" }));
+    fireEvent.change(editor, {target: {value: "mine"}});
+    const key = fileKey("fixture", pipe.kind, pipe.name);
+    disk.set(key, { ...disk.get(key)!, text: "theirs", version: "updated" });
+    closeYamlFile(pipe);
+    await pane.findByRole("alert");
+    expect(pane.getByRole("button", { name: "Collapse document" })).toBeTruthy();
+    fireEvent.focus(window);
+    await pane.findByText("File changed on disk");
+    closeYamlFile(pipe);
+    expect(editor.isConnected).toBe(true);
+    expect(editor.value).toBe("mine");
+    expect(api.saveProjectDocument).toHaveBeenCalledTimes(1);
+    expect(disk.get(key)?.text).toBe("theirs");
+  });
+
+  it("keeps a newer edit that arrived before the close continuation", async () => {
+    render(show());
+    await openYaml();
+    const editor = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Pipeline: " + pipe.path });
+    const save = store.save;
+    vi.spyOn(store, "save").mockImplementationOnce(async (source) => {
+      const ok = await save(source);
+      store.editProcess(sourceOf("fixture", pipe.kind, pipe.name), "newer edit");
+      return ok;
+    });
+    fireEvent.change(editor, { target: { value: "first edit" } });
+    closeYamlFile(pipe);
+    await waitFor(() => expect(editor.value).toBe("newer edit"));
+    expect(editor.isConnected).toBe(true);
+    expect(disk.get(fileKey("fixture", pipe.kind, pipe.name))?.text).toBe("first edit");
+    expect(api.saveProjectDocument).toHaveBeenCalledTimes(1);
+  });
+
+  it("never closes a replacement picked during a save or dispatches a second write", async () => {
+    const request = deferred<ProjectDocument>();
+    api.saveProjectDocument.mockReturnValueOnce(request.promise);
+    render(show());
+    await openYaml();
+    const editor = await screen.findByRole("textbox", { name: "Pipeline: " + pipe.path });
+    fireEvent.change(editor, {target: {value: "mine"}});
+    closeYamlFile(pipe);
+    closeYamlFile(pipe);
+    expect(api.saveProjectDocument).toHaveBeenCalledTimes(1);
+    selectYamlFile("Pipeline", ext.name);
+    const replacement = await screen.findByRole("textbox", {name: "Pipeline: " + ext.path});
+    await act(async () => request.resolve({ text: "mine", version: "v2", exists: true, relativePath: pipe.path }));
+    expect(replacement.isConnected).toBe(true);
+    expect(yamlPicker("Pipeline").textContent).toContain(ext.name);
+  });
+});
+
 it("can close every file, then open a different profile without reopening the other editors", async () => {
   const ci = first("profile", "ci-profile");
   api.listProcessSources.mockResolvedValue({ ...catalog, profiles: [pf, ci] });
@@ -1016,6 +1550,34 @@ it("uses the existing rename and trash operations on an editable source, without
 });
 
 
+it.each(["metaKey", "ctrlKey"])("saves applied schema changes with %s+S, not from other controls", async (modifier) => {
+  render(show());
+  const edit = await screen.findByRole("button", { name: "Edit schema" });
+  await waitFor(() => expect(schemaProbe.current?.updating).toBe(false));
+  fireEvent.click(edit);
+  const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save" });
+  await waitFor(() => expect(save.disabled).toBe(false));
+  const shortcut = { key: "s", code: "KeyS", [modifier]: true };
+  const outside = document.createElement("textarea");
+  document.body.appendChild(outside);
+  fireEvent.keyDown(outside, shortcut);
+  outside.remove();
+  fireEvent.keyDown(edit, { ...shortcut, shiftKey: true });
+  fireEvent.keyDown(edit, { ...shortcut, repeat: true });
+  const dialog = document.createElement("dialog");
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  fireEvent.keyDown(document.body, shortcut);
+  dialog.remove();
+  expect(api.saveProcessGroup).not.toHaveBeenCalled();
+  expect(fireEvent.keyDown(modifier === "metaKey" ? edit : document.body, shortcut)).toBe(false);
+  await waitFor(() => expect(api.saveProcessGroup).toHaveBeenCalledTimes(1));
+  expect(api.saveProcessGroup.mock.calls[0][1][0].text).toContain("#changed");
+  await waitFor(() => expect(save.disabled).toBe(true));
+  fireEvent.keyDown(edit, shortcut);
+  expect(api.saveProcessGroup).toHaveBeenCalledTimes(1);
+});
+
 it("saves selected, switched-away and structurally linked drafts together from Schema, excluding unrelated editors and owners", async () => {
   const second = first("pipeline", "second");
   disk.set(fileKey("fixture", second.kind, second.name), {
@@ -1033,7 +1595,7 @@ it("saves selected, switched-away and structurally linked drafts together from S
     await store.open(unrelated);
     store.edit(unrelated, "other draft");
   }
-  render(show());
+  const app = render(show());
   await screen.findByTestId("schema");
   await waitFor(() => expect(schemaProbe.current?.updating).toBe(false));
   const edits = ([pipe, wf] as const).map((file) => {
@@ -1047,8 +1609,10 @@ it("saves selected, switched-away and structurally linked drafts together from S
   });
   await act(() => schemaProbe.current!.onEdit(edits));
   fireEvent.click(screen.getByRole("button", { name: "YAML" }));
-  fireEvent.click(screen.getByRole("combobox", { name: "Pipeline" }));
-  fireEvent.click(screen.getByRole("option", { name: /^second / }));
+  await keepProcessDrafts();
+  // Opening a Home link can leave the previous drafts in the store; a picker change closes them.
+  app.rerender(<ProcessesWorkspace project={prj} store={store}
+    initialDocument={{ kind: "pipeline", name: second.name, requestId: 1 }} />);
   fireEvent.change(
     await screen.findByRole("textbox", { name: "Pipeline: " + second.path }),
     { target: { value: "second draft" } },
@@ -1064,6 +1628,7 @@ it("saves selected, switched-away and structurally linked drafts together from S
     1,
   );
   fireEvent.click(screen.getByRole("button", { name: "Schema" }));
+  await keepProcessDrafts();
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(api.saveProcessGroup).toHaveBeenCalledTimes(1));
   const [owner, batch] = api.saveProcessGroup.mock.calls[0];
@@ -1097,12 +1662,11 @@ it("retains every draft and reports the hidden path when one switched-away file 
     name: "Pipeline: " + pipe.path,
   });
   fireEvent.change(pipeline, { target: { value: "new pipeline" } });
-  fireEvent.change(
-    await screen.findByRole("textbox", { name: "Workflow: " + wf.path }),
-    { target: { value: "new workflow" } },
-  );
+  const workflow = await screen.findByRole("textbox", { name: "Workflow: " + wf.path });
   fireEvent.click(screen.getByRole("combobox", { name: "Workflow" }));
   fireEvent.click(screen.getByRole("option", { name: /^Without workflow/ }));
+  await waitFor(() => expect(workflow.isConnected).toBe(false));
+  act(() => store.editProcess(sourceOf("fixture", wf.kind, wf.name), "new workflow"));
   const key = fileKey("fixture", "workflow", wf.name);
   disk.set(key, { ...disk.get(key)!, text: "external", version: "outside" });
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -1127,14 +1691,14 @@ it("retains every draft and reports the hidden path when one switched-away file 
 });
 
 it("never publishes a read-only library source while saving an edited local workflow", async () => {
-  render(show());
+  const app = render(show());
   await openYaml();
   fireEvent.change(
     await screen.findByRole("textbox", { name: "Workflow: " + wf.path }),
     { target: { value: "local change" } },
   );
-  fireEvent.click(screen.getByRole("combobox", { name: "Pipeline" }));
-  fireEvent.click(screen.getByRole("option", { name: /external-only/ }));
+  app.rerender(<ProcessesWorkspace project={prj} store={store}
+    initialDocument={{ kind: "pipeline", name: ext.name, requestId: 1 }} />);
   const library = (await screen.findByRole("textbox", {
     name: "Pipeline: " + ext.path,
   })) as HTMLTextAreaElement;
@@ -1180,11 +1744,13 @@ it("discards only confirmed process drafts in Schema and YAML, including hidden 
   expect(p.isConnected).toBe(true);
   expect(p.value).toBe(initial);
   expect(w.value).toBe("wf draft");
-  fireEvent.change(r, {target:{value:"profile draft"}});
+  closeYamlFile(pf);
+  await waitFor(() => expect(r.isConnected).toBe(false));
+  act(() => store.editProcess(source(pf), "profile draft"));
   const other = sourceOf(topic, "workflow", wf.name);
   await act(async () => { await store.open(other); store.editProcess(other, "other topic"); });
-  fireEvent.click(within(screen.getByRole("region", {name:"Profile"})).getByRole("button", {name:/Close/}));
   fireEvent.click(screen.getByRole("button", {name:"Schema"}));
+  await keepProcessDrafts();
   fireEvent.click(discardAll());
   const dialog = screen.getByRole("dialog");
   expect(dialog.textContent).toContain(wf.path);
@@ -1262,7 +1828,14 @@ it("restores a never-saved file to its initial text without closing or creating 
   expect(api.saveProjectDocument).not.toHaveBeenCalled();
   const save = screen.getByRole<HTMLButtonElement>("button", {name:"Save"});
   expect(save.disabled).toBe(true);
-  fireEvent.click(within(screen.getByRole("region", {name:"Profile"})).getByRole("button", {name:/Close/}));
+  setAutoSaveOnClose(true);
+  try {
+    fireEvent.click(within(screen.getByRole("region", {name:"Profile"})).getByRole("button", {name:/Close/}));
+    expect(editor.isConnected).toBe(false);
+    expect(api.saveProjectDocument).not.toHaveBeenCalled();
+  } finally {
+    setAutoSaveOnClose(false);
+  }
   const p = await screen.findByRole<HTMLTextAreaElement>("textbox", {name:"Pipeline: "+pipe.path});
   fireEvent.change(p, {target:{value:"other edit"}});
   fireEvent.click(save);
@@ -1331,7 +1904,7 @@ it("releases the structural group when every linked draft is undone instead of r
   expect(api.saveProcessGroup).not.toHaveBeenCalled();
 });
 
-it("saves only the YAML pane's file in its current working copy, leaving every other draft pending", async () => {
+it.each(["button", "Mod-s"])("saves only the YAML pane's file via %s in its working copy, leaving every other draft pending", async (action) => {
   const app = render(show());
   await openYaml();
   const input = (f: ProcessSource) =>
@@ -1353,7 +1926,12 @@ it("saves only the YAML pane's file in its current working copy, leaving every o
   }
   fireEvent.focus(save(wf));
   expect(screen.getByRole("tooltip").textContent).toBe("Save " + wf.path);
-  fireEvent.click(save(wf));
+  if (action === "button") fireEvent.click(save(wf));
+  else {
+    const workflow = await input(wf);
+    fireEvent.focus(workflow);
+    expect(fireEvent.keyDown(workflow, { key: "s", metaKey: true })).toBe(false);
+  }
   await waitFor(() => expect(save(wf).disabled).toBe(true));
   expect(api.saveProjectDocument).toHaveBeenCalledTimes(1);
   expect(api.saveProjectDocument).toHaveBeenCalledWith(
@@ -1410,6 +1988,7 @@ it("keeps the per-file save disabled on a library source, before its local copy 
     "Reload from disk", "Expand document", "Close file " + ext.path,
   ]);
   fireEvent.click(button);
+  fireEvent.keyDown(editor, { key: "s", metaKey: true });
   expect(api.saveProjectDocument).not.toHaveBeenCalled();
   expect(api.saveProcessGroup).not.toHaveBeenCalled();
 });
@@ -1424,6 +2003,7 @@ it("directs linked YAML panes to the workspace Save without writing either file 
   });
   await act(() => schemaProbe.current!.onEdit(edits));
   fireEvent.click(screen.getByRole("button", { name: "YAML" }));
+  await keepProcessDrafts();
   for (const file of [pipe, wf]) {
     const button = screen.getByRole<HTMLButtonElement>("button", {
       name: "Save " + file.path,
@@ -1435,6 +2015,8 @@ it("directs linked YAML panes to the workspace Save without writing either file 
     );
     fireEvent.blur(button.parentElement!);
     fireEvent.click(button);
+    const editor = within(button.closest("section")!).getByRole("textbox");
+    expect(fireEvent.keyDown(editor, { key: "s", ctrlKey: true })).toBe(false);
   }
   expect(api.saveProjectDocument).not.toHaveBeenCalled();
   expect(api.saveProcessGroup).not.toHaveBeenCalled();

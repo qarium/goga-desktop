@@ -77,6 +77,7 @@
   "recoveryFiles": "Материалы восстановления: {recoveryPath}",
   "checkTheGitStateBeforeRetryingTheResponseDoesNot": "{value1}\n\nПроверьте состояние Git перед новой попыткой: ответ не подтверждает, что коммит не был создан.",
   "commitMessage": "Сообщение коммита",
+  "commitPanelHeight": "Высота панели коммита",
   "brieflyDescribeTheChanges": "Кратко опишите изменения",
   "createCommit": "Создать коммит…",
   "checkingSelectedFiles": "Проверяем выбранные файлы…",

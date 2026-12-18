@@ -81,6 +81,7 @@ export function ConnectionFields({
   selectedClaudeAccountId,
   originalClaudeAccountId,
   claudeModelCatalog,
+  keepingSavedModel,
   claudeEfforts,
   customEffortCheck,
   customEffortInvalid,
@@ -111,6 +112,7 @@ export function ConnectionFields({
   selectedClaudeAccountId: string;
   originalClaudeAccountId?: string;
   claudeModelCatalog?: ClaudeNativeModelCatalog;
+  keepingSavedModel: boolean;
   claudeEfforts: readonly AssistantClaudeEffort[];
   customEffortCheck?: CustomEffortCheck;
   customEffortInvalid: boolean;
@@ -140,8 +142,9 @@ export function ConnectionFields({
     form.mode === "chatgpt" && isAssistantCodexReasoningEffort(form.reasoningEffort) && !reasoningEfforts.includes(form.reasoningEffort)
       ? form.reasoningEffort
       : undefined;
-  const reasoningMessage = !selectedModel
+  const reasoningMessage = !form.model
     ? t("assistant.chatGPTReasoningChooseModel")
+    : !selectedModel ? undefined
     : unsupportedEffort
       ? t("assistant.chatGPTReasoningUnavailable", {
           effort: t(`assistant.chatGPTReasoning.${unsupportedEffort}`),
@@ -152,6 +155,11 @@ export function ConnectionFields({
   const custom = isCustomServerMode(form.mode);
   const codexCustom = form.mode === "codex-custom";
   const nativeAccount = form.mode === "claude-account";
+  const hasClaudeModels = claudeModelCatalog?.state === "ready" && claudeModelCatalog.models.length > 0;
+  const currentCatalog = nativeAccount ? claudeModelCatalog : catalog;
+  const savedModelNotice = keepingSavedModel && currentCatalog && currentCatalog.state !== "loading"
+    ? <small>{t("assistant.accountModelKept")}</small>
+    : null;
   const hasDedicatedKey = custom || form.mode === "api";
   const key = apiKeyName(form.agent);
   const credential = vars.find((x) => x.name === key);
@@ -335,15 +343,11 @@ export function ConnectionFields({
                   }}
                 >
                   <option value="">{t("assistant.chatGPTChooseModel")}</option>
-                  {form.model &&
-                    catalog?.state === "ready" &&
-                    !catalog.models.some(
-                      (model) => model.id === form.model,
-                    ) && (
-                      <option value={form.model} disabled>
-                        {form.model}
-                      </option>
-                    )}
+                  {form.model && !selectedModel && (
+                    <option value={form.model} disabled>
+                      {form.model}
+                    </option>
+                  )}
                   {catalog?.state === "ready" &&
                     catalog.models.map((model) => (
                       <option key={model.id} value={model.id}>
@@ -381,16 +385,21 @@ export function ConnectionFields({
                   <small role="status">
                     {t("assistant.chatGPTModelsLoading")}
                   </small>
-                ) : form.model &&
-                  !catalog.models.some((model) => model.id === form.model) ? (
+                ) : !catalog.models.length ? (
+                  <div className="assistant-model-error">
+                    <small>{t("assistant.chatGPTNoModels")}</small>
+                    <button className="quiet" type="button" onClick={retryCatalog}>
+                      {t("assistant.chatGPTRetryModels")}
+                    </button>
+                  </div>
+                ) : form.model && !selectedModel ? (
                   <small className="error">
                     {t("assistant.chatGPTModelUnavailable", {
                       model: form.model,
                     })}
                   </small>
-                ) : !catalog.models.length ? (
-                  <small>{t("assistant.chatGPTNoModels")}</small>
                 ) : null}
+                {savedModelNotice}
               </div>
               <label>
                 {t("assistant.chatGPTReasoningEffort")}
@@ -488,12 +497,7 @@ export function ConnectionFields({
                     !nativeClaude ||
                     (!!claudeAccounts && !selectedClaudeAccountId)
                   }
-                  aria-describedby={
-                    claudeModelCatalog?.state === "loading" ||
-                    claudeModelCatalog?.state === "error"
-                      ? modelHint
-                      : undefined
-                  }
+                  aria-describedby={claudeModelCatalog && !hasClaudeModels ? modelHint : undefined}
                   onChange={(e) =>
                     setForm({
                       ...form,
@@ -512,7 +516,7 @@ export function ConnectionFields({
                       form.model,
                     ) && (
                       <option value={form.model} disabled>
-                        {claudeModelCatalog?.state === "loading"
+                        {!hasClaudeModels
                           ? form.model
                           : t("assistant.claudeNativeModelUnavailable", {
                               model: form.model,
@@ -531,11 +535,13 @@ export function ConnectionFields({
                 <small id={modelHint} role="status">
                   {t("assistant.claudeNativeModelsLoading")}
                 </small>
-              ) : claudeModelCatalog?.state === "error" ? (
+              ) : claudeModelCatalog && !hasClaudeModels ? (
                 <div className="assistant-model-error" id={modelHint}>
-                  <small className="error" role="alert">
-                    {t("assistant.claudeNativeModelsFailed")}
-                  </small>
+                  {claudeModelCatalog.state === "error" ? (
+                    <small className="error" role="alert">
+                      {t("assistant.claudeNativeModelsFailed")}
+                    </small>
+                  ) : <small>{t("assistant.chatGPTNoModels")}</small>}
                   <button
                     className="quiet"
                     type="button"
@@ -545,6 +551,7 @@ export function ConnectionFields({
                   </button>
                 </div>
               ) : null}
+              {savedModelNotice}
               <small>
                 {t(
                   claudeAccounts
@@ -586,6 +593,7 @@ export function ConnectionFields({
               {t("assistant.claudeEffortLabel")}
               <SettingsSelect
                 value={form.claudeEffort ?? ""}
+                disabled={keepingSavedModel}
                 onChange={e => setForm({ ...form, claudeEffort: claudeEfforts.find(level => level === e.target.value) })}
               >
                 <option value="">{t("assistant.claudeEffortDefault")}</option>

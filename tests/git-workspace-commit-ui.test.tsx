@@ -111,6 +111,29 @@ async function draft() {
     target: { value: "Selected files" },
   });
 }
+it("resizes only the commit message without losing the draft or changing the selection", async () => {
+  render(view());
+  await draft();
+  const handle = screen.getByRole("separator", { name: "Высота панели коммита" });
+  const input = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Сообщение коммита" });
+  expect(handle.getAttribute("aria-orientation")).toBe("horizontal");
+  expect(handle.getAttribute("aria-controls")).toBe(input.id);
+  const initial = input.style.height;
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  expect(parseInt(input.style.height)).toBeLessThan(parseInt(initial));
+  fireEvent.keyDown(handle, { key: "ArrowUp" });
+  expect(input.style.height).toBe(initial);
+  fireEvent.keyDown(handle, { key: "Home" });
+  expect(handle.getAttribute("aria-valuenow")).toBe(handle.getAttribute("aria-valuemin"));
+  fireEvent.keyDown(handle, { key: "End" });
+  expect(handle.getAttribute("aria-valuenow")).toBe(handle.getAttribute("aria-valuemax"));
+  fireEvent.doubleClick(handle);
+  expect(input.style.height).toBe(initial);
+  expect(input.value).toBe("Selected files");
+  expect(screen.getByRole("checkbox", { name: /other.txt/ })).toHaveProperty("checked", false);
+  expect(api.prepareGitCommit).not.toHaveBeenCalled();
+});
+
 it("previews only checked whole files and commits only after explicit confirmation", async () => {
   render(view());
   await draft();
@@ -408,10 +431,16 @@ it("discards the shared selection without a commit message and excludes concurre
     />,
   );
   fireEvent.click(await screen.findByRole("checkbox", { name: /other.txt/ }));
-  expect(
-    screen.getByRole("button", { name: "Создать коммит…" }),
-  ).toHaveProperty("disabled", true);
+  const commit = screen.getByRole("button", { name: "Создать коммит…" });
   const cancel = screen.getByRole("button", { name: "Отменить изменения…" });
+  const actions = portal.querySelector(".git-workspace-footer > .git-changes-actions");
+  expect(actions?.querySelectorAll(":scope > button")).toHaveLength(2);
+  expect(cancel.parentElement).toBe(actions);
+  expect(cancel.nextElementSibling).toBe(commit);
+  expect(actions?.previousElementSibling?.querySelector("textarea")).toBe(
+    screen.getByRole("textbox", { name: "Сообщение коммита" }),
+  );
+  expect(commit).toHaveProperty("disabled", true);
   expect(cancel).toHaveProperty("disabled", false);
   fireEvent.click(cancel);
   const dialog = await screen.findByRole("dialog", {

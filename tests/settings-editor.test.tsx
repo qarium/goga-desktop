@@ -13,6 +13,7 @@ import {
 import { EditorView } from "@codemirror/view";
 import { undo } from "@codemirror/commands";
 import { Settings } from "../src/renderer/Settings";
+import { setAutoSaveOnClose } from "../src/renderer/workspace-leave-preferences";
 import { SettingsDocument } from "../src/renderer/SettingsDocument";
 import { ProjectStatusShell } from "./helpers/project-status-shell";
 import { RetainedViews } from "../src/renderer/RetainedViews";
@@ -37,7 +38,10 @@ beforeEach(() => {
   };
   window.goga = api;
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
 const input = () =>
   (document
     .querySelector(".yaml-code-editor")
@@ -213,6 +217,26 @@ async function openPersonalProfile() {
   await screen.findByRole("button", { name: "personal" });
   return openEditor();
 }
+function pressSave(view: EditorView) {
+  return fireEvent.keyDown(view.contentDOM, { key: "s", code: "KeyS", ctrlKey: true });
+}
+it("saves a personal file with Mod-S exactly once, without closing or rewriting a clean file", async () => {
+  const view = await openPersonalProfile();
+  expect(pressSave(view)).toBe(false);
+  expect(api.saveSettings).not.toHaveBeenCalled();
+  let finish!: (value: unknown) => void;
+  api.saveSettings.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const text = "# changed\n" + source;
+  act(() => view.dispatch({ changes: { from: 0, insert: "# changed\n" } }));
+  expect(pressSave(view)).toBe(false);
+  expect(view.state.readOnly).toBe(true);
+  pressSave(view);
+  await act(async () => finish({ text, version: "v2", exists: true }));
+  expect(EditorView.findFromDOM(input()!)).toBe(view);
+  expect(view.state.readOnly).toBe(false);
+  pressSave(view);
+  expect(api.saveSettings).toHaveBeenCalledExactlyOnceWith("profile", "personal", text, "v1");
+});
 it("closes a clean personal profile from the file toolbar without writing or prompting", async () => {
   await openPersonalProfile();
   const close = closeProfile();
@@ -247,6 +271,34 @@ it("keeps the same private editor on Stay or Escape and discards only on explici
   expect(api.readSettings).toHaveBeenCalledTimes(1);
   expect((await openEditor()).state.doc.toString()).toBe(source);
 });
+it("autosaves a personal profile on × without prompting and keeps a failed draft open for retry", async () => {
+  const view = await openPersonalProfile();
+  const text = "# changed\n" + source;
+  act(() => view.dispatch({ changes: { from: 0, insert: "# changed\n" } }));
+  setAutoSaveOnClose(true);
+  api.saveSettings.mockRejectedValueOnce(Error("Changed on disk"));
+  fireEvent.click(closeProfile());
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect((await screen.findByRole("alert")).textContent).toContain("Changed on disk");
+  expect(EditorView.findFromDOM(input()!)).toBe(view);
+  expect(view.state.doc.toString()).toBe(text);
+  expect(api.saveSettings).toHaveBeenCalledExactlyOnceWith("profile", "personal", text, "v1");
+  fireEvent.click(closeProfile());
+  await waitFor(() => expect(input()).toBeNull());
+  expect(api.saveSettings).toHaveBeenCalledTimes(2);
+  expect(api.saveSettings).toHaveBeenLastCalledWith("profile", "personal", text, "v1");
+});
+
+it("does not reinterpret explicit Hide without saving as a file close", async () => {
+  setAutoSaveOnClose(true);
+  render(<Settings selectedTab="config" />);
+  const view = await openEditor();
+  act(() => view.dispatch({ changes: { from: 0, insert: "# unsaved\n" } }));
+  fireEvent.click(screen.getByRole("button", { name: "Скрыть без сохранения" }));
+  expect(input()).toBeNull();
+  expect(api.saveSettings).not.toHaveBeenCalled();
+});
+
 it("preserves a private draft and its version after failed close-save, then closes only after a successful retry", async () => {
   const view = await openPersonalProfile();
   act(() => view.dispatch({ changes: { from: 0, insert: "# edit\n" } }));
@@ -531,6 +583,39 @@ it("releases expansion when a retained project is hidden without claiming anothe
   expect(sizeButton(false).getAttribute("aria-expanded")).toBe("false");
   expectFileStatus(contextSlot(), "Файл: есть изменения");
   expect(EditorView.findFromDOM(input()!)).toBe(original);
+});
+
+it("routes Mod-S only to the active project document and respects its Save lock", async () => {
+  const store = createSettingsDocuments();
+  const config = { scope: "project", projectId: "p", target: { kind: "config" } } as const;
+  const image = { ...config, target: { kind: "dockerfile", path: ".goga/Dockerfile" } } as const;
+  api.readProjectDocument = vi.fn(async () => ({ text: source, version: "v1", exists: true }));
+  api.saveProjectDocument = vi.fn(async (_id, _target, text) => ({ text, version: "v2", exists: true }));
+  await store.open(config);
+  await store.open(image);
+  const panel = (file: typeof config | typeof image, locked = false) => (
+    <ProjectStatusShell>
+      <RetainedViews activeKey={file.target.kind}>
+        <SettingsDocument store={store} source={file} saveDisabled={locked}
+          path="source" title="Документ" description="Описание" />
+      </RetainedViews>
+    </ProjectStatusShell>
+  );
+  const ui = render(panel(config));
+  const first = EditorView.findFromDOM(input()!)!;
+  act(() => first.dispatch({ changes: { from: 0, insert: "# other\n" } }));
+  ui.rerender(panel(image, true));
+  const editor = document.querySelector(".yaml-code-editor")!.shadowRoot!;
+  const second = EditorView.findFromDOM(editor.querySelector<HTMLElement>('[aria-label="Dockerfile"]')!)!;
+  act(() => second.dispatch({ changes: { from: 0, insert: "# image\n" } }));
+  pressSave(first);
+  pressSave(second);
+  expect(api.saveProjectDocument).not.toHaveBeenCalled();
+  ui.rerender(panel(image));
+  expect(pressSave(second)).toBe(false);
+  await waitFor(() => expect(store.get(image).busy).toBe(false));
+  expect(api.saveProjectDocument).toHaveBeenCalledExactlyOnceWith("p", image.target, "# image\n" + source, "v1");
+  expect(store.get(config).text).toBe("# other\n" + source);
 });
 
 it("keeps normal save, discard and deletion confirmation behavior while expanded", async () => {

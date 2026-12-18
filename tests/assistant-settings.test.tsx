@@ -1878,6 +1878,63 @@ const teamClaudeFixture = "00000000-0000-4000-8000-000000000012";
 const teamClaudeEmail = "qa+team@example.invalid";
 
 it.each(["chatgpt", "claude-account"] as const)(
+  "saves %s edits with the original model and effort without waiting for the model list",
+  async (auth) => {
+    setLocale("en");
+    const codex = auth === "chatgpt";
+    const selection = codex
+      ? { chatGPTAccountId: teamClaudeFixture, reasoningEffort: "high" }
+      : { claudeNativeAccountId: teamClaudeFixture, claudeEffort: "high" };
+    const saved = {
+      id: "saved", name: "Existing", agent: codex ? "codex" : "claude", auth,
+      endpoint: "", model: "saved-model", envKeys: [], ...selection,
+    };
+    const models = vi.fn()
+      .mockReturnValueOnce(new Promise(() => {}))
+      .mockRejectedValueOnce(new Error("Offline"))
+      .mockResolvedValueOnce([]);
+    const api = {
+      listConnections: vi.fn(async () => [saved]),
+      listChatGPTAccounts: vi.fn(async () => [{ id: teamClaudeFixture, linked: true }]),
+      signInChatGPTAccount: vi.fn(),
+      listChatGPTModels: models,
+      listClaudeNativeAccounts: vi.fn(async () => [{ id: teamClaudeFixture, state: "connected" }]),
+      listClaudeNativeModels: models,
+      saveConnection: vi.fn(async (value: AssistantConnectionInput) => ({ ...saved, ...value })),
+    };
+    vi.stubGlobal("goga", { assistant: api });
+    render(<AssistantSettings />);
+    for (const [index, state] of ["pending", "offline", "empty"].entries()) {
+      fireEvent.click(await screen.findByRole("button", { name: "Edit Existing" }));
+      await waitFor(() => expect(models).toHaveBeenCalledTimes(index + 1));
+      if (state !== "pending") {
+        await screen.findByText("You can still save changes with the current model.");
+        expect(screen.getByRole("button", { name: "Retry loading models" })).toBeTruthy();
+      }
+      const model = screen.getByRole("combobox", { name: "Model" });
+      expect(model).toHaveProperty("value", saved.model);
+      expect(within(model).getByRole("option", { name: saved.model, selected: true })).toBeTruthy();
+      expect(screen.queryByText("Choose a model to see its reasoning levels.")).toBeNull();
+      const effort = screen.getByRole("combobox", { name: "Reasoning effort" });
+      expect(effort).toHaveProperty("value", "high");
+      expect(effort).toHaveProperty("disabled", true);
+      fireEvent.change(screen.getByRole("textbox", { name: "Additional instructions" }), {
+        target: { value: state },
+      });
+      const save = screen.getByRole("button", { name: "Save connection" });
+      expect(save).toHaveProperty("disabled", false);
+      fireEvent.click(save);
+      await waitFor(() => expect(api.saveConnection).toHaveBeenCalledTimes(index + 1));
+      expect(api.saveConnection).toHaveBeenLastCalledWith(expect.objectContaining({
+        id: saved.id, auth, model: saved.model, ...selection, systemPrompt: state,
+      }));
+    }
+    await screen.findByRole("button", { name: "Edit Existing" });
+    expect(models).toHaveBeenCalledTimes(3);
+  },
+);
+
+it.each(["chatgpt", "claude-account"] as const)(
   "connects another %s account in the editor, retaining its name and using the new account only on Save",
   async (auth) => {
     setLocale("en");

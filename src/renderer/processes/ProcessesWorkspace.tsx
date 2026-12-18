@@ -3,6 +3,7 @@ import { useAssistantScreenView } from "../assistant/active-screen-view";
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useMemo,
   useLayoutEffect,
   useRef,
@@ -32,6 +33,8 @@ import type { TopicContextRef } from "../../shared/worktrees";
 import { documentScopeId, type SettingsDocuments } from "../settings-documents";
 import { useLocale } from "../useLocale";
 import { useViewActive } from "../RetainedViews";
+import { WorkspaceLeaveDialog } from "../WorkspaceLeaveDialog";
+import { readAutoSaveOnClose, readAutoSaveOnLeave, setAutoSaveOnLeave } from "../workspace-leave-preferences";
 import { contextRef } from "../topic-context";
 import { ProcessVariables } from "./ProcessesWorkspaceVariables";
 import { ProcessSchema } from "./ProcessSchema";
@@ -113,6 +116,7 @@ function Workspace({
   const [yamlToolbarSlot, setYamlToolbarSlot] = useState<HTMLSpanElement | null>(null);
   const [varsOpen, setVarsOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [schemaVisible, setSchemaVisible] = useState(false);
   const [rawPreview, setRawPreview] = useState<{
     key: string;
     pipeline: string;
@@ -203,6 +207,8 @@ function Workspace({
     sel.profile,
     autoProfile ?? undefined,
   );
+  const yamlOnly = !pipeline && (!!workflow || !!profile);
+  const showYaml = sel.mode === "yaml" || yamlOnly;
   const p = useProcessDocument(
     "pipeline",
     pipeline,
@@ -305,14 +311,40 @@ function Workspace({
     id,
     revision,
     attempt,
+    savedSettingsVersion,
     req,
-    w.entry?.document?.version,
-    r.entry?.document?.version,
+    w.entry?.document?.version ?? w.disk?.version,
+    r.entry?.document?.version ?? r.disk?.version,
   ]);
+  // Only the preview engine can resolve an automatic profile (including
+  // environment defaults). It cancels concurrent previews for the same scope,
+  // so use this same request slot while checking a proposed selection.
+  const [profileProbe, setProfileProbe] = useState<{
+    request: ProcessPreviewRequest;
+    finish: (name: string | null) => void;
+  }>();
+  const queuedPreview = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (!active || !req) return;
+    if (!active) return;
     let live = true;
-    const token = setTimeout(() => {
+    if (profileProbe) {
+      window.goga.previewProcess(scope, profileProbe.request).then(
+        (value) => {
+          if (!live) return;
+          setProfileProbe(undefined);
+          profileProbe.finish(value.profileName);
+        },
+        (error) => {
+          if (!live) return;
+          setProfileProbe(undefined);
+          setWarning(err(error));
+        },
+      );
+      return () => { live = false; };
+    }
+    if (!req) return;
+    const run = () => {
+      queuedPreview.current = null;
       window.goga.previewProcess(scope, req).then(
         (value) => {
           if (live)
@@ -327,63 +359,140 @@ function Workspace({
             });
         },
       );
-    }, 120);
+    };
+    const token = setTimeout(run, 120);
+    queuedPreview.current = () => {
+      clearTimeout(token);
+      run();
+    };
     return () => {
       live = false;
+      queuedPreview.current = null;
       clearTimeout(token);
     };
-  }, [reqKey, active]);
-  const preview =
-      rawPreview?.pipeline === keyOf(pipeline) ? rawPreview?.value : null,
-    stale = !!preview && reqKey !== rawPreview?.key;
-  const infoError = warning || catError;
-  const openSource = (kind: DocumentKind) => {
-    patch({ mode: "yaml" });
-    setFocus({ kind, seq: (focus?.seq ?? 0) + 1 });
-  };
-  function closeSource(kind: DocumentKind) {
-    // Removing an automatic source also removes the basis for discovering its
-    // neighbours. Keep the other visible files open by their exact identity.
-    const next: Partial<Selection> = { [kind]: null, mode: "yaml" };
-    if (kind === "pipeline" && sel.workflow === undefined)
-      next.workflow = workflow ? sourceId(workflow) : null;
-    if (kind !== "profile" && sel.profile === undefined)
-      next.profile = profile ? sourceId(profile) : null;
-    returnToPicker.current = kind;
-    patch(next);
+  }, [reqKey, active, profileProbe]);
+  // Flush the typing delay on a write or on entry to Schema. A request
+  // already in flight for these exact sources must not be started twice.
+  useEffect(() => { queuedPreview.current?.(); }, [revision]);
+  useEffect(() => {
+    if (!showYaml) queuedPreview.current?.();
+  }, [showYaml]);
+  const matching = rawPreview?.pipeline === keyOf(pipeline) ? rawPreview : null;
+  const stale = !!matching && reqKey !== matching.key;
+  // Preserve an already displayed graph during refresh, but never mount a
+  // previous result over the YAML the user just edited.
+  const preview = stale && !schemaVisible ? null : matching?.value;
+  useLayoutEffect(() => {
+    setSchemaVisible(!showYaml && !!preview);
+  }, [showYaml, !!preview]);
+  const openSource = (kind: DocumentKind) => void changeView("yaml", kind);
+  function closeSource(kind: DocumentKind, onClosed: () => void) {
+    const { local, entry } = docs[kind];
+    if (!active || entry?.busy || entry?.deletion || (local && store.get(local) !== entry)) return;
+    requestTransition([kind], () => {
+      onClosed();
+      // Closing an automatic source must not also close its neighbours.
+      const next: Partial<Selection> = { [kind]: null, mode: "yaml" };
+      if (kind === "pipeline" && sel.workflow === undefined)
+        next.workflow = workflow ? sourceId(workflow) : null;
+      if (kind !== "profile" && sel.profile === undefined)
+        next.profile = profile ? sourceId(profile) : null;
+      returnToPicker.current = kind;
+      patch(next);
+    });
   }
   function select(kind: DocumentKind, value: string) {
+    setProfileProbe(undefined);
     setWarning("");
     if (value === "@variables") {
       setVarsOpen(true);
       return;
     }
-    if (kind === "pipeline") {
-      if (sel.pipeline === null) {
-        // Adding a column to an existing YAML arrangement is not switching
-        // from one pipeline to another: honour the remaining picker values.
-        patch({ pipeline: value });
-        return;
-      }
-      if (pipeline)
-        session.combinations.set(keyOf(pipeline), {
-          workflow: sel.workflow,
-          profile: sel.profile,
-        });
-      patch({
-        pipeline: value,
-        workflow: undefined,
-        profile: undefined,
-        ...session.combinations.get(value),
-      });
-      return;
-    }
-    patch({ [kind]: value === "@auto" ? undefined : value });
+    const selected = value === "@auto" ? undefined : value;
+    if (kind === "pipeline" ? value === keyOf(pipeline) : selected === sel[kind]) return;
+    // Reopening a closed pipeline column keeps the other pickers intact.
+    const switchPipeline = kind === "pipeline" && sel.pipeline !== null;
+    const next: Selection = switchPipeline
+      ? { mode: sel.mode, pipeline: value, ...session.combinations.get(value) }
+      : { ...sel, [kind]: selected };
+    requestSelection(next, () => {
+      if (switchPipeline && pipeline)
+        session.combinations.set(keyOf(pipeline), { workflow: sel.workflow, profile: sel.profile });
+      patch({ pipeline: next.pipeline, workflow: next.workflow, profile: next.profile });
+    });
   }
-  async function create(name: string, text: string) {
+
+  function requestSelection(next: Selection, apply: () => void, creating?: { file: ProcessSource; text: string }) {
+    const nextPipe = creating?.file.kind === "pipeline" ? creating.file
+      : next.pipeline === sel.pipeline ? pipeline : preferred(files.pipeline, next.pipeline);
+    const nextWorkflow = creating?.file.kind === "workflow" ? creating.file
+      : preferred(files.workflow, next.workflow, nextPipe?.name);
+    const leaving: DocumentKind[] = [];
+    if (keyOf(pipeline) !== keyOf(nextPipe)) leaving.push("pipeline");
+    if (keyOf(workflow) !== keyOf(nextWorkflow)) leaving.push("workflow");
+    const generation = selectionGeneration.current;
+    const finish = (profileName: string | null) => {
+      if (generation !== selectionGeneration.current) return;
+      const nextProfile = preferred(files.profile, next.profile, profileName ?? undefined);
+      if (keyOf(profile) !== keyOf(nextProfile)) leaving.push("profile");
+      requestTransition(leaving, apply);
+    };
+    // Do not save/discard a dirty profile merely because its selector says
+    // Automatic. The new workflow may still use exactly the same file.
+    if (nextPipe && next.profile === undefined && r.dirty && !r.entry?.saving &&
+        (sel.profile !== undefined || leaving.length > 0)) {
+      // A previous visit may have left a draft on the destination, too.
+      // Resolve against the buffers the next preview will actually read.
+      const draft = (file?: ProcessSource) => {
+        if (!file || file.origin !== "project") return undefined;
+        if (file === creating?.file) return creating.text;
+        const entry = store.get(sourceOf(scope, file.kind, file.name));
+        return entry.document && (entry.memoryOnly || entry.text !== entry.document.text)
+          ? entry.text : undefined;
+      };
+      const pipelineDraft = draft(nextPipe);
+      const workflowDraft = draft(nextWorkflow);
+      setProfileProbe({
+        request: {
+          pipeline: nextPipe.name,
+          pipelineOrigin: nextPipe.origin,
+          workflow: next.workflow === undefined ? null : nextWorkflow?.name ?? "",
+          profile: null,
+          draftWorkflowName: nextWorkflow?.name,
+          drafts: {
+            ...(pipelineDraft !== undefined ? { pipeline: pipelineDraft } : {}),
+            ...(workflowDraft !== undefined ? { workflow: workflowDraft } : {}),
+          },
+        },
+        finish,
+      });
+    } else finish(autoProfile);
+  }
+  function beginCreation(next: CreateAction) {
+    setWarning("");
+    setAction(next);
+  }
+  function create(name: string, text: string) {
     if (!action) return;
-    const k = action.kind,
-      c = forCreation(files[k]);
+    setWarning("");
+    const k = action.kind;
+    const file: ProcessSource = {
+      name,
+      kind: k,
+      origin: "project",
+      editable: true,
+      path: localPath(k, name),
+    };
+    const next: Selection = {
+      ...sel, [k]: sourceId(file), mode: "yaml",
+      ...(k === "pipeline" ? { workflow: undefined, profile: undefined } : {}),
+    };
+    requestSelection(next, () => {
+      void publish(file, text, next).catch(error => setWarning(err(error)));
+    }, { file, text });
+  }
+  async function publish({ kind: k, name }: ProcessSource, text: string, next: Selection) {
+    const c = forCreation(files[k]);
     const start =
       k === "profile"
         ? store.createProjectProfile
@@ -393,18 +502,10 @@ function Workspace({
     start(scope, name, c);
     const source = sourceOf(scope, k, name);
     store.editProcess(source, text);
-    const selected = sourceId({
-      name,
-      kind: k,
-      origin: "project",
-      editable: true,
-      path: localPath(k, name),
-    });
-    patch({
-      [k]: selected,
-      mode: "yaml",
-      ...(k === "pipeline" ? { workflow: undefined, profile: undefined } : {}),
-    });
+    // Until the replacement is accepted, the form is the only copy of the input.
+    // Once the editor owns the draft, it also retains it on a failed first write.
+    setAction(null);
+    patch(next);
     setFocus({ kind: k, seq: Date.now() });
     // The user explicitly clicked Create. Write only the requested destination
     // and use the store's missing-version CAS; keep the draft on a collision.
@@ -503,18 +604,29 @@ function Workspace({
     [store, id, keyOf(pipeline), keyOf(workflow), keyOf(profile)],
   );
   const pending = useSyncExternalStore(store.subscribe, readPending);
-  // Use the same scoped inventory as Save: switching YAML columns does not
-  // forget hidden process drafts or pull in unrelated Settings drafts.
-  const discardRows = (rows: typeof pending, kind?: DocumentKind) => {
-    const file = kind && docs[kind].file;
-    return rows.filter(({target, entry}) =>
-      entry.text !== entry.document?.text &&
-      (!kind || (file?.origin === "project" && (
-        (kind === target.kind && file.name === target.name) ||
-        groupedByDoc[kind].some(t => t.kind === target.kind && t.name === target.name)
-      )))
+  // A second picker action can overtake an in-flight write. Never apply its
+  // stale navigation, but keep a failed write visible even in another file.
+  const hiddenFailure = pending.find(({entry, target}) => entry.error &&
+    (docs[target.kind].file?.origin !== "project" || docs[target.kind].file?.name !== target.name));
+  const infoError = warning || catError || (hiddenFailure &&
+    localPath(hiddenFailure.target.kind, hiddenFailure.target.name) + ": " + hiddenFailure.entry.error);
+  // Invalidate delayed navigation on selection changes, not on the revision
+  // change caused by the save itself.
+  const selectionGeneration = useRef(0);
+  useLayoutEffect(() => () => { selectionGeneration.current++; }, [active, sel, readPending]);
+  const inDocumentGroup = (kind: DocumentKind, target: (typeof pending)[number]["target"]) => {
+    const file = docs[kind].file;
+    return file?.origin === "project" && (
+      (kind === target.kind && file.name === target.name) ||
+      groupedByDoc[kind].some(t => t.kind === target.kind && t.name === target.name)
     );
   };
+  // Use the same scoped inventory as Save: switching YAML columns does not
+  // forget hidden process drafts or pull in unrelated Settings drafts.
+  const discardRows = (rows: typeof pending, kind?: DocumentKind) =>
+    rows.filter(({target, entry}) =>
+      entry.text !== entry.document?.text && (!kind || inDocumentGroup(kind, target))
+    );
   const discardable = (rows: typeof pending) => active && !saving && store.canDiscardProcessDrafts(scope,rows);
   const [discardRequest, setDiscardRequest] = useState<{
     read: typeof readPending; kind?: DocumentKind; rows: typeof pending;
@@ -536,8 +648,7 @@ function Workspace({
     const rows = discardRows(readPending(), kind);
     if (discardable(rows)) setDiscardRequest({read:readPending, kind, rows});
   }
-  const blocked = pending.find(
-    ({ target, entry, locked }) =>
+  const saveBlocked = ({ target, entry, locked }: (typeof pending)[number]) =>
       entry.busy ||
       entry.deletion ||
       locked ||
@@ -550,8 +661,8 @@ function Workspace({
           d.file.kind === target.kind &&
           d.file.name === target.name &&
           d.conflict,
-      ),
-  );
+      );
+  const blocked = pending.find(saveBlocked);
   const canSave =
     active &&
     !!catalog &&
@@ -560,32 +671,130 @@ function Workspace({
     !blocked &&
     pending.length > 0;
   async function saveAll() {
-    if (!canSave || pending !== readPending()) return;
+    return canSave && saveRows(pending, false);
+  }
+  async function saveRows(rows: typeof pending, singleFile: boolean) {
+    const blockedRow = rows.find(saveBlocked);
+    if (!active || !catalog || catError || saving || blockedRow || pending !== readPending()) {
+      const path = blockedRow && localPath(blockedRow.target.kind, blockedRow.target.name);
+      setWarning([path, blockedRow?.entry.error || t("processesWorkspace.notSaved")].filter(Boolean).join(": "));
+      return false;
+    }
+    const selection = selectionGeneration.current;
     setSaving(true);
     setWarning("");
     try {
-      const ok = await store.saveProcessGroup(
-        scope,
-        pending.map(({ target, entry }) => ({
-          target,
-          text: entry.text,
-          version: entry.document!.version,
-        })),
-      );
+      const first = rows[0].target;
+      const ok = singleFile && rows.length === 1
+        ? await store.save(sourceOf(scope, first.kind, first.name))
+        : await store.saveProcessGroup(
+            scope,
+            rows.map(({ target, entry }) => ({
+              target,
+              text: entry.text,
+              version: entry.document!.version,
+            })),
+          );
+      if (selection !== selectionGeneration.current) return false;
       if (!ok) {
-        const first = pending[0].target;
         setWarning(
           store.get(sourceOf(scope, first.kind, first.name)).error ||
             t("processesWorkspace.notSaved"),
         );
         retry((n) => n + 1);
       }
+      return ok;
     } catch (e) {
-      setWarning(err(e));
+      if (selection === selectionGeneration.current) setWarning(err(e));
+      return false;
     } finally {
       setSaving(false);
     }
   }
+
+  function enterYaml(focusKind?: DocumentKind, afterSave = false) {
+    if (!active || saving) return;
+    // A save already advances the revision of every open source. Otherwise
+    // run the same non-destructive inspection as on window focus.
+    if (!afterSave) {
+      for (const kind of kinds) docs[kind].inspect();
+    }
+    setWarning("");
+    patch({ mode: "yaml" });
+    if (focusKind) setFocus({ kind: focusKind, seq: (focus?.seq ?? 0) + 1 });
+  }
+
+  // Switching views retains drafts. Replacing/closing files actually removes
+  // them, so only those files (plus linked edits) enter the close dialog.
+  type Transition = {
+    leaving?: DocumentKind[];
+    rows: typeof pending;
+    proceed: (saved: boolean) => void;
+  };
+  const [question, setQuestion] = useState<Transition>();
+  useLayoutEffect(() => {
+    setQuestion(undefined);
+    setProfileProbe(undefined);
+  }, [active, sel]);
+  const affected = (rows: typeof pending, leaving?: DocumentKind[]) =>
+    leaving ? rows.filter(row => !row.entry.saving && leaving.some(k => inDocumentGroup(k, row.target))) : rows;
+  function requestTransition(leaving: DocumentKind[] | undefined, proceed: Transition["proceed"]) {
+    setProfileProbe(undefined);
+    if (!active || pending !== readPending()) {
+      setWarning(t("processesWorkspace.changed"));
+      return;
+    }
+    const rows = affected(pending, leaving);
+    if (!rows.length) {
+      proceed(false);
+      return;
+    }
+    const transition = { rows, leaving, proceed };
+    if (leaving ? readAutoSaveOnClose() : readAutoSaveOnLeave())
+      void resolveTransition(transition, "save");
+    else setQuestion(transition);
+  }
+  async function resolveTransition(
+    transition: Transition, decision: "save" | "discard" | "keep", remember = false,
+  ) {
+    setQuestion(undefined);
+    const { rows, leaving, proceed } = transition;
+    const current = affected(readPending(), leaving);
+    if (!active || rows.length !== current.length ||
+        rows.some((row, i) => row.entry !== current[i].entry || row.target !== current[i].target)) {
+      setWarning(t("processesWorkspace.changed"));
+      return;
+    }
+    if (decision === "save") {
+      if (!(await saveRows(rows, !!leaving))) return;
+      if (affected(readPending(), leaving).length) {
+        setWarning(t("workspace.thereAreNewEditsInTheEditorReviewThemBefore"));
+        return;
+      }
+      if (remember) {
+        try { setAutoSaveOnLeave(true); }
+        catch (error) { setWarning(err(error)); return; }
+      }
+    } else if (decision === "discard") {
+      if (!store.discardProcessDrafts(scope, discardRows(rows))) {
+        setWarning(t("processesWorkspace.discardChanged"));
+        return;
+      }
+      retry(n => n + 1);
+    }
+    setWarning("");
+    proceed(decision === "save");
+  }
+  function changeView(mode: Selection["mode"], focusKind?: DocumentKind) {
+    if (!active || saving || yamlOnly || showYaml === (mode === "yaml")) return;
+    requestTransition(undefined, saved => {
+      if (mode === "yaml") enterYaml(focusKind, saved);
+      else patch({ mode });
+    });
+  }
+  const questionPaths = question?.rows.map(({target,entry}) =>
+    entry.document?.relativePath || localPath(target.kind, target.name)
+  );
   const choice = (k: DocumentKind) => {
     const source = docs[k].file,
       defaultValue = k === "pipeline" ? "" : "@auto";
@@ -648,16 +857,35 @@ function Workspace({
         caption={caption}
         onChoose={(v) => select(k, v)}
         newItem={t("processesWorkspace.new", { kind: kindLabel(k) })}
-        onNew={() => setAction({ kind: k })}
+        onNew={() => beginCreation({ kind: k })}
         disabled={catalogBusy && !catalog}
       />
     );
   };
-  const showYaml =
-    sel.mode === "yaml" || (!pipeline && (!!workflow || !!profile));
   useAssistantScreenView("processes", showYaml ? "yaml" : "schema");
+  const workspace = useRef<HTMLElement>(null);
+  const saveSchema = useEffectEvent((event: KeyboardEvent) => {
+    if (showYaml || !canSave || event.defaultPrevented || event.isComposing ||
+        event.altKey || event.shiftKey || event.ctrlKey === event.metaKey ||
+        (event.code !== "KeyS" && event.key.toLowerCase() !== "s")) return;
+
+    // Applying a schema form can return focus to the page. Don't intercept
+    // shortcuts in an unapplied form, a modal, the assistant or the terminal.
+    const target = event.target;
+    if (target !== document.body && target !== document &&
+        (!(target instanceof Element) || !workspace.current?.contains(target) ||
+          target.closest("form, input, textarea, [contenteditable=true], [role=dialog]"))) return;
+    if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
+    event.preventDefault();
+    if (!event.repeat) void saveAll();
+  });
+  useEffect(() => {
+    if (showYaml || !canSave) return;
+    document.addEventListener("keydown", saveSchema);
+    return () => document.removeEventListener("keydown", saveSchema);
+  }, [showYaml, canSave]);
   const hasYamlDocuments = showYaml && kinds.some((k) => docs[k].file);
-  const refreshLabel = !showYaml && stale
+  const refreshLabel = !showYaml && preview && stale
     ? t("processesWorkspace.updating")
     : catalog && catalogBusy ? t("processesWorkspace.loading") : null;
   const copyPipeline = pipeline?.origin === "home" ? (
@@ -667,7 +895,7 @@ function Workspace({
       aria-label={t("processesWorkspace.copy")}
       hint={t("processesWorkspace.copy")}
       disabled={!p.value || !active}
-      onClick={() => setAction({ kind: "pipeline", initialName: pipeline.name, copyText: p.value?.text })}
+      onClick={() => beginCreation({ kind: "pipeline", initialName: pipeline.name, copyText: p.value?.text })}
     >
       <Copy size={15} aria-hidden="true" />
     </HintButton>
@@ -679,6 +907,7 @@ function Workspace({
   };
   return (
     <section
+      ref={workspace}
       className="pw-workspace"
       aria-label={t("processesWorkspace.title")}
     >
@@ -689,7 +918,7 @@ function Workspace({
             className="pw-switch"
             label={t("processesWorkspace.viewMode")}
             value={showYaml ? "yaml" : "schema"}
-            onChange={(mode) => patch({ mode })}
+            onChange={(mode) => void changeView(mode)}
             options={[
               { value: "schema", label: t("processesWorkspace.schema"), icon: GitFork },
               { value: "yaml", label: t("processesWorkspace.yaml"), icon: FileCode2 },
@@ -774,7 +1003,8 @@ function Workspace({
                 key={k}
                 type="button"
                 className="text"
-                onClick={() => openSource(k)}
+                // Let the user inspect and fix errors without retrying the failed save.
+                onClick={() => enterYaml(k)}
               >
                 {kindLabel(k)}:{" "}
                 {docs[k].error || t("processesWorkspace.externalChange")}
@@ -832,7 +1062,7 @@ function Workspace({
           {!catalogBusy && !catError && (
             <button
               type="button"
-              onClick={() => setAction({ kind: "pipeline" })}
+              onClick={() => beginCreation({ kind: "pipeline" })}
             >
               <Plus size={14} />
               {t("processesWorkspace.new", { kind: kindLabel("pipeline") })}
@@ -884,6 +1114,21 @@ function Workspace({
           />
         </>
       )}
+      {active && question && questionPaths && (question.leaving ? (
+        <DiscardFileDraftsDialog
+          paths={questionPaths}
+          onCancel={() => setQuestion(undefined)}
+          onConfirm={() => void resolveTransition(question, "discard")}
+          onSave={() => void resolveTransition(question, "save")}
+        />
+      ) : (
+        <WorkspaceLeaveDialog
+          files={questionPaths}
+          onStay={() => setQuestion(undefined)}
+          onKeep={() => void resolveTransition(question, "keep")}
+          onSave={remember => void resolveTransition(question, "save", remember)}
+        />
+      ))}
       {discardRequest && confirmable && (
         <DiscardFileDraftsDialog
           paths={discardRequest.rows.map(({target,entry}) => entry.document?.relativePath || localPath(target.kind,target.name))}
@@ -922,6 +1167,8 @@ function Workspace({
           key={action.kind + action.initialName}
           action={action}
           files={files[action.kind]}
+          busy={saving || !!profileProbe || !!question}
+          failure={warning}
           onCreate={create}
           onClose={() => setAction(null)}
         />

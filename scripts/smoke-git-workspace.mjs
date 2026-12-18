@@ -14,6 +14,8 @@ import React, {useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {GitWorkspace} from ${JSON.stringify(path.resolve("src/renderer/GitWorkspace.tsx"))};
 import ${JSON.stringify(path.resolve("src/renderer/style.css"))};
+import {setLocale} from ${JSON.stringify(path.resolve("src/shared/i18n.ts"))};
+setLocale("ru");
 const fixture=window.fixture={calls:[],scope:null};
 const files=['src/renderer/Changes.tsx','src/host/selected-files-with-a-long-name.ts','notes/new file.txt'];
 const revision='a'.repeat(64);
@@ -26,7 +28,7 @@ window.goga={
 function Fixture(){const[scope,setScope]=useState('fixture-wide');const[body,setBody]=useState(null);fixture.scope=scope;fixture.setScope=setScope;
  return <div className="fixture-shell"><header className="fixture-title">Goga <small>DESKTOP · изолированная проверка</small></header>
  <div className="fixture-content"><aside className="fixture-sidebar"><strong>Мой компьютер</strong><p>Тестовый проект</p></aside>
- <main className="fixture-main"><div className="fixture-context"><span>/synthetic/{scope}</span><GitWorkspace scope={scope} open={true} bodyContainer={body} onOpen={()=>{}} onClose={()=>{fixture.closed=true}} revision={0}/></div>
+ <main className="fixture-main"><div className="fixture-context"><span>/synthetic/{scope}</span><GitWorkspace key={scope} scope={scope} open={true} bodyContainer={body} onOpen={()=>{}} onClose={()=>{fixture.closed=true}} revision={0}/></div>
  <div className="git-workspace-stage" ref={setBody}/></main></div></div>;
 }
 createRoot(document.getElementById('root')).render(<Fixture/>);
@@ -126,6 +128,31 @@ async function nativeFixture() {
         JSON.stringify({ selector, ...geometry }),
       );
     };
+    const panel = () => ev(`(() => {
+      const grip = document.querySelector(".git-commit-splitter");
+      const rect = grip.getBoundingClientRect();
+      const input = document.querySelector(".git-commit-form textarea");
+      return {
+        x: Math.round(rect.left + 30), y: Math.round(rect.top + rect.height / 2),
+        line: getComputedStyle(grip, "::before").height,
+        grip: getComputedStyle(grip, "::after").width,
+        height: input.offsetHeight, message: input.value,
+        diff: document.querySelector(".git-workspace-content").clientHeight,
+        actions: document.querySelector(".git-changes-actions").getBoundingClientRect().bottom,
+      };
+    })()`);
+    const dragPanel = async (delta) => {
+      const { x, y } = await panel();
+      const send = (type, at) => win.webContents.sendInputEvent({
+        type, x, y: at, button: "left", clickCount: 1,
+        modifiers: type === "mouseMove" ? ["leftButtonDown"] : [],
+      });
+      send("mouseDown", y);
+      send("mouseMove", y + delta);
+      send("mouseUp", y + delta);
+      await settle();
+      return panel();
+    };
     await win.loadFile(path.join(__dirname, "index.html"));
     for (const [width, height, name] of [
       [1280, 800, "wide"],
@@ -137,18 +164,43 @@ async function nativeFixture() {
       await until('!!document.querySelector(".git-file-row input")');
       await click(".git-file-row button");
       await until('!!document.querySelector(".git-diff-code")');
+      await click(".git-file-select-all input");
       await click(".git-file-row input");
       await ev('document.querySelector(".git-commit-form textarea").focus()');
       await win.webContents.insertText("Выбранные изменения");
       await settle();
-      await checkButton(".git-commit-input-row button");
+      await checkButton(".git-changes-actions > button.primary");
       const layout = await ev(
         '(()=>{const e=document.querySelector(".git-workspace"),f=document.querySelector(".git-workspace-footer"),r=f.getBoundingClientRect();return {overflow:e.scrollWidth>e.clientWidth+1,footer:r.bottom<=innerHeight&&r.top>0};})()',
       );
       assert.equal(layout.overflow, false);
       assert.equal(layout.footer, true);
+      const initial = await panel();
+      assert.equal(initial.line, "1px");
+      assert.equal(initial.grip, "36px");
+      const enlarged = await dragPanel(-80);
+      assert.equal(enlarged.height, initial.height + 80);
+      assert.equal(enlarged.diff, initial.diff - 80);
+      assert.equal(enlarged.actions, initial.actions);
+      assert.equal(enlarged.message, "Выбранные изменения");
+      await screenshot("changes-enlarged-" + name);
+      const reduced = await dragPanel(80);
+      assert.equal(reduced.height, initial.height);
+      assert.equal(reduced.diff, initial.diff);
+      await dragPanel(-Math.round(initial.diff));
+      assert.ok((await panel()).diff >= 119);
+      win.setContentSize(width, height - 96);
+      await settle();
+      const small = await panel();
+      assert.ok(small.diff >= 119 && small.actions <= height - 96, JSON.stringify(small));
+      await checkButton(".git-changes-actions > button.primary");
+      win.setContentSize(width, height);
+      await settle();
+      await ev('document.querySelector(".git-commit-splitter").dispatchEvent(new MouseEvent("dblclick",{bubbles:true}))');
+      await settle();
+      assert.equal((await panel()).height, initial.height);
       await screenshot("changes-" + name);
-      await click(".git-commit-input-row button");
+      await click(".git-changes-actions > button.primary");
       await until('!!document.querySelector(".git-commit-modal[open]")');
       await settle();
       await checkButton(".git-commit-preview button");

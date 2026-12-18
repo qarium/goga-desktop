@@ -48,7 +48,7 @@ import { useViewActive } from "./RetainedViews";
 import { LoadingState } from "./LoadingBoundary";
 import { TopicModal, topicError } from "./TopicsCommon";
 import { TooltipButton } from "./RepositoryActions";
-import { GitCommitFooter, useGitCommit } from "./GitCommit";
+import { GitCommitAction, GitCommitForm, useGitCommit } from "./GitCommit";
 import { GitDiscardFooter, useGitDiscard } from "./GitDiscard";
 import "./GitWorkspace.css";
 export interface GitWorkspaceProps {
@@ -592,6 +592,9 @@ function GitWorkspaceOwner({
   // In particular, a discard recovery inspection must not block the assistant.
   const commitEvidenceBlocked = !body || disabled || gitMissing || snapshotPending ||
     snapshotFailed || !snapshot || documentScopeId(snapshot.scope) !== owner || busy || overlay;
+  const changesBlocked = disabled || snapshotPending || snapshotFailed || branchPending ||
+    merge.locked || rebaseMutationBlocked;
+  const commitDisabled = changesBlocked || discard.draftLocked;
   const selectionBlocked =
     !body ||
     disabled ||
@@ -1065,49 +1068,45 @@ function GitWorkspaceOwner({
                     rebaseMutationBlocked
                   }
                 />
-              ) : snapshot?.operation !== "none" ? null : commit.supported ? (
-                <GitCommitFooter
-                  commit={commit}
-                  snapshot={snapshot}
-                  recoveryBlocked={discard.commitBlocked}
-                  disabled={
-                    discard.draftLocked ||
-                    disabled ||
-                    snapshotPending ||
-                    snapshotFailed ||
-                    branchPending ||
-                    merge.locked ||
-                    rebaseMutationBlocked
-                  }
-                  visible={body}
-                />
-              ) : (
-                msg("git.viewingDoesNotModifyFilesTheIndexBranchesOrThe")
-              )}
-              {discard.supported &&
-                !isConflict &&
-                snapshot?.operation === "none" && (
-                  <GitDiscardFooter
-                    discard={discard}
-                    snapshot={snapshot}
-                    selectedPaths={commit.paths}
-                    disabled={
-                      disabled ||
-                      snapshotPending ||
-                      snapshotFailed ||
-                      branchPending ||
-                      !!commit.pending ||
-                      !!commit.preview ||
-                      commit.uncertain ||
-                      conflictState.locked ||
-                      merge.locked ||
-                      rebaseMutationBlocked
-                    }
-                    visible={body}
-                    ready={!snapshotPending && !snapshotFailed}
-                    refreshSnapshot={() => setRefresh((n) => n + 1)}
-                  />
-                )}
+              ) : snapshot?.operation === "none" ? (
+                <>
+                  {commit.supported ? (
+                    <GitCommitForm commit={commit} snapshot={snapshot} disabled={commitDisabled} />
+                  ) : (
+                    msg("git.viewingDoesNotModifyFilesTheIndexBranchesOrThe")
+                  )}
+                  {(commit.supported || discard.supported) && (
+                    <div className="git-changes-actions">
+                      {discard.supported && (
+                        <GitDiscardFooter
+                          discard={discard}
+                          snapshot={snapshot}
+                          selectedPaths={commit.paths}
+                          disabled={
+                            changesBlocked ||
+                            !!commit.pending ||
+                            !!commit.preview ||
+                            commit.uncertain ||
+                            conflictState.locked
+                          }
+                          visible={body}
+                          ready={!snapshotPending && !snapshotFailed}
+                          refreshSnapshot={() => setRefresh((n) => n + 1)}
+                        />
+                      )}
+                      {commit.supported && (
+                        <GitCommitAction
+                          commit={commit}
+                          snapshot={snapshot}
+                          recoveryBlocked={discard.commitBlocked}
+                          disabled={commitDisabled}
+                          visible={body}
+                        />
+                      )}
+                    </div>
+                  )}
+                </>
+              ) : null}
               {snapshot?.operation === "merge" && (
                 <GitMergeOperationFooter
                   merge={{

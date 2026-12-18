@@ -1,6 +1,19 @@
 // @vitest-environment jsdom
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { EditorView } from "@codemirror/view";
+import { parseAllDocuments } from "yaml";
+import type { DesktopAPI } from "../src/shared/bridge";
+import { applyProcessTransaction } from "../src/host/process-transaction";
+import { listProcessSources, readProcessSource } from "../src/host/processes-sources";
+import { readProjectDocument } from "../src/host/project-documents";
+import { ProcessesWorkspace } from "../src/renderer/processes/ProcessesWorkspace";
+import { createSettingsDocuments } from "../src/renderer/settings-documents";
+import { setAutoSaveOnLeave } from "../src/renderer/workspace-leave-preferences";
 import { afterEach, beforeEach, it, expect, vi } from "vitest";
 import {
+  act,
   render,
   fireEvent,
   screen,
@@ -84,26 +97,187 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
-it("inspects selected stage, switches document without losing selection, expands just one section", () => {
-  const { container } = render(<ProcessSchema {...props()} />);
+it("round-trips real file editors and graph edits on view changes, including an externally updated automatic profile", async () => {
+  installHistoryWorker();
+  Range.prototype.getClientRects ??= () => Object.assign([], { item: () => null });
+  Range.prototype.getBoundingClientRect ??= () => new DOMRect();
+  const tmp = await mkdtemp(join(await realpath(tmpdir()), "goga-process-mode-"));
+  const roots = { root: join(tmp, "project"), home: join(tmp, "library") };
+  const profile = { path: ".goga/profiles/demo.yml", text: "channel: logs\n" };
+  const workflowText = "profile: demo\n" + workflow.text;
+  const file = (path: string) => join(roots.root, path);
+  const editor = (kind: string) => {
+    const pane = document.querySelector(`[data-document="${kind}"] .yaml-code-editor`);
+    const content = pane?.shadowRoot?.querySelector<HTMLElement>(".cm-content");
+    return content && EditorView.findFromDOM(content);
+  };
+  const switchTo = (label: string) =>
+    fireEvent.click(within(screen.getByRole("group", { name: "Process view" })).getByRole("button", { name: label }));
+  try {
+    await mkdir(roots.home);
+    for (const dir of ["pipelines", "workflows", "profiles"])
+      await mkdir(file(".goga/" + dir), { recursive: true });
+    await writeFile(file(pipeline.path), pipeline.text);
+    await writeFile(file(workflow.path), workflowText);
+    await writeFile(file(profile.path), profile.text);
+    vi.stubGlobal("goga", {
+      listProcessSources: () => listProcessSources(roots),
+      readProjectDocument: (_, target) => readProjectDocument(roots.root, target),
+      readProcessSource: (_, request) => readProcessSource(roots, request),
+      saveProcessGroup: (_, changes) =>
+        applyProcessTransaction(roots.root, join(tmp, "state"), changes, async () => {}),
+      // Only the native preview engine is substituted. Derive stage titles
+      // from the actual preview request, not the expected saved buffer.
+      previewProcess: async (_, request) => {
+        const preview = props().preview!;
+        const stages = parseAllDocuments(request.drafts!.pipeline!)[1];
+        preview.stages[0].title = String(stages.getIn([0, "title"]));
+        return preview;
+      },
+    } satisfies Partial<DesktopAPI>);
+    setAutoSaveOnLeave(true);
+    render(<ProcessesWorkspace
+      project={{ id: "fixture", name: "Fixture", path: roots.root }}
+      store={createSettingsDocuments()}
+    />);
+    await screen.findByRole("button", { name: /^get Collect Agent/ });
+    switchTo("YAML");
+    await waitFor(() => expect(editor("profile")?.state.doc.toString()).toBe(profile.text));
+    const view = editor("pipeline")!;
+    const changed = pipeline.text.replace("title: Collect", "title: Gather");
+    act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: changed } }));
+    switchTo("Schema");
+    await screen.findByRole("button", { name: /^get Gather Agent/ });
+    expect(await readFile(file(pipeline.path), "utf8")).toBe(changed);
+    fireEvent.click(screen.getByRole("button", { name: "Edit prompt · Workflow" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.change(dialog.getByRole("textbox", { name: "prompt" }), {
+      target: { value: "Read {{ channel }}" },
+    });
+    fireEvent.click(dialog.getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await writeFile(file(profile.path), "channel: updates\n");
+    switchTo("YAML");
+    const savedWorkflow = workflowText.replace("Check", "Read");
+    await waitFor(() => {
+      expect(editor("pipeline")?.state.doc.toString()).toBe(changed);
+      expect(editor("workflow")?.state.doc.toString()).toBe(savedWorkflow);
+      expect(editor("profile")?.state.doc.toString()).toBe("channel: updates\n");
+    });
+    expect(await readFile(file(workflow.path), "utf8")).toBe(savedWorkflow);
+    expect(await readFile(file(profile.path), "utf8")).toBe("channel: updates\n");
+  } finally {
+    cleanup();
+    localStorage.removeItem("goga.desktop.autoSaveOnLeave.v1");
+    await rm(tmp, { recursive: true, force: true });
+  }
+}, 10000);
+
+function openDocument() {
+  const doc = within(screen.getByRole("region", { name: "Document" }));
+  fireEvent.click(doc.getByRole("button", { name: "Document" }));
+  return doc;
+}
+
+it("shows both document sources side by side without switching or disturbing the selected stage", () => {
+  const p = props();
+  render(<ProcessSchema {...p} />);
   fireEvent.click(
     screen.getByRole("button", { name: /^finish Finish Script/ }),
   );
   expect((screen.getByLabelText("Stage ID") as HTMLInputElement).value).toBe(
     "finish",
   );
-  fireEvent.click(screen.getByRole("button", { name: "Workflow" }));
-  expect((screen.getByLabelText("Stage ID") as HTMLInputElement).value).toBe(
-    "finish",
-  );
-  expect(container.querySelector(".ps-document")?.textContent).toContain(
-    "Global",
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Expand Diagram" }));
-  expect(container.querySelector(".ps-stage")).toBeNull();
+  const doc = openDocument();
+  expect((screen.getByLabelText("Stage ID") as HTMLInputElement).value).toBe("finish");
+  expect(doc.queryAllByRole("button", { name: /^(Pipeline|Workflow)$/ })).toHaveLength(0);
+  const left = within(doc.getByRole("group", { name: "Pipeline" }));
+  const right = within(doc.getByRole("group", { name: "Workflow" }));
+  expect(left.getByText("Example")).toBeTruthy();
+  expect(right.getByText("Global")).toBeTruthy();
+  expect(left.getByRole("button", { name: "Add pipeline field" })).toBeTruthy();
+  expect(right.getByRole("button", { name: "Add workflow field" })).toBeTruthy();
+  expect(right.queryByText("stages")).toBeNull();
+  expect(right.getByText("Source template")).toBeTruthy();
+  expect(right.getByText(/Rendered workflow · read-only/)).toBeTruthy();
+  fireEvent.click(left.getByRole("button", { name: pipeline.name }));
+  fireEvent.click(right.getByRole("button", { name: workflow.name }));
+  expect(p.onSource).toHaveBeenNthCalledWith(1, "pipeline");
+  expect(p.onSource).toHaveBeenNthCalledWith(2, "workflow");
+  fireEvent.click(doc.getByRole("button", { name: "Expand Document" }));
+  expect(screen.queryByRole("region", { name: "Stage" })).toBeNull();
+  expect(doc.getByText("Example")).toBeTruthy();
+  expect(doc.getByText("Global")).toBeTruthy();
   fireEvent.keyDown(document, { key: "Escape" });
-  expect(container.querySelector(".ps-stage")).not.toBeNull();
+  expect((screen.getByLabelText("Stage ID") as HTMLInputElement).value).toBe("finish");
+  fireEvent.click(screen.getByRole("button", { name: "Expand Diagram" }));
+  expect(screen.queryByRole("region", { name: "Stage" })).toBeNull();
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(screen.getByRole("region", { name: "Stage" })).toBeTruthy();
 });
+
+it("adds a pipeline header field beside a read-only workflow without touching stages", async () => {
+  const p = props();
+  p.sources.workflow = { ...workflow, readOnly: true };
+  render(<ProcessSchema {...p} />);
+  const doc = openDocument();
+  expect(doc.getByText("Global")).toBeTruthy();
+  expect(doc.queryByRole("button", { name: "Add workflow field" })).toBeNull();
+  expect(doc.queryByRole("button", { name: "Edit prompt · Workflow" })).toBeNull();
+  fireEvent.click(doc.getByRole("button", { name: "Add pipeline field" }));
+  const form = within(screen.getByRole("dialog"));
+  const field = form.getByRole("combobox", { name: "Field" });
+  expect(within(field).queryByRole("option", { name: "description" })).toBeNull();
+  expect(within(field).queryByRole("option", { name: "script" })).toBeNull();
+  fireEvent.change(field, { target: { value: "repeatable" } });
+  fireEvent.click(form.getByRole("checkbox", { name: "repeatable" }));
+  fireEvent.click(form.getByRole("button", { name: "Apply" }));
+  await waitFor(() => expect(p.onEdit).toHaveBeenCalledExactlyOnceWith([{
+    kind: "pipeline",
+    name: pipeline.name,
+    before: pipeline.text,
+    after: pipeline.text.replace("---", "repeatable: true\n---"),
+  }]));
+});
+
+it("keeps workflow document fields writable beside a read-only pipeline and preserves the stage template", async () => {
+  const p = props();
+  p.sources.pipeline = { ...pipeline, readOnly: true };
+  render(<ProcessSchema {...p} />);
+  const doc = openDocument();
+  expect(doc.getByText("Example")).toBeTruthy();
+  expect(doc.queryByRole("button", { name: "Edit description · Pipeline" })).toBeNull();
+  expect(doc.queryByRole("button", { name: "Add pipeline field" })).toBeNull();
+  fireEvent.click(doc.getByRole("button", { name: "Add workflow field" }));
+  const form = within(screen.getByRole("dialog"));
+  const field = form.getByRole("combobox", { name: "Field" });
+  expect(within(field).queryByRole("option", { name: "prompt" })).toBeNull();
+  expect(within(field).queryByRole("option", { name: "skip" })).toBeNull();
+  fireEvent.change(field, { target: { value: "profile" } });
+  fireEvent.change(form.getByRole("textbox", { name: "profile" }), { target: { value: "demo" } });
+  fireEvent.click(form.getByRole("button", { name: "Apply" }));
+  await waitFor(() => expect(p.onEdit).toHaveBeenCalledExactlyOnceWith([{
+    kind: "workflow",
+    name: workflow.name,
+    before: workflow.text,
+    after: workflow.text + "profile: demo\n",
+  }]));
+});
+
+it("keeps document settings usable without a selected workflow or available stage", () => {
+  const p = props();
+  p.sources.workflow = null;
+  p.preview = { ...p.preview!, appliedWorkflow: null, renderedWorkflow: null, stages: [] };
+  render(<ProcessSchema {...p} />);
+  const doc = openDocument();
+  expect(doc.getByRole("button", { name: "Add pipeline field" })).toBeTruthy();
+  expect(doc.getByRole("button", { name: "Edit description · Pipeline" })).toBeTruthy();
+  expect(doc.queryByRole("button", { name: "Add workflow field" })).toBeNull();
+  expect(doc.queryByRole("button", { name: "Edit prompt · Workflow" })).toBeNull();
+  expect(doc.queryByText("Source template")).toBeNull();
+  expect(p.onEdit).not.toHaveBeenCalled();
+});
+
 it("reflows a changed preview in the expanded viewport without editing the pipeline", () => {
   const p = props();
   const short = p.preview!;
@@ -172,8 +346,8 @@ it("formats only typed workflow prompts and scripts, including gates, without ch
 });
 it("leaves the pipeline description styled as an ordinary text field", () => {
   render(<ProcessSchema {...props()} />);
-  fireEvent.click(screen.getByRole("button", { name: "Pipeline" }));
-  fireEvent.click(screen.getByRole("button", { name: "Edit description · Pipeline" }));
+  const doc = openDocument();
+  fireEvent.click(doc.getByRole("button", { name: "Edit description · Pipeline" }));
   const field = within(screen.getByRole("dialog")).getByRole("textbox", { name: "description" });
   expect(field.hasAttribute("data-editor-surface")).toBe(false);
 });
@@ -199,7 +373,7 @@ it("edits workflow prompt as raw Jinja, not the value rendered with current prof
     ]),
   );
 });
-it("opens a generated template in its source rather than offering a reverse write", () => {
+it("keeps the YAML shortcut in Stage and shows template details only in Document", () => {
   const p = props();
   p.sources.workflow = {
     ...workflow,
@@ -209,8 +383,20 @@ it("opens a generated template in its source rather than offering a reverse writ
   expect(
     screen.queryByRole("button", { name: "Edit prompt · Workflow" }),
   ).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Source template" }));
-  expect(p.onSource).toHaveBeenCalledWith("workflow");
+  const stage = within(screen.getByRole("region", { name: "Stage" }));
+  expect(stage.queryByText("Effective stage prompt")).toBeNull();
+  expect(stage.queryByText("Source template")).toBeNull();
+  expect(stage.queryByText(/This workflow contains generated structure/)).toBeNull();
+  expect(stage.getByText("Check logs")).toBeTruthy();
+  fireEvent.click(stage.getByRole("button", { name: "YAML" }));
+  expect(p.onSource).toHaveBeenNthCalledWith(1, "pipeline");
+  const right = within(openDocument().getByRole("group", { name: "Workflow" }));
+  expect(right.getByText("Source template").closest("details")?.querySelector("pre")?.textContent)
+    .toBe(p.sources.workflow.text);
+  expect(right.getByText(/Rendered workflow · read-only/).closest("details")?.querySelector("pre")?.textContent)
+    .toBe(p.preview?.renderedWorkflow);
+  fireEvent.click(right.getByRole("button", { name: workflow.name }));
+  expect(p.onSource).toHaveBeenNthCalledWith(2, "workflow");
   expect(p.onEdit).not.toHaveBeenCalled();
 });
 it("previews deletion with changed files and leaves documents intact after Cancel", () => {
@@ -231,10 +417,9 @@ it("offers a form on a proven literal header of a complex template but not on it
   expect(
     screen.queryByRole("button", { name: "Edit prompt · Workflow" }),
   ).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Workflow" }));
-  fireEvent.click(
-    screen.getByRole("button", { name: "Edit prompt · Workflow" }),
-  );
+  const doc = openDocument();
+  expect(doc.queryByRole("button", { name: "Add workflow field" })).toBeNull();
+  fireEvent.click(doc.getByRole("button", { name: "Edit prompt · Workflow" }));
   const d = screen.getByRole("dialog");
   fireEvent.change(within(d).getByRole("textbox", { name: "prompt" }), {
     target: { value: "Updated" },

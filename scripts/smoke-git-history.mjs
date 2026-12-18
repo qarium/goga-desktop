@@ -14,6 +14,8 @@ import{GitHistory}from ${JSON.stringify(path.resolve("src/renderer/GitHistory.ts
 import{GitWorkspace}from ${JSON.stringify(path.resolve("src/renderer/GitWorkspace.tsx"))};
 import{RetainedViews}from ${JSON.stringify(path.resolve("src/renderer/RetainedViews.tsx"))};
 import ${JSON.stringify(path.resolve("src/renderer/style.css"))};
+import {setLocale} from ${JSON.stringify(path.resolve("src/shared/i18n.ts"))};
+setLocale("ru");
 const oid='a'.repeat(40),parent='b'.repeat(40),other='c'.repeat(40);
 const fixture=window.fixture={reads:[],fail:false};
 const entry=(scope,n=0)=>({oid:n?String(n).padStart(40,'0'):oid,parents:[parent,other],subject:n?'Older commit '+n:'Merge: readable history for '+scope,author:'Fixture Author',authoredAt:'2026-10-27T12:00:00+03:00',committedAt:'2026-10-27T12:00:00+03:00',refs:n?[]:['refs/heads/main','refs/remotes/origin/main']});
@@ -225,6 +227,13 @@ async function nativeFixture() {
         `document.querySelector('.git-history:not([hidden]) [role="separator"]').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}))`,
       );
       await settle();
+      const divider = await ev(`(() => {
+        const grip = document.querySelector('.git-history:not([hidden]) [role="separator"]');
+        grip.focus();
+        return [getComputedStyle(grip).backgroundColor, getComputedStyle(grip, "::before").height,
+          getComputedStyle(grip, "::after").width, getComputedStyle(grip, "::after").height];
+      })()`);
+      assert.deepEqual(divider, ["rgba(0, 0, 0, 0)", "1px", "36px", "2px"]);
       const screenshot = path.join(__dirname, name + ".png");
       fs.writeFileSync(
         screenshot,

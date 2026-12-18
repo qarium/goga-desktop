@@ -77,6 +77,7 @@
   "recoveryFiles": "Recovery files: {recoveryPath}",
   "checkTheGitStateBeforeRetryingTheResponseDoesNot": "{value1}\n\nCheck the Git state before retrying. The response does not rule out a successful commit.",
   "commitMessage": "Commit message",
+  "commitPanelHeight": "Commit panel height",
   "brieflyDescribeTheChanges": "Briefly describe the changes",
   "createCommit": "Create commit…",
   "checkingSelectedFiles": "Checking selected files…",

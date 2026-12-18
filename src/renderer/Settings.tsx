@@ -19,8 +19,11 @@ import { DemoSettings } from "./DemoSettings";
 import { TerminalPresetSettings } from "./TerminalPresetSettings";
 
 import {
+  readAutoSaveOnClose,
   readAutoSaveOnLeave,
+  setAutoSaveOnClose,
   setAutoSaveOnLeave,
+  subscribeAutoSaveOnClose,
   subscribeAutoSaveOnLeave,
 } from "./workspace-leave-preferences";
 import { TopicSwitch } from "./TopicsCommon";
@@ -28,26 +31,32 @@ import "./WorkspaceLeaveDialog.css";
 
 function WorkspaceSaveSettings() {
   useLocale();
-  const enabled = useSyncExternalStore(
-    subscribeAutoSaveOnLeave,
-    readAutoSaveOnLeave,
-  );
+  const onLeave = useSyncExternalStore(subscribeAutoSaveOnLeave, readAutoSaveOnLeave);
+  const onClose = useSyncExternalStore(subscribeAutoSaveOnClose, readAutoSaveOnClose);
   const [error, setError] = useState("");
+  function update(save: (enabled: boolean) => void, enabled: boolean) {
+    try {
+      save(enabled);
+      setError("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
   return (
     <section className="workspace-leave-settings">
       <h3>{t("general.fileSaving")}</h3>
-      <TopicSwitch
-        checked={enabled}
-        onChange={() => {
-          try {
-            setAutoSaveOnLeave(!enabled);
-            setError("");
-          } catch (e) {
-            setError(e instanceof Error ? e.message : String(e));
-          }
-        }}
-      >{t("general.autosaveWhenLeaving")}</TopicSwitch>
-      <p>{t("general.saveEditsWithoutAskingWhenLeavingOverviewOrProject")}</p>
+      <div className="workspace-save-option">
+        <TopicSwitch checked={onLeave} onChange={() => update(setAutoSaveOnLeave, !onLeave)}>
+          {t("general.autosaveWhenLeaving")}
+        </TopicSwitch>
+        <p>{t("general.saveEditsWithoutAskingWhenLeavingOverviewOrProject")}</p>
+      </div>
+      <div className="workspace-save-option">
+        <TopicSwitch checked={onClose} onChange={() => update(setAutoSaveOnClose, !onClose)}>
+          {t("general.autosaveWhenClosingFile")}
+        </TopicSwitch>
+        <p>{t("general.autosaveWhenClosingFileHint")}</p>
+      </div>
       <p className="hint">{t("general.ifTheFileChangedOnDiskYouWillStay")}</p>
       {error && (
         <p className="error" role="alert">

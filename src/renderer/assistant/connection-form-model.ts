@@ -1,5 +1,6 @@
 import {
   ASSISTANT_CODEX_REASONING_EFFORTS,
+  LEGACY_CLAUDE_ACCOUNT_ID,
   type ClaudeNativeAccountStatus,
   type AssistantAgent,
   type AssistantChatGPTAccount,
@@ -37,6 +38,23 @@ export type ChatGPTCatalog =
 export type ClaudeNativeModelCatalog =
   | { state: "loading" | "error" }
   | { state: "ready"; models: readonly AssistantClaudeNativeModel[] };
+
+/** The catalogue is needed for a new choice, not to keep a stored one.
+ * Never borrow a selection from a different mode, account or connection. */
+export function unchangedAccountModel(
+  form: Form | undefined,
+  source: AssistantConnection | undefined,
+  selectedClaudeAccountId: string,
+): boolean {
+  if (!source || !form?.model || source.agent !== form.agent ||
+      source.auth !== form.mode || source.model !== form.model) return false;
+  if (form.mode === "chatgpt")
+    return source.chatGPTAccountId === form.chatGPTAccountId &&
+      source.reasoningEffort === form.reasoningEffort;
+  return form.mode === "claude-account" &&
+    (source.claudeNativeAccountId ?? LEGACY_CLAUDE_ACCOUNT_ID) === selectedClaudeAccountId &&
+    source.claudeEffort === form.claudeEffort;
+}
 
 export const claudeNativeModelAvailable = (
   catalog: ClaudeNativeModelCatalog | undefined,

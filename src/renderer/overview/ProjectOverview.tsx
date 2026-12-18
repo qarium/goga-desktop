@@ -7,6 +7,7 @@ import type { FailureSource } from "../assistant/failure-evidence";
 import { FailureHelp } from "../assistant/FailureHelp";
 import { t as msg } from "../../shared/i18n";
 import { useLocale } from "../useLocale";
+import { readAutoSaveOnClose } from "../workspace-leave-preferences";
 import type { HomeSessions } from "../home/session-summary";
 import { selectOverviewRows } from "./selection";
 import { searchContractTree, useContractTree } from "./contract-tree";
@@ -175,7 +176,7 @@ function Splitter({
       aria-label={label}
       aria-orientation={axis === "x" ? "vertical" : "horizontal"}
       aria-valuenow={value}
-      className={axis === "y" ? "ov-splitter ov-y panel-row-splitter" : "ov-splitter ov-x"}
+      className={axis === "y" ? "ov-splitter ov-y panel-row-splitter" : "ov-splitter ov-x panel-column-splitter"}
       onKeyDown={(e) => {
         const d =
           e.key === "ArrowRight" || e.key === "ArrowDown"
@@ -342,7 +343,7 @@ export function ProjectOverview({
   const [closingFailure, setClosingFailure] = useState<{ path: string; text: string; source?: FailureSource }>();
   const closingWrite = useRef(false);
   const [savingToClose, setSavingToClose] = useState(false);
-  useEffect(() => { setClosingFailure(undefined); }, [closing]);
+  useEffect(() => { if (!closing) setClosingFailure(undefined); }, [closing]);
   const contractScroll = useRef<Record<string, number>>({});
   const previewScroll = useRef<HistoryScrollPositions>(new Map());
   const host = useRef<HTMLElement>(null);
@@ -469,7 +470,7 @@ export function ProjectOverview({
   }, [index]);
   useEffect(() => {
     const handle = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !closingWrite.current) {
         setFull(null);
         setCreation(null);
         setClosing(null);
@@ -479,7 +480,7 @@ export function ProjectOverview({
     window.addEventListener("keydown", handle);
     return () => window.removeEventListener("keydown", handle);
   }, []);
-  const busy = fileActionBusy || state.order.some((p) => state.files[p].busy);
+  const busy = savingToClose || fileActionBusy || state.order.some((p) => state.files[p].busy);
   useEffect(() => {
     onCloseState?.(dirty, busy);
   }, [dirty.join("\0"), busy, onCloseState]);
@@ -594,8 +595,17 @@ export function ProjectOverview({
     showContract(history[n], false);
   };
   const close = (paths: string[]) => {
-    if (paths.some((p) => state.files[p]?.busy)) return;
-    if (!store.close(paths)) setClosing(paths);
+    if (closingWrite.current || paths.some((p) => state.files[p]?.busy)) return;
+    if (store.close(paths)) return;
+    // A retained editor can outlive a topic revision. Never silently write a
+    // draft started in another revision; leave the normal review dialog intact.
+    const owner = store.sessionScope();
+    const stale = paths.some((path) => {
+      const file = state.files[path];
+      return file?.dirty && file.dirtyOrigin && file.dirtyOrigin !== owner;
+    });
+    if (scopeReady && !stale && readAutoSaveOnClose()) void saveAndClose(paths);
+    else setClosing(paths);
   };
   const refreshOne = async (p: string) => {
     if ((await store.refreshFile(p)) === "needs-confirmation") setReload(p);
@@ -637,22 +647,25 @@ export function ProjectOverview({
         msg("overview.couldNotCreateTheFileCheckThePathAndMake") });
     }
   };
-  const saveAndClose = async () => {
-    if (!closing || closingWrite.current) return;
+  const saveAndClose = async (paths: string[]) => {
+    if (closingWrite.current) return;
     closingWrite.current = true;
     setSavingToClose(true);
     setClosingFailure(undefined);
     const issuedOwner = store.sessionScope();
     const confirmed = store.getSnapshot().files;
     try {
-      for (const path of closing) {
+      for (const path of paths) {
         const selected = confirmed[path];
         if (!selected || selected.text === selected.document.text) continue;
-        const before = store.getSnapshot().files[path]?.failureSource;
+        const current = store.getSnapshot().files[path];
+        if (current?.memory !== selected.memory) return;
+        const before = current.failureSource;
         const saved = await store.save(path, selected.text);
         if (store.sessionScope() !== issuedOwner) return;
         if (saved) continue;
         const file = store.getSnapshot().files[path];
+        setClosing(paths);
         setClosingFailure({
           path,
           text: file?.error || msg("overview.theFileIsUnavailableReloadItOrSaveACopy"),
@@ -660,7 +673,9 @@ export function ProjectOverview({
         });
         return;
       }
-      if (store.close(closing)) setClosing(null);
+      // Never discard a newer edit made while another tab was being saved.
+      if (paths.some(path => store.getSnapshot().files[path]?.memory !== confirmed[path]?.memory)) return;
+      setClosing(store.close(paths) ? null : paths);
     } finally {
       closingWrite.current = false;
       setSavingToClose(false);
@@ -1301,7 +1316,7 @@ export function ProjectOverview({
                       </button>
                       <IconButton
                         label={msg("overview.close2") + p}
-                        disabled={state.files[p].busy}
+                        disabled={savingToClose || state.files[p].busy}
                         onClick={() => close([p])}
                       >
                         <X size={13} />
@@ -1447,7 +1462,7 @@ export function ProjectOverview({
                     refresh={
                       <IconButton
                         label={msg("overview.reloadFileFromDisk")}
-                        disabled={file.busy}
+                        disabled={savingToClose || file.busy}
                         onClick={() => void refreshOne(state.active!)}
                       >
                         <RefreshCw size={15} />
@@ -1456,7 +1471,7 @@ export function ProjectOverview({
                     close={
                       <IconButton
                         label={msg("git.closeFile3")}
-                        disabled={file.busy}
+                        disabled={savingToClose || file.busy}
                         onClick={() => close([state.active!])}
                       >
                         <X size={15} aria-hidden="true" />
@@ -1700,7 +1715,7 @@ export function ProjectOverview({
               {closing && (
                 <button
                   disabled={savingToClose}
-                  onClick={() => void saveAndClose()}
+                  onClick={() => void saveAndClose(closing)}
                 >{msg("overview.saveAndClose")}</button>
               )}
               <button

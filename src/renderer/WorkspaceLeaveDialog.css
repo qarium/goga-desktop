@@ -81,6 +81,14 @@
 .workspace-leave-settings :is(p, h3) {
   margin: 0;
 }
+.workspace-save-option {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+}
+.workspace-save-option p {
+  padding-inline-start: 36px;
+}
 @media (max-width: 475px) {
   .workspace-leave-actions {
     display: grid;

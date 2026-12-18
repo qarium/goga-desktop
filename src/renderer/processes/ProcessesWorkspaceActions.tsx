@@ -1,5 +1,5 @@
 import { ToolbarActions, type ToolbarActionSlots } from "../ToolbarActions";
-import { useEffect, useState } from "react";
+import { useEffect, useImperativeHandle, useState, type Ref } from "react";
 import { Pencil, RefreshCw, Save, Trash2 } from "lucide-react";
 import type { EditorView } from "@codemirror/view";
 import { t } from "../../shared/i18n";
@@ -18,11 +18,13 @@ export function ProcessDocumentSave({
   doc,
   store,
   grouped,
+  saveRef,
   disabled = false,
 }: {
   doc: BoundDocument;
   store: SettingsDocuments;
   grouped: boolean;
+  saveRef: Ref<() => void>;
   disabled?: boolean;
 }) {
   const active = useViewActive();
@@ -31,15 +33,6 @@ export function ProcessDocumentSave({
     message: string;
   }>();
   const { file, local, entry } = doc;
-  if (!file) return null;
-  const label = t("processesWorkspace.saveFile", { path: displayPath(file) });
-  const hint = grouped
-    ? t("processesWorkspace.saveTogetherHint")
-    : !local
-      ? t("processesWorkspace.readOnly")
-      : doc.conflict
-        ? t("processesWorkspace.externalChange")
-        : label;
   const blocked =
     disabled ||
     !active ||
@@ -51,7 +44,7 @@ export function ProcessDocumentSave({
     !entry?.document;
   async function save() {
     // The shared Save operation can publish a whole structural group. Never
-    // enter it from this button if a link was added since the last render.
+    // enter it via the button or Mod-s if a link was added since render.
     if (
       blocked ||
       !local ||
@@ -72,6 +65,16 @@ export function ProcessDocumentSave({
       });
     }
   }
+  useImperativeHandle(saveRef, () => save);
+  if (!file) return null;
+  const label = t("processesWorkspace.saveFile", { path: displayPath(file) });
+  const hint = grouped
+    ? t("processesWorkspace.saveTogetherHint")
+    : !local
+      ? t("processesWorkspace.readOnly")
+      : doc.conflict
+        ? t("processesWorkspace.externalChange")
+        : label;
   return (
     <>
       <TooltipButton

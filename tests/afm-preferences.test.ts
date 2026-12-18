@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { initializeAFM } from "../src/main/afm-preferences";
+import { observeAFMLinks } from "../src/main/afm-links";
 import { AFM_EMBEDDED_STYLE } from "../src/main/afm-style";
 const enabled = "afm-notifications-enabled";
 const origin = window.location.origin;
@@ -115,6 +116,43 @@ it("hides only the embedded header's Files action, branding, theme and bell", ()
     expect(display(selector)).toBe("none");
   for (const selector of [".gh-flow", ".gh-right", "#agent", "#status", "#metrics", "[aria-label=Attach]", "[role=menuitem]"])
     expect(display(selector)).not.toBe("none");
+});
+
+it("captures only user-activated external links, including dynamically rendered AFM Markdown", () => {
+  const listeners = vi.spyOn(window, "addEventListener");
+  const open = vi.fn();
+  try {
+    cleanup = observeAFMLinks(window, origin, open);
+    document.body.innerHTML =
+      '<a target="_blank" rel="noopener" href="https://example.test/report?a=1&amp;b=2#results"><strong>Report</strong></a>';
+    const link = document.querySelector("a")!;
+    // Like the feed focus tests, simulate the capture observation: JSDOM
+    // cannot generate isTrusted events with dispatchEvent().
+    function activate(type: string, button: number, isTrusted = true) {
+      const preventDefault = vi.fn();
+      const capture = listeners.mock.calls.find(([name, , capture]) => name === type && capture === true)!;
+      (capture[1] as EventListener)({
+        type, button, isTrusted, preventDefault,
+        composedPath: () => [link.firstElementChild, link, document.body, document, window],
+      } as unknown as MouseEvent);
+      return preventDefault;
+    }
+    activate("click", 0, false);
+    activate("auxclick", 2);
+    expect(open).not.toHaveBeenCalled();
+    expect(activate("click", 0)).toHaveBeenCalledOnce();
+    expect(open).toHaveBeenCalledExactlyOnceWith("https://example.test/report?a=1&b=2#results");
+    link.removeAttribute("target");
+    expect(activate("auxclick", 1)).toHaveBeenCalledOnce();
+    expect(open).toHaveBeenCalledTimes(2);
+    link.href = "#section";
+    expect(activate("click", 0)).not.toHaveBeenCalled();
+    link.href = "file:///tmp/private";
+    expect(activate("click", 0)).toHaveBeenCalledOnce();
+    expect(open).toHaveBeenCalledTimes(2);
+  } finally {
+    listeners.mockRestore();
+  }
 });
 
 it("pagehide disconnects initialization observers when view is closed", async () => {

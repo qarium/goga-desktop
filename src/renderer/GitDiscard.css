@@ -3,9 +3,11 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 6px 14px;
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
+  flex: 1;
+  min-width: 0;
+  max-height: 18vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
 .git-discard-footer > button {
   flex: 0 0 auto;

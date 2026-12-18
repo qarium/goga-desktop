@@ -577,6 +577,7 @@
   "chatGPTAccountUnavailable": "Сохранённый аккаунт недоступен",
   "chatGPTChooseLinkedAccount": "Выберите подключённый аккаунт. Если его ещё нет, подключите ChatGPT выше.",
   "chatGPTChooseModel": "Выберите модель",
+  "accountModelKept": "Можно сохранить изменения с текущей моделью.",
   "chatGPTModelsLoading": "Загружаем модели для этого аккаунта…",
   "chatGPTRetryModels": "Загрузить модели снова",
   "chatGPTModelUnavailable": "Модель {model} больше недоступна для этого аккаунта. Выберите другую.",

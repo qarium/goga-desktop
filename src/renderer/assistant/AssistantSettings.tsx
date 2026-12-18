@@ -42,6 +42,7 @@ import {
   modeLabel,
   chatGPTSelectedModel,
   connectionModelError,
+  unchangedAccountModel,
   claudeNativeAccountDisplayName,
   claudeNativeModelAvailable,
   modelReasoningEfforts,
@@ -200,9 +201,11 @@ export function AssistantSettings() {
   const manualEffort = form?.mode === "claude-custom" ? form.claudeEffort
     : form?.mode === "codex-custom" ? form.reasoningEffort : undefined;
   const customEffortInvalid = !!manualEffort && !isCustomReasoningEffortValue(manualEffort);
+  const sameModel = unchangedAccountModel(form, source, selectedClaudeAccountId);
+  const keepClaudeModel = !!claudeModelAccountId && sameModel && !catalogRows?.length;
   const claudeOptionsReady =
     nativeClaude &&
-    (!form?.model ||
+    (!form?.model || keepClaudeModel ||
       claudeNativeModelAvailable(claudeModelCatalog, form.model)) &&
     (!claudeAccount.multiple ||
       (!!selectedClaudeAccountId &&
@@ -227,11 +230,13 @@ export function AssistantSettings() {
       ? catalogResult.catalog
       : undefined;
   const selectedModel = chatGPTSelectedModel(catalog, form?.model);
+  const keepChatGPTModel = !!modelAccountId && sameModel &&
+    (catalog?.state !== "ready" || !catalog.models.length);
   const chatGPTOptionsReady =
-    !!modelAccountId &&
-    !!selectedModel &&
-    (!form?.reasoningEffort ||
-      modelReasoningEfforts(selectedModel).some(level => level === form.reasoningEffort));
+    keepChatGPTModel ||
+    (!!modelAccountId && !!selectedModel &&
+      (!form?.reasoningEffort ||
+        modelReasoningEfforts(selectedModel).some(level => level === form.reasoningEffort)));
   const row = (name = "", stored = false, secret = stored): Variable => ({
     id: ++nextRow.current,
     name,
@@ -670,10 +675,7 @@ export function AssistantSettings() {
     const unverifiedOriginal =
       f.mode === "claude-account" &&
       !effortRows?.find((row) => row.id === f.model)?.efforts &&
-      source?.auth === f.mode &&
-      originalClaudeAccountId === selectedClaudeAccountId &&
-      source.model === f.model &&
-      source.claudeEffort === f.claudeEffort;
+      unchangedAccountModel(f, source, selectedClaudeAccountId);
     const common = {
       ...(f.mode === "claude-custom" && isClaudeCustomEffortValue(f.claudeEffort)
         || f.mode === "claude-account" && isAssistantClaudeEffort(f.claudeEffort) &&
@@ -1111,7 +1113,9 @@ export function AssistantSettings() {
             selectedClaudeAccountId={selectedClaudeAccountId}
             originalClaudeAccountId={originalClaudeAccountId}
             claudeModelCatalog={claudeModelCatalog}
-            claudeEfforts={claudeEfforts}
+            keepingSavedModel={keepChatGPTModel || keepClaudeModel}
+            claudeEfforts={keepClaudeModel && isAssistantClaudeEffort(form.claudeEffort)
+              ? [form.claudeEffort] : claudeEfforts}
             customEffortCheck={customEffort}
             customEffortInvalid={customEffortInvalid}
             retryClaudeModels={() => setClaudeModelCatalogAttempt((n) => n + 1)}
